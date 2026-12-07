@@ -58,11 +58,11 @@ See `docs/architecture.md`. The main ones:
 
 The first Mac run found one macOS-only mypy error, 8 ruff findings in `scripts/measure.py` and a Qt warning at shutdown (`QBackingStore::flush() called ... which does not have a handle`). All of them are fixed, and the second Mac run confirmed the fixes.
 
-Test coverage by area: event dispatch (6), character state transitions (9), movement boundaries (14 including parametrised cases), configuration persistence (9), lifecycle (10), and Qt integration on the offscreen platform (6). The Qt tests cover window flags, transparent corners, timers stopping when paused/hidden/not exposed, the reaction deadline timer, quit saving the position, and SIGTERM quitting the event loop.
+Test coverage by area: event dispatch (6), character state transitions (9), movement boundaries (13 including parametrised cases), configuration persistence (9), lifecycle (10), and Qt integration on the offscreen platform (7). The Qt tests cover window flags, transparent corners, timers stopping when paused/hidden/not exposed, the reaction deadline timer, quit saving the position, and SIGTERM quitting the event loop.
 
 ## 5. Performance measurements
 
-**Machine:** MacBook Air (Mac15,3), Apple M3, 8 cores, 8 GB RAM, macOS 26.0.1 (25A362), Python 3.11.18, PySide6 6.12.1, built-in display at device pixel ratio 2.0. Other apps (ChatGPT, Claude) were running.
+**Machine:** MacBook Pro 14-inch (Mac15,3), Apple M3, 8 cores, 8 GB RAM, macOS 26.0.1 (25A362), Python 3.11.18, PySide6 6.12.1, built-in display at device pixel ratio 2.0. Other apps (ChatGPT, Claude) were running.
 
 **Method:** `scripts/measure.py`, run from Terminal by Claude through Remote Control.
 - *Startup/shutdown:* 5 runs of `python -m moyena` as a child process. "Spawn to ready" is the time from process spawn until the app logs its first event-loop turn after showing the window. After 1 s the script sends SIGTERM and records exit code, shutdown time, child processes, and whether the process is gone.
