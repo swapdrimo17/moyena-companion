@@ -1,6 +1,6 @@
 # Moyena Phase 1 report
 
-Date: 7 December 2026. Status: Phase 1 complete, with one measurement gap (active-rendering CPU on the Mac, see section 5).
+Date: 7 December 2026. Status: Phase 1 complete. Active-rendering CPU on the Mac was measured only with 20 s phases (run C, section 5).
 
 ## 1. Files created or modified
 
@@ -96,8 +96,19 @@ What the numbers support:
 
 - **Paused and hidden: measured, and essentially zero** (0.02–0.05% of one core, no paints, no timer ticks).
 - **Clean shutdown: measured.** 10 out of 10 runs exited with code 0 on SIGTERM, left no child processes, and saved the config.
-- **Active-rendering CPU on the Mac: not measured.** In both runs the window stopped being exposed during or before the active phase. Run B's exposure fields show this. In run A, the Mac had likely locked or slept (it went offline shortly after). macOS draws nothing for an unexposed window, so those "active" figures measure timer overhead only. That overhead is now removed (decision 6).
+- **Active-rendering CPU on the Mac: measured in run C only (7.24%, 20 s).** In runs A and B the window stopped being exposed during or before the active phase. Run B's exposure fields show this. In run A, the Mac had likely locked or slept (it went offline shortly after). macOS draws nothing for an unexposed window, so those "active" figures measure timer overhead only. That overhead is now removed (decision 6).
 - **Idle CPU on the Mac: partly measured.** Run A's 4.47% at about 27 paints/s is the only idle figure with continuous painting. Its exposure was not recorded, and it has not been repeated.
+
+**Run C (Mac, 22:54 UTC, after the exposure and focus fixes):** `caffeinate -dimsu`, 3 s warm-up, 20 s per phase, window exposed throughout idle, active and paused.
+
+| Phase | CPU % of one core | Paints/s | Timer ticks/s |
+|---|---|---|---|
+| Idle | 3.28 | 23.8 | 23.8 |
+| Active | 7.24 | 59.7 | 58.8 |
+| Paused | 0.08 | 0.1 | 0.0 |
+| Hidden | 0.05 | 0.0 | 0.0 |
+
+Peak RSS 98.9 MB. This is the first Mac run with continuous painting in the active phase, so it is the active-rendering figure, but from 20 s phases only. A 60 s repeat would firm it up.
 
 For reference only (not the Mac): in the Linux container on Qt's offscreen platform (software rendering, x86-64), idle used 1.6–1.8% of one core at 24 paints/s and active used 2.7–3.2% at about 60 paints/s.
 
@@ -123,7 +134,7 @@ For reference only (not the Mac): in the Linux container on Qt's offscreen platf
 | `assets/` | Empty | The placeholder is drawn in vector code, which gives Retina sharpness with no image assets. |
 | Target repository verified before committing | No GitHub repository could be verified (no GitHub account linked to this session). I committed only to a **new local repo** in `moyena/` with no remote. Nothing was pushed. | See open question 1. |
 | Screenshot or recording | Window renders (PNG) only | No Screen Recording permission was requested. |
-| Active CPU measured on the Mac | Not measured | See section 5. |
+| Active CPU measured on the Mac | Measured with 20 s phases, not the planned 60 s | See section 5, run C. |
 
 ## 8. Open technical questions
 
