@@ -1,0 +1,97 @@
+"""Command-line entry point: ``uv run moyena`` or ``python -m moyena``."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import logging.handlers
+import sys
+import threading
+import time
+from pathlib import Path
+from types import TracebackType
+
+from moyena import __version__
+from moyena.config import default_config_path
+
+log = logging.getLogger("moyena")
+
+
+def _log_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Logs" / "Moyena"
+    return default_config_path().parent
+
+
+def setup_logging(level: str, log_file: Path | None) -> None:
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    if log_file is not None:
+        try:
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            handlers.append(
+                logging.handlers.RotatingFileHandler(
+                    log_file, maxBytes=512_000, backupCount=2, encoding="utf-8"
+                )
+            )
+        except OSError as exc:
+            print(f"moyena: cannot open log file {log_file}: {exc}", file=sys.stderr)
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        handlers=handlers,
+    )
+
+    def excepthook(
+        exc_type: type[BaseException], exc: BaseException, tb: TracebackType | None
+    ) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc, tb)
+            return
+        log.critical("Unhandled exception", exc_info=(exc_type, exc, tb))
+
+    def thread_hook(args: threading.ExceptHookArgs) -> None:
+        log.critical(
+            "Unhandled exception in thread %s",
+            args.thread.name if args.thread else "?",
+            exc_info=(args.exc_type, args.exc_value or args.exc_type(), args.exc_traceback),
+        )
+
+    sys.excepthook = excepthook
+    threading.excepthook = thread_hook
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="moyena", description="Moyena desktop companion")
+    p.add_argument("--config", type=Path, default=None, help="path to config.toml")
+    p.add_argument("--log-level", default="INFO", help="DEBUG, INFO, WARNING, ERROR")
+    p.add_argument("--no-log-file", action="store_true", help="log to stderr only")
+    p.add_argument("--reset-position", action="store_true", help="ignore saved position")
+    p.add_argument("--version", action="version", version=f"moyena {__version__}")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    started = time.perf_counter()
+    args = parse_args(argv)
+    setup_logging(args.log_level, None if args.no_log_file else _log_dir() / "moyena.log")
+    config_path = args.config or default_config_path()
+
+    # Import Qt only after logging is configured, so import errors are logged.
+    from moyena.app import MoyenaApp, create_qt_app  # noqa: PLC0415
+
+    try:
+        app = MoyenaApp(create_qt_app(), config_path, reset_position=args.reset_position)
+        code = app.run(
+            on_started=lambda: log.info(
+                "Startup took %.0f ms", (time.perf_counter() - started) * 1000
+            )
+        )
+    except Exception:
+        log.critical("Moyena failed", exc_info=True)
+        return 1
+    log.info("Exited with code %d", code)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

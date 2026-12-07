@@ -1,0 +1,236 @@
+"""Transparent, frameless, always-on-top character window."""
+
+from __future__ import annotations
+
+import logging
+import time
+
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QContextMenuEvent,
+    QGuiApplication,
+    QMouseEvent,
+    QPainter,
+    QPaintEvent,
+    QScreen,
+)
+from PySide6.QtWidgets import QApplication, QWidget
+
+from moyena.character.movement import Point, Rect, Size, constrain, restore_position
+from moyena.character.state import CharacterModel
+from moyena.core.events import CharacterState
+from moyena.ui.renderer import CharacterRenderer
+
+log = logging.getLogger(__name__)
+
+WIDTH_RATIO = 0.85
+
+
+def _rect(r: QRect) -> Rect:
+    return Rect(r.x(), r.y(), r.width(), r.height())
+
+
+def available_areas() -> list[Rect]:
+    return [_rect(s.availableGeometry()) for s in QGuiApplication.screens()]
+
+
+def primary_area() -> Rect:
+    screen = QGuiApplication.primaryScreen()
+    return _rect(screen.availableGeometry()) if screen else Rect(0, 0, 1280, 800)
+
+
+class OverlayWindow(QWidget):
+    """Draws the character and turns mouse input into high-level signals.
+
+    Signals:
+        clicked: the character was clicked (not dragged)
+        moved(QPoint): a drag finished at a new top-left position
+        menu_requested(QPoint): a context menu was requested at a global point
+    """
+
+    clicked = Signal()
+    moved = Signal(QPoint)
+    menu_requested = Signal(QPoint)
+
+    def __init__(
+        self,
+        model: CharacterModel,
+        renderer: CharacterRenderer,
+        *,
+        height: int,
+        idle_fps: int,
+        active_fps: int,
+    ) -> None:
+        super().__init__(None)
+        self._model = model
+        self._renderer = renderer
+        self._idle_interval = max(1, round(1000 / idle_fps))
+        self._active_interval = max(1, round(1000 / active_fps))
+        self._animating = False
+        self._t0 = time.monotonic()
+        self._press_global: QPoint | None = None
+        self._press_window: QPoint | None = None
+        self._dragging = False
+
+        self.setWindowTitle("Moyena")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFixedSize(round(height * WIDTH_RATIO), height)
+
+        # Frame timer: runs only while animating; interval depends on state.
+        self._frame_timer = QTimer(self)
+        self._frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._frame_timer.timeout.connect(self.update)
+        # Single-shot timer for the model's next deadline (no polling).
+        self._deadline_timer = QTimer(self)
+        self._deadline_timer.setSingleShot(True)
+        self._deadline_timer.timeout.connect(self.sync)
+        # Coalesces bursts of screen-change notifications.
+        self._reclamp_timer = QTimer(self)
+        self._reclamp_timer.setSingleShot(True)
+        self._reclamp_timer.setInterval(50)
+        self._reclamp_timer.timeout.connect(self.reclamp)
+
+        app = QGuiApplication.instance()
+        assert isinstance(app, QGuiApplication)
+        app.screenAdded.connect(self._on_screen_added)
+        app.screenRemoved.connect(lambda _s: self._reclamp_timer.start())
+        app.primaryScreenChanged.connect(lambda _s: self._reclamp_timer.start())
+        for screen in QGuiApplication.screens():
+            self._watch_screen(screen)
+
+    # -- geometry --------------------------------------------------------
+
+    def _size(self) -> Size:
+        return Size(self.width(), self.height())
+
+    def place(self, saved: Point | None) -> None:
+        pos = restore_position(saved, self._size(), available_areas(), primary_area())
+        self.move(pos.x, pos.y)
+
+    def reclamp(self) -> None:
+        areas = available_areas()
+        if not areas:
+            return
+        p = constrain(Point(self.x(), self.y()), self._size(), areas)
+        if (p.x, p.y) != (self.x(), self.y()):
+            log.info("Repositioning to (%d, %d) after screen change", p.x, p.y)
+            self.move(p.x, p.y)
+
+    def _watch_screen(self, screen: QScreen) -> None:
+        screen.availableGeometryChanged.connect(lambda _r: self._reclamp_timer.start())
+        screen.geometryChanged.connect(lambda _r: self._reclamp_timer.start())
+
+    def _on_screen_added(self, screen: QScreen) -> None:
+        self._watch_screen(screen)
+        self._reclamp_timer.start()
+
+    # -- animation scheduling --------------------------------------------
+
+    def set_animating(self, animating: bool) -> None:
+        """Enable or disable all periodic work. Off while hidden or paused."""
+        self._animating = animating
+        self.sync()
+
+    def sync(self) -> None:
+        """Apply model deadlines and choose timer settings for the state."""
+        state = self._model.update()
+        deadline = self._model.next_deadline()
+        if deadline is not None:
+            ms = max(0, int((deadline - time.monotonic()) * 1000) + 1)
+            self._deadline_timer.start(ms)
+        else:
+            self._deadline_timer.stop()
+
+        if not self._animating or state is CharacterState.SLEEPING:
+            self._frame_timer.stop()
+        else:
+            fast = state in (CharacterState.REACTING, CharacterState.DRAGGING)
+            interval = self._active_interval if fast else self._idle_interval
+            if not self._frame_timer.isActive() or self._frame_timer.interval() != interval:
+                self._frame_timer.start(interval)
+        self.update()
+
+    @property
+    def frame_timer_active(self) -> bool:
+        return self._frame_timer.isActive()
+
+    # -- painting --------------------------------------------------------
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        painter = QPainter(self)
+        try:
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            self._renderer.paint(
+                painter,
+                self.width(),
+                self.height(),
+                self._model.state,
+                t=time.monotonic() - self._t0,
+                reaction_progress=self._model.reaction_progress(),
+            )
+        finally:
+            painter.end()
+
+    # -- input -----------------------------------------------------------
+
+    def _on_character(self, event: QMouseEvent) -> bool:
+        p = event.position()
+        return self._renderer.hit_test(p.x(), p.y(), self.width(), self.height())
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() is Qt.MouseButton.LeftButton and self._on_character(event):
+            self._press_global = event.globalPosition().toPoint()
+            self._press_window = self.pos()
+            self._dragging = False
+            event.accept()
+            return
+        event.ignore()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._press_global is None or self._press_window is None:
+            event.ignore()
+            return
+        delta = event.globalPosition().toPoint() - self._press_global
+        if not self._dragging:
+            if delta.manhattanLength() < QApplication.startDragDistance():
+                return
+            self._dragging = True
+            self._model.begin_drag()
+            self.sync()
+        target = self._press_window + delta
+        p = constrain(Point(target.x(), target.y()), self._size(), available_areas())
+        self.move(p.x, p.y)
+        event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() is not Qt.MouseButton.LeftButton or self._press_global is None:
+            event.ignore()
+            return
+        was_dragging = self._dragging
+        self._press_global = None
+        self._press_window = None
+        self._dragging = False
+        if was_dragging:
+            self._model.end_drag()
+            self.sync()
+            self.moved.emit(self.pos())
+        else:
+            self.clicked.emit()
+        event.accept()
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # noqa: N802
+        self.menu_requested.emit(event.globalPos())
+        event.accept()

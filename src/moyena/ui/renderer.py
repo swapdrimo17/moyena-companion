@@ -1,0 +1,146 @@
+"""Placeholder character drawing.
+
+The character is an original, temporary vector design (a rounded "pebble"
+with eyes). It is drawn in logical pixels with antialiasing, so Qt renders it
+sharply at any device pixel ratio, including Retina.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QRadialGradient
+
+from moyena.core.events import CharacterState
+
+BODY = QColor(126, 200, 180)
+BODY_DARK = QColor(70, 140, 128)
+OUTLINE = QColor(40, 70, 66)
+EYE = QColor(30, 40, 45)
+CHEEK = QColor(240, 140, 150, 150)
+SHADOW = QColor(0, 0, 0, 60)
+
+BLINK_PERIOD = 4.2
+BLINK_LENGTH = 0.14
+BREATH_PERIOD = 3.2
+BOUNCE_FRACTION = 0.15
+
+
+@dataclass(frozen=True, slots=True)
+class Pose:
+    lift: float  # upward offset as a fraction of height
+    squash: float  # >1 wider and shorter
+    eyes: str  # "open", "closed", "happy", "wide", "sleep"
+
+
+def pose_for(state: CharacterState, t: float, reaction_progress: float) -> Pose:
+    """Compute the pose for a moment in time. Pure and cheap."""
+    if state is CharacterState.SLEEPING:
+        return Pose(0.0, 1.04, "sleep")
+    if state is CharacterState.DRAGGING:
+        return Pose(0.03, 0.94, "wide")
+    if state is CharacterState.REACTING:
+        p = reaction_progress
+        hop = math.sin(min(p * 2.0, 1.0) * math.pi)  # one hop in the first half
+        settle = math.sin(p * math.pi * 4.0) * (1.0 - p) * 0.05 if p > 0.5 else 0.0
+        squash = 1.0 + (0.12 if p < 0.06 else 0.0) - hop * 0.06 + settle
+        return Pose(hop * BOUNCE_FRACTION, squash, "happy")
+    breath = math.sin(t * 2.0 * math.pi / BREATH_PERIOD) * 0.018
+    blinking = (t % BLINK_PERIOD) < BLINK_LENGTH
+    return Pose(0.0, 1.0 + breath, "closed" if blinking else "open")
+
+
+class CharacterRenderer:
+    def body_rect(self, width: float, height: float) -> QRectF:
+        """Body bounds at rest, used for drawing and hit testing."""
+        bw = width * 0.80
+        bh = height * 0.66
+        return QRectF((width - bw) / 2.0, height - bh - height * 0.06, bw, bh)
+
+    def hit_test(self, x: float, y: float, width: float, height: float) -> bool:
+        r = self.body_rect(width, height).adjusted(0, -height * BOUNCE_FRACTION, 0, 0)
+        return r.contains(QPointF(x, y))
+
+    def paint(
+        self,
+        painter: QPainter,
+        width: float,
+        height: float,
+        state: CharacterState,
+        *,
+        t: float,
+        reaction_progress: float = 0.0,
+    ) -> None:
+        pose = pose_for(state, t, reaction_progress)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rest = self.body_rect(width, height)
+
+        # Ground shadow shrinks as the character lifts.
+        sw = rest.width() * (0.85 - pose.lift * 1.2)
+        shadow = QRectF((width - sw) / 2.0, height - height * 0.085, sw, height * 0.06)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(SHADOW)
+        painter.drawEllipse(shadow)
+
+        bw = rest.width() * pose.squash
+        bh = rest.height() / pose.squash
+        bx = (width - bw) / 2.0
+        by = rest.bottom() - bh - pose.lift * height
+        body = QRectF(bx, by, bw, bh)
+
+        path = QPainterPath()
+        path.addRoundedRect(body, bw * 0.46, bh * 0.50)
+        grad = QRadialGradient(body.center().x() - bw * 0.2, by + bh * 0.25, bw * 0.9)
+        grad.setColorAt(0.0, BODY.lighter(118))
+        grad.setColorAt(0.7, BODY)
+        grad.setColorAt(1.0, BODY_DARK)
+        painter.setBrush(grad)
+        painter.setPen(QPen(OUTLINE, max(1.5, height / 60.0)))
+        painter.drawPath(path)
+
+        self._eyes(painter, body, pose.eyes, height)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(CHEEK)
+        cr = bw * 0.07
+        cy = by + bh * 0.58
+        painter.drawEllipse(QPointF(bx + bw * 0.22, cy), cr * 1.3, cr * 0.8)
+        painter.drawEllipse(QPointF(bx + bw * 0.78, cy), cr * 1.3, cr * 0.8)
+
+        if pose.eyes == "sleep":
+            font = QFont()
+            font.setPixelSize(max(8, int(height * 0.14)))
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(OUTLINE)
+            painter.drawText(QPointF(body.right() - bw * 0.12, by + bh * 0.05), "z")
+
+    def _eyes(self, painter: QPainter, body: QRectF, kind: str, height: float) -> None:
+        bw, bh = body.width(), body.height()
+        ey = body.top() + bh * 0.42
+        lx = body.left() + bw * 0.34
+        rx = body.left() + bw * 0.66
+        r = bw * 0.075
+        pen = QPen(EYE, max(1.8, height / 45.0))
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        if kind in ("open", "wide"):
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(EYE)
+            scale = 1.25 if kind == "wide" else 1.0
+            for x in (lx, rx):
+                painter.drawEllipse(QPointF(x, ey), r * 0.8 * scale, r * 1.1 * scale)
+            painter.setBrush(QColor(255, 255, 255, 220))
+            for x in (lx, rx):
+                painter.drawEllipse(QPointF(x - r * 0.25, ey - r * 0.4), r * 0.28, r * 0.28)
+            return
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for x in (lx, rx):
+            arc = QRectF(x - r, ey - r * 0.6, r * 2, r * 1.4)
+            if kind == "happy":
+                painter.drawArc(arc, 0, 180 * 16)  # upward arc: ^ ^
+            elif kind == "sleep":
+                painter.drawArc(arc, 180 * 16, 180 * 16)  # downward arc
+            else:
+                painter.drawLine(QPointF(x - r, ey), QPointF(x + r, ey))
