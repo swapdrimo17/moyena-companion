@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QContextMenuEvent,
     QGuiApplication,
@@ -13,6 +13,7 @@ from PySide6.QtGui import (
     QPainter,
     QPaintEvent,
     QScreen,
+    QShowEvent,
 )
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -71,6 +72,7 @@ class OverlayWindow(QWidget):
         self._press_global: QPoint | None = None
         self._press_window: QPoint | None = None
         self._dragging = False
+        self._watching_expose = False
 
         self.setWindowTitle("Moyena")
         self.setWindowFlags(
@@ -153,7 +155,8 @@ class OverlayWindow(QWidget):
         else:
             self._deadline_timer.stop()
 
-        if not self._animating or state is CharacterState.SLEEPING:
+        if not self._animating or state is CharacterState.SLEEPING or not self.is_exposed():
+            # Nothing would be drawn: covered, on a locked screen, hidden or paused.
             self._frame_timer.stop()
         else:
             fast = state in (CharacterState.REACTING, CharacterState.DRAGGING)
@@ -161,6 +164,23 @@ class OverlayWindow(QWidget):
             if not self._frame_timer.isActive() or self._frame_timer.interval() != interval:
                 self._frame_timer.start(interval)
         self.update()
+
+    def is_exposed(self) -> bool:
+        handle = self.windowHandle()
+        return handle is not None and handle.isExposed()
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        handle = self.windowHandle()
+        if handle is not None and not self._watching_expose:
+            # macOS reports occlusion (covered window, locked screen) as expose changes.
+            handle.installEventFilter(self)
+            self._watching_expose = True
+        super().showEvent(event)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.Expose and watched == self.windowHandle():
+            self.sync()
+        return False
 
     def _on_frame(self) -> None:
         self.frame_ticks += 1

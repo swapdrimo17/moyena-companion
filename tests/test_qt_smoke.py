@@ -53,8 +53,15 @@ def test_transparent_corners_and_opaque_body(app: MoyenaApp) -> None:
     assert centre.alpha() == 255
 
 
-def test_timers_stop_when_paused_or_hidden(app: MoyenaApp) -> None:
+def start_and_expose(app: MoyenaApp) -> None:
     app.start()
+    for _ in range(5):  # let the platform deliver the expose event
+        QCoreApplication.processEvents()
+    assert app.overlay.is_exposed()
+
+
+def test_timers_stop_when_paused_or_hidden(app: MoyenaApp) -> None:
+    start_and_expose(app)
     assert app.overlay.frame_timer_active
     app.toggle_paused()
     assert app.model.state is CharacterState.SLEEPING
@@ -66,6 +73,9 @@ def test_timers_stop_when_paused_or_hidden(app: MoyenaApp) -> None:
     assert not app.overlay.frame_timer_active
     app.lifecycle.set_visible(True)
     assert app.overlay.isVisible()
+    for _ in range(5):
+        QCoreApplication.processEvents()
+    assert app.overlay.frame_timer_active
 
 
 def test_click_reaction_ends_via_deadline_timer(app: MoyenaApp) -> None:
@@ -101,3 +111,16 @@ def test_sigterm_quits_event_loop(app: MoyenaApp) -> None:
     app.lifecycle.stop()
     assert app.lifecycle.phase is Phase.STOPPED
     assert reasons == ["SIGTERM"]
+
+
+def test_frame_timer_stops_while_window_not_exposed(
+    app: MoyenaApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start_and_expose(app)
+    assert app.overlay.frame_timer_active
+    monkeypatch.setattr(app.overlay, "is_exposed", lambda: False)
+    app.overlay.sync()
+    assert not app.overlay.frame_timer_active
+    monkeypatch.setattr(app.overlay, "is_exposed", lambda: True)
+    app.overlay.sync()
+    assert app.overlay.frame_timer_active
