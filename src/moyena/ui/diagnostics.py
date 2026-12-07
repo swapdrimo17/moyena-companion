@@ -96,6 +96,7 @@ class DiagnosticsPanel(QWidget):
         for key, title in ROWS:
             label = QLabel(NA)
             label.setFont(mono)
+            label.setWordWrap(True)
             label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             layout.addRow(title, label)
             self.labels[key] = label
