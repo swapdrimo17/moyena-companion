@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from types import FrameType
 
-from PySide6.QtCore import QPoint, QSocketNotifier, QTimer
+from PySide6.QtCore import QPoint, QSocketNotifier, Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 from moyena import config as config_mod
@@ -19,7 +19,7 @@ from moyena.character.state import CharacterModel
 from moyena.core.event_bus import EventBus
 from moyena.core.events import PausedChanged, QuitRequested, VisibilityChanged
 from moyena.core.lifecycle import Lifecycle
-from moyena.ui.macos import make_accessory_app
+from moyena.ui.macos import LaunchFocusGuard, make_accessory_app
 from moyena.ui.overlay import OverlayWindow
 from moyena.ui.renderer import CharacterRenderer
 from moyena.ui.tray import ControlMenu, Tray, character_icon
@@ -44,6 +44,11 @@ class MoyenaApp:
         qt_app.setQuitOnLastWindowClosed(False)
         qt_app.setApplicationName("Moyena")
         make_accessory_app()
+        # Qt activates Moyena in place of the app it was launched from (e.g. a
+        # terminal). Hand focus straight back the first time that happens.
+        self._focus_guard = LaunchFocusGuard()
+        if self._focus_guard.remember():
+            qt_app.applicationStateChanged.connect(self._on_app_state)
 
         self.overlay = OverlayWindow(
             self.model,
@@ -93,6 +98,11 @@ class MoyenaApp:
         finally:
             self.lifecycle.stop()
         return code
+
+    def _on_app_state(self, state: Qt.ApplicationState) -> None:
+        if state is Qt.ApplicationState.ApplicationActive:
+            self.qt.applicationStateChanged.disconnect(self._on_app_state)
+            self._focus_guard.restore()
 
     def _close_overlay(self) -> None:
         self.overlay.shutdown()

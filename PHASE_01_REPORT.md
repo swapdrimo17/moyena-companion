@@ -18,9 +18,9 @@ All files are new, in `~/human_detection/moyena/` (its own git repository, no re
 | `src/moyena/core/events.py`, `event_bus.py`, `lifecycle.py` | Typed events, pub/sub, lifecycle |
 | `src/moyena/character/state.py`, `movement.py` | Behaviour state machine, screen geometry |
 | `src/moyena/ui/overlay.py`, `renderer.py`, `tray.py` | Window and input, placeholder drawing, menu and menu bar icon |
-| `src/moyena/ui/macos.py` | *Added:* macOS accessory-app policy (see section 7) |
+| `src/moyena/ui/macos.py` | *Added:* macOS accessory-app policy and launch focus hand-back (see section 7) |
 | `src/moyena/assets/.gitkeep` | Empty; the placeholder is drawn in code |
-| `tests/` (7 files) | 54 tests |
+| `tests/` (7 files) | 55 tests |
 | `scripts/measure.py` | Reproducible performance measurement |
 | `measurements/` (on the Mac only, untracked) | `results.json` and 4 pose PNGs from the last Mac run |
 
@@ -28,7 +28,7 @@ Stray file: `~/human_detection/moyena-src.tar.gz` is the archive I used to copy 
 
 ## 2. Implemented functionality
 
-- **Overlay:** frameless, translucent, always on top, 120 px tall (about 102 px wide). No rectangular background: the corners are fully transparent, which a test checks. It never takes keyboard focus (`WindowDoesNotAcceptFocus`, `WA_ShowWithoutActivating`, `NoFocus`). On macOS it runs as an accessory app with no Dock icon.
+- **Overlay:** frameless, translucent, always on top, 120 px tall (about 102 px wide). No rectangular background: the corners are fully transparent, which a test checks. The window never takes keyboard focus (`WindowDoesNotAcceptFocus`, `WA_ShowWithoutActivating`, `NoFocus`). On macOS it runs as an accessory app with no Dock icon. Qt on macOS activates a process in place of the frontmost app that launched it (seen in Qt's log: "Launched with ... as frontmost application. Activating ... instead"), so starting Moyena from Terminal took focus from Terminal. Moyena now remembers the frontmost app before the event loop starts and reactivates it the first time Moyena becomes active. Verified on the Mac: the frontmost app stays the launching app throughout.
 - **Character:** an original vector placeholder (a rounded "pebble" with eyes). Idle has breathing and blinking. A click gives a hop with happy eyes. Dragging shows wide eyes. Paused shows it asleep with a "z". It is drawn in logical pixels, so Retina rendering is sharp: the Mac run reported a device pixel ratio of 2.0.
 - **Screens:** the window is clamped to the available geometry (menu bar and Dock excluded) of the screen holding its centre, or the nearest screen. It re-clamps on screen add/remove, primary change and geometry change.
 - **Interaction:** a click on the body triggers a 1.2 s reaction. Dragging past the system drag threshold moves the window, and the position is saved on drop and on exit and restored at launch. The right-click menu and the menu bar icon offer Hide/Show, Pause/Resume and Quit.
@@ -51,14 +51,14 @@ See `docs/architecture.md`. The main ones:
 
 | Check | Linux container (Python 3.11.15) | Mac (Python 3.11.18) |
 |---|---|---|
-| `pytest` | 54 passed | 53 passed on the previous commit (the 54th test was added afterwards) |
+| `pytest` | 54 passed (before the focus fix) | 55 passed |
 | `ruff check` | clean | clean |
 | `ruff format --check` | clean | clean |
 | `mypy` (strict; src, tests, scripts) | clean | clean |
 
 The first Mac run found one macOS-only mypy error, 8 ruff findings in `scripts/measure.py` and a Qt warning at shutdown (`QBackingStore::flush() called ... which does not have a handle`). All of them are fixed, and the second Mac run confirmed the fixes.
 
-Test coverage by area: event dispatch (6), character state transitions (9), movement boundaries (13 including parametrised cases), configuration persistence (9), lifecycle (10), and Qt integration on the offscreen platform (7). The Qt tests cover window flags, transparent corners, timers stopping when paused/hidden/not exposed, the reaction deadline timer, quit saving the position, and SIGTERM quitting the event loop.
+Test coverage by area: event dispatch (6), character state transitions (9), movement boundaries (13 including parametrised cases), configuration persistence (9), lifecycle (10), and Qt integration on the offscreen platform (8). The Qt tests cover window flags, transparent corners, timers stopping when paused/hidden/not exposed, the reaction deadline timer, quit saving the position, and SIGTERM quitting the event loop.
 
 ## 5. Performance measurements
 
@@ -119,7 +119,7 @@ For reference only (not the Mac): in the Linux container on Qt's offscreen platf
 | Requirement | Deviation | Reason |
 |---|---|---|
 | "PySide6" | `PySide6-Essentials==6.12.1` | Same Qt modules this app uses (Core, Gui, Widgets), roughly a third of the full PySide6 download. Switching back is a one-line change. |
-| Proposed structure | Added `ui/macos.py`, `tests/__init__.py`, `tests/conftest.py`, `PHASE_01_REPORT.md` | No Dock icon and no focus steal at start on macOS need one Objective-C runtime call. `tests/__init__.py` lets strict mypy check tests. |
+| Proposed structure | Added `ui/macos.py`, `tests/__init__.py`, `tests/conftest.py`, `PHASE_01_REPORT.md` | No Dock icon, and handing focus back after launch, need Objective-C runtime calls (ctypes, no extra dependency). `tests/__init__.py` lets strict mypy check tests. |
 | `assets/` | Empty | The placeholder is drawn in vector code, which gives Retina sharpness with no image assets. |
 | Target repository verified before committing | No GitHub repository could be verified (no GitHub account linked to this session). I committed only to a **new local repo** in `moyena/` with no remote. Nothing was pushed. | See open question 1. |
 | Screenshot or recording | Window renders (PNG) only | No Screen Recording permission was requested. |

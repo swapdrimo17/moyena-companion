@@ -19,6 +19,7 @@ from moyena.app import MoyenaApp, create_qt_app  # noqa: E402
 from moyena.character.movement import Point  # noqa: E402
 from moyena.core.events import CharacterState, QuitRequested  # noqa: E402
 from moyena.core.lifecycle import Phase  # noqa: E402
+from moyena.ui.macos import LaunchFocusGuard  # noqa: E402
 
 
 @pytest.fixture
@@ -124,3 +125,7 @@ def test_frame_timer_stops_while_window_not_exposed(
     monkeypatch.setattr(app.overlay, "is_exposed", lambda: True)
     app.overlay.sync()
     assert app.overlay.frame_timer_active
+
+
+def test_focus_guard_restore_without_remember_is_noop() -> None:
+    assert LaunchFocusGuard().restore() is False
