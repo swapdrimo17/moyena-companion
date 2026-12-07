@@ -68,6 +68,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--log-level", default="INFO", help="DEBUG, INFO, WARNING, ERROR")
     p.add_argument("--no-log-file", action="store_true", help="log to stderr only")
     p.add_argument("--reset-position", action="store_true", help="ignore saved position")
+    p.add_argument(
+        "--diagnostics", action="store_true", help="offer the perception diagnostics panel"
+    )
     p.add_argument("--version", action="version", version=f"moyena {__version__}")
     return p.parse_args(argv)
 
@@ -82,7 +85,12 @@ def main(argv: list[str] | None = None) -> int:
     from moyena.app import MoyenaApp, create_qt_app  # noqa: PLC0415
 
     try:
-        app = MoyenaApp(create_qt_app(), config_path, reset_position=args.reset_position)
+        app = MoyenaApp(
+            create_qt_app(),
+            config_path,
+            reset_position=args.reset_position,
+            diagnostics=True if args.diagnostics else None,
+        )
         code = app.run(
             on_started=lambda: log.info(
                 "Startup took %.0f ms", (time.perf_counter() - started) * 1000

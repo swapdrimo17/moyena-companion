@@ -39,9 +39,26 @@ class ControlMenu(QObject):
         on_toggle_visible: Callable[[], None],
         on_toggle_paused: Callable[[], None],
         on_quit: Callable[[], None],
+        on_toggle_camera: Callable[[], None] | None = None,
+        on_diagnostics: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self.menu = QMenu()
+        self.camera_status_action: QAction | None = None
+        self.camera_action: QAction | None = None
+        self.diagnostics_action: QAction | None = None
+        if on_toggle_camera is not None:
+            self.camera_status_action = QAction("Camera: off", self.menu)
+            self.camera_status_action.setEnabled(False)  # a label, not a command
+            self.camera_action = QAction("Turn Camera On", self.menu)
+            self.camera_action.triggered.connect(on_toggle_camera)
+            self.menu.addAction(self.camera_status_action)
+            self.menu.addAction(self.camera_action)
+            if on_diagnostics is not None:
+                self.diagnostics_action = QAction("Perception Diagnostics…", self.menu)
+                self.diagnostics_action.triggered.connect(on_diagnostics)
+                self.menu.addAction(self.diagnostics_action)
+            self.menu.addSeparator()
         self.visibility_action = QAction("Hide Moyena", self.menu)
         self.pause_action = QAction("Pause", self.menu)
         self.quit_action = QAction("Quit Moyena", self.menu)
@@ -57,6 +74,12 @@ class ControlMenu(QObject):
         self.visibility_action.setText("Hide Moyena" if visible else "Show Moyena")
         self.visibility_action.setEnabled(can_hide or not visible)
         self.pause_action.setText("Resume" if paused else "Pause")
+
+    def refresh_camera(self, *, enabled: bool, status: str) -> None:
+        if self.camera_action is None or self.camera_status_action is None:
+            return
+        self.camera_action.setText("Turn Camera Off" if enabled else "Turn Camera On")
+        self.camera_status_action.setText(f"Camera: {status}")
 
     def popup(self, pos: QPoint) -> None:
         self.menu.popup(pos)

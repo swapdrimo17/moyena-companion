@@ -15,21 +15,46 @@ from PySide6.QtWidgets import QApplication
 
 from moyena import config as config_mod
 from moyena.character.movement import Point
+from moyena.character.perception_reactions import PerceptionReactions
 from moyena.character.state import CharacterModel
 from moyena.core.event_bus import EventBus
-from moyena.core.events import PausedChanged, QuitRequested, VisibilityChanged
+from moyena.core.events import AwarenessChanged, PausedChanged, QuitRequested, VisibilityChanged
 from moyena.core.lifecycle import Lifecycle
+from moyena.interpretation.presence import PresenceTracker
+from moyena.perception.schema import CameraState
+from moyena.ui.diagnostics import DiagnosticsPanel
 from moyena.ui.macos import LaunchFocusGuard, make_accessory_app
 from moyena.ui.overlay import OverlayWindow
+from moyena.ui.perception_controller import (
+    CameraFactory,
+    ExtractorFactory,
+    PerceptionController,
+)
 from moyena.ui.renderer import CharacterRenderer
 from moyena.ui.tray import ControlMenu, Tray, character_icon
 
 log = logging.getLogger(__name__)
 
+_CAMERA_STATUS = {
+    CameraState.DISABLED: "off",
+    CameraState.STARTING: "starting",
+    CameraState.ACTIVE: "on",
+    CameraState.RECONNECTING: "reconnecting",
+    CameraState.UNAVAILABLE: "unavailable",
+    CameraState.PERMISSION_DENIED: "access denied",
+}
+
 
 class MoyenaApp:
     def __init__(
-        self, qt_app: QApplication, config_path: Path, *, reset_position: bool = False
+        self,
+        qt_app: QApplication,
+        config_path: Path,
+        *,
+        reset_position: bool = False,
+        diagnostics: bool | None = None,
+        camera_factory: CameraFactory | None = None,
+        extractor_factory: ExtractorFactory | None = None,
     ) -> None:
         self.qt = qt_app
         self.config_path = config_path
@@ -57,10 +82,29 @@ class MoyenaApp:
             idle_fps=self.config.idle_fps,
             active_fps=self.config.active_fps,
         )
+        # Perception: camera -> observations -> presence -> character reactions.
+        settings = self.config.perception
+        self.perception = PerceptionController(
+            self.bus,
+            self.lifecycle,
+            settings,
+            config_mod.model_path(settings),
+            camera_factory=camera_factory,
+            extractor_factory=extractor_factory,
+        )
+        self.presence = PresenceTracker(self.bus)
+        self.presence.attach()
+        self.reactions = PerceptionReactions(self.bus, self.model, on_change=self._sync_overlay)
+        self.reactions.attach()
+        self.diagnostics_enabled = settings.diagnostics if diagnostics is None else diagnostics
+        self.diagnostics: DiagnosticsPanel | None = None
+
         self.menu = ControlMenu(
             on_toggle_visible=self.toggle_visible,
             on_toggle_paused=self.toggle_paused,
             on_quit=lambda: self.lifecycle.request_quit("menu"),
+            on_toggle_camera=self.perception.toggle,
+            on_diagnostics=self.show_diagnostics if self.diagnostics_enabled else None,
         )
         self.tray = Tray(character_icon(self.renderer), self.menu)
 
@@ -71,11 +115,16 @@ class MoyenaApp:
         self.bus.subscribe(PausedChanged, self._on_paused)
         self.bus.subscribe(VisibilityChanged, self._on_visibility)
         self.bus.subscribe(QuitRequested, lambda _e: self.qt.quit())
+        self.bus.subscribe(AwarenessChanged, lambda _e: self._sync_overlay())
+        self.perception.state_changed.connect(self._refresh_menu)
 
         qt_app.aboutToQuit.connect(self.lifecycle.stop)
         self.lifecycle.add_shutdown_hook("close tray", self.tray.close)
         self.lifecycle.add_shutdown_hook("close overlay", self._close_overlay)
         self.lifecycle.add_shutdown_hook("save config", self._save_config)
+        # Hooks run newest first: the camera is released before anything else.
+        self.lifecycle.add_shutdown_hook("close diagnostics", self._close_diagnostics)
+        self.lifecycle.add_shutdown_hook("stop perception", self.perception.shutdown)
         self._install_signal_handlers()
 
     # -- lifecycle -------------------------------------------------------
@@ -160,6 +209,27 @@ class MoyenaApp:
             paused=self.lifecycle.paused,
             can_hide=self.tray.available,
         )
+        p = self.perception
+        status = _CAMERA_STATUS[p.camera_state]
+        if p.enabled and not p.running and p.camera_state is CameraState.DISABLED:
+            status = "released while paused or hidden"
+        self.menu.refresh_camera(enabled=p.enabled, status=status)
+
+    def show_diagnostics(self) -> None:
+        if self.diagnostics is None:
+            self.diagnostics = DiagnosticsPanel(
+                self.bus, self.perception, self.model, lambda: self.presence.state
+            )
+        self.diagnostics.show()
+        self.diagnostics.raise_()
+
+    def _close_diagnostics(self) -> None:
+        if self.diagnostics is not None:
+            self.diagnostics.close()
+            self.diagnostics.detach()
+
+    def _sync_overlay(self) -> None:
+        self.overlay.sync()
 
     # -- event handlers --------------------------------------------------
 

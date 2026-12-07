@@ -1,0 +1,287 @@
+"""Qt side of perception: owns the engine, moves results onto the UI thread,
+and switches the camera with the user's choice and the app's lifecycle.
+
+Rules enforced here:
+
+* The camera starts disabled and only runs after ``set_enabled(True)``, which
+  comes from an explicit menu action.
+* It runs only while the app is visible and not paused. Pausing, hiding,
+  disabling or quitting stops and joins the workers, which releases the camera.
+* Each camera session has a generation number. Anything a worker sends after
+  its session ended is dropped, so a late result can never reach the character.
+* Observations are coalesced: if the UI thread is busy, only the newest one is
+  delivered, so the event queue cannot grow.
+* A watchdog publishes STALE when the camera is supposedly on but no result has
+  arrived for ``stale_after`` seconds.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+
+from moyena.config import PerceptionSettings
+from moyena.core.event_bus import EventBus
+from moyena.core.events import PausedChanged, VisibilityChanged
+from moyena.core.lifecycle import Lifecycle
+from moyena.perception.camera import CameraSettings, CameraSource, OpenCVCamera
+from moyena.perception.engine import EngineStats, PerceptionEngine
+from moyena.perception.events import CameraStateChanged, PerceptionObservation
+from moyena.perception.landmarks import LandmarkExtractor, MediaPipeFaceLandmarker
+from moyena.perception.schema import CameraState, ObservationStatus
+
+log = logging.getLogger(__name__)
+
+CameraFactory = Callable[[], CameraSource]
+ExtractorFactory = Callable[[], LandmarkExtractor]
+
+
+class _SessionSink:
+    """Engine sink for one camera session; tags everything with its generation."""
+
+    def __init__(self, owner: PerceptionController, generation: int) -> None:
+        self._owner = owner
+        self._generation = generation
+
+    def observation(self, observation: PerceptionObservation) -> None:
+        self._owner._post_observation(self._generation, observation)
+
+    def camera_state(
+        self, previous: CameraState, current: CameraState, detail: str, init_seconds: float | None
+    ) -> None:
+        self._owner._camera_signal.emit(
+            (self._generation, CameraStateChanged(previous, current, detail, init_seconds))
+        )
+
+
+class PerceptionController(QObject):
+    _observation_signal = Signal()
+    _camera_signal = Signal(object)
+    #: emitted on the UI thread after the user-facing camera state changes
+    state_changed = Signal()
+
+    def __init__(
+        self,
+        bus: EventBus,
+        lifecycle: Lifecycle,
+        settings: PerceptionSettings,
+        model_path: Path,
+        *,
+        camera_factory: CameraFactory | None = None,
+        extractor_factory: ExtractorFactory | None = None,
+        stale_after: float = 1.0,
+    ) -> None:
+        super().__init__()
+        self._bus = bus
+        self._lifecycle = lifecycle
+        self._model_path = model_path
+        cam = CameraSettings(
+            settings.camera_index,
+            settings.capture_width,
+            settings.capture_height,
+            settings.capture_fps,
+        )
+        self._camera_factory = camera_factory or (lambda: OpenCVCamera(cam))
+        # The real model must exist before the camera is opened at all.
+        self._needs_model_file = extractor_factory is None
+        self._extractor_factory = extractor_factory or (lambda: MediaPipeFaceLandmarker(model_path))
+        self._enabled = False
+        self._engine: PerceptionEngine | None = None
+        self._generation = 0
+        self._camera_state = CameraState.DISABLED
+        self._camera_detail = ""
+        self._last_init_seconds: float | None = None
+        self._pending: tuple[int, PerceptionObservation] | None = None
+        self._pending_lock = threading.Lock()
+        self._last_stats: EngineStats | None = None
+
+        # Queued connections: emitted from worker threads, run on the UI thread.
+        queued = Qt.ConnectionType.QueuedConnection
+        self._observation_signal.connect(self._deliver_observation, queued)
+        self._camera_signal.connect(self._deliver_camera_state, queued)
+
+        self._watchdog = QTimer(self)
+        self._watchdog.setSingleShot(True)
+        self._watchdog.setInterval(max(1, round(stale_after * 1000)))
+        self._watchdog.timeout.connect(self._on_watchdog)
+
+        self._unsubscribe = [
+            bus.subscribe(PausedChanged, lambda _e: self._reconcile()),
+            bus.subscribe(VisibilityChanged, lambda _e: self._reconcile()),
+        ]
+
+    # -- public API (UI thread) -------------------------------------------
+
+    @property
+    def enabled(self) -> bool:
+        """The user's choice. The camera may still be off while paused or hidden."""
+        return self._enabled
+
+    @property
+    def running(self) -> bool:
+        return self._engine is not None
+
+    @property
+    def camera_state(self) -> CameraState:
+        return self._camera_state
+
+    @property
+    def camera_detail(self) -> str:
+        return self._camera_detail
+
+    @property
+    def last_init_seconds(self) -> float | None:
+        return self._last_init_seconds
+
+    @property
+    def model_available(self) -> bool:
+        return self._model_path.is_file()
+
+    def stats(self) -> EngineStats | None:
+        if self._engine is not None:
+            self._last_stats = self._engine.stats()
+        return self._last_stats
+
+    def set_enabled(self, enabled: bool) -> None:
+        if enabled == self._enabled:
+            return
+        self._enabled = enabled
+        log.info("Perception %s by user", "enabled" if enabled else "disabled")
+        self._reconcile()
+
+    def toggle(self) -> None:
+        self.set_enabled(not self._enabled)
+
+    def shutdown(self) -> None:
+        """Stop everything; used by the app's shutdown hook."""
+        self._enabled = False
+        self._stop_engine()
+        for unsubscribe in self._unsubscribe:
+            unsubscribe()
+        self._unsubscribe = []
+
+    # -- engine management -------------------------------------------------
+
+    def _should_run(self) -> bool:
+        lc = self._lifecycle
+        return self._enabled and lc.visible and not lc.paused
+
+    def _reconcile(self) -> None:
+        if self._should_run():
+            self._start_engine()
+        else:
+            self._stop_engine()
+
+    def _start_engine(self) -> None:
+        if self._engine is not None:
+            return
+        if self._needs_model_file and not self.model_available:
+            log.error("Face landmarker model missing at %s", self._model_path)
+            self._set_camera_state(
+                CameraStateChanged(
+                    self._camera_state,
+                    CameraState.UNAVAILABLE,
+                    "face model not installed; run scripts/fetch_model.py",
+                )
+            )
+            self._bus.publish(
+                PerceptionObservation(ObservationStatus.CAMERA_UNAVAILABLE, time.monotonic())
+            )
+            return
+        self._generation += 1
+        self._last_stats = None
+        engine = PerceptionEngine(
+            self._camera_factory,
+            self._extractor_factory,
+            _SessionSink(self, self._generation),
+        )
+        self._engine = engine
+        engine.start()
+        self._watchdog.start()
+
+    def _stop_engine(self) -> None:
+        engine = self._engine
+        if engine is None:
+            if self._camera_state is not CameraState.DISABLED:
+                self._publish_disabled()
+            return
+        # Invalidate the session first, so nothing it still sends gets through.
+        self._generation += 1
+        self._engine = None
+        self._watchdog.stop()
+        with self._pending_lock:
+            self._pending = None
+        started = time.monotonic()
+        clean = engine.stop()
+        self._last_stats = engine.stats()
+        log.info(
+            "Perception stopped in %.0f ms (clean=%s)", (time.monotonic() - started) * 1000, clean
+        )
+        self._publish_disabled()
+
+    def _publish_disabled(self) -> None:
+        self._set_camera_state(CameraStateChanged(self._camera_state, CameraState.DISABLED))
+        self._bus.publish(
+            PerceptionObservation(ObservationStatus.CAMERA_DISABLED, time.monotonic())
+        )
+
+    def _set_camera_state(self, event: CameraStateChanged) -> None:
+        if event.current is self._camera_state:
+            return
+        event = CameraStateChanged(
+            self._camera_state, event.current, event.detail, event.init_seconds
+        )
+        self._camera_state = event.current
+        self._camera_detail = event.detail
+        if event.init_seconds is not None:
+            self._last_init_seconds = event.init_seconds
+        self._bus.publish(event)
+        self.state_changed.emit()
+
+    # -- delivery from worker threads -------------------------------------
+
+    def _post_observation(self, generation: int, observation: PerceptionObservation) -> None:
+        """Worker thread: keep only the newest result and wake the UI thread once."""
+        with self._pending_lock:
+            wake = self._pending is None
+            self._pending = (generation, observation)
+        if wake:
+            self._observation_signal.emit()
+
+    def _deliver_observation(self) -> None:
+        with self._pending_lock:
+            pending, self._pending = self._pending, None
+        if pending is None:
+            return
+        generation, observation = pending
+        if generation != self._generation or self._engine is None:
+            return
+        self._watchdog.start()
+        self._bus.publish(observation)
+
+    def _deliver_camera_state(self, payload: object) -> None:
+        assert isinstance(payload, tuple)
+        generation, event = payload
+        if generation != self._generation or self._engine is None:
+            return
+        assert isinstance(event, CameraStateChanged)
+        if event.current is CameraState.DISABLED:
+            return  # only the controller itself declares the camera disabled
+        self._set_camera_state(event)
+        if event.current is not CameraState.ACTIVE:
+            # Measurements from before the problem must not be reused.
+            self._bus.publish(
+                PerceptionObservation(ObservationStatus.CAMERA_UNAVAILABLE, time.monotonic())
+            )
+
+    def _on_watchdog(self) -> None:
+        if self._engine is None:
+            return
+        if self._camera_state is CameraState.ACTIVE:
+            self._bus.publish(PerceptionObservation(ObservationStatus.STALE, time.monotonic()))
+        self._watchdog.start()

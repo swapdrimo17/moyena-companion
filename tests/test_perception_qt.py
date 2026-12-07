@@ -1,0 +1,312 @@
+"""Perception wired into the real app on Qt's offscreen platform, with a fake
+camera and fake landmarks. No webcam or model file is needed."""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6.QtWidgets")
+
+from PySide6.QtCore import QCoreApplication
+
+from moyena.app import MoyenaApp, create_qt_app
+from moyena.config import PerceptionSettings
+from moyena.core.events import Awareness, CharacterState
+from moyena.interpretation.presence import Presence
+from moyena.perception.camera import OpenOutcome
+from moyena.perception.events import CameraStateChanged, PerceptionObservation
+from moyena.perception.schema import CameraState, LandmarkResult, ObservationStatus
+from moyena.ui.perception_controller import PerceptionController
+from tests.synthetic import FakeCamera, FakeExtractor, make_face, result
+
+
+def pump(cond: Callable[[], bool], timeout: float = 3.0) -> None:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        QCoreApplication.processEvents()
+        if cond():
+            return
+        time.sleep(0.005)
+    raise AssertionError("condition not reached")
+
+
+def perception_threads() -> list[str]:
+    return [t.name for t in threading.enumerate() if t.name.startswith("moyena-")]
+
+
+class Rig:
+    def __init__(self, tmp_path: Path, **kwargs: object) -> None:
+        self.camera = FakeCamera(**kwargs)  # type: ignore[arg-type]
+        self.camera_factory_calls = 0
+        self.script: Callable[[int], LandmarkResult] = lambda _n: result(make_face())
+        self.observations: list[PerceptionObservation] = []
+        self.handler_threads: set[str] = set()
+
+        def camera_factory() -> FakeCamera:
+            self.camera_factory_calls += 1
+            return self.camera
+
+        self.app = MoyenaApp(
+            create_qt_app([]),
+            tmp_path / "config.toml",
+            diagnostics=True,
+            camera_factory=camera_factory,
+            extractor_factory=lambda: FakeExtractor(self.script),
+        )
+        self.app.bus.subscribe(PerceptionObservation, self._record)
+        self.app.start()
+
+    def _record(self, obs: PerceptionObservation) -> None:
+        self.handler_threads.add(threading.current_thread().name)
+        self.observations.append(obs)
+
+    @property
+    def controller(self) -> PerceptionController:
+        return self.app.perception
+
+    def enable_and_wait_present(self) -> None:
+        self.controller.set_enabled(True)
+        pump(lambda: self.app.presence.state is Presence.PRESENT)
+
+
+@pytest.fixture
+def rig(tmp_path: Path) -> Iterator[Rig]:
+    r = Rig(tmp_path)
+    yield r
+    r.app.lifecycle.stop()
+    assert perception_threads() == []
+
+
+def test_camera_is_off_by_default(rig: Rig) -> None:
+    pump(lambda: True, 0.1)
+    time.sleep(0.1)
+    QCoreApplication.processEvents()
+    assert rig.camera_factory_calls == 0
+    assert not rig.controller.enabled and not rig.controller.running
+    assert rig.app.model.awareness is Awareness.OFF
+    assert perception_threads() == []
+    assert rig.app.menu.camera_action is not None
+    assert rig.app.menu.camera_action.text() == "Turn Camera On"
+
+
+def test_enabling_delivers_events_on_the_ui_thread_and_greets(rig: Rig) -> None:
+    rig.enable_and_wait_present()
+    assert rig.handler_threads == {threading.main_thread().name}
+    assert any(o.is_valid for o in rig.observations)
+    assert rig.app.model.state is CharacterState.GREETING
+    assert rig.app.model.awareness is Awareness.WATCHING
+    assert rig.app.menu.camera_action is not None
+    assert rig.app.menu.camera_action.text() == "Turn Camera Off"
+
+
+def test_camera_indicator_is_drawn_while_camera_is_on(rig: Rig) -> None:
+    def badge_pixel() -> tuple[int, int, int, int]:
+        w = rig.app.overlay
+        image = w.grab().toImage()
+        r = max(3.5, w.height() * 0.045)
+        scale = image.devicePixelRatio()
+        c = image.pixelColor(int((w.width() - r - 2) * scale), int((r + 2) * scale))
+        return c.red(), c.green(), c.blue(), c.alpha()
+
+    assert badge_pixel()[3] == 0  # camera off: nothing there
+    rig.enable_and_wait_present()
+    red, green, _blue, alpha = badge_pixel()
+    assert alpha == 255 and green > 150 and red < 120
+
+
+def test_pause_and_hide_release_the_camera_and_resume_restarts(rig: Rig) -> None:
+    rig.enable_and_wait_present()
+    rig.app.toggle_paused()
+    assert not rig.controller.running and not rig.camera.is_open
+    assert perception_threads() == []
+    assert rig.app.model.awareness is Awareness.OFF
+    rig.app.toggle_paused()
+    pump(lambda: rig.controller.camera_state is CameraState.ACTIVE)
+    assert rig.camera.open_calls == 2
+    rig.app.lifecycle.set_visible(False)
+    assert not rig.camera.is_open and perception_threads() == []
+    rig.app.lifecycle.set_visible(True)
+    pump(lambda: rig.controller.camera_state is CameraState.ACTIVE)
+    assert rig.controller.enabled  # the user's choice survived pause and hide
+
+
+def test_disabling_publishes_disabled_and_stops_everything(rig: Rig) -> None:
+    rig.enable_and_wait_present()
+    rig.controller.set_enabled(False)
+    assert rig.observations[-1].status is ObservationStatus.CAMERA_DISABLED
+    assert rig.controller.camera_state is CameraState.DISABLED
+    assert rig.app.presence.state is Presence.DISABLED
+    assert rig.app.model.awareness is Awareness.OFF
+    assert not rig.camera.is_open and perception_threads() == []
+    count = len(rig.observations)
+    pump(lambda: True, 0.2)
+    time.sleep(0.2)
+    QCoreApplication.processEvents()
+    assert len(rig.observations) == count  # nothing arrives after disabling
+
+
+def test_late_results_from_an_old_session_are_dropped(rig: Rig) -> None:
+    rig.enable_and_wait_present()
+    old_generation = rig.controller._generation
+    rig.controller.set_enabled(False)
+    count = len(rig.observations)
+    late = PerceptionObservation(ObservationStatus.NO_FACE, time.monotonic())
+    rig.controller._post_observation(old_generation, late)
+    rig.controller._camera_signal.emit(
+        (old_generation, CameraStateChanged(CameraState.ACTIVE, CameraState.ACTIVE))
+    )
+    pump(lambda: True, 0.1)
+    assert len(rig.observations) == count
+    assert rig.controller.camera_state is CameraState.DISABLED
+
+
+def test_tracking_loss_publishes_unknown_states_not_old_values(rig: Rig) -> None:
+    rig.script = lambda n: result(make_face(ear=0.05)) if n < 40 else result()
+    rig.controller.set_enabled(True)
+    pump(lambda: any(o.status is ObservationStatus.NO_FACE for o in rig.observations))
+    after = rig.observations[
+        next(i for i, o in enumerate(rig.observations) if o.status is ObservationStatus.NO_FACE) :
+    ]
+    assert all(o.features is None and o.temporal is None for o in after)
+    pump(lambda: rig.app.presence.state is Presence.ABSENT, 5.0)
+    assert rig.app.model.awareness is Awareness.USER_AWAY
+
+
+def test_quit_releases_camera_and_joins_workers(rig: Rig) -> None:
+    rig.enable_and_wait_present()
+    rig.app.lifecycle.stop()
+    assert not rig.camera.is_open
+    assert rig.camera.release_calls == 1
+    assert perception_threads() == []
+
+
+def test_repeated_toggling_is_clean(rig: Rig) -> None:
+    for _ in range(10):
+        rig.controller.set_enabled(True)
+        pump(lambda: rig.controller.camera_state is CameraState.ACTIVE)
+        rig.controller.set_enabled(False)
+        assert perception_threads() == []
+    assert rig.camera.open_calls == rig.camera.release_calls == 10
+
+
+def test_permission_denied_is_shown_and_camera_not_retried(tmp_path: Path) -> None:
+    r = Rig(tmp_path, opens=[OpenOutcome.PERMISSION_DENIED])
+    try:
+        r.controller.set_enabled(True)
+        pump(lambda: r.controller.camera_state is CameraState.PERMISSION_DENIED)
+        pump(lambda: r.app.model.awareness is Awareness.UNAVAILABLE)
+        assert "System Settings" in r.controller.camera_detail
+        assert r.app.menu.camera_status_action is not None
+        assert r.app.menu.camera_status_action.text() == "Camera: access denied"
+        pump(lambda: perception_threads() == [])
+        assert r.camera.open_calls == 1
+    finally:
+        r.app.lifecycle.stop()
+
+
+def test_disconnection_shows_unavailable_then_recovers(tmp_path: Path) -> None:
+    r = Rig(tmp_path, reads=lambda n: not 30 <= n < 45)
+    try:
+        r.controller.set_enabled(True)
+        pump(lambda: r.app.model.awareness is Awareness.UNAVAILABLE, 5.0)
+        pump(lambda: r.controller.camera_state is CameraState.ACTIVE, 5.0)
+        pump(lambda: r.app.presence.state is Presence.PRESENT, 5.0)
+        assert r.app.model.awareness is Awareness.WATCHING
+    finally:
+        r.app.lifecycle.stop()
+
+
+def test_missing_model_never_opens_the_camera(tmp_path: Path) -> None:
+    from moyena.core.event_bus import EventBus  # noqa: PLC0415
+    from moyena.core.lifecycle import Lifecycle  # noqa: PLC0415
+
+    create_qt_app([])
+    bus = EventBus()
+    lifecycle = Lifecycle(bus)
+    lifecycle.start()
+    opened: list[int] = []
+    controller = PerceptionController(
+        bus,
+        lifecycle,
+        PerceptionSettings(),
+        tmp_path / "missing.task",
+        camera_factory=lambda: opened.append(1) or FakeCamera(),  # type: ignore[func-returns-value]
+    )
+    controller.set_enabled(True)
+    assert controller.camera_state is CameraState.UNAVAILABLE
+    assert "fetch_model" in controller.camera_detail
+    assert not controller.running and opened == []
+    controller.shutdown()
+
+
+def test_watchdog_reports_stale_when_results_stop(tmp_path: Path) -> None:
+    from moyena.core.event_bus import EventBus  # noqa: PLC0415
+    from moyena.core.lifecycle import Lifecycle  # noqa: PLC0415
+
+    create_qt_app([])
+    bus = EventBus()
+    lifecycle = Lifecycle(bus)
+    lifecycle.start()
+    seen: list[ObservationStatus] = []
+    bus.subscribe(PerceptionObservation, lambda o: seen.append(o.status))
+    gate = threading.Event()
+
+    def script(n: int) -> LandmarkResult:
+        if n >= 3:
+            gate.wait(2.0)  # inference "hangs"
+        return result(make_face())
+
+    controller = PerceptionController(
+        bus,
+        lifecycle,
+        PerceptionSettings(),
+        tmp_path / "unused.task",
+        camera_factory=FakeCamera,
+        extractor_factory=lambda: FakeExtractor(script),
+        stale_after=0.1,
+    )
+    try:
+        controller.set_enabled(True)
+        pump(lambda: ObservationStatus.STALE in seen)
+        assert seen.index(ObservationStatus.STALE) > seen.index(ObservationStatus.VALID)
+    finally:
+        gate.set()
+        controller.shutdown()
+    assert perception_threads() == []
+
+
+def test_diagnostics_panel_subscribes_once_and_detaches_on_close(rig: Rig) -> None:
+    bus = rig.app.bus
+    base = bus.handler_count(PerceptionObservation)
+    assert rig.app.menu.diagnostics_action is not None
+    rig.app.show_diagnostics()
+    rig.app.show_diagnostics()
+    panel = rig.app.diagnostics
+    assert panel is not None
+    assert bus.handler_count(PerceptionObservation) == base + 1
+    rig.enable_and_wait_present()
+    pump(lambda: True, 0.1)
+    panel.refresh()
+    assert panel.labels["camera"].text().startswith("active")
+    assert panel.labels["status"].text() == "valid"
+    assert panel.labels["presence"].text() == "present"
+    assert "/" in panel.labels["latency"].text()
+    panel.close()
+    assert bus.handler_count(PerceptionObservation) == base
+    assert not panel.subscribed
+
+
+def test_diagnostics_is_not_offered_by_default(tmp_path: Path) -> None:
+    app = MoyenaApp(create_qt_app([]), tmp_path / "c.toml")
+    try:
+        assert app.menu.diagnostics_action is None
+        assert app.diagnostics is None
+    finally:
+        app.lifecycle.stop()
