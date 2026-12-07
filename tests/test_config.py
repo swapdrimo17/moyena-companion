@@ -73,3 +73,38 @@ def test_unreadable_file_gives_defaults(tmp_path: Path) -> None:
     path = tmp_path / "c.toml"
     path.mkdir()  # reading a directory raises OSError
     assert cfg.load(path) == cfg.Config()
+
+
+def test_perception_settings_round_trip(tmp_path: Path) -> None:
+    path = tmp_path / "c.toml"
+    original = cfg.Config(
+        perception=cfg.PerceptionSettings(
+            camera_index=1,
+            capture_width=1280,
+            capture_height=720,
+            capture_fps=15,
+            model_path='~/models/"x"\\face.task',
+            diagnostics=True,
+        )
+    )
+    cfg.save(original, path)
+    assert cfg.load(path) == original
+
+
+def test_invalid_perception_values_fall_back(tmp_path: Path) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text(
+        "[perception]\ncamera_index = -1\ncapture_fps = 500\nmodel_path = 3\n"
+        'diagnostics = "yes"\nenabled = true\n'
+    )
+    assert cfg.load(path).perception == cfg.PerceptionSettings()
+
+
+def test_camera_is_never_enabled_from_config() -> None:
+    assert not hasattr(cfg.PerceptionSettings(), "enabled")
+    assert "enabled" not in cfg.to_toml(cfg.Config())
+
+
+def test_model_path_default_and_override() -> None:
+    assert cfg.model_path(cfg.PerceptionSettings()) == cfg.default_model_path()
+    assert cfg.model_path(cfg.PerceptionSettings(model_path="/m/x.task")) == Path("/m/x.task")

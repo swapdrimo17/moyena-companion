@@ -9,3 +9,7 @@ build/
 *.egg-info/
 .DS_Store
 measurements/*.raw
+
+# Downloaded models (fetch with scripts/fetch_model.py; never committed)
+models/
+*.task
