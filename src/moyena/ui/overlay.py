@@ -90,7 +90,8 @@ class OverlayWindow(QWidget):
         # Frame timer: runs only while animating; interval depends on state.
         self._frame_timer = QTimer(self)
         self._frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._frame_timer.timeout.connect(self.update)
+        self._frame_timer.timeout.connect(self._on_frame)
+        self.frame_ticks = 0
         # Single-shot timer for the model's next deadline (no polling).
         self._deadline_timer = QTimer(self)
         self._deadline_timer.setSingleShot(True)
@@ -160,6 +161,18 @@ class OverlayWindow(QWidget):
             if not self._frame_timer.isActive() or self._frame_timer.interval() != interval:
                 self._frame_timer.start(interval)
         self.update()
+
+    def _on_frame(self) -> None:
+        self.frame_ticks += 1
+        self.update()
+
+    def shutdown(self) -> None:
+        """Stop all timers and close without scheduling another repaint."""
+        self._animating = False
+        for timer in (self._frame_timer, self._deadline_timer, self._reclamp_timer):
+            timer.stop()
+        self.hide()
+        self.close()
 
     @property
     def frame_timer_active(self) -> bool:

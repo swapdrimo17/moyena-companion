@@ -21,22 +21,40 @@ import argparse
 import json
 import os
 import platform
+import resource
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import PySide6
+from PySide6.QtCore import QEvent, QObject, QTimer
+
+from moyena.app import MoyenaApp, create_qt_app
+from moyena.core.events import CharacterState
+
+
+def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+
+def peak_rss_mb() -> float:
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # ru_maxrss is bytes on macOS, kilobytes on Linux.
+    return peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024
+
 
 def rss_mb(pid: int) -> float:
-    out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True)
+    out = run(["ps", "-o", "rss=", "-p", str(pid)])
     return int(out.stdout.strip() or 0) / 1024.0
 
 
 def children(pid: int) -> list[str]:
-    out = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
+    out = run(["pgrep", "-P", str(pid)])
     return out.stdout.split()
 
 
@@ -72,9 +90,7 @@ def measure_startup(runs: int, tmp: Path) -> list[dict[str, Any]]:
             code = None
         shutdown_ms = (time.perf_counter() - t1) * 1000
         rest = proc.stderr.read()
-        still_running = subprocess.run(
-            ["ps", "-p", str(proc.pid)], capture_output=True
-        ).returncode == 0
+        still_running = run(["ps", "-p", str(proc.pid)]).returncode == 0
         results.append(
             {
                 "run": i + 1,
@@ -92,18 +108,16 @@ def measure_startup(runs: int, tmp: Path) -> list[dict[str, Any]]:
     return results
 
 
-def measure_steady(seconds: float, warmup: float, out: Path, tmp: Path) -> dict[str, Any]:
-    from PySide6.QtCore import QEvent, QObject, QTimer
-
-    from moyena.app import MoyenaApp, create_qt_app
-
+def measure_steady(  # noqa: PLR0915 - one linear measurement script
+    seconds: float, warmup: float, out: Path, tmp: Path
+) -> dict[str, Any]:
     qt = create_qt_app([])
     app = MoyenaApp(qt, tmp / "steady.toml", reset_position=True)
 
     class PaintCounter(QObject):
         count = 0
 
-        def eventFilter(self, obj: QObject, ev: QEvent) -> bool:  # noqa: N802
+        def eventFilter(self, _obj: QObject, ev: QEvent) -> bool:  # noqa: N802
             if ev.type() == QEvent.Type.Paint:
                 PaintCounter.count += 1
             return False
@@ -114,39 +128,66 @@ def measure_steady(seconds: float, warmup: float, out: Path, tmp: Path) -> dict[
     clicker.setInterval(1000)
     clicker.timeout.connect(app.overlay.clicked.emit)
 
-    phases: list[tuple[str, Any]] = [
-        ("idle", lambda: None),
-        ("active", lambda: (app.overlay.clicked.emit(), clicker.start())),
-        ("paused", lambda: (clicker.stop(), app.toggle_paused())),
-        ("hidden", lambda: (app.toggle_paused(), app.lifecycle.set_visible(False))),
+    def enter_idle() -> None:
+        pass
+
+    def enter_active() -> None:
+        app.overlay.clicked.emit()
+        clicker.start()
+
+    def enter_paused() -> None:
+        clicker.stop()
+        app.toggle_paused()
+
+    def enter_hidden() -> None:
+        app.toggle_paused()
+        app.lifecycle.set_visible(False)
+
+    phases: list[tuple[str, Callable[[], None]]] = [
+        ("idle", enter_idle),
+        ("active", enter_active),
+        ("paused", enter_paused),
+        ("hidden", enter_hidden),
     ]
     results: dict[str, Any] = {}
     state: dict[str, Any] = {}
 
-    def snapshot() -> tuple[float, float, int]:
-        return time.monotonic(), time.process_time(), PaintCounter.count
+    def snapshot() -> tuple[float, float, int, int]:
+        return (
+            time.monotonic(),
+            time.process_time(),
+            PaintCounter.count,
+            app.overlay.frame_ticks,
+        )
+
+    def exposed() -> bool:
+        handle = app.overlay.windowHandle()
+        return bool(handle is not None and handle.isExposed())
 
     def begin(i: int) -> None:
         if i > 0:
             name = phases[i - 1][0]
-            w0, c0, p0 = state["start"]
-            w1, c1, p1 = snapshot()
+            w0, c0, p0, f0 = state["start"]
+            w1, c1, p1, f1 = snapshot()
             results[name] = {
                 "duration_s": round(w1 - w0, 2),
                 "cpu_percent_one_core": round(100 * (c1 - c0) / (w1 - w0), 2),
                 "paints_per_s": round((p1 - p0) / (w1 - w0), 1),
+                "frame_timer_ticks_per_s": round((f1 - f0) / (w1 - w0), 1),
+                "window_exposed_at_start": state["exposed"],
+                "window_exposed_at_end": exposed(),
                 "rss_mb_end": round(rss_mb(os.getpid()), 1),
+                "peak_rss_mb_so_far": round(peak_rss_mb(), 1),
             }
         if i == len(phases):
             qt.quit()
             return
         phases[i][1]()
         state["start"] = snapshot()
+        state["exposed"] = exposed()
         QTimer.singleShot(int(seconds * 1000), lambda: begin(i + 1))
 
     def save_renders() -> None:
-        from moyena.core.events import CharacterState
-
         out.mkdir(parents=True, exist_ok=True)
         app.overlay.grab().save(str(out / "pose-idle.png"))
         app.model._reaction_started = time.monotonic() - 0.25 * app.model._reaction_duration
@@ -165,7 +206,10 @@ def measure_steady(seconds: float, warmup: float, out: Path, tmp: Path) -> dict[
     QTimer.singleShot(int(warmup * 1000), lambda: begin(0))
     qt.exec()
     app.lifecycle.stop()
-    results["rss_mb_peak_note"] = "rss_mb_end is current RSS from ps at the end of each phase"
+    results["notes"] = (
+        "rss_mb_end: resident set from ps at phase end (macOS excludes compressed pages). "
+        "peak_rss_mb_so_far: getrusage ru_maxrss of this process."
+    )
     return results
 
 
@@ -183,14 +227,8 @@ def system_info() -> dict[str, Any]:
             "memory_bytes": ["sysctl", "-n", "hw.memsize"],
             "cores": ["sysctl", "-n", "hw.ncpu"],
         }.items():
-            r = subprocess.run(cmd, capture_output=True, text=True)
-            info[key] = r.stdout.strip()
-    try:
-        import PySide6
-
-        info["pyside6"] = PySide6.__version__
-    except ImportError:
-        pass
+            info[key] = run(cmd).stdout.strip()
+    info["pyside6"] = PySide6.__version__
     return info
 
 

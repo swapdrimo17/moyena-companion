@@ -95,8 +95,7 @@ class MoyenaApp:
         return code
 
     def _close_overlay(self) -> None:
-        self.overlay.set_animating(False)
-        self.overlay.close()
+        self.overlay.shutdown()
 
     def _save_config(self) -> None:
         pos = Point(self.overlay.x(), self.overlay.y())

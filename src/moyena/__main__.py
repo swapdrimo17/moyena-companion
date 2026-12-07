@@ -19,8 +19,10 @@ log = logging.getLogger("moyena")
 
 def _log_dir() -> Path:
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Logs" / "Moyena"
-    return default_config_path().parent
+        path = Path.home() / "Library" / "Logs" / "Moyena"
+    else:
+        path = default_config_path().parent
+    return path
 
 
 def setup_logging(level: str, log_file: Path | None) -> None:
