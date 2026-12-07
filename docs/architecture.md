@@ -1,4 +1,4 @@
-# Moyena architecture (Phase 1)
+# Moyena architecture (Phases 1 and 2)
 
 ## Layers
 
@@ -95,7 +95,10 @@ to let Python see signals.
    newest first: save config, close overlay, remove tray icon, restore signal
    handlers. A failing hook is logged and the rest still run.
 
-Moyena starts no threads or child processes.
+With the camera off, Moyena starts no threads or child processes. With the
+camera on, it runs exactly two worker threads (see Perception below). The
+"stop perception" hook is registered last, so it runs first and the camera is
+released before anything else shuts down.
 
 ## Configuration
 
@@ -105,7 +108,98 @@ to `config.toml.corrupt` and defaults are used. Saving writes a temp file,
 fsyncs and renames it, so a crash cannot leave a half-written file. The
 writer is about 20 lines, which avoided adding a TOML-writing dependency.
 
+## Perception (Phase 2)
+
+Four layers with one-way dependencies. Only the bottom of the left column
+touches the camera or the model.
+
+```
+ perception/ (no Qt)           interpretation/ (no Qt)    character/ (no Qt)        ui/ (Qt)
+ ──────────────────────        ───────────────────────    ──────────────────        ────────
+ camera.OpenCVCamera ─┐
+ landmarks.MediaPipe ─┤
+                      ▼
+ engine.PerceptionEngine
+   capture thread ─▶ frame_buffer (1 slot, newest wins)
+   inference thread ─▶ pipeline: landmarks → features → reliability → temporal
+                      │ sink (worker thread)
+                      ▼
+                                                                                   perception_controller
+                                                                                   (queued signal, newest
+                                                                                    only, generation check,
+                                                                                    stale watchdog)
+                                                                                        │ EventBus (UI thread)
+                      ┌─────────────────────────────────────────────────────────────────┘
+                      ▼
+   PerceptionObservation, CameraStateChanged ─▶ presence.PresenceTracker
+                                                     │ PresenceChanged
+                                                     ▼
+                                               perception_reactions ─▶ CharacterModel
+                                                                       (GREETING, awareness)
+                                                                            │
+                                                                            ▼
+                                                                    overlay + renderer badge,
+                                                                    tray menu, diagnostics
+```
+
+### Threads
+
+| Thread | Owns | Does |
+|---|---|---|
+| UI (main) | everything Qt, the event bus, presence, character | starts/stops the engine, publishes results |
+| `moyena-capture` | the camera handle | open, read, reconnect with backoff, release |
+| `moyena-inference` | the MediaPipe landmarker, the pipeline's temporal state | one frame at a time |
+
+* The capture thread never waits for inference. `LatestFrameBuffer` holds at
+  most one frame; a newer frame replaces it and the old one counts as dropped.
+  Latency is bounded by one frame plus one inference.
+* Only one inference thread exists and it holds one frame, so inference jobs
+  cannot overlap. MediaPipe runs in VIDEO mode, which is synchronous.
+* Results cross to the UI thread through a queued Qt signal. If several
+  arrive while the UI is busy, only the newest is delivered.
+* Each camera session has a generation number. Results from an earlier
+  session are dropped on arrival, so nothing from a stopped session can reach
+  the character.
+* `PerceptionEngine.stop()` sets a stop event, closes the buffer (waking the
+  inference thread), joins both threads with a 3 s timeout, and only then
+  reports DISABLED. The capture thread releases the camera in a `finally`.
+
+### Camera lifecycle
+
+```
+ DISABLED ──user turns camera on (and app visible, not paused)──▶ STARTING
+ STARTING ──first frame──▶ ACTIVE
+ STARTING ──open fails──▶ UNAVAILABLE ──retry 1,2,4,8,15 s──▶ STARTING
+ STARTING ──macOS prompt pending──▶ RECONNECTING ──retry──▶ STARTING
+ STARTING ──macOS access denied──▶ PERMISSION_DENIED (no retry; workers exit)
+ ACTIVE ──10 failed reads──▶ RECONNECTING (observations invalidated) ──▶ STARTING
+ any ──user turns camera off, pause, hide, quit──▶ DISABLED (workers joined)
+```
+
+The user's on/off choice is kept across pause and hide; the camera itself is
+always released while paused or hidden and reopened on resume. The camera is
+never turned on from the config file.
+
+### Observation validity
+
+Every `PerceptionObservation` has a status. Measurements (`features`,
+`temporal`) exist only when the status is VALID, and the dataclass enforces
+that. Any other status (NO_FACE, MULTIPLE_FACES, POOR_TRACKING,
+MISSING_FRAME, STALE, CAMERA_UNAVAILABLE, CAMERA_DISABLED) interrupts the
+temporal processor, which forgets in-progress eye closures, mouth openings and
+half-seen blinks. A gap of more than 0.3 s between valid frames does the same.
+This is the fix for the legacy bug where a closed-eye prediction outlived the
+face.
+
+### Presence and reactions
+
+`PresenceTracker` needs 0.5 s of faces to say PRESENT and 3 s without one to
+say ABSENT; missing or stale data turns into UNKNOWN after 2 s, never ABSENT.
+`PerceptionReactions` greets on PRESENT (at most once per 30 s) and sets the
+character's awareness, which the renderer shows as a badge: green while the
+camera is in use, amber with "!" when it is on but not working.
+
 ## Deliberate omissions
 
 No plugin system, dependency injection framework, async runtime or thread
-pool. These can be added when a real background component needs them.
+pool. Perception uses two plain threads because that is all it needs.
