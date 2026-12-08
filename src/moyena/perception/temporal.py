@@ -80,6 +80,11 @@ class TemporalProcessor:
         self._last_t: float | None = None
         self._eyes_closed = False
         self._closed_since: float | None = None
+        # A blink needs its start *and* end observed. Right after an
+        # interruption the eyes may already be closing, so a closure is only
+        # eligible to count as a blink once an open-eye sample has been seen.
+        self._seen_open = False
+        self._closure_onset_seen = False
         self._mouth_open = False
         self._mouth_since: float | None = None
 
@@ -127,7 +132,7 @@ class TemporalProcessor:
                 duration = t - self._closed_since
                 self._eyes_closed = False
                 self._closed_since = None
-                if duration <= c.max_blink:
+                if duration <= c.max_blink and self._closure_onset_seen:
                     self._blink_count += 1
                     self._blinks.append(t)
                     self._last_blink = duration
@@ -135,8 +140,10 @@ class TemporalProcessor:
         elif ear <= baseline * c.close_fraction:
             self._eyes_closed = True
             self._closed_since = t
+            self._closure_onset_seen = self._seen_open
         if not self._eyes_closed and ear >= baseline * c.open_fraction:
             self._open_samples.append((t, ear))
+            self._seen_open = True
 
         mouth = features.mouth_openness
         if self._mouth_open and mouth < c.mouth_close_threshold:

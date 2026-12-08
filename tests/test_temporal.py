@@ -71,7 +71,8 @@ def test_tracking_loss_resets_closure_legacy_bug() -> None:
     snap = tp.update(t + 5.0, CLOSED)  # face back, eyes closed again
     assert snap.eye_closure_duration == 0.0
     snap = tp.update(t + 5.0 + DT, OPEN)
-    assert snap.blink_count == 1  # only the fresh short closure, not the old one
+    # Its start was not seen, so it is not a blink either; nothing is counted.
+    assert snap.blink_count == 0
 
 
 def test_gap_between_valid_samples_breaks_continuity() -> None:
@@ -127,3 +128,19 @@ def test_baseline_adapts_and_reset_forgets_it() -> None:
     tp.reset()
     assert tp.baseline == TemporalConfig().default_baseline
     assert tp.update(0.0, OPEN).blink_count == 0
+
+
+def test_closure_whose_start_was_not_seen_is_not_a_blink() -> None:
+    """Seen on the Mac: eyes closing, face lost for 4 frames, face back with
+    eyes still closed, then open. That half-seen closure must not count."""
+    tp = TemporalProcessor()
+    t, _ = run(tp, 0.0, OPEN, 1.0)
+    tp.update(t + DT, CLOSED)
+    tp.interrupt()
+    t += 0.2
+    t, snap = run(tp, t, CLOSED, 0.1)
+    assert snap.eyes_closed  # still reported as closed, timed from reacquisition
+    snap = tp.update(t + DT, OPEN)
+    assert snap.blink_count == 0 and not snap.blink_completed
+    t, _ = run(tp, t + 2 * DT, CLOSED, 0.1)  # a normal, fully seen blink afterwards
+    assert tp.update(t + DT, OPEN).blink_count == 1
