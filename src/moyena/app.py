@@ -17,11 +17,14 @@ from moyena import config as config_mod
 from moyena.character.movement import Point
 from moyena.character.perception_reactions import PerceptionReactions
 from moyena.character.state import CharacterModel
+from moyena.character.state_reactions import StateReactions
 from moyena.core.event_bus import EventBus
 from moyena.core.events import AwarenessChanged, PausedChanged, QuitRequested, VisibilityChanged
 from moyena.core.lifecycle import Lifecycle
 from moyena.interpretation.presence import PresenceTracker
 from moyena.perception.schema import CameraState
+from moyena.state.activity import ActivitySource
+from moyena.state.policy import PolicyConfig
 from moyena.ui.diagnostics import DiagnosticsPanel
 from moyena.ui.macos import LaunchFocusGuard, make_accessory_app
 from moyena.ui.overlay import OverlayWindow
@@ -31,6 +34,7 @@ from moyena.ui.perception_controller import (
     PerceptionController,
 )
 from moyena.ui.renderer import CharacterRenderer
+from moyena.ui.state_controller import StateController
 from moyena.ui.tray import ControlMenu, Tray, character_icon
 
 log = logging.getLogger(__name__)
@@ -57,6 +61,8 @@ class MoyenaApp:
         diagnostics: bool | None = None,
         camera_factory: CameraFactory | None = None,
         extractor_factory: ExtractorFactory | None = None,
+        activity_source: ActivitySource | None = None,
+        policy_config: PolicyConfig | None = None,
     ) -> None:
         self.qt = qt_app
         self.config_path = config_path
@@ -96,8 +102,17 @@ class MoyenaApp:
         )
         self.presence = PresenceTracker(self.bus)
         self.presence.attach()
-        self.reactions = PerceptionReactions(self.bus, self.model, on_change=self._sync_overlay)
+        # Camera badge only; greetings and break offers come from the policy.
+        self.reactions = PerceptionReactions(
+            self.bus, self.model, greet=False, on_change=self._sync_overlay
+        )
         self.reactions.attach()
+        # Human state: works with or without the camera.
+        self.state = StateController(
+            self.bus, activity_source=activity_source, policy_config=policy_config
+        )
+        self.state_reactions = StateReactions(self.bus, self.model, on_change=self._sync_overlay)
+        self.state_reactions.attach()
         self.diagnostics_enabled = settings.diagnostics if diagnostics is None else diagnostics
         self.diagnostics: DiagnosticsPanel | None = None
 
@@ -107,6 +122,8 @@ class MoyenaApp:
             on_quit=lambda: self.lifecycle.request_quit("menu"),
             on_toggle_camera=self.perception.toggle,
             on_diagnostics=self.show_diagnostics if self.diagnostics_enabled else None,
+            on_toggle_quiet=self.toggle_quiet,
+            on_reset_baseline=self.state.reset_baseline,
         )
         self.tray = Tray(character_icon(self.renderer), self.menu)
 
@@ -124,6 +141,7 @@ class MoyenaApp:
         self.lifecycle.add_shutdown_hook("close tray", self.tray.close)
         self.lifecycle.add_shutdown_hook("close overlay", self._close_overlay)
         self.lifecycle.add_shutdown_hook("save config", self._save_config)
+        self.lifecycle.add_shutdown_hook("stop human state", self.state.stop)
         # Hooks run newest first: the camera is released before anything else.
         self.lifecycle.add_shutdown_hook("close diagnostics", self._close_diagnostics)
         self.lifecycle.add_shutdown_hook("stop perception", self._stop_perception)
@@ -133,6 +151,7 @@ class MoyenaApp:
 
     def start(self) -> None:
         self.lifecycle.start()
+        self.state.start()
         self.overlay.place(self.config.position)
         self.overlay.show()
         self.overlay.set_animating(self.lifecycle.is_active)
@@ -205,6 +224,12 @@ class MoyenaApp:
     def toggle_paused(self) -> None:
         self.lifecycle.set_paused(not self.lifecycle.paused)
 
+    def toggle_quiet(self) -> None:
+        self.state.set_quiet(not self.state.quiet)
+        self.menu.refresh_quiet(self.state.quiet)
+        if self.state.quiet and self.model.dismiss_suggestion():
+            self.overlay.sync()
+
     def _refresh_menu(self) -> None:
         self.menu.refresh(
             visible=self.lifecycle.visible,
@@ -225,7 +250,7 @@ class MoyenaApp:
     def show_diagnostics(self) -> None:
         if self.diagnostics is None:
             self.diagnostics = DiagnosticsPanel(
-                self.bus, self.perception, self.model, lambda: self.presence.state
+                self.bus, self.perception, self.model, lambda: self.presence.state, self.state
             )
         self.diagnostics.show()
         self.diagnostics.raise_()
@@ -241,7 +266,10 @@ class MoyenaApp:
     # -- event handlers --------------------------------------------------
 
     def _on_click(self) -> None:
-        if self.model.click():
+        if self.model.dismiss_suggestion():
+            self.state.dismiss()  # a click on a break offer means "not now"
+            self.overlay.sync()
+        elif self.model.click():
             self.overlay.sync()
 
     def _on_moved(self, pos: QPoint) -> None:

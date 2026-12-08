@@ -8,7 +8,9 @@ This is deliberately minimal and not the character's personality:
     camera view blocked    -> awareness UNAVAILABLE (badge), never "user away"
     camera switched off    -> awareness OFF (normal Phase 1 behaviour)
 
-Presence is already debounced by ``PresenceTracker``. On top of that, a greeting
+Since Phase 3 the app passes ``greet=False``: greetings come from the
+behaviour policy (after a confirmed return), and this class only sets the
+camera badge. Presence is already debounced by ``PresenceTracker``. On top of that, a greeting
 has a cooldown, so someone hovering at the edge of the frame is not greeted
 over and over.
 """
@@ -42,12 +44,14 @@ class PerceptionReactions:
         model: CharacterModel,
         *,
         greet_cooldown: float = 30.0,
+        greet: bool = True,
         on_change: Callable[[], None] | None = None,
         clock: Clock = time.monotonic,
     ) -> None:
         self._bus = bus
         self._model = model
         self._cooldown = greet_cooldown
+        self._greet = greet  # False when the behaviour policy owns greetings
         self._on_change = on_change
         self._clock = clock
         self._last_greeting: float | None = None
@@ -67,7 +71,7 @@ class PerceptionReactions:
         self._model.set_awareness(_AWARENESS[event.current])
         if event.current is Presence.DISABLED:
             self._last_greeting = None  # a fresh camera session may greet again
-        if event.current is Presence.PRESENT:
+        if event.current is Presence.PRESENT and self._greet:
             now = self._clock()
             cooled = self._last_greeting is None or now - self._last_greeting >= self._cooldown
             if cooled and self._model.greet():

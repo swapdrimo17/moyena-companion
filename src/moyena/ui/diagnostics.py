@@ -15,13 +15,24 @@ from collections.abc import Callable
 import numpy as np
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QFont, QShowEvent
-from PySide6.QtWidgets import QFormLayout, QLabel, QWidget
+from PySide6.QtWidgets import (
+    QFormLayout,
+    QLabel,
+    QPushButton,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 from moyena.character.state import CharacterModel
 from moyena.core.event_bus import EventBus
 from moyena.interpretation.presence import Presence
 from moyena.perception.events import PerceptionObservation
+from moyena.state.engine import EngineOutput
+from moyena.state.events import HumanStateUpdated
+from moyena.state.schema import Estimate
 from moyena.ui.perception_controller import PerceptionController
+from moyena.ui.state_controller import StateController
 
 Clock = Callable[[], float]
 NA = "n/a"
@@ -53,9 +64,44 @@ ROWS = (
     ("character", "Character"),
 )
 
+STATE_ROWS = (
+    ("sensors", "Sensors: camera / activity / lock"),
+    ("camera_off", "Camera-off operation"),
+    ("idle", "Seconds since input"),
+    ("session", "Active session"),
+    ("coverage", "Coverage 15 s / 60 s / 5 min (face)"),
+    ("eye_cov", "Eye-measurable s 15 s / 60 s / 5 min"),
+    ("activity_cov", "Input-active share 15 s / 60 s / 5 min"),
+    ("blink_win", "Blink rate 60 s / 5 min"),
+    ("closures_win", "5 min: slow / >1 s / unknown closures"),
+    ("mouth_win", "5 min: long mouth openings"),
+    ("pose_win", "5 min: mean pitch / looking down"),
+    ("baseline_status", "Personal baseline"),
+    ("baseline_values", "Baseline EAR / blinks / pitch"),
+    ("presence_est", "Presence estimate"),
+    ("activity_est", "Activity estimate"),
+    ("fatigue_est", "Fatigue evidence"),
+    ("transition", "Last transition"),
+    ("decision", "Behaviour decision"),
+    ("suppressed", "Held back"),
+    ("cooldowns", "Cooldowns"),
+    ("quiet", "Quiet mode"),
+    ("tick", "Engine tick mean / max"),
+)
+
 
 def _ms(seconds: float | None) -> str:
     return NA if seconds is None else f"{seconds * 1000:.1f} ms"
+
+
+def _num(value: float | None, spec: str) -> str:
+    return NA if value is None else format(value, spec)
+
+
+def _estimate(e: Estimate) -> str:
+    """State, reliability label, coverage, then evidence or abstention reason."""
+    why = e.abstain_reason or "; ".join(e.evidence)
+    return f"{e.state} [{e.reliability.value}, coverage {e.coverage:.0%}]: {why}"
 
 
 def _mean_p95(values: deque[float]) -> str:
@@ -72,10 +118,15 @@ class DiagnosticsPanel(QWidget):
         controller: PerceptionController,
         model: CharacterModel,
         presence: Callable[[], Presence],
+        state: StateController | None = None,
         *,
         clock: Clock = time.monotonic,
     ) -> None:
         super().__init__(None)
+        self._state = state
+        self._state_unsubscribe: Callable[[], None] | None = None
+        self._last_state: EngineOutput | None = None
+        self._last_transition = NA
         self._bus = bus
         self._controller = controller
         self._model = model
@@ -88,19 +139,32 @@ class DiagnosticsPanel(QWidget):
         self._inference: deque[float] = deque(maxlen=120)
         self._latency: deque[float] = deque(maxlen=120)
 
-        self.setWindowTitle("Moyena: perception diagnostics")
+        self.setWindowTitle("Moyena: diagnostics")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
-        layout = QFormLayout(self)
         mono = QFont("Menlo")
         mono.setStyleHint(QFont.StyleHint.Monospace)
         self.labels: dict[str, QLabel] = {}
-        for key, title in ROWS:
-            label = QLabel(NA)
-            label.setFont(mono)
-            label.setWordWrap(True)
-            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            layout.addRow(title, label)
-            self.labels[key] = label
+        self.tabs = QTabWidget(self)
+        outer = QVBoxLayout(self)
+        outer.addWidget(self.tabs)
+        pages: list[tuple[str, tuple[tuple[str, str], ...]]] = [("Perception", ROWS)]
+        if state is not None:
+            pages.append(("Human state", STATE_ROWS))
+        for name, rows in pages:
+            page = QWidget()
+            layout = QFormLayout(page)
+            for key, title in rows:
+                label = QLabel(NA)
+                label.setFont(mono)
+                label.setWordWrap(True)
+                label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                layout.addRow(title, label)
+                self.labels[key] = label
+            if name == "Human state":
+                self.reset_button = QPushButton("Forget personal baseline")
+                self.reset_button.clicked.connect(self._reset_baseline)
+                layout.addRow("", self.reset_button)
+            self.tabs.addTab(page, name)
         # Wide enough for the longest values (camera description, three angles).
         self.setMinimumWidth(600)
 
@@ -110,11 +174,13 @@ class DiagnosticsPanel(QWidget):
 
     @property
     def subscribed(self) -> bool:
-        return self._unsubscribe is not None
+        return self._unsubscribe is not None or self._state_unsubscribe is not None
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
         if self._unsubscribe is None:  # never subscribe twice
             self._unsubscribe = self._bus.subscribe(PerceptionObservation, self._on_observation)
+        if self._state is not None and self._state_unsubscribe is None:
+            self._state_unsubscribe = self._bus.subscribe(HumanStateUpdated, self._on_state)
         self._timer.start()
         self.refresh()
         super().showEvent(event)
@@ -128,7 +194,11 @@ class DiagnosticsPanel(QWidget):
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None
+        if self._state_unsubscribe is not None:
+            self._state_unsubscribe()
+            self._state_unsubscribe = None
         self._last = None
+        self._last_state = None
         for d in (self._all, self._valid, self._inference, self._latency):
             d.clear()
 
@@ -142,6 +212,15 @@ class DiagnosticsPanel(QWidget):
             self._inference.append(obs.inference_time)
         if obs.latency is not None:
             self._latency.append(obs.latency)
+
+    def _on_state(self, event: HumanStateUpdated) -> None:
+        self._last_state = event.output
+        if event.output.transitions:
+            self._last_transition = " | ".join(event.output.transitions)
+
+    def _reset_baseline(self) -> None:
+        if self._state is not None:
+            self._state.reset_baseline()
 
     def _set(self, key: str, text: str) -> None:
         self.labels[key].setText(text)
@@ -205,3 +284,71 @@ class DiagnosticsPanel(QWidget):
         self._set("presence", self._presence().value)
         m = self._model
         self._set("character", f"{m.state.value}, awareness {m.awareness.value}")
+        self._refresh_state()
+
+    def _refresh_state(self) -> None:
+        out, sc = self._last_state, self._state
+        if out is None or sc is None:
+            return
+        st, ev, b = out.state, out.evidence, out.baseline
+        sen = st.sensors
+        self._set("sensors", f"{sen.camera.value} / {sen.activity.value} / {sen.lock_state.value}")
+        cam_off = sen.camera.value != "available"
+        self._set(
+            "camera_off",
+            "yes: presence and activity from input only" if cam_off else "no (camera in use)",
+        )
+        self._set(
+            "idle", NA if ev.seconds_since_input is None else f"{ev.seconds_since_input:.0f} s"
+        )
+        self._set("session", f"{out.session_seconds / 60:.1f} min")
+        w = ev.windows
+        self._set("coverage", " / ".join(f"{w[k].visual_coverage:.0%}" for k in (15, 60, 300)))
+        self._set("eye_cov", " / ".join(f"{w[k].eye_known_seconds:.0f}" for k in (15, 60, 300)))
+        self._set(
+            "activity_cov",
+            " / ".join(
+                NA if w[k].input_active_share is None else f"{w[k].input_active_share:.0%}"
+                for k in (15, 60, 300)
+            ),
+        )
+        self._set(
+            "blink_win",
+            " / ".join(
+                "collecting" if w[k].blink_rate is None else f"{w[k].blink_rate:.1f}/min"
+                for k in (60, 300)
+            ),
+        )
+        w5 = w[300]
+        self._set(
+            "closures_win",
+            f"{w5.slow_closures} / {w5.prolonged_closures} / {w5.unknown_closures}",
+        )
+        self._set("mouth_win", str(w5.long_mouth_openings))
+        pitch = NA if w5.mean_pitch is None else f"{w5.mean_pitch:+.1f}°"
+        down = NA if w5.looking_down_share is None else f"{w5.looking_down_share:.0%}"
+        self._set("pose_win", f"{pitch} / {down}")
+        frozen = f", paused: {b.frozen_reason}" if b.frozen_reason else ""
+        self._set(
+            "baseline_status",
+            f"{b.status.value} ({b.open_ear_samples} eye samples, "
+            f"{b.blink_minutes} blink minutes){frozen}; in memory only",
+        )
+        self._set(
+            "baseline_values",
+            f"{_num(b.open_ear, '.3f')} / {_num(b.blink_rate, '.1f')}/min / "
+            f"{_num(b.pitch, '+.1f')}°",
+        )
+        self._set("presence_est", _estimate(st.presence))
+        self._set("activity_est", _estimate(st.activity))
+        self._set("fatigue_est", _estimate(st.fatigue))
+        self._set("transition", self._last_transition)
+        d = out.decision
+        self._set("decision", f"{d.kind.value}: {d.reason}")
+        self._set("suppressed", "; ".join(d.suppressed) or "nothing")
+        self._set(
+            "cooldowns", ", ".join(f"{k} {v:.0f} s" for k, v in d.cooldowns.items()) or "none"
+        )
+        self._set("quiet", "on" if sc.quiet else "off")
+        ticks = sc.tick_seconds
+        self._set("tick", f"{_ms(sum(ticks) / len(ticks))} / {_ms(max(ticks))}" if ticks else NA)

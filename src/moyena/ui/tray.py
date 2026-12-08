@@ -41,12 +41,16 @@ class ControlMenu(QObject):
         on_quit: Callable[[], None],
         on_toggle_camera: Callable[[], None] | None = None,
         on_diagnostics: Callable[[], None] | None = None,
+        on_toggle_quiet: Callable[[], None] | None = None,
+        on_reset_baseline: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self.menu = QMenu()
         self.camera_status_action: QAction | None = None
         self.camera_action: QAction | None = None
         self.diagnostics_action: QAction | None = None
+        self.quiet_action: QAction | None = None
+        self.reset_baseline_action: QAction | None = None
         if on_toggle_camera is not None:
             self.camera_status_action = QAction("Camera: off", self.menu)
             self.camera_status_action.setEnabled(False)  # a label, not a command
@@ -54,10 +58,24 @@ class ControlMenu(QObject):
             self.camera_action.triggered.connect(on_toggle_camera)
             self.menu.addAction(self.camera_status_action)
             self.menu.addAction(self.camera_action)
-            if on_diagnostics is not None:
-                self.diagnostics_action = QAction("Perception Diagnostics…", self.menu)
-                self.diagnostics_action.triggered.connect(on_diagnostics)
-                self.menu.addAction(self.diagnostics_action)
+            self.menu.addSeparator()
+        if on_toggle_quiet is not None:
+            self.quiet_action = QAction("Quiet Mode", self.menu)
+            self.quiet_action.setCheckable(True)
+            self.quiet_action.triggered.connect(on_toggle_quiet)
+            self.menu.addAction(self.quiet_action)
+        if on_reset_baseline is not None:
+            self.reset_baseline_action = QAction("Forget What Moyena Learned", self.menu)
+            self.reset_baseline_action.setToolTip(
+                "Clears the in-memory personal baseline (eye and blink measurements)"
+            )
+            self.reset_baseline_action.triggered.connect(on_reset_baseline)
+            self.menu.addAction(self.reset_baseline_action)
+        if on_diagnostics is not None:
+            self.diagnostics_action = QAction("Diagnostics…", self.menu)
+            self.diagnostics_action.triggered.connect(on_diagnostics)
+            self.menu.addAction(self.diagnostics_action)
+        if on_toggle_quiet or on_reset_baseline or on_diagnostics:
             self.menu.addSeparator()
         self.visibility_action = QAction("Hide Moyena", self.menu)
         self.pause_action = QAction("Pause", self.menu)
@@ -80,6 +98,10 @@ class ControlMenu(QObject):
             return
         self.camera_action.setText("Turn Camera Off" if enabled else "Turn Camera On")
         self.camera_status_action.setText(f"Camera: {status}")
+
+    def refresh_quiet(self, quiet: bool) -> None:
+        if self.quiet_action is not None:
+            self.quiet_action.setChecked(quiet)
 
     def popup(self, pos: QPoint) -> None:
         self.menu.popup(pos)

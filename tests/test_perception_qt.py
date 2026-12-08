@@ -24,6 +24,8 @@ from moyena.perception.camera import OpenOutcome
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
 from moyena.perception.macos_camera import CameraAuthorization
 from moyena.perception.schema import CameraState, LandmarkResult, ObservationStatus
+from moyena.state.activity import NullActivitySource
+from moyena.state.policy import PolicyConfig
 from moyena.ui.perception_controller import PerceptionController
 from tests.synthetic import FakeCamera, FakeExtractor, make_face, result
 
@@ -60,6 +62,9 @@ class Rig:
             diagnostics=True,
             camera_factory=camera_factory,
             extractor_factory=lambda: FakeExtractor(self.script),
+            # Deterministic: no real idle time, and a short "confirmed absence".
+            activity_source=NullActivitySource(),
+            policy_config=PolicyConfig(min_absence=0.5),
         )
         self.app.bus.subscribe(PerceptionObservation, self._record)
         self.app.start()
@@ -97,11 +102,12 @@ def test_camera_is_off_by_default(rig: Rig) -> None:
     assert rig.app.menu.camera_action.text() == "Turn Camera On"
 
 
-def test_enabling_delivers_events_on_the_ui_thread_and_greets(rig: Rig) -> None:
+def test_enabling_delivers_events_on_the_ui_thread(rig: Rig) -> None:
     rig.enable_and_wait_present()
     assert rig.handler_threads == {threading.main_thread().name}
     assert any(o.is_valid for o in rig.observations)
-    assert rig.app.model.state is CharacterState.GREETING
+    # Phase 3: appearing when the camera starts is not a return, so no greeting.
+    assert rig.app.model.state is CharacterState.IDLE
     assert rig.app.model.awareness is Awareness.WATCHING
     assert rig.app.menu.camera_action is not None
     assert rig.app.menu.camera_action.text() == "Turn Camera Off"
@@ -442,3 +448,48 @@ def test_stuck_camera_shows_release_unconfirmed_until_it_exits(tmp_path: Path) -
         cam.unstick.set()
         assert controller.shutdown() is True
     assert perception_threads() == []
+
+
+def test_greets_after_a_confirmed_return(rig: Rig) -> None:
+    """Phase 3: the behaviour policy greets once the user was away and is back."""
+    from moyena.state.events import BehaviourDecided  # noqa: PLC0415
+
+    decisions: list[str] = []
+    rig.app.bus.subscribe(BehaviourDecided, lambda e: decisions.append(e.decision.kind.value))
+    away = threading.Event()
+    rig.script = lambda _n: result() if away.is_set() else result(make_face())
+    rig.enable_and_wait_present()
+    away.set()  # user leaves
+    pump(lambda: rig.app.presence.state is Presence.ABSENT, 6.0)
+    pump(lambda: rig.app.state.engine.presence.state.value == "absent", 9.0)  # 5 s dwell
+    away.clear()  # and comes back
+    pump(lambda: rig.app.model.state is CharacterState.GREETING, 6.0)
+    assert decisions == ["greet"]
+
+
+def test_break_offer_is_dismissed_by_a_click(rig: Rig) -> None:
+    rig.app.model.suggest_break()
+    assert rig.app.model.state is CharacterState.SUGGESTING_BREAK
+    rig.app._on_click()
+    assert rig.app.model.state is CharacterState.IDLE
+    assert "dismissed" in rig.app.state.engine.policy.cooldowns(time.monotonic())
+
+
+def test_quiet_mode_from_the_menu(rig: Rig) -> None:
+    assert rig.app.menu.quiet_action is not None
+    rig.app.menu.quiet_action.trigger()
+    assert rig.app.state.quiet and rig.app.menu.quiet_action.isChecked()
+    rig.app.menu.quiet_action.trigger()
+    assert not rig.app.state.quiet
+
+
+def test_camera_off_human_state_still_ticks(rig: Rig) -> None:
+    from moyena.state.events import HumanStateUpdated  # noqa: PLC0415
+
+    seen: list[HumanStateUpdated] = []
+    rig.app.bus.subscribe(HumanStateUpdated, seen.append)
+    pump(lambda: len(seen) >= 2, 3.0)
+    last = seen[-1].output.state
+    assert last.sensors.camera.value == "disabled"
+    assert last.fatigue.state == "insufficient"
+    assert last.activity.state == "unknown"  # no activity sensor in this test
