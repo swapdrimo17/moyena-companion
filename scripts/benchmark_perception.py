@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, QTimer
 
 from moyena.app import MoyenaApp, create_qt_app
 from moyena.perception.events import PerceptionObservation
@@ -77,6 +77,35 @@ def pump_until(cond: Any, timeout: float) -> bool:
             return True
         time.sleep(0.002)
     return False
+
+
+class LagProbe:
+    """UI responsiveness: a 10 ms timer on the UI thread records how late each
+    tick fires. Lateness is time the event loop could not respond to input."""
+
+    def __init__(self) -> None:
+        self.lags: list[float] = []
+        self._last = time.monotonic()
+        self._timer = QTimer()
+        self._timer.setInterval(10)
+        self._timer.timeout.connect(self._tick)
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        self.lags.append(max(0.0, now - self._last - 0.010))
+        self._last = now
+
+    def start(self) -> None:
+        self.lags = []
+        self._last = time.monotonic()
+        self._timer.start()
+
+    def stop(self) -> dict[str, float | None]:
+        self._timer.stop()
+        out = stats(self.lags)
+        out["ticks"] = len(self.lags)
+        out["over_50ms"] = sum(1 for v in self.lags if v > 0.05)
+        return out
 
 
 def perception_threads() -> list[str]:
@@ -126,7 +155,10 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
     pump(3.0)
 
     print("baseline: camera off", flush=True)
+    probe = LagProbe()
+    probe.start()
     report["baseline_cpu_pct"] = cpu_phase(args.idle)
+    report["ui_lag_camera_off"] = probe.stop()
     report["baseline_rss_mb"] = rss_mb()
 
     print(f"active: camera on for {args.active:.0f} s", flush=True)
@@ -143,6 +175,7 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
     seen.clear()
     memory: list[tuple[float, float]] = []
     sockets = ""
+    probe.start()
     c0, w0 = time.process_time(), time.monotonic()
     next_sample = w0
     screenshot_at = w0 + min(20.0, args.active / 2)
@@ -155,7 +188,7 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
             next_sample += 5.0
         if shot is None and now >= screenshot_at and app.diagnostics is not None:
             app.diagnostics.refresh()
-            shot = args.out / f"phase2-diagnostics-{stamp}.png"
+            shot = args.out / f"phase21-diagnostics-{stamp}.png"
             app.diagnostics.grab().save(str(shot))
             sockets = (
                 run(["lsof", "-nP", "-a", "-i", "-p", str(os.getpid())])
@@ -165,6 +198,7 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
         time.sleep(0.002)
     wall = time.monotonic() - w0
     active_cpu = (time.process_time() - c0) / wall * 100.0
+    report["ui_lag_camera_on"] = probe.stop()
     engine_stats = app.perception.stats()
     statuses = Counter(o.status.value for o in seen)
     valid = [o for o in seen if o.is_valid]
@@ -219,6 +253,7 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
     threads_before = threading.active_count()
     starts: list[float] = []
     stops: list[float] = []
+    probe.start()
     for _ in range(args.cycles):
         t = time.monotonic()
         app.perception.set_enabled(True)
@@ -229,6 +264,8 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
         app.perception.set_enabled(False)
         stops.append(time.monotonic() - t)
     report["cycles"] = {
+        "ui_lag_during_cycles": probe.stop(),
+        "release_confirmed": app.perception.release_confirmed,
         "count": args.cycles,
         "reached_active": len(starts),
         "enable_to_active": stats(starts),
@@ -248,7 +285,7 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
         "perception_threads_after": perception_threads(),
     }
     report["peak_rss_mb"] = round(peak_rss_mb(), 1)
-    path = args.out / f"phase2-benchmark-{stamp}.json"
+    path = args.out / f"phase21-benchmark-{stamp}.json"
     path.write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
     print(f"saved {path}")
