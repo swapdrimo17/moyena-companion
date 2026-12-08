@@ -1,0 +1,349 @@
+{
+  "source": "private labelled trace (not committed)",
+  "neutral_pitch": null,
+  "compensation_fit": null,
+  "segments": {
+    "covered": {
+      "eyes": null,
+      "cued_words": {
+        "cover": 1,
+        "uncover": 1
+      },
+      "frames": 900,
+      "valid_frames": 262,
+      "distribution": {
+        "ear": {
+          "p5": 0.218,
+          "p25": 0.2857,
+          "p50": 0.3004,
+          "p75": 0.3261,
+          "p95": 0.3664
+        },
+        "pitch": {
+          "p5": -16.188,
+          "p25": -10.4825,
+          "p50": -7.215,
+          "p75": -3.475,
+          "p95": -0.281
+        }
+      },
+      "methods": {
+        "phase2": {
+          "closures": {
+            "blink": 3
+          },
+          "closures_over_0_5s": 0,
+          "measured_s": 8.7,
+          "closed_fraction": 0.0308,
+          "unknown_fraction": 0.0
+        },
+        "gate": {
+          "closures": {
+            "blink": 3
+          },
+          "closures_over_0_5s": 0,
+          "measured_s": 8.7,
+          "closed_fraction": 0.0308,
+          "unknown_fraction": 0.0
+        },
+        "pitch_bin": {
+          "closures": {
+            "blink": 3
+          },
+          "closures_over_0_5s": 0,
+          "measured_s": 8.7,
+          "closed_fraction": 0.027,
+          "unknown_fraction": 0.0
+        },
+        "up_gate_3": {
+          "closures": {},
+          "closures_over_0_5s": 0,
+          "measured_s": 8.7,
+          "closed_fraction": 0.0,
+          "unknown_fraction": 0.7886
+        },
+        "up_gate_5": {
+          "closures": {
+            "blink": 1
+          },
+          "closures_over_0_5s": 0,
+          "measured_s": 8.7,
+          "closed_fraction": 0.0076,
+          "unknown_fraction": 0.7271
+        },
+        "up_gate_7": {
+          "closures": {
+            "blink": 1
+          },
+          "closures_over_0_5s": 0,
+          "measured_s": 8.7,
+          "closed_fraction": 0.0076,
+          "unknown_fraction": 0.6423
+        },
+        "up_gate_9": {
+          "closures": {
+            "blink": 1
+          },
+          "closures_over_0_5s": 0,
+          "measured_s": 8.7,
+          "closed_fraction": 0.0115,
+          "unknown_fraction": 0.4195
+        },
+        "thr_0.5": {
+          "closures": {
+            "blink": 3
+          },
+          "closures_over_0_5s": 0,
+          "measured_s": 8.7,
+          "closed_fraction": 0.0537,
+          "unknown_fraction": 0.0
+        },
+        "thr_0.4": {
+          "closures": {
+            "blink": 3
+          },
+          "closures_over_0_5s": 0,
+          "measured_s": 8.7,
+          "closed_fraction": 0.0308,
+          "unknown_fraction": 0.0
+        },
+        "thr_0.3": {
+          "closures": {
+            "blink": 2
+          },
+          "closures_over_0_5s": 0,
+          "measured_s": 8.7,
+          "closed_fraction": 0.0155,
+          "unknown_fraction": 0.0
+        },
+        "thr_0.2": {
+          "closures": {},
+          "closures_over_0_5s": 0,
+          "measured_s": 8.7,
+          "closed_fraction": 0.0,
+          "unknown_fraction": 0.0
+        }
+      },
+      "obstruction": {
+        "cues": [
+          [
+            3.003,
+            "cover"
+          ],
+          [
+            23.03,
+            "uncover"
+          ]
+        ],
+        "status_while_covered": {
+          "no_face": 90,
+          "low_light": 465
+        },
+        "status_uncovered": {
+          "valid": 236,
+          "no_face": 4
+        },
+        "cover_to_obstructed_s": null,
+        "uncover_to_valid_s": 2.13,
+        "covered_contrast_max": 21.23,
+        "covered_detail_max": 6.48,
+        "uncovered_contrast_min": 7.43,
+        "uncovered_detail_min": 3.31
+      },
+      "obstruction_rules": {
+        "shipped_6_3": {
+          "obstructed_s": 0.0,
+          "obstructed_outside_cover_s": 0.0,
+          "cover_to_confirmed_s": null
+        },
+        "c10_d2": {
+          "obstructed_s": 0.0,
+          "obstructed_outside_cover_s": 0.0,
+          "cover_to_confirmed_s": null
+        },
+        "c12_d2.5": {
+          "obstructed_s": 0.0,
+          "obstructed_outside_cover_s": 0.0,
+          "cover_to_confirmed_s": null
+        },
+        "c15_d2.5": {
+          "obstructed_s": 16.8,
+          "obstructed_outside_cover_s": 1.4,
+          "cover_to_confirmed_s": 5.67
+        },
+        "c15_d2": {
+          "obstructed_s": 0.0,
+          "obstructed_outside_cover_s": 0.0,
+          "cover_to_confirmed_s": null
+        },
+        "detail_1.5": {
+          "obstructed_s": 0.0,
+          "obstructed_outside_cover_s": 0.0,
+          "cover_to_confirmed_s": null
+        },
+        "detail_2": {
+          "obstructed_s": 0.0,
+          "obstructed_outside_cover_s": 0.0,
+          "cover_to_confirmed_s": null
+        }
+      }
+    },
+    "dark": {
+      "eyes": null,
+      "cued_words": {},
+      "frames": 899,
+      "valid_frames": 278,
+      "distribution": {
+        "ear": {
+          "p5": 0.1886,
+          "p25": 0.268,
+          "p50": 0.2897,
+          "p75": 0.2998,
+          "p95": 0.3234
+        },
+        "pitch": {
+          "p5": -20.8155,
+          "p25": -12.49,
+          "p50": -8.715,
+          "p75": -7.75,
+          "p95": -6.884
+        }
+      },
+      "methods": {
+        "phase2": {
+          "closures": {
+            "blink": 2
+          },
+          "closures_over_0_5s": 0,
+          "measured_s": 9.2,
+          "closed_fraction": 0.0245,
+          "unknown_fraction": 0.0
+        },
+        "gate": {
+          "closures": {
+            "blink": 2
+          },
+          "closures_over_0_5s": 0,
+          "measured_s": 9.2,
+          "closed_fraction": 0.0245,
+          "unknown_fraction": 0.2221
+        },
+        "pitch_bin": {
+          "closures": {
+            "blink": 2
+          },
+          "closures_over_0_5s": 0,
+          "measured_s": 9.2,
+          "closed_fraction": 0.0245,
+          "unknown_fraction": 0.1641
+        },
+        "up_gate_3": {
+          "closures": {},
+          "closures_over_0_5s": 0,
+          "measured_s": 9.2,
+          "closed_fraction": 0.0,
+          "unknown_fraction": 1.0
+        },
+        "up_gate_5": {
+          "closures": {},
+          "closures_over_0_5s": 0,
+          "measured_s": 9.2,
+          "closed_fraction": 0.0,
+          "unknown_fraction": 1.0
+        },
+        "up_gate_7": {
+          "closures": {},
+          "closures_over_0_5s": 0,
+          "measured_s": 9.2,
+          "closed_fraction": 0.0,
+          "unknown_fraction": 1.0
+        },
+        "up_gate_9": {
+          "closures": {},
+          "closures_over_0_5s": 0,
+          "measured_s": 9.2,
+          "closed_fraction": 0.0,
+          "unknown_fraction": 0.5143
+        },
+        "thr_0.5": {
+          "closures": {
+            "blink": 2,
+            "unknown": 1
+          },
+          "closures_over_0_5s": 0,
+          "measured_s": 9.2,
+          "closed_fraction": 0.032,
+          "unknown_fraction": 0.2221
+        },
+        "thr_0.4": {
+          "closures": {
+            "blink": 2
+          },
+          "closures_over_0_5s": 0,
+          "measured_s": 9.2,
+          "closed_fraction": 0.0245,
+          "unknown_fraction": 0.2221
+        },
+        "thr_0.3": {
+          "closures": {
+            "blink": 1
+          },
+          "closures_over_0_5s": 0,
+          "measured_s": 9.2,
+          "closed_fraction": 0.0072,
+          "unknown_fraction": 0.2221
+        },
+        "thr_0.2": {
+          "closures": {},
+          "closures_over_0_5s": 0,
+          "measured_s": 9.2,
+          "closed_fraction": 0.0,
+          "unknown_fraction": 0.2221
+        }
+      },
+      "obstruction_rules": {
+        "shipped_6_3": {
+          "obstructed_s": 0.0,
+          "obstructed_outside_cover_s": 0.0,
+          "cover_to_confirmed_s": null
+        },
+        "c10_d2": {
+          "obstructed_s": 0.0,
+          "obstructed_outside_cover_s": 0.0,
+          "cover_to_confirmed_s": null
+        },
+        "c12_d2.5": {
+          "obstructed_s": 0.0,
+          "obstructed_outside_cover_s": 0.0,
+          "cover_to_confirmed_s": null
+        },
+        "c15_d2.5": {
+          "obstructed_s": 0.0,
+          "obstructed_outside_cover_s": 0.0,
+          "cover_to_confirmed_s": null
+        },
+        "c15_d2": {
+          "obstructed_s": 0.0,
+          "obstructed_outside_cover_s": 0.0,
+          "cover_to_confirmed_s": null
+        },
+        "detail_1.5": {
+          "obstructed_s": 0.0,
+          "obstructed_outside_cover_s": 0.0,
+          "cover_to_confirmed_s": null
+        },
+        "detail_2": {
+          "obstructed_s": 0.0,
+          "obstructed_outside_cover_s": 0.0,
+          "cover_to_confirmed_s": null
+        }
+      },
+      "status_counts": {
+        "valid": 278,
+        "no_face": 619,
+        "poor_tracking": 2
+      },
+      "brightness_median": 131.6
+    }
+  }
+}

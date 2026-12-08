@@ -61,8 +61,11 @@ class TemporalConfig:
     # Eye closure thresholds as fractions of the user's open-eye baseline. Closing
     # needs a lower value than re-opening (hysteresis), so noise near one
     # threshold does not produce phantom blinks.
-    close_fraction: float = 0.65
-    open_fraction: float = 0.80
+    # Tuned on the first real labelled session (Phase 2.1, exploratory, one
+    # person): open ~0.29, looking at the keyboard ~0.15-0.20, closed ~0.02.
+    # The earlier 0.65 cut-off sat inside the looking-down range.
+    close_fraction: float = 0.40
+    open_fraction: float = 0.55
     default_baseline: float = 0.28  # EAR used until enough samples are seen
     baseline_window: float = 30.0  # seconds of valid samples for the baseline
     baseline_min_samples: int = 15
@@ -75,10 +78,13 @@ class TemporalConfig:
     mouth_open_threshold: float = 0.30
     mouth_close_threshold: float = 0.20
     max_gap: float = 0.3  # longer gaps between valid samples break continuity
-    # Head-pose gate for eye state, in degrees, with hysteresis. Pitch is
-    # negative when looking down. ``None`` disables that part of the gate.
-    eye_gate_pitch_down: float | None = 12.0
-    eye_gate_pitch_release: float = 9.0
+    # Head-pose gate for eye state, in degrees, with hysteresis. Measured on a
+    # real Mac camera, pitch is POSITIVE when looking down (keyboard +2..+12°).
+    # The gate is a safety net for steep tilts only; the closure threshold
+    # above is what separates looking down from closed eyes. ``None``
+    # disables that part of the gate.
+    eye_gate_pitch_down: float | None = 15.0
+    eye_gate_pitch_release: float = 12.0
     eye_gate_yaw: float | None = 25.0
     eye_gate_yaw_release: float = 20.0
 
@@ -186,7 +192,7 @@ class TemporalProcessor:
         reason = None
         if c.eye_gate_pitch_down is not None:
             limit = c.eye_gate_pitch_release if self._gated else c.eye_gate_pitch_down
-            if pose.pitch < -limit:
+            if pose.pitch > limit:
                 reason = f"looking down ({pose.pitch:.0f}°)"
         if reason is None and c.eye_gate_yaw is not None:
             limit = c.eye_gate_yaw_release if self._gated else c.eye_gate_yaw

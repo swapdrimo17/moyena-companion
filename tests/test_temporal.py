@@ -224,10 +224,10 @@ def posed(ear: float, pitch: float = 0.0, yaw: float = 0.0) -> FaceFeatures:
 
 
 def test_looking_down_with_low_ear_is_unknown_not_closed() -> None:
-    """Phase 2 diagnostics: EAR 0.19 at pitch -20 while looking at the keyboard."""
+    """A steep downward tilt (beyond the gate) with low EAR is UNKNOWN."""
     tp = TemporalProcessor()
     t, _ = run(tp, 0.0, OPEN, 2.0)
-    t, snap = run(tp, t + DT, posed(0.12, pitch=-20.0), 5.0)
+    t, snap = run(tp, t + DT, posed(0.12, pitch=20.0), 5.0)
     assert snap.eye_state is EyeState.UNKNOWN
     assert snap.eye_state_reason is not None and "looking down" in snap.eye_state_reason
     assert not snap.eyes_closed and snap.eye_closure_duration == 0.0
@@ -246,18 +246,34 @@ def test_turning_away_mid_closure_ends_it_as_unknown() -> None:
 
 
 def test_gate_has_hysteresis() -> None:
-    tp = TemporalProcessor()  # gate at -12, release at -9
+    tp = TemporalProcessor()  # gate at +15 (looking down), release at +12
     t, _ = run(tp, 0.0, OPEN, 1.0)
-    assert tp.update(t + DT, posed(0.3, pitch=-11.0)).eye_state is EyeState.OPEN
-    assert tp.update(t + 2 * DT, posed(0.3, pitch=-13.0)).eye_state is EyeState.UNKNOWN
-    assert tp.update(t + 3 * DT, posed(0.3, pitch=-10.0)).eye_state is EyeState.UNKNOWN
-    assert tp.update(t + 4 * DT, posed(0.3, pitch=-8.0)).eye_state is EyeState.OPEN
+    assert tp.update(t + DT, posed(0.3, pitch=14.0)).eye_state is EyeState.OPEN
+    assert tp.update(t + 2 * DT, posed(0.3, pitch=16.0)).eye_state is EyeState.UNKNOWN
+    assert tp.update(t + 3 * DT, posed(0.3, pitch=13.0)).eye_state is EyeState.UNKNOWN
+    assert tp.update(t + 4 * DT, posed(0.3, pitch=11.0)).eye_state is EyeState.OPEN
+
+
+def test_looking_at_keyboard_is_not_a_closure() -> None:
+    """Real Phase 2.1 data: keyboard EAR ~0.15-0.20 at pitch +2..+12 (open ~0.29)."""
+    tp = TemporalProcessor()
+    t, _ = run(tp, 0.0, posed(0.29, pitch=-2.0), 3.0)
+    t, snap = run(tp, t + DT, posed(0.16, pitch=8.0), 5.0)
+    assert snap.eye_state is EyeState.OPEN
+    assert snap.prolonged_closure_count == snap.slow_closure_count == 0
+
+
+def test_pitch_up_does_not_gate() -> None:
+    """Negative pitch (head up on the measured camera) is not 'looking down'."""
+    tp = TemporalProcessor()
+    t, _ = run(tp, 0.0, OPEN, 1.0)
+    assert tp.update(t + DT, posed(0.3, pitch=-20.0)).eye_state is EyeState.OPEN
 
 
 def test_blink_after_looking_back_up_needs_an_open_sample_first() -> None:
     tp = TemporalProcessor()
     t, _ = run(tp, 0.0, OPEN, 1.0)
-    t, _ = run(tp, t + DT, posed(0.10, pitch=-25.0), 1.0)
+    t, _ = run(tp, t + DT, posed(0.10, pitch=25.0), 1.0)
     t, _ = run(tp, t + DT, CLOSED, 0.1)  # pose back, eyes low: start not seen
     snap = tp.update(t + DT, OPEN)
     assert snap.blink_count == 0
@@ -266,17 +282,17 @@ def test_blink_after_looking_back_up_needs_an_open_sample_first() -> None:
 
 def test_gated_time_does_not_count_towards_blink_rate() -> None:
     tp = TemporalProcessor()
-    _, snap = run(tp, 0.0, posed(0.3, pitch=-30.0), 20.0)
+    _, snap = run(tp, 0.0, posed(0.3, pitch=30.0), 20.0)
     assert snap.blinks_per_minute is None
 
 
 def test_gate_can_be_disabled() -> None:
     tp = TemporalProcessor(TemporalConfig(eye_gate_pitch_down=None, eye_gate_yaw=None))
     t, _ = run(tp, 0.0, OPEN, 1.0)
-    _, snap = run(tp, t + DT, posed(0.12, pitch=-20.0), 1.0)
+    _, snap = run(tp, t + DT, posed(0.05, pitch=20.0), 1.0)
     assert snap.eye_state is EyeState.CLOSED
 
 
 def test_raw_ear_is_kept_when_eye_state_is_unknown() -> None:
-    f = posed(0.12, pitch=-20.0)
+    f = posed(0.12, pitch=20.0)
     assert f.eye_openness == pytest.approx(0.12, abs=1e-3)

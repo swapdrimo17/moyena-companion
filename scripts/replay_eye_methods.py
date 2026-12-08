@@ -14,8 +14,24 @@ Methods, each replayed through the real ``TemporalProcessor``:
              (90th percentile, last 30 s) seen at a similar pitch (±4°);
              UNKNOWN until there are enough samples near that pitch
   comp       pose-compensated EAR: EAR divided by a linear pitch correction
-             fitted on THIS session's eyes-open data (optimistic: fitted and
-             tested on the same person and session; exploratory only)
+             fitted on THIS session's eyes-open data, both pitch signs
+             (optimistic: fitted and tested on the same person and session;
+             exploratory only)
+  up_gate_N  pose gate in the OTHER pitch direction (pitch > +N°): on the
+             first real Mac session looking down read as POSITIVE pitch
+  rel_gate_N gate on pitch relative to a neutral pitch (median pitch of the
+             "normal" segment, i.e. a calibration at the start): UNKNOWN when
+             the pitch moves more than N° in either direction
+
+  thr_F      no pitch gate; eyes count as closed below F x open-eye baseline
+             (shipped 0.65). Real data: closed eyes ~0.02 EAR, looking down
+             ~0.15-0.20, open ~0.29, so a deeper threshold may separate them
+  tilt_F_N   shipped threshold normally, but F x baseline once the pitch is
+             more than N degrees from neutral (deeper closure needed when the
+             head is tilted, instead of abstaining)
+
+Per segment the output also has EAR and pitch percentiles (aggregate only), so
+thresholds can be chosen from the distribution rather than guessed.
 
 Metrics per segment: completed blinks / slow / prolonged / unknown closures,
 fraction of measurable time with eyes CLOSED, and fraction with eye state
@@ -32,11 +48,18 @@ import sys
 import time
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from moyena.perception.frame_quality import (
+    FrameQualityConfig,
+    FrameStats,
+    ObstructionDetector,
+    classify,
+)
 from moyena.perception.schema import FaceFeatures, HeadPose
 from moyena.perception.temporal import (
     ClosureKind,
@@ -146,12 +169,12 @@ PITCH_CONFIG = TemporalConfig(default_baseline=PitchNeighbourhood.LEVEL, baselin
 
 
 def fit_compensation(segments: dict[str, list[Sample]]) -> tuple[float, float] | None:
-    """Least squares EAR = a + b * min(pitch, 0) on eyes-open segments."""
+    """Least squares EAR = a + b * pitch on eyes-open segments (either sign)."""
     xs, ys = [], []
     for name in ("normal", "keyboard"):
         for _, f in segments.get(name, []):
             if f is not None and f.head_pose is not None:
-                xs.append(min(f.head_pose.pitch, 0.0))
+                xs.append(f.head_pose.pitch)
                 ys.append(f.eye_openness)
     if len(xs) < 50 or np.ptp(xs) < 5.0:
         return None
@@ -164,11 +187,71 @@ def compensator(a: float, b: float) -> Transform:
         pose = f.head_pose
         if pose is None:
             return f
-        factor = max((a + b * min(pose.pitch, 0.0)) / a, 0.3)
+        factor = max((a + b * pose.pitch) / a, 0.3)
         neutral = HeadPose(yaw=pose.yaw, pitch=0.0, roll=pose.roll)
         return with_ear(f, f.eye_openness / factor, neutral)
 
     return apply
+
+
+def pitch_shift(neutral: float, both: bool) -> Transform:
+    """Re-express pitch so the shipped gate (pitch < -limit) fires when the head
+    moves *up in measured pitch* from ``neutral`` (or, with ``both``, when it
+    moves away from ``neutral`` in either direction)."""
+
+    def apply(_t: float, f: FaceFeatures) -> FaceFeatures:
+        pose = f.head_pose
+        if pose is None:
+            return f
+        d = pose.pitch - neutral
+        shifted = -abs(d) if both else -d
+        return with_ear(f, f.eye_openness, HeadPose(yaw=pose.yaw, pitch=shifted, roll=pose.roll))
+
+    return apply
+
+
+def threshold_config(fraction: float) -> TemporalConfig:
+    return TemporalConfig(
+        eye_gate_pitch_down=None,
+        close_fraction=fraction,
+        open_fraction=min(fraction + 0.15, 0.85),
+    )
+
+
+def tilt_scaler(neutral: float, limit: float, fraction: float) -> Transform:
+    """Scale EAR up when tilted so the shipped 0.65 threshold acts like ``fraction``.
+    Pitch is passed through unchanged (gate disabled in the paired config)."""
+    k = TemporalConfig().close_fraction / fraction
+
+    def apply(_t: float, f: FaceFeatures) -> FaceFeatures:
+        pose = f.head_pose
+        if pose is None or abs(pose.pitch - neutral) <= limit:
+            return f
+        return with_ear(f, f.eye_openness * k, pose)
+
+    return apply
+
+
+def gate_config(limit: float) -> TemporalConfig:
+    return TemporalConfig(eye_gate_pitch_down=limit, eye_gate_pitch_release=max(limit - 2.0, 0.5))
+
+
+def percentiles(samples: list[Sample]) -> Row:
+    ear = [f.eye_openness for _, f in samples if f is not None]
+    pitch = [f.head_pose.pitch for _, f in samples if f is not None and f.head_pose is not None]
+    q = (5, 25, 50, 75, 95)
+
+    def pct(v: list[float]) -> dict[str, float] | None:
+        if not v:
+            return None
+        return {f"p{k}": round(float(x), 4) for k, x in zip(q, np.percentile(v, q), strict=True)}
+
+    return {"ear": pct(ear), "pitch": pct(pitch)}
+
+
+def neutral_pitch(segments: dict[str, list[Sample]]) -> float | None:
+    p = [f.head_pose.pitch for _, f in segments.get("normal", []) if f and f.head_pose]
+    return float(np.median(p)) if len(p) >= 50 else None
 
 
 def obstruction(segment: dict[str, Any], columns: list[str]) -> Row:
@@ -208,6 +291,50 @@ def obstruction(segment: dict[str, Any], columns: list[str]) -> Row:
     return out
 
 
+OBSTRUCTION_RULES = {  # (max contrast, max detail) for a UNIFORM frame
+    "shipped_6_3": (6.0, 3.0),
+    "c10_d2": (10.0, 2.0),
+    "c12_d2.5": (12.0, 2.5),
+    "c15_d2.5": (15.0, 2.5),
+    "c15_d2": (15.0, 2.0),
+    "detail_1.5": (1e9, 1.5),
+    "detail_2": (1e9, 2.0),
+}
+
+
+def obstruction_sweep(segment: dict[str, Any], columns: list[str]) -> Row:
+    """For each candidate rule: seconds of confirmed obstruction in this segment,
+    and (when cued) seconds from 'cover' to confirmation and confirmed time
+    outside the covered window. Aggregate only."""
+    cues = {word: t for t, word in segment["cues"]}
+    data = [r for r in rows(segment, columns) if r["contrast"] is not None]
+    out: Row = {}
+    for name, (c_max, d_max) in OBSTRUCTION_RULES.items():
+        cfg = FrameQualityConfig(max_uniform_contrast=c_max, max_uniform_detail=d_max)
+        det = ObstructionDetector(cfg)
+        total = outside = 0.0
+        first: float | None = None
+        last_t: float | None = None
+        for r in data:
+            stats = FrameStats(r["brightness"] or 0.0, r["contrast"], r["detail"])
+            on = det.update(r["t"], classify(stats, cfg))
+            if on and last_t is not None:
+                dt = min(r["t"] - last_t, 0.5)
+                total += dt
+                cover, uncover = cues.get("cover"), cues.get("uncover")
+                if cover is None or not (cover <= r["t"] < (uncover or 1e9) + 1.0):
+                    outside += dt
+                if cover is not None and first is None and r["t"] >= cover:
+                    first = r["t"] - cover
+            last_t = r["t"]
+        out[name] = {
+            "obstructed_s": round(total, 1),
+            "obstructed_outside_cover_s": round(outside, 1),
+            "cover_to_confirmed_s": None if first is None else round(first, 2),
+        }
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("trace", type=Path)
@@ -228,8 +355,26 @@ def main() -> int:
     if fit is not None:
         a, b = fit
         methods["comp"] = (NO_GATE, lambda: compensator(a, b))
+    for limit in (3.0, 5.0, 7.0, 9.0):
+        methods[f"up_gate_{limit:g}"] = (gate_config(limit), lambda: pitch_shift(0.0, both=False))
+    neutral = neutral_pitch(segments)
+    if neutral is not None:
+        n = neutral
+        for limit in (4.0, 6.0, 8.0, 10.0):
+            methods[f"rel_gate_{limit:g}"] = (gate_config(limit), lambda: pitch_shift(n, both=True))
+    for frac in (0.5, 0.4, 0.3, 0.2):
+        methods[f"thr_{frac:g}"] = (threshold_config(frac), lambda: None)
+    if neutral is not None:
+        n = neutral
+        for frac in (0.4, 0.3):
+            for limit in (3.0, 5.0):
+                methods[f"tilt_{frac:g}_{limit:g}"] = (
+                    NO_GATE,
+                    partial(tilt_scaler, n, limit, frac),
+                )
     result: Row = {
         "source": "private labelled trace (not committed)",
+        "neutral_pitch": None if neutral is None else round(neutral, 2),
         "compensation_fit": None if fit is None else {"a": round(fit[0], 4), "b": round(fit[1], 5)},
         "segments": {},
     }
@@ -240,10 +385,12 @@ def main() -> int:
             "cued_words": dict(Counter(w for _, w in seg["cues"])),
             "frames": len(samples),
             "valid_frames": sum(1 for _, f in samples if f is not None),
+            "distribution": percentiles(samples),
             "methods": {m: score(samples, cfg, make()) for m, (cfg, make) in methods.items()},
         }
         if name == "covered":
             entry["obstruction"] = obstruction(seg, columns)
+        entry["obstruction_rules"] = obstruction_sweep(seg, columns)
         if name in ("dark", "normal"):
             data = list(rows(seg, columns))
             entry["status_counts"] = dict(Counter(r["status"] for r in data))
