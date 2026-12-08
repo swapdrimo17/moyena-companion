@@ -100,7 +100,8 @@ class DiagnosticsPanel(QWidget):
             label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             layout.addRow(title, label)
             self.labels[key] = label
-        self.setMinimumWidth(420)
+        # Wide enough for the longest values (camera description, three angles).
+        self.setMinimumWidth(600)
 
         self._timer = QTimer(self)
         self._timer.setInterval(250)
