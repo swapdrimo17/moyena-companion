@@ -25,6 +25,9 @@ class CameraState(Enum):
     RECONNECTING = "reconnecting"  # device lost; retrying with backoff
     UNAVAILABLE = "unavailable"  # no device, or it could not be opened
     PERMISSION_DENIED = "permission_denied"  # macOS camera access refused
+    # Stop was requested and the workers are exiting. The camera may still be
+    # physically on, so this is never shown as "off".
+    STOPPING = "stopping"
     # Stop was requested but a worker did not exit in time, so release of the
     # device cannot be confirmed. Never reported as DISABLED until it is.
     RELEASE_UNCONFIRMED = "release_unconfirmed"

@@ -5,10 +5,14 @@ __pycache__/
 .ruff_cache/
 .pytest_cache/
 dist/
+dist2/
+dist2/
 build/
 *.egg-info/
 .DS_Store
 measurements/*.raw
+# Local measurement output; aggregate results are copied into docs/ on purpose.
+measurements/
 
 # Downloaded models (fetch with scripts/fetch_model.py; never committed)
 models/

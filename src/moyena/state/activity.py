@@ -216,8 +216,9 @@ def _sleep_inclusive_clock() -> Callable[[], float]:
     """A clock that keeps counting while the computer sleeps."""
     if sys.platform == "darwin" and hasattr(time, "CLOCK_MONOTONIC"):
         return lambda: time.clock_gettime(time.CLOCK_MONOTONIC)
-    if hasattr(time, "CLOCK_BOOTTIME"):
-        return lambda: time.clock_gettime(time.CLOCK_BOOTTIME)
+    boottime = getattr(time, "CLOCK_BOOTTIME", None)  # Linux only; absent from macOS stubs
+    if boottime is not None:
+        return lambda: time.clock_gettime(boottime)
     return time.time  # may jump with clock adjustments; threshold absorbs small ones
 
 

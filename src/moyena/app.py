@@ -47,6 +47,7 @@ _CAMERA_STATUS = {
     CameraState.RECONNECTING: "reconnecting",
     CameraState.UNAVAILABLE: "unavailable",
     CameraState.PERMISSION_DENIED: "access denied",
+    CameraState.STOPPING: "turning off",
     CameraState.RELEASE_UNCONFIRMED: "stopping; release not confirmed",
 }
 

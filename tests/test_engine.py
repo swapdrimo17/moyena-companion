@@ -45,7 +45,9 @@ class Sink:
             return [o.status for o in self.observations]
 
 
-def wait_for(cond: Callable[[], bool], timeout: float = 3.0) -> None:
+def wait_for(cond: Callable[[], bool], timeout: float = 10.0) -> None:
+    """Poll until ``cond`` holds. The timeout only bounds a failure; a passing
+    test returns as soon as the condition is met, so it can be generous."""
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if cond():
@@ -58,9 +60,27 @@ def perception_threads() -> list[threading.Thread]:
     return [t for t in threading.enumerate() if t.name.startswith("moyena-")]
 
 
+_ENGINES: list[tuple[PerceptionEngine, FakeCamera | None]] = []
+
+
+def track(engine: PerceptionEngine, cam: FakeCamera | None = None) -> PerceptionEngine:
+    _ENGINES.append((engine, cam))
+    return engine
+
+
 @pytest.fixture(autouse=True)
 def no_leaked_threads() -> Iterator[None]:
+    """Every engine a test created is stopped here, even if the test failed, so
+    one failure cannot leave workers behind that break the following tests.
+    A worker that still does not exit fails this test only."""
     yield
+    for engine, cam in _ENGINES:
+        if cam is not None:
+            cam.unstick.set()
+        engine.stop()
+    _ENGINES.clear()
+    for t in perception_threads():
+        t.join(5.0)
     assert perception_threads() == []
 
 
@@ -70,7 +90,8 @@ def make(
     cam = camera or FakeCamera()
     ex = extractor or FakeExtractor()
     sink = Sink()
-    return PerceptionEngine(lambda: cam, lambda: ex, sink, config=FAST), cam, ex, sink
+    engine = PerceptionEngine(lambda: cam, lambda: ex, sink, config=FAST)
+    return track(engine, cam), cam, ex, sink
 
 
 def test_start_delivers_observations_and_stop_releases_everything() -> None:
@@ -149,7 +170,11 @@ def test_disconnection_invalidates_then_reconnects() -> None:
     wait_for(lambda: sink.statuses()[-1] is ObservationStatus.VALID)
     engine.stop()
     statuses = sink.statuses()
-    assert ObservationStatus.MISSING_FRAME in statuses
+    # Individual MISSING_FRAME items share the newest-frame slot with real
+    # frames and can be overwritten before inference takes them (by design:
+    # the buffer never queues). The camera-lost flag is sticky, so
+    # CAMERA_UNAVAILABLE is guaranteed; MISSING_FRAME delivery is tested
+    # deterministically in test_frame_buffer.py.
     lost = statuses.index(ObservationStatus.CAMERA_UNAVAILABLE)
     assert ObservationStatus.VALID in statuses[lost:]
     assert CameraState.RECONNECTING in sink.states
@@ -164,7 +189,7 @@ def test_model_failure_reports_unavailable_and_releases_camera() -> None:
     def broken() -> FakeExtractor:
         return FakeExtractor(fail_on_create=True)
 
-    engine = PerceptionEngine(lambda: cam, broken, sink, config=FAST)
+    engine = track(PerceptionEngine(lambda: cam, broken, sink, config=FAST))
     engine.start()
     wait_for(lambda: not engine.running)
     assert ObservationStatus.CAMERA_UNAVAILABLE in sink.statuses()
@@ -207,11 +232,11 @@ SHORT = EngineConfig(
 def test_stuck_camera_read_is_reported_not_hidden() -> None:
     cam = FakeCamera()
     sink = Sink()
-    engine = PerceptionEngine(lambda: cam, FakeExtractor, sink, config=SHORT)
+    engine = track(PerceptionEngine(lambda: cam, FakeExtractor, sink, config=SHORT), cam)
     engine.start()
     wait_for(lambda: engine.state is CameraState.ACTIVE)
     cam.stuck.set()
-    time.sleep(0.05)
+    assert cam.blocked.wait(5.0)  # the capture thread is now inside a stuck read
     assert engine.stop() is False
     assert engine.state is CameraState.RELEASE_UNCONFIRMED
     assert CameraState.DISABLED not in sink.states[sink.states.index(CameraState.ACTIVE) :]
@@ -229,7 +254,7 @@ def test_stuck_camera_read_is_reported_not_hidden() -> None:
 
 def test_failed_release_is_not_reported_as_disabled() -> None:
     cam = FakeCamera()
-    engine = PerceptionEngine(lambda: cam, FakeExtractor, Sink(), config=SHORT)
+    engine = track(PerceptionEngine(lambda: cam, FakeExtractor, Sink(), config=SHORT))
     engine.start()
     wait_for(lambda: engine.state is CameraState.ACTIVE)
     cam.fail_release = True
@@ -240,9 +265,56 @@ def test_failed_release_is_not_reported_as_disabled() -> None:
 def test_stop_timing_with_one_second_reads() -> None:
     """OpenCV's AVFoundation read waits at most 1 s; the 3 s default join covers it."""
     cam = FakeCamera(read_delay=1.0)
-    engine = PerceptionEngine(lambda: cam, FakeExtractor, Sink())
+    engine = track(PerceptionEngine(lambda: cam, FakeExtractor, Sink()))
     engine.start()
     wait_for(lambda: cam.read_calls >= 1 or cam.open_calls >= 1)
     started = time.monotonic()
     assert engine.stop() is True
     assert time.monotonic() - started < EngineConfig().join_timeout
+
+
+# -- Phase 3.1: non-blocking stop (request_stop / finish_stop) ---------------
+
+
+def test_request_stop_returns_while_a_worker_is_still_blocked() -> None:
+    cam = FakeCamera()
+    finished = threading.Event()
+    engine = track(PerceptionEngine(lambda: cam, FakeExtractor, Sink(), config=FAST), cam)
+    engine.start()
+    wait_for(lambda: engine.state is CameraState.ACTIVE)
+    cam.stuck.set()
+    assert cam.blocked.wait(5.0)
+    engine.request_stop(finished.set)  # must not wait for the stuck read
+    assert not finished.is_set() and not engine.workers_finished
+    assert cam.is_open  # the device really is still held
+    cam.unstick.set()
+    assert finished.wait(5.0)
+    assert engine.workers_finished
+    assert engine.finish_stop() is True
+    assert engine.state is CameraState.DISABLED and not cam.is_open
+
+
+def test_on_finished_runs_at_once_if_workers_already_exited() -> None:
+    engine, _, _, _ = make(FakeCamera(opens=[OpenOutcome.PERMISSION_DENIED]))
+    engine.start()
+    wait_for(lambda: engine.workers_finished)
+    called: list[str] = []
+    engine.request_stop(lambda: called.append(threading.current_thread().name))
+    assert called == [threading.current_thread().name]
+    assert engine.finish_stop() is True
+
+
+def test_finish_stop_before_exit_reports_release_unconfirmed_then_reaps() -> None:
+    cam = FakeCamera()
+    engine = track(PerceptionEngine(lambda: cam, FakeExtractor, Sink(), config=FAST), cam)
+    engine.start()
+    wait_for(lambda: engine.state is CameraState.ACTIVE)
+    cam.stuck.set()
+    assert cam.blocked.wait(5.0)
+    engine.request_stop()
+    assert engine.finish_stop() is False  # the deadline passed with a worker inside read()
+    assert engine.state is CameraState.RELEASE_UNCONFIRMED
+    assert engine.start() is False
+    cam.unstick.set()
+    wait_for(engine.reap)
+    assert engine.state is CameraState.DISABLED and not cam.is_open
