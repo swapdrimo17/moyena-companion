@@ -601,3 +601,16 @@ def test_break_reminder_can_be_turned_off_and_its_interval_set() -> None:
     off = BehaviourPolicy()
     off.set_session_reminder(False, 30)
     assert offers(off) == 0
+
+
+def test_looking_down_share_counts_positive_pitch_only() -> None:
+    """Measured on the Mac: head down reads as positive pitch (Phase 2.1)."""
+    agg = EvidenceAggregator()
+    feed = Feed()
+    feed.valid(20.0, feats(pitch=8.0))  # above +5: looking down
+    feed.valid(20.0, feats(pitch=-20.0))  # head up: not looking down
+    feed.valid(20.0, feats(pitch=3.0))  # neutral
+    for o in feed.out:
+        agg.add_observation(o)
+    w = agg.snapshot(feed.t).windows[60]
+    assert w.looking_down_share == pytest.approx(1 / 3, abs=0.05)

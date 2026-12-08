@@ -39,7 +39,7 @@ def test_quality_is_high_for_a_frontal_centred_face() -> None:
         make_face(width=0.06),  # too far from the camera
         make_face(cx=0.95),  # half outside the frame
         make_face(yaw=55),  # turned away
-        make_face(pitch=-45),  # looking down steeply
+        make_face(pitch=-45),  # steep head tilt (quality uses |pitch|)
     ],
 )
 def test_quality_drops_for_unreliable_faces(face: FaceDetection) -> None:

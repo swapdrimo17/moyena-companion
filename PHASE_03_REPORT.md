@@ -107,7 +107,7 @@ Observations are folded into 1-second buckets, keeping at most 300 of them, so m
 | mean blink duration | Average of completed BLINK events. |
 | slow / prolonged / unknown closures | Counts of the Phase 2.1 closure categories. Unknown closures never feed any rule. |
 | long mouth openings | Mouth open for 1.5 s or more, counted once per opening. It is not interpreted as a yawn. |
-| mean pitch and yaw, looking-down share | From valid frames. Looking down means pitch below −12°. |
+| mean pitch and yaw, looking-down share | From valid frames. Looking down means pitch above +5° (`LOOKING_DOWN_PITCH`; positive pitch is head down on the measured Mac camera). This share is diagnostic only and feeds no rule. |
 | activity coverage, input-active share | Seconds with an idle reading, and the share of those with input in the last 5 s. Unknown idle time is excluded. |
 | seconds since input | The latest idle reading plus its age. It is `None` if the reading is more than 5 s old. |
 
