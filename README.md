@@ -1,11 +1,25 @@
 # Moyena
 
-A lightweight, privacy-first desktop companion. Phase 1 is the foundation: a small
-always-on-top character that sits on your desktop, reacts when clicked, can be
-dragged anywhere, and stays out of your way.
+A lightweight, privacy-first desktop companion: a small always-on-top
+character that sits on your desktop, reacts when clicked, can be dragged
+anywhere, and stays out of your way.
 
-Moyena does not use the camera, microphone, screen recording, accessibility
-APIs or the network. It sends no data anywhere.
+Phase 2 adds optional webcam perception. With the camera turned on, Moyena
+notices when you arrive or leave and measures eye opening, blinks, mouth
+opening and head orientation, entirely on your Mac.
+
+## Privacy
+
+- The camera is **off at every launch**. It turns on only when you choose
+  **Turn Camera On** in Moyena's menu.
+- A **green dot** on the character shows whenever the camera is in use
+  (macOS also lights its camera indicator).
+- Pausing, hiding, turning the camera off or quitting **releases the camera**.
+- All processing is local. Frames are never saved, recorded or sent anywhere.
+  Moyena does not identify people, estimate emotions or keep any face profile.
+- The only network use is `scripts/fetch_model.py`, which you run once to
+  download the face model.
+- Moyena does not use the microphone, screen recording or accessibility APIs.
 
 ## Requirements
 
@@ -18,11 +32,18 @@ uv installs Python 3.11 and the pinned dependencies from `uv.lock` for you.
 
 ```sh
 cd moyena
-uv sync          # first time only
+uv sync                                  # first time only
+uv run python scripts/fetch_model.py     # first time only: downloads the face model
 uv run moyena
 ```
 
-Options: `--reset-position`, `--log-level DEBUG`, `--config PATH`, `--no-log-file`.
+Options: `--reset-position`, `--log-level DEBUG`, `--config PATH`, `--no-log-file`,
+`--diagnostics` (adds **Perception Diagnostics…** to the menu).
+
+If macOS asks for camera access, the request is for the app you launched Moyena
+from (for example Terminal). If you deny it, the menu shows
+"Camera: access denied"; allow it in System Settings > Privacy & Security >
+Camera and turn the camera on again.
 `uv run python -m moyena` also works.
 
 ## Use
@@ -30,6 +51,8 @@ Options: `--reset-position`, `--log-level DEBUG`, `--config PATH`, `--no-log-fil
 - **Click** the character for a short reaction.
 - **Drag** it anywhere. The position is saved and restored on the next launch.
 - **Right-click** it, or use the menu bar icon, for Hide/Show, Pause/Resume and Quit.
+- **Turn Camera On/Off** from the menu. The status line above it says what the
+  camera is doing.
 - Paused: the character sleeps and does no animation work.
 - Hidden: the window is gone and no timers run. Show it again from the menu bar icon.
 - `Ctrl+C` in the terminal or `kill <pid>` (SIGTERM) shuts down cleanly.
@@ -40,6 +63,7 @@ Options: `--reset-position`, `--log-level DEBUG`, `--config PATH`, `--no-log-fil
 |---|---|---|
 | Settings (`config.toml`) | `~/Library/Application Support/Moyena/` | `~/.config/moyena/` |
 | Log (rotated, max ~1.5 MB) | `~/Library/Logs/Moyena/moyena.log` | `~/.config/moyena/moyena.log` |
+| Face model (3.8 MB, downloaded once) | `~/Library/Application Support/Moyena/models/` | `~/.local/share/moyena/models/` |
 
 Set `MOYENA_CONFIG` to use a different settings file. Edit settings while Moyena
 is not running, because it saves its position on exit.
@@ -54,7 +78,17 @@ y = 700
 idle_fps = 24       # gentle breathing and blinking
 active_fps = 60     # during a reaction or drag
 reaction_seconds = 1.2
+
+[perception]
+camera_index = 0    # which camera, if you have more than one
+capture_width = 640
+capture_height = 480
+capture_fps = 30
+model_path = ""     # empty: the default location above
+diagnostics = false # true offers the diagnostics panel in the menu
 ```
+
+There is no setting that turns the camera on at launch, by design.
 
 ## Develop
 
@@ -64,6 +98,17 @@ uv run ruff check .      # lint
 uv run ruff format .     # format
 uv run mypy              # strict type check
 uv run python scripts/measure.py   # startup, CPU, memory, shutdown measurements
+uv run python scripts/benchmark_perception.py   # real-camera performance and cleanup
+uv run python scripts/manual_check.py           # guided manual camera scenarios
 ```
 
 See [docs/architecture.md](docs/architecture.md) for how the code is organised.
+
+## Third-party model
+
+Face landmarks come from Google's MediaPipe Face Landmarker
+(`face_landmarker.task`, float16, version 1), released under the Apache
+License 2.0 according to its model card. It is downloaded by
+`scripts/fetch_model.py`, verified against a pinned SHA-256, and not stored in
+this repository. Only the landmark and transform outputs are used; the
+expression ("blendshape") output is switched off.

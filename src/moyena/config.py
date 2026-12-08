@@ -11,7 +11,7 @@ import os
 import sys
 import tempfile
 import tomllib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -24,12 +24,26 @@ CONFIG_ENV = "MOYENA_CONFIG"
 
 
 @dataclass(frozen=True, slots=True)
+class PerceptionSettings:
+    """Camera and model settings. The camera itself is never switched on from
+    the config: it always starts disabled and needs an explicit user action."""
+
+    camera_index: int = 0
+    capture_width: int = 640
+    capture_height: int = 480
+    capture_fps: int = 30
+    model_path: str = ""  # empty: the default location from default_model_path()
+    diagnostics: bool = False  # offer the developer diagnostics panel in the menu
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     height: int = 120
     idle_fps: int = 24
     active_fps: int = 60
     reaction_seconds: float = 1.2
     position: Point | None = None
+    perception: PerceptionSettings = field(default_factory=PerceptionSettings)
 
     def with_position(self, position: Point | None) -> Config:
         return replace(self, position=position)
@@ -40,7 +54,13 @@ _LIMITS: dict[str, tuple[float, float]] = {
     "idle_fps": (1, 60),
     "active_fps": (1, 120),
     "reaction_seconds": (0.1, 10.0),
+    "camera_index": (0, 16),
+    "capture_width": (160, 1920),
+    "capture_height": (120, 1080),
+    "capture_fps": (5, 60),
 }
+
+MODEL_FILENAME = "face_landmarker.task"
 
 
 def default_config_path() -> Path:
@@ -55,6 +75,28 @@ def default_config_path() -> Path:
     else:
         base = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config")) / APP_NAME.lower()
     return base / "config.toml"
+
+
+def default_data_dir() -> Path:
+    home = Path.home()
+    # if/elif/else (not early returns) so strict mypy accepts it on every platform.
+    if sys.platform == "darwin":
+        base = home / "Library" / "Application Support" / APP_NAME
+    elif sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA", home / "AppData" / "Roaming")) / APP_NAME
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME", home / ".local" / "share")) / APP_NAME.lower()
+    return base
+
+
+def default_model_path() -> Path:
+    return default_data_dir() / "models" / MODEL_FILENAME
+
+
+def model_path(settings: PerceptionSettings) -> Path:
+    if settings.model_path:
+        return Path(settings.model_path).expanduser()
+    return default_model_path()
 
 
 def _number(table: dict[str, Any], key: str, default: float, kind: type) -> Any:
@@ -86,24 +128,52 @@ def _position(table: dict[str, Any]) -> Point | None:
     return None
 
 
+def _perception(table: dict[str, Any]) -> PerceptionSettings:
+    d = PerceptionSettings()
+    path = table.get("model_path", d.model_path)
+    if not isinstance(path, str):
+        log.warning("Config model_path=%r is not a string; using the default", path)
+        path = d.model_path
+    diagnostics = table.get("diagnostics", d.diagnostics)
+    if not isinstance(diagnostics, bool):
+        log.warning("Config diagnostics=%r is not true/false; using false", diagnostics)
+        diagnostics = d.diagnostics
+    return PerceptionSettings(
+        camera_index=_number(table, "camera_index", d.camera_index, int),
+        capture_width=_number(table, "capture_width", d.capture_width, int),
+        capture_height=_number(table, "capture_height", d.capture_height, int),
+        capture_fps=_number(table, "capture_fps", d.capture_fps, int),
+        model_path=path,
+        diagnostics=diagnostics,
+    )
+
+
+def _table(data: dict[str, Any], key: str) -> dict[str, Any]:
+    value = data.get(key, {})
+    return value if isinstance(value, dict) else {}
+
+
+def _toml_string(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 def from_dict(data: dict[str, Any]) -> Config:
     d = Config()
-    window = data.get("window", {})
-    anim = data.get("animation", {})
-    if not isinstance(window, dict):
-        window = {}
-    if not isinstance(anim, dict):
-        anim = {}
+    window = _table(data, "window")
+    anim = _table(data, "animation")
     return Config(
         height=_number(window, "height", d.height, int),
         idle_fps=_number(anim, "idle_fps", d.idle_fps, int),
         active_fps=_number(anim, "active_fps", d.active_fps, int),
         reaction_seconds=_number(anim, "reaction_seconds", d.reaction_seconds, float),
         position=_position(window),
+        perception=_perception(_table(data, "perception")),
     )
 
 
 def to_toml(config: Config) -> str:
+    p = config.perception
     lines = [
         "# Moyena settings. Edit while Moyena is not running.",
         "",
@@ -118,6 +188,15 @@ def to_toml(config: Config) -> str:
         f"idle_fps = {config.idle_fps}",
         f"active_fps = {config.active_fps}",
         f"reaction_seconds = {config.reaction_seconds!r}",
+        "",
+        "[perception]",
+        "# The camera always starts off. Turn it on from Moyena's menu.",
+        f"camera_index = {p.camera_index}",
+        f"capture_width = {p.capture_width}",
+        f"capture_height = {p.capture_height}",
+        f"capture_fps = {p.capture_fps}",
+        f"model_path = {_toml_string(p.model_path)}",
+        f"diagnostics = {'true' if p.diagnostics else 'false'}",
         "",
     ]
     return "\n".join(lines)

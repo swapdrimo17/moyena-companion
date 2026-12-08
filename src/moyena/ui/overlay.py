@@ -159,7 +159,11 @@ class OverlayWindow(QWidget):
             # Nothing would be drawn: covered, on a locked screen, hidden or paused.
             self._frame_timer.stop()
         else:
-            fast = state in (CharacterState.REACTING, CharacterState.DRAGGING)
+            fast = state in (
+                CharacterState.REACTING,
+                CharacterState.DRAGGING,
+                CharacterState.GREETING,
+            )
             interval = self._active_interval if fast else self._idle_interval
             if not self._frame_timer.isActive() or self._frame_timer.interval() != interval:
                 self._frame_timer.start(interval)
@@ -213,6 +217,7 @@ class OverlayWindow(QWidget):
                 self._model.state,
                 t=time.monotonic() - self._t0,
                 reaction_progress=self._model.reaction_progress(),
+                awareness=self._model.awareness,
             )
         finally:
             painter.end()

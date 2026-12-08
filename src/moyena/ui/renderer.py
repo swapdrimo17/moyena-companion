@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QRadialGradient
 
-from moyena.core.events import CharacterState
+from moyena.core.events import Awareness, CharacterState
 
 BODY = QColor(126, 200, 180)
 BODY_DARK = QColor(70, 140, 128)
@@ -21,6 +21,8 @@ OUTLINE = QColor(40, 70, 66)
 EYE = QColor(30, 40, 45)
 CHEEK = QColor(240, 140, 150, 150)
 SHADOW = QColor(0, 0, 0, 60)
+CAMERA_ON = QColor(52, 199, 89)  # green: the camera is in use
+CAMERA_PROBLEM = QColor(255, 159, 10)  # amber: camera enabled but not working
 
 BLINK_PERIOD = 4.2
 BLINK_LENGTH = 0.14
@@ -41,6 +43,11 @@ def pose_for(state: CharacterState, t: float, reaction_progress: float) -> Pose:
         return Pose(0.0, 1.04, "sleep")
     if state is CharacterState.DRAGGING:
         return Pose(0.03, 0.94, "wide")
+    if state is CharacterState.GREETING:
+        # A small double bob with happy eyes: gentler than the click hop.
+        p = reaction_progress
+        bob = abs(math.sin(p * math.pi * 2.0)) * (1.0 - p)
+        return Pose(bob * BOUNCE_FRACTION * 0.45, 1.0 - bob * 0.03, "happy")
     if state is CharacterState.REACTING:
         p = reaction_progress
         hop = math.sin(min(p * 2.0, 1.0) * math.pi)  # one hop in the first half
@@ -72,6 +79,7 @@ class CharacterRenderer:
         *,
         t: float,
         reaction_progress: float = 0.0,
+        awareness: Awareness = Awareness.OFF,
     ) -> None:
         pose = pose_for(state, t, reaction_progress)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -115,6 +123,28 @@ class CharacterRenderer:
             painter.setFont(font)
             painter.setPen(OUTLINE)
             painter.drawText(QPointF(body.right() - bw * 0.12, by + bh * 0.05), "z")
+
+        self._badge(painter, width, height, awareness)
+
+    def _badge(self, painter: QPainter, width: float, height: float, awareness: Awareness) -> None:
+        """Camera indicator in the top-right corner. Green whenever the camera is
+        in use; amber with "!" when it is enabled but not working."""
+        if awareness is Awareness.OFF:
+            return
+        r = max(3.5, height * 0.045)
+        centre = QPointF(width - r - 2.0, r + 2.0)
+        problem = awareness is Awareness.UNAVAILABLE
+        painter.setPen(QPen(QColor(255, 255, 255, 230), max(1.0, r * 0.35)))
+        painter.setBrush(CAMERA_PROBLEM if problem else CAMERA_ON)
+        painter.drawEllipse(centre, r, r)
+        if problem:
+            font = QFont()
+            font.setPixelSize(max(6, int(r * 1.6)))
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(QColor(255, 255, 255))
+            box = QRectF(centre.x() - r, centre.y() - r, 2 * r, 2 * r)
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, "!")
 
     def _eyes(self, painter: QPainter, body: QRectF, kind: str, height: float) -> None:
         bw, bh = body.width(), body.height()

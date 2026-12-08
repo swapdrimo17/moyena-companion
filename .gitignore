@@ -9,3 +9,14 @@ build/
 *.egg-info/
 .DS_Store
 measurements/*.raw
+
+# Downloaded models (fetch with scripts/fetch_model.py; never committed)
+models/
+*.task
+
+# Private local data: per-frame recordings, labelled sessions, traces. These stay
+# on the tester's machine (default: <data dir>/private/), never in the repo.
+private/
+*.private.json
+*.trace.json
+recordings/

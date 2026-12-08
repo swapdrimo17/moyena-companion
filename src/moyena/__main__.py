@@ -68,13 +68,48 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--log-level", default="INFO", help="DEBUG, INFO, WARNING, ERROR")
     p.add_argument("--no-log-file", action="store_true", help="log to stderr only")
     p.add_argument("--reset-position", action="store_true", help="ignore saved position")
+    p.add_argument(
+        "--diagnostics", action="store_true", help="offer the perception diagnostics panel"
+    )
+    p.add_argument(
+        "--self-check",
+        action="store_true",
+        help="load the face model, run one inference on a blank image, print the result, exit",
+    )
     p.add_argument("--version", action="version", version=f"moyena {__version__}")
     return p.parse_args(argv)
+
+
+def self_check() -> int:
+    """Checks that a packaged build can run perception, without a camera.
+    Prints only versions, paths and timings."""
+    import numpy as np  # noqa: PLC0415
+
+    from moyena.config import PerceptionSettings, model_path  # noqa: PLC0415
+    from moyena.perception.landmarks import MediaPipeFaceLandmarker  # noqa: PLC0415
+
+    path = model_path(PerceptionSettings())
+    frozen = getattr(sys, "frozen", False)
+    print(f"moyena {__version__}; python {sys.version.split()[0]}; frozen={frozen}")
+    print(f"model: {path} ({'present' if path.is_file() else 'MISSING'})")
+    if not path.is_file():
+        return 2
+    t0 = time.perf_counter()
+    extractor = MediaPipeFaceLandmarker(path)
+    t1 = time.perf_counter()
+    result = extractor.detect(np.zeros((480, 640, 3), dtype=np.uint8), 0)
+    t2 = time.perf_counter()
+    extractor.close()
+    print(f"model load {1000 * (t1 - t0):.0f} ms; first inference {1000 * (t2 - t1):.0f} ms")
+    print(f"faces in blank image: {len(result.faces)} (expected 0)")
+    return 0 if not result.faces else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     started = time.perf_counter()
     args = parse_args(argv)
+    if args.self_check:
+        return self_check()
     setup_logging(args.log_level, None if args.no_log_file else _log_dir() / "moyena.log")
     config_path = args.config or default_config_path()
 
@@ -82,7 +117,12 @@ def main(argv: list[str] | None = None) -> int:
     from moyena.app import MoyenaApp, create_qt_app  # noqa: PLC0415
 
     try:
-        app = MoyenaApp(create_qt_app(), config_path, reset_position=args.reset_position)
+        app = MoyenaApp(
+            create_qt_app(),
+            config_path,
+            reset_position=args.reset_position,
+            diagnostics=True if args.diagnostics else None,
+        )
         code = app.run(
             on_started=lambda: log.info(
                 "Startup took %.0f ms", (time.perf_counter() - started) * 1000

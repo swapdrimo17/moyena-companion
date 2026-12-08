@@ -1,0 +1,210 @@
+{
+  "normal_light": {
+    "seconds": 12.0,
+    "observations": 277,
+    "status_counts": {
+      "valid": 277
+    },
+    "valid_fraction": 1.0,
+    "blinks_counted": 7,
+    "max_eye_closure_s": 0.3,
+    "ear_range": [
+      0.017,
+      0.362
+    ],
+    "max_mouth_open_s": 0.0,
+    "yaw_range": [
+      -3.0,
+      3.7
+    ],
+    "pitch_range": [
+      -14.7,
+      -4.8
+    ],
+    "presence_changes": [],
+    "tester_note": ""
+  },
+  "blinks": {
+    "seconds": 12.0,
+    "observations": 278,
+    "status_counts": {
+      "valid": 278
+    },
+    "valid_fraction": 1.0,
+    "blinks_counted": 10,
+    "max_eye_closure_s": 0.17,
+    "ear_range": [
+      0.018,
+      0.315
+    ],
+    "max_mouth_open_s": 0.0,
+    "yaw_range": [
+      -3.3,
+      -2.1
+    ],
+    "pitch_range": [
+      -3.7,
+      -1.1
+    ],
+    "presence_changes": [],
+    "tester_note": ""
+  },
+  "closure": {
+    "seconds": 12.0,
+    "observations": 278,
+    "status_counts": {
+      "valid": 278
+    },
+    "valid_fraction": 1.0,
+    "blinks_counted": 0,
+    "max_eye_closure_s": 11.33,
+    "ear_range": [
+      0.013,
+      0.291
+    ],
+    "max_mouth_open_s": 0.0,
+    "yaw_range": [
+      -3.4,
+      5.1
+    ],
+    "pitch_range": [
+      -2.9,
+      23.5
+    ],
+    "presence_changes": [],
+    "tester_note": ""
+  },
+  "head_rotation": {
+    "seconds": 12.0,
+    "observations": 278,
+    "status_counts": {
+      "valid": 226,
+      "poor_tracking": 52
+    },
+    "valid_fraction": 0.813,
+    "blinks_counted": 1,
+    "max_eye_closure_s": 2.6,
+    "ear_range": [
+      0.025,
+      0.51
+    ],
+    "max_mouth_open_s": 0.0,
+    "yaw_range": [
+      -39.2,
+      36.4
+    ],
+    "pitch_range": [
+      -32.2,
+      11.3
+    ],
+    "presence_changes": [],
+    "tester_note": ""
+  },
+  "partial_obstruction": {
+    "seconds": 12.0,
+    "observations": 277,
+    "status_counts": {
+      "valid": 277
+    },
+    "valid_fraction": 1.0,
+    "blinks_counted": 0,
+    "max_eye_closure_s": 24.4,
+    "ear_range": [
+      0.088,
+      0.385
+    ],
+    "max_mouth_open_s": 0.0,
+    "yaw_range": [
+      -6.5,
+      4.7
+    ],
+    "pitch_range": [
+      -11.1,
+      2.0
+    ],
+    "presence_changes": [],
+    "tester_note": ""
+  },
+  "glasses": "skipped",
+  "low_light": {
+    "seconds": 12.0,
+    "observations": 358,
+    "status_counts": {
+      "valid": 358
+    },
+    "valid_fraction": 1.0,
+    "blinks_counted": 4,
+    "max_eye_closure_s": 1.77,
+    "ear_range": [
+      0.164,
+      0.366
+    ],
+    "max_mouth_open_s": 0.0,
+    "yaw_range": [
+      -2.9,
+      5.9
+    ],
+    "pitch_range": [
+      -10.9,
+      2.0
+    ],
+    "presence_changes": [],
+    "tester_note": "I dimmed my room light"
+  },
+  "leave_desk": {
+    "seconds": 12.0,
+    "observations": 278,
+    "status_counts": {
+      "valid": 87,
+      "no_face": 189,
+      "poor_tracking": 2
+    },
+    "valid_fraction": 0.313,
+    "blinks_counted": 0,
+    "max_eye_closure_s": 6.31,
+    "ear_range": [
+      0.066,
+      0.434
+    ],
+    "max_mouth_open_s": 0.0,
+    "yaw_range": [
+      -4.1,
+      12.8
+    ],
+    "pitch_range": [
+      -25.4,
+      12.5
+    ],
+    "presence_changes": [
+      "absent",
+      "present"
+    ],
+    "tester_note": ""
+  },
+  "multiple_people": "skipped",
+  "cover_camera": {
+    "seconds": 12.0,
+    "observations": 360,
+    "status_counts": {
+      "no_face": 360
+    },
+    "valid_fraction": 0.0,
+    "blinks_counted": 0,
+    "max_eye_closure_s": 0.0,
+    "ear_range": [
+      0,
+      0
+    ],
+    "max_mouth_open_s": 0.0,
+    "yaw_range": [
+      0,
+      0
+    ],
+    "pitch_range": [
+      0,
+      0
+    ],
+    "presence_changes": [],
+    "tester_note": ""
+  }
+}
