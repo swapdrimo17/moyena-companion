@@ -22,6 +22,7 @@ from moyena.core.events import Awareness, CharacterState
 from moyena.interpretation.presence import Presence
 from moyena.perception.camera import OpenOutcome
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
+from moyena.perception.macos_camera import CameraAuthorization
 from moyena.perception.schema import CameraState, LandmarkResult, ObservationStatus
 from moyena.ui.perception_controller import PerceptionController
 from tests.synthetic import FakeCamera, FakeExtractor, make_face, result
@@ -310,3 +311,82 @@ def test_diagnostics_is_not_offered_by_default(tmp_path: Path) -> None:
         assert app.diagnostics is None
     finally:
         app.lifecycle.stop()
+
+
+class PermissionRig:
+    """A controller with a fake camera and a scripted macOS permission state."""
+
+    def __init__(self, tmp_path: Path, status: CameraAuthorization) -> None:
+        from moyena.core.event_bus import EventBus  # noqa: PLC0415
+        from moyena.core.lifecycle import Lifecycle  # noqa: PLC0415
+
+        create_qt_app([])
+        self.status = status
+        self.requests: list[Callable[[bool], None]] = []
+        self.camera = FakeCamera()
+        bus = EventBus()
+        lifecycle = Lifecycle(bus)
+        lifecycle.start()
+        self.controller = PerceptionController(
+            bus,
+            lifecycle,
+            PerceptionSettings(),
+            tmp_path / "unused.task",
+            camera_factory=lambda: self.camera,
+            extractor_factory=FakeExtractor,
+            authorization=lambda: self.status,
+            request_access=self._request,
+        )
+
+    def _request(self, answer: Callable[[bool], None]) -> bool:
+        self.requests.append(answer)
+        return True
+
+    def answer_from_background_thread(self, granted: bool) -> None:
+        t = threading.Thread(target=self.requests[-1], args=(granted,))
+        t.start()
+        t.join()
+
+
+def test_denied_permission_never_opens_the_camera(tmp_path: Path) -> None:
+    r = PermissionRig(tmp_path, CameraAuthorization.DENIED)
+    r.controller.set_enabled(True)
+    assert r.controller.camera_state is CameraState.PERMISSION_DENIED
+    assert r.requests == [] and r.camera.open_calls == 0
+    assert perception_threads() == []
+    r.controller.shutdown()
+
+
+def test_permission_is_requested_once_then_camera_opens_when_granted(tmp_path: Path) -> None:
+    r = PermissionRig(tmp_path, CameraAuthorization.NOT_DETERMINED)
+    r.controller.set_enabled(True)
+    r.controller._reconcile()  # e.g. a resume while the prompt is still open
+    assert r.controller.camera_state is CameraState.AWAITING_PERMISSION
+    assert len(r.requests) == 1 and r.camera.open_calls == 0
+    r.status = CameraAuthorization.AUTHORIZED
+    r.answer_from_background_thread(True)
+    pump(lambda: r.controller.camera_state is CameraState.ACTIVE)
+    r.controller.shutdown()
+    assert perception_threads() == []
+
+
+def test_refusing_the_prompt_reports_denied(tmp_path: Path) -> None:
+    r = PermissionRig(tmp_path, CameraAuthorization.NOT_DETERMINED)
+    r.controller.set_enabled(True)
+    r.status = CameraAuthorization.DENIED
+    r.answer_from_background_thread(False)
+    pump(lambda: r.controller.camera_state is CameraState.PERMISSION_DENIED)
+    assert r.camera.open_calls == 0
+    r.controller.shutdown()
+
+
+def test_answer_after_user_turned_camera_off_is_ignored(tmp_path: Path) -> None:
+    r = PermissionRig(tmp_path, CameraAuthorization.NOT_DETERMINED)
+    r.controller.set_enabled(True)
+    r.controller.set_enabled(False)
+    r.status = CameraAuthorization.AUTHORIZED
+    r.answer_from_background_thread(True)
+    pump(lambda: True, 0.2)
+    assert r.controller.camera_state is CameraState.DISABLED
+    assert r.camera.open_calls == 0
+    r.controller.shutdown()

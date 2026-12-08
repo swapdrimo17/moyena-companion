@@ -221,7 +221,7 @@ class PerceptionEngine:
         delays = self.config.reconnect_delays
         delay = delays[min(attempt, len(delays) - 1)]
         if outcome is OpenOutcome.PERMISSION_PENDING:
-            self._set_state(CameraState.RECONNECTING, "waiting for camera permission")
+            self._set_state(CameraState.AWAITING_PERMISSION, "waiting for camera permission")
         elif self._reconnects:
             self._set_state(CameraState.RECONNECTING, f"camera lost; retrying in {delay:.0f} s")
         else:

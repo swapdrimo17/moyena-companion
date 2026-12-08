@@ -136,7 +136,7 @@ def test_pending_permission_prompt_is_retried() -> None:
     engine, _, _, sink = make(cam)
     engine.start()
     wait_for(lambda: engine.state is CameraState.ACTIVE)
-    assert CameraState.RECONNECTING in sink.states
+    assert CameraState.AWAITING_PERMISSION in sink.states
     engine.stop()
 
 

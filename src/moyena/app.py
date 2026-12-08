@@ -37,6 +37,7 @@ log = logging.getLogger(__name__)
 
 _CAMERA_STATUS = {
     CameraState.DISABLED: "off",
+    CameraState.AWAITING_PERMISSION: "waiting for permission",
     CameraState.STARTING: "starting",
     CameraState.ACTIVE: "on",
     CameraState.RECONNECTING: "reconnecting",

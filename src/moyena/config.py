@@ -79,11 +79,14 @@ def default_config_path() -> Path:
 
 def default_data_dir() -> Path:
     home = Path.home()
+    # if/elif/else (not early returns) so strict mypy accepts it on every platform.
     if sys.platform == "darwin":
-        return home / "Library" / "Application Support" / APP_NAME
-    if sys.platform == "win32":
-        return Path(os.environ.get("APPDATA", home / "AppData" / "Roaming")) / APP_NAME
-    return Path(os.environ.get("XDG_DATA_HOME", home / ".local" / "share")) / APP_NAME.lower()
+        base = home / "Library" / "Application Support" / APP_NAME
+    elif sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA", home / "AppData" / "Roaming")) / APP_NAME
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME", home / ".local" / "share")) / APP_NAME.lower()
+    return base
 
 
 def default_model_path() -> Path:

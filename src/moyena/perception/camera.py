@@ -7,6 +7,7 @@ need locking. Frames are never written to disk.
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from dataclasses import dataclass
 from enum import Enum
@@ -62,6 +63,9 @@ class OpenCVCamera:
         auth = camera_authorization()
         if auth in (CameraAuthorization.DENIED, CameraAuthorization.RESTRICTED):
             return OpenOutcome.PERMISSION_DENIED
+        # Moyena asks for permission itself on the UI thread (see macos_camera);
+        # OpenCV's own request cannot show a prompt from this worker thread.
+        os.environ.setdefault("OPENCV_AVFOUNDATION_SKIP_AUTH", "1")
         import cv2  # noqa: PLC0415
 
         backend = cv2.CAP_AVFOUNDATION if sys.platform == "darwin" else cv2.CAP_ANY

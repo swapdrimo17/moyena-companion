@@ -19,6 +19,7 @@ class CameraState(Enum):
     """What the camera is doing, as seen by the rest of the app."""
 
     DISABLED = "disabled"  # user has not enabled perception, or app paused/hidden
+    AWAITING_PERMISSION = "awaiting_permission"  # macOS prompt not answered yet
     STARTING = "starting"  # opening the device
     ACTIVE = "active"  # delivering frames
     RECONNECTING = "reconnecting"  # device lost; retrying with backoff

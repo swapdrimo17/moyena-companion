@@ -33,12 +33,25 @@ from moyena.perception.camera import CameraSettings, CameraSource, OpenCVCamera
 from moyena.perception.engine import EngineStats, PerceptionEngine
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
 from moyena.perception.landmarks import LandmarkExtractor, MediaPipeFaceLandmarker
+from moyena.perception.macos_camera import (
+    CameraAuthorization,
+    camera_authorization,
+    request_camera_access,
+)
 from moyena.perception.schema import CameraState, ObservationStatus
 
 log = logging.getLogger(__name__)
 
 CameraFactory = Callable[[], CameraSource]
 ExtractorFactory = Callable[[], LandmarkExtractor]
+AuthorizationCheck = Callable[[], CameraAuthorization]
+AccessRequest = Callable[[Callable[[bool], None]], bool]
+
+_REFUSED = (CameraAuthorization.DENIED, CameraAuthorization.RESTRICTED)
+PERMISSION_DENIED_HELP = (
+    "Camera access is off for the app that started Moyena. Allow it in System "
+    "Settings > Privacy & Security > Camera, then turn the camera on again."
+)
 
 
 class _SessionSink:
@@ -62,6 +75,7 @@ class _SessionSink:
 class PerceptionController(QObject):
     _observation_signal = Signal()
     _camera_signal = Signal(object)
+    _permission_signal = Signal(bool)
     #: emitted on the UI thread after the user-facing camera state changes
     state_changed = Signal()
 
@@ -75,6 +89,8 @@ class PerceptionController(QObject):
         camera_factory: CameraFactory | None = None,
         extractor_factory: ExtractorFactory | None = None,
         stale_after: float = 1.0,
+        authorization: AuthorizationCheck | None = None,
+        request_access: AccessRequest | None = None,
     ) -> None:
         super().__init__()
         self._bus = bus
@@ -90,6 +106,13 @@ class PerceptionController(QObject):
         # The real model must exist before the camera is opened at all.
         self._needs_model_file = extractor_factory is None
         self._extractor_factory = extractor_factory or (lambda: MediaPipeFaceLandmarker(model_path))
+        # Fake cameras in tests need no OS permission unless a test supplies one.
+        real_camera = camera_factory is None
+        self._authorization: AuthorizationCheck = authorization or (
+            camera_authorization if real_camera else (lambda: CameraAuthorization.AUTHORIZED)
+        )
+        self._request_access: AccessRequest = request_access or request_camera_access
+        self._awaiting_permission = False
         self._enabled = False
         self._engine: PerceptionEngine | None = None
         self._generation = 0
@@ -104,6 +127,7 @@ class PerceptionController(QObject):
         queued = Qt.ConnectionType.QueuedConnection
         self._observation_signal.connect(self._deliver_observation, queued)
         self._camera_signal.connect(self._deliver_camera_state, queued)
+        self._permission_signal.connect(self._on_permission_answer, queued)
 
         self._watchdog = QTimer(self)
         self._watchdog.setSingleShot(True)
@@ -182,16 +206,11 @@ class PerceptionController(QObject):
             return
         if self._needs_model_file and not self.model_available:
             log.error("Face landmarker model missing at %s", self._model_path)
-            self._set_camera_state(
-                CameraStateChanged(
-                    self._camera_state,
-                    CameraState.UNAVAILABLE,
-                    "face model not installed; run scripts/fetch_model.py",
-                )
+            self._report_unavailable(
+                CameraState.UNAVAILABLE, "face model not installed; run scripts/fetch_model.py"
             )
-            self._bus.publish(
-                PerceptionObservation(ObservationStatus.CAMERA_UNAVAILABLE, time.monotonic())
-            )
+            return
+        if not self._camera_permitted():
             return
         self._generation += 1
         self._last_stats = None
@@ -203,6 +222,49 @@ class PerceptionController(QObject):
         self._engine = engine
         engine.start()
         self._watchdog.start()
+
+    def _camera_permitted(self) -> bool:
+        """Check, and if needed ask for, OS camera permission before any open.
+
+        The question is asked from the UI thread; the answer comes back through
+        a queued signal and re-runs ``_reconcile``. Nothing opens the camera
+        while waiting.
+        """
+        status = self._authorization()
+        if status in _REFUSED:
+            self._report_unavailable(CameraState.PERMISSION_DENIED, PERMISSION_DENIED_HELP)
+            return False
+        if status is not CameraAuthorization.NOT_DETERMINED:
+            return True  # AUTHORIZED, or UNKNOWN: let the open attempt decide
+        if self._awaiting_permission:
+            return False
+        if not self._request_access(self._permission_signal.emit):
+            return True  # could not ask; fall back to opening and reporting failure
+        self._awaiting_permission = True
+        self._set_camera_state(
+            CameraStateChanged(
+                self._camera_state,
+                CameraState.AWAITING_PERMISSION,
+                "waiting for your answer to the macOS camera prompt",
+            )
+        )
+        return False
+
+    def _on_permission_answer(self, granted: bool) -> None:
+        self._awaiting_permission = False
+        log.info("Camera permission %s", "granted" if granted else "refused")
+        if not self._should_run():
+            return
+        if granted:
+            self._reconcile()
+        else:
+            self._report_unavailable(CameraState.PERMISSION_DENIED, PERMISSION_DENIED_HELP)
+
+    def _report_unavailable(self, state: CameraState, detail: str) -> None:
+        self._set_camera_state(CameraStateChanged(self._camera_state, state, detail))
+        self._bus.publish(
+            PerceptionObservation(ObservationStatus.CAMERA_UNAVAILABLE, time.monotonic())
+        )
 
     def _stop_engine(self) -> None:
         engine = self._engine
