@@ -1,13 +1,22 @@
 """Turns per-frame measurements into time-based signals.
 
-Tracks eye closure (with hysteresis), blinks, blink rate, continuous eye-closure
-duration and mouth-opening duration over monotonic timestamps.
+Tracks eye state (with hysteresis), eye-closure events, blink rate and
+mouth-opening duration over monotonic timestamps.
 
-The central rule, which fixes the legacy drowsiness script's bug: only
-consecutive *valid* samples build up durations. Any invalid observation, or a
-gap between valid samples longer than ``max_gap``, calls ``interrupt()``, which
-forgets the in-progress closure, mouth opening and half-seen blink. Missing data
-therefore always reads as "unknown", never as "eyes closed for a long time".
+Two rules keep missing or untrustworthy data from looking like closed eyes:
+
+* Only consecutive *valid* samples build up durations. Any invalid observation,
+  or a gap between valid samples longer than ``max_gap``, calls ``interrupt()``.
+  A closure that was in progress is then finished as an UNKNOWN closure event
+  with the duration actually observed; it never becomes a blink.
+* Head pose gates the eye measurement. When the head is turned or pitched
+  down too far, eyelids are foreshortened and the eye aspect ratio (EAR) drops
+  although the eyes are open. Eye state is then UNKNOWN, not CLOSED. The raw
+  EAR is still reported in the features; only its interpretation is withheld.
+
+Closure categories (provisional engineering thresholds, not medical ones):
+BLINK up to ``max_blink`` (0.5 s), SLOW up to ``max_slow_closure`` (1 s),
+PROLONGED above that, and UNKNOWN when the start or end was not observed.
 
 Nothing here outlives the camera session: ``reset()`` on deactivation clears the
 eye-openness baseline and counters, so no per-person profile is kept.
@@ -17,10 +26,34 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from enum import Enum
 
 import numpy as np
 
-from moyena.perception.schema import FaceFeatures
+from moyena.perception.schema import FaceFeatures, HeadPose
+
+_EPS = 1e-6  # timestamps are floats; a closure of exactly 0.5 s is a blink
+
+
+class EyeState(Enum):
+    OPEN = "open"
+    CLOSED = "closed"
+    UNKNOWN = "unknown"  # measured, but the measurement cannot be interpreted
+
+
+class ClosureKind(Enum):
+    BLINK = "blink"  # <= 0.5 s, start and end observed
+    SLOW = "slow"  # > 0.5 s and <= 1 s, start and end observed
+    PROLONGED = "prolonged"  # > 1 s, start and end observed
+    UNKNOWN = "unknown"  # start or end not observed; duration is a lower bound
+
+
+@dataclass(frozen=True, slots=True)
+class ClosureEvent:
+    kind: ClosureKind
+    duration: float  # seconds actually observed closed
+    ended_at: float  # monotonic time the closure ended or was cut off
+    reason: str  # "completed", or why the event is UNKNOWN
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,27 +68,43 @@ class TemporalConfig:
     baseline_min_samples: int = 15
     baseline_percentile: float = 90.0
     baseline_limits: tuple[float, float] = (0.15, 0.45)
-    max_blink: float = 0.5  # closures longer than this are not blinks
+    max_blink: float = 0.5  # closures up to this long are blinks
+    max_slow_closure: float = 1.0  # longer closures are prolonged
     blink_rate_window: float = 60.0
     blink_rate_min_observed: float = 10.0  # need this much valid time for a rate
     mouth_open_threshold: float = 0.30
     mouth_close_threshold: float = 0.20
     max_gap: float = 0.3  # longer gaps between valid samples break continuity
+    # Head-pose gate for eye state, in degrees, with hysteresis. Pitch is
+    # negative when looking down. ``None`` disables that part of the gate.
+    eye_gate_pitch_down: float | None = 12.0
+    eye_gate_pitch_release: float = 9.0
+    eye_gate_yaw: float | None = 25.0
+    eye_gate_yaw_release: float = 20.0
 
 
 @dataclass(frozen=True, slots=True)
 class TemporalSnapshot:
     """Time-based signals after one valid sample."""
 
-    eyes_closed: bool
-    eye_closure_duration: float  # seconds of continuous closure, 0 when open
-    blink_count: int  # blinks since the camera was activated
-    blinks_per_minute: float | None  # None until enough valid time is observed
+    eye_state: EyeState
+    eye_state_reason: str | None  # why eye state is UNKNOWN, if it is
+    eye_closure_duration: float  # seconds of continuous closure, 0 when not closed
+    blink_count: int  # completed blinks since the camera was activated
+    slow_closure_count: int
+    prolonged_closure_count: int
+    unknown_closure_count: int
+    blinks_per_minute: float | None  # None until enough eye-measurable time
     last_blink_duration: float | None
     blink_completed: bool  # a blink finished on this sample
+    closure_events: tuple[ClosureEvent, ...]  # closures finalised since the last sample
     mouth_open: bool
     mouth_open_duration: float
     eye_baseline: float
+
+    @property
+    def eyes_closed(self) -> bool:
+        return self.eye_state is EyeState.CLOSED
 
 
 class TemporalProcessor:
@@ -64,29 +113,45 @@ class TemporalProcessor:
         self._open_samples: deque[tuple[float, float]] = deque()
         self._blinks: deque[float] = deque()
         self._observed: deque[tuple[float, float]] = deque()  # (end time, duration)
+        self._pending: list[ClosureEvent] = []
         self.reset()
 
     def reset(self) -> None:
-        """Forget everything, including the baseline and blink count."""
+        """Forget everything, including the baseline and counters."""
         self._open_samples.clear()
         self._blinks.clear()
         self._observed.clear()
-        self._blink_count = 0
+        self._counts = dict.fromkeys(ClosureKind, 0)
         self._last_blink: float | None = None
-        self.interrupt()
-
-    def interrupt(self) -> None:
-        """Tracking was lost: drop all continuity-dependent state."""
-        self._last_t: float | None = None
-        self._eyes_closed = False
         self._closed_since: float | None = None
-        # A blink needs its start *and* end observed. Right after an
-        # interruption the eyes may already be closing, so a closure is only
-        # eligible to count as a blink once an open-eye sample has been seen.
-        self._seen_open = False
-        self._closure_onset_seen = False
+        self.interrupt()
+        self._pending.clear()
+
+    def interrupt(self, reason: str = "tracking lost") -> None:
+        """Tracking was lost: drop all continuity-dependent state."""
+        self._interrupt_eyes(reason)
+        self._last_t: float | None = None
+        self._gated = False
         self._mouth_open = False
         self._mouth_since: float | None = None
+
+    def _interrupt_eyes(self, reason: str) -> None:
+        """Eye measurement is no longer continuous. A closure in progress ends as
+        UNKNOWN with the duration observed so far."""
+        if self._closed_since is not None and self._last_t is not None:
+            self._finish(
+                ClosureKind.UNKNOWN, self._last_t - self._closed_since, self._last_t, reason
+            )
+        self._eyes_closed = False
+        self._closed_since = None
+        # A closure only counts as complete when its start was seen, which
+        # needs an open-eye sample first.
+        self._seen_open = False
+        self._closure_onset_seen = False
+
+    def _finish(self, kind: ClosureKind, duration: float, at: float, reason: str) -> None:
+        self._counts[kind] += 1
+        self._pending.append(ClosureEvent(kind, duration, at, reason))
 
     @property
     def baseline(self) -> float:
@@ -112,19 +177,70 @@ class TemporalProcessor:
             return None
         return len(self._blinks) * 60.0 / observed
 
+    def _gate(self, pose: HeadPose | None) -> str | None:
+        """Why the eye measurement cannot be interpreted, or None if it can.
+        Hysteresis: once gated, the pose must come back past the release angle."""
+        c = self.config
+        if pose is None:
+            return None  # no pose estimate: no evidence that the pose is bad
+        reason = None
+        if c.eye_gate_pitch_down is not None:
+            limit = c.eye_gate_pitch_release if self._gated else c.eye_gate_pitch_down
+            if pose.pitch < -limit:
+                reason = f"looking down ({pose.pitch:.0f}°)"
+        if reason is None and c.eye_gate_yaw is not None:
+            limit = c.eye_gate_yaw_release if self._gated else c.eye_gate_yaw
+            if abs(pose.yaw) > limit:
+                reason = f"head turned ({pose.yaw:.0f}°)"
+        self._gated = reason is not None
+        return reason
+
     def update(self, t: float, features: FaceFeatures) -> TemporalSnapshot:
         """Add one valid sample taken at monotonic time ``t``."""
         c = self.config
         if self._last_t is not None and (t <= self._last_t or t - self._last_t > c.max_gap):
             # Out-of-order or too far apart: the two samples are not continuous.
-            self.interrupt()
-        if self._last_t is not None:
+            self.interrupt("gap between samples")
+        gate = self._gate(features.head_pose)
+        if gate is not None:
+            self._interrupt_eyes("head pose")
+        elif self._last_t is not None:
             self._observed.append((t, t - self._last_t))
         self._last_t = t
         self._prune(t)
 
         baseline = self.baseline
-        ear = features.eye_openness
+        blink_completed = False
+        if gate is None:
+            blink_completed = self._update_eyes(t, features.eye_openness, baseline)
+        self._update_mouth(t, features.mouth_openness)
+
+        events = tuple(self._pending)
+        self._pending.clear()
+        if gate is not None:
+            state = EyeState.UNKNOWN
+        else:
+            state = EyeState.CLOSED if self._eyes_closed else EyeState.OPEN
+        return TemporalSnapshot(
+            eye_state=state,
+            eye_state_reason=gate,
+            eye_closure_duration=t - self._closed_since if self._closed_since is not None else 0.0,
+            blink_count=self._counts[ClosureKind.BLINK],
+            slow_closure_count=self._counts[ClosureKind.SLOW],
+            prolonged_closure_count=self._counts[ClosureKind.PROLONGED],
+            unknown_closure_count=self._counts[ClosureKind.UNKNOWN],
+            blinks_per_minute=self.blinks_per_minute(),
+            last_blink_duration=self._last_blink,
+            blink_completed=blink_completed,
+            closure_events=events,
+            mouth_open=self._mouth_open,
+            mouth_open_duration=t - self._mouth_since if self._mouth_since is not None else 0.0,
+            eye_baseline=baseline,
+        )
+
+    def _update_eyes(self, t: float, ear: float, baseline: float) -> bool:
+        """Advance the eye state machine. Returns True when a blink completed."""
+        c = self.config
         blink_completed = False
         if self._eyes_closed:
             if ear >= baseline * c.open_fraction:
@@ -132,11 +248,17 @@ class TemporalProcessor:
                 duration = t - self._closed_since
                 self._eyes_closed = False
                 self._closed_since = None
-                if duration <= c.max_blink and self._closure_onset_seen:
-                    self._blink_count += 1
+                if not self._closure_onset_seen:
+                    self._finish(ClosureKind.UNKNOWN, duration, t, "start not observed")
+                elif duration <= c.max_blink + _EPS:
+                    self._finish(ClosureKind.BLINK, duration, t, "completed")
                     self._blinks.append(t)
                     self._last_blink = duration
                     blink_completed = True
+                elif duration <= c.max_slow_closure + _EPS:
+                    self._finish(ClosureKind.SLOW, duration, t, "completed")
+                else:
+                    self._finish(ClosureKind.PROLONGED, duration, t, "completed")
         elif ear <= baseline * c.close_fraction:
             self._eyes_closed = True
             self._closed_since = t
@@ -144,21 +266,11 @@ class TemporalProcessor:
         if not self._eyes_closed and ear >= baseline * c.open_fraction:
             self._open_samples.append((t, ear))
             self._seen_open = True
+        return blink_completed
 
-        mouth = features.mouth_openness
+    def _update_mouth(self, t: float, mouth: float) -> None:
+        c = self.config
         if self._mouth_open and mouth < c.mouth_close_threshold:
             self._mouth_open, self._mouth_since = False, None
         elif not self._mouth_open and mouth > c.mouth_open_threshold:
             self._mouth_open, self._mouth_since = True, t
-
-        return TemporalSnapshot(
-            eyes_closed=self._eyes_closed,
-            eye_closure_duration=t - self._closed_since if self._closed_since is not None else 0.0,
-            blink_count=self._blink_count,
-            blinks_per_minute=self.blinks_per_minute(),
-            last_blink_duration=self._last_blink,
-            blink_completed=blink_completed,
-            mouth_open=self._mouth_open,
-            mouth_open_duration=t - self._mouth_since if self._mouth_since is not None else 0.0,
-            eye_baseline=baseline,
-        )

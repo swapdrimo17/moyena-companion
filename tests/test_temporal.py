@@ -4,7 +4,13 @@ import pytest
 
 from moyena.perception.features import extract_features
 from moyena.perception.schema import FaceFeatures
-from moyena.perception.temporal import TemporalConfig, TemporalProcessor, TemporalSnapshot
+from moyena.perception.temporal import (
+    ClosureKind,
+    EyeState,
+    TemporalConfig,
+    TemporalProcessor,
+    TemporalSnapshot,
+)
 from tests.synthetic import HEIGHT, WIDTH, make_face
 
 DT = 1 / 30
@@ -144,3 +150,133 @@ def test_closure_whose_start_was_not_seen_is_not_a_blink() -> None:
     assert snap.blink_count == 0 and not snap.blink_completed
     t, _ = run(tp, t + 2 * DT, CLOSED, 0.1)  # a normal, fully seen blink afterwards
     assert tp.update(t + DT, OPEN).blink_count == 1
+
+
+# -- Phase 2.1: closure categories (A3) ------------------------------------
+
+
+def closure(seconds: float) -> TemporalSnapshot:
+    tp = TemporalProcessor()
+    t, _ = run(tp, 0.0, OPEN, 1.0)
+    t, _ = run(tp, t + DT, CLOSED, seconds - DT)
+    return tp.update(t + DT, OPEN)
+
+
+@pytest.mark.parametrize(
+    ("seconds", "kind"),
+    [
+        (0.2, ClosureKind.BLINK),
+        (0.5, ClosureKind.BLINK),
+        (0.8, ClosureKind.SLOW),
+        (1.0, ClosureKind.SLOW),
+        (1.6, ClosureKind.PROLONGED),
+        (4.0, ClosureKind.PROLONGED),
+    ],
+)
+def test_completed_closures_are_categorised_with_their_duration(
+    seconds: float, kind: ClosureKind
+) -> None:
+    snap = closure(seconds)
+    (event,) = snap.closure_events
+    assert event.kind is kind
+    assert event.reason == "completed"
+    assert event.duration == pytest.approx(seconds, abs=1e-6)
+    assert snap.blink_count == (1 if kind is ClosureKind.BLINK else 0)
+    assert snap.slow_closure_count == (1 if kind is ClosureKind.SLOW else 0)
+    assert snap.prolonged_closure_count == (1 if kind is ClosureKind.PROLONGED else 0)
+
+
+def test_interrupted_closure_is_unknown_with_observed_duration() -> None:
+    tp = TemporalProcessor()
+    t, _ = run(tp, 0.0, OPEN, 1.0)
+    t, _ = run(tp, t + DT, CLOSED, 0.3)
+    tp.interrupt()
+    snap = tp.update(t + 1.0, OPEN)
+    (event,) = snap.closure_events
+    assert event.kind is ClosureKind.UNKNOWN
+    assert event.reason == "tracking lost"
+    assert event.duration == pytest.approx(0.3, abs=DT)
+    assert snap.blink_count == 0 and snap.unknown_closure_count == 1
+
+
+def test_closure_events_are_reported_once() -> None:
+    tp = TemporalProcessor()
+    t, _ = run(tp, 0.0, OPEN, 1.0)
+    t, _ = run(tp, t + DT, CLOSED, 0.1)
+    assert len(tp.update(t + DT, OPEN).closure_events) == 1
+    assert tp.update(t + 2 * DT, OPEN).closure_events == ()
+
+
+def test_reset_clears_counts_and_pending_events() -> None:
+    tp = TemporalProcessor()
+    t, _ = run(tp, 0.0, OPEN, 1.0)
+    run(tp, t + DT, CLOSED, 0.3)
+    tp.reset()
+    snap = tp.update(0.0, OPEN)
+    assert snap.closure_events == () and snap.unknown_closure_count == 0
+
+
+# -- Phase 2.1: head-pose gate (A1) ----------------------------------------
+
+
+def posed(ear: float, pitch: float = 0.0, yaw: float = 0.0) -> FaceFeatures:
+    return extract_features(make_face(ear=ear, pitch=pitch, yaw=yaw), WIDTH, HEIGHT)
+
+
+def test_looking_down_with_low_ear_is_unknown_not_closed() -> None:
+    """Phase 2 diagnostics: EAR 0.19 at pitch -20 while looking at the keyboard."""
+    tp = TemporalProcessor()
+    t, _ = run(tp, 0.0, OPEN, 2.0)
+    t, snap = run(tp, t + DT, posed(0.12, pitch=-20.0), 5.0)
+    assert snap.eye_state is EyeState.UNKNOWN
+    assert snap.eye_state_reason is not None and "looking down" in snap.eye_state_reason
+    assert not snap.eyes_closed and snap.eye_closure_duration == 0.0
+    snap = tp.update(t + DT, OPEN)
+    assert snap.blink_count + snap.prolonged_closure_count + snap.unknown_closure_count == 0
+
+
+def test_turning_away_mid_closure_ends_it_as_unknown() -> None:
+    tp = TemporalProcessor()
+    t, _ = run(tp, 0.0, OPEN, 1.0)
+    t, _ = run(tp, t + DT, CLOSED, 0.2)
+    snap = tp.update(t + DT, posed(0.08, yaw=40.0))
+    (event,) = snap.closure_events
+    assert event.kind is ClosureKind.UNKNOWN and event.reason == "head pose"
+    assert snap.eye_state is EyeState.UNKNOWN
+
+
+def test_gate_has_hysteresis() -> None:
+    tp = TemporalProcessor()  # gate at -12, release at -9
+    t, _ = run(tp, 0.0, OPEN, 1.0)
+    assert tp.update(t + DT, posed(0.3, pitch=-11.0)).eye_state is EyeState.OPEN
+    assert tp.update(t + 2 * DT, posed(0.3, pitch=-13.0)).eye_state is EyeState.UNKNOWN
+    assert tp.update(t + 3 * DT, posed(0.3, pitch=-10.0)).eye_state is EyeState.UNKNOWN
+    assert tp.update(t + 4 * DT, posed(0.3, pitch=-8.0)).eye_state is EyeState.OPEN
+
+
+def test_blink_after_looking_back_up_needs_an_open_sample_first() -> None:
+    tp = TemporalProcessor()
+    t, _ = run(tp, 0.0, OPEN, 1.0)
+    t, _ = run(tp, t + DT, posed(0.10, pitch=-25.0), 1.0)
+    t, _ = run(tp, t + DT, CLOSED, 0.1)  # pose back, eyes low: start not seen
+    snap = tp.update(t + DT, OPEN)
+    assert snap.blink_count == 0
+    assert [e.reason for e in snap.closure_events] == ["start not observed"]
+
+
+def test_gated_time_does_not_count_towards_blink_rate() -> None:
+    tp = TemporalProcessor()
+    _, snap = run(tp, 0.0, posed(0.3, pitch=-30.0), 20.0)
+    assert snap.blinks_per_minute is None
+
+
+def test_gate_can_be_disabled() -> None:
+    tp = TemporalProcessor(TemporalConfig(eye_gate_pitch_down=None, eye_gate_yaw=None))
+    t, _ = run(tp, 0.0, OPEN, 1.0)
+    _, snap = run(tp, t + DT, posed(0.12, pitch=-20.0), 1.0)
+    assert snap.eye_state is EyeState.CLOSED
+
+
+def test_raw_ear_is_kept_when_eye_state_is_unknown() -> None:
+    f = posed(0.12, pitch=-20.0)
+    assert f.eye_openness == pytest.approx(0.12, abs=1e-3)
