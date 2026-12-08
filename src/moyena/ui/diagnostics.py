@@ -30,11 +30,12 @@ ROWS = (
     ("camera", "Camera state"),
     ("init", "Camera start-up"),
     ("status", "Observation"),
+    ("frame", "Frame brightness / contrast / detail"),
     ("faces", "Faces"),
     ("eyes", "Eye opening L / R (EAR)"),
     ("baseline", "Open-eye baseline"),
-    ("closure", "Eye closure"),
-    ("blinks", "Blinks (session)"),
+    ("closure", "Eye state"),
+    ("blinks", "Closures: blink / slow / long / unknown"),
     ("blink_rate", "Blink rate"),
     ("last_blink", "Last blink"),
     ("mouth", "Mouth opening"),
@@ -158,13 +159,24 @@ class DiagnosticsPanel(QWidget):
         f = obs.features if obs else None
         tm = obs.temporal if obs else None
         self._set("status", obs.status.value if obs else NA)
+        fs = obs.frame_stats if obs else None
+        self._set(
+            "frame", f"{fs.brightness:.0f} / {fs.contrast:.1f} / {fs.detail:.1f}" if fs else NA
+        )
         self._set("faces", str(obs.face_count) if obs else NA)
         self._set("eyes", f"{f.left_eye_openness:.3f} / {f.right_eye_openness:.3f}" if f else NA)
         self._set("baseline", f"{tm.eye_baseline:.3f}" if tm else NA)
         if tm:
-            closed = "closed" if tm.eyes_closed else "open"
-            self._set("closure", f"{closed}, {tm.eye_closure_duration:.2f} s")
-            self._set("blinks", str(tm.blink_count))
+            if tm.eye_state_reason is not None:
+                eye = f"unknown: {tm.eye_state_reason}"
+            else:
+                eye = f"{tm.eye_state.value}, {tm.eye_closure_duration:.2f} s"
+            self._set("closure", eye)
+            self._set(
+                "blinks",
+                f"{tm.blink_count} / {tm.slow_closure_count} / "
+                f"{tm.prolonged_closure_count} / {tm.unknown_closure_count}",
+            )
             rate = tm.blinks_per_minute
             self._set("blink_rate", "collecting" if rate is None else f"{rate:.1f} /min")
             self._set("last_blink", _ms(tm.last_blink_duration))
