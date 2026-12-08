@@ -5,9 +5,9 @@ Branch `feat/phase-03-human-state`, pushed and not merged. Phase 4 has not been 
 **Status: draft.** The engine, app integration, diagnostics, tests and the synthetic evaluation are complete. Two items still need Rimo at the Mac:
 
 - the Phase 2.1 real-camera session, which gates the Phase 2 merge;
-- one voluntary local session with `scripts/state_session.py`.
+- ~~one voluntary local session~~ (done: 30 minutes on the Mac, camera off, see section 11).
 
-Their results will be added here. Until then, every evaluation number below is **synthetic and exploratory**.
+The Phase 2.1 results will be added here. Until then, every evaluation number below is **synthetic and exploratory**.
 
 The branch currently sits on top of `feat/phase-02-perception`. The brief asks for it to be created from `main` after the Phase 2 merge. Phase 2 is merged with `--no-ff`, so its commits stay identical. After the merge, only a rebase onto `main` is needed, and only for any Phase 2.1 fixes made in between.
 
@@ -95,7 +95,7 @@ The branch currently sits on top of `feat/phase-02-perception`. The brief asks f
 
 All of these are polled once a second, and each poll takes microseconds. On other platforms the source reports "unknown", and activity then abstains rather than reading as idle.
 
-**Not yet verified on the Mac:** the ctypes calls to IOKit and CoreGraphics. They are covered only by the no-op path in CI. `state_session.py` prints whether idle and lock sensing are available.
+**Verified on the Mac** (M3, macOS 26.0.1; `docs/phase3/evaluation/phase3-session-20261208-023902.json`). In a 30-minute camera-off session, both idle sensing and lock sensing reported available, and they drove the presence and activity estimates. No permission prompt appeared.
 
 ## 5. Temporal feature definitions (B3)
 
@@ -284,11 +284,20 @@ What this shows, and what it doesn't:
 - **Camera off.** The engine still knows presence 87% of the time. It **misses returns from 3- and 5-minute unlocked absences**, because without a camera or a lock it treats up to 15 minutes without input as "could be reading", not "away". A return after a lock or sleep is caught.
 - **What it doesn't show.** The simulator encodes my own assumptions about behaviour: blink rates, keyboard glances, and fatigue as more and longer blinks plus prolonged closures. Agreement on synthetic data says nothing about accuracy on people. None of these numbers is validated.
 
-**Voluntary local observations:** pending Mac session.
+**Voluntary local observation:** one session from Rimo on the Mac, 30 minutes of normal work, camera off. This is n = 1 and exploratory.
+
+| Measure | Result |
+|---|---|
+| Presence | present 72%, unknown 28% (no false "absent") |
+| Activity | active 83%, idle 17% |
+| Fatigue evidence | insufficient 100%, as expected with the camera off |
+| Transitions | presence present↔unknown 3 each way; activity active↔idle 2 each way |
+| Proactive decisions | **none**: no greeting and no break offer |
+| Engine tick | 5.0 ms mean, 160 ms max (one outlier; the cause is not yet investigated) |
 
 ## 12. Performance benchmarks
 
-Pending the Mac session. That run will cover the Phase 2.1 benchmark, which now includes a UI-lag probe, and `state_session.py`, which records the engine's tick cost.
+On the Mac, camera off, from `state_session.py`: the engine tick averaged 5.0 ms (max 160 ms) at 1 Hz, which is about 0.5% of one core. The Phase 2.1 benchmark with the UI-lag probe has not been run yet.
 
 ## 13. Privacy considerations
 
@@ -300,7 +309,7 @@ Pending the Mac session. That run will cover the Phase 2.1 benchmark, which now 
 
 ## 14. Known limitations
 
-1. The macOS sensor calls through ctypes are not yet verified on hardware.
+1. The single 160 ms tick on the Mac is not yet explained.
 2. **Unlocked absences under 15 minutes with the camera off are not detected.** This is by design, to avoid mistaking reading for absence, so returns from them are not greeted.
 3. Fatigue thresholds are engineering guesses, tuned only against the simulator. Detection takes about 5 minutes when it happens at all.
 4. Presence flips between present and unknown about 10 times an hour with the camera off, during reading. The estimate is honest, but it shows up as churn in diagnostics.
