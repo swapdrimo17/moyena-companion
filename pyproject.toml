@@ -21,6 +21,10 @@ dev = [
     "ruff==0.17.6",
     "mypy==2.4.1",
 ]
+# Only for building the macOS .app prototype: uv sync --group packaging
+packaging = [
+    "pyinstaller==6.22.3",
+]
 
 [build-system]
 requires = ["hatchling==1.33.0"]

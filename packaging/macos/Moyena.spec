@@ -1,0 +1,60 @@
+# PyInstaller spec for the Moyena macOS .app prototype (Phase 2.1, A6).
+# Build with scripts/build_macos_app.sh, not directly.
+#
+# The MediaPipe face model is NOT bundled (we do not redistribute it). The app
+# looks for it in ~/Library/Application Support/Moyena/models/, where
+# scripts/fetch_model.py puts it after verifying its SHA-256.
+# ruff: noqa
+import os
+import sys
+
+from PyInstaller.utils.hooks import collect_all
+
+ROOT = os.path.abspath(os.path.join(SPECPATH, "..", ".."))
+VERSION = os.environ.get("MOYENA_VERSION", "0.1.0")
+
+mp_datas, mp_binaries, mp_hidden = collect_all("mediapipe")
+
+a = Analysis(
+    [os.path.join(SPECPATH, "launch.py")],
+    pathex=[os.path.join(ROOT, "src")],
+    binaries=mp_binaries,
+    datas=mp_datas,
+    hiddenimports=mp_hidden,
+    excludes=["tkinter", "matplotlib.tests", "numpy.tests", "PySide6.QtWebEngineCore"],
+    noarchive=False,
+)
+pyz = PYZ(a.pure)
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="Moyena",
+    console=False,
+    target_arch="arm64" if sys.platform == "darwin" else None,
+    codesign_identity=None,  # None = ad-hoc signature; no paid certificate
+    entitlements_file=None,
+)
+coll = COLLECT(exe, a.binaries, a.datas, name="Moyena")
+app = BUNDLE(
+    coll,
+    name="Moyena.app",
+    bundle_identifier="io.github.swapdrimo17.moyena-companion",
+    version=VERSION,
+    info_plist={
+        "CFBundleName": "Moyena",
+        "CFBundleDisplayName": "Moyena",
+        "CFBundleShortVersionString": VERSION,
+        "CFBundleVersion": VERSION,
+        "LSMinimumSystemVersion": "12.0",
+        # Menu-bar companion: no Dock icon (matches the app's own activation policy).
+        "LSUIElement": True,
+        "NSHighResolutionCapable": True,
+        "NSCameraUsageDescription": (
+            "Moyena can use the camera, only when you turn it on, to notice whether "
+            "you are at your desk. Video is processed on this Mac and never saved "
+            "or sent anywhere."
+        ),
+    },
+)
