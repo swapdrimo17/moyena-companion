@@ -87,7 +87,55 @@ def drain(sink: Sink, bus: EventBus, seconds: float) -> list[PerceptionObservati
     return out
 
 
-def summarise(obs: list[PerceptionObservation], presence: list[str], secs: float) -> dict[str, Any]:
+def closure_in_window(obs: list[PerceptionObservation], start: float) -> float:
+    """Longest eye closure counted only from the start of the recording.
+
+    The engine runs continuously between scenarios, so a closure that began
+    while the tester was reading the prompt or pressing Enter (often while
+    looking down at the keyboard) must not be credited to this scenario.
+    """
+    longest = 0.0
+    for o in obs:
+        if o.temporal is not None and o.temporal.eyes_closed:
+            began = o.timestamp - o.temporal.eye_closure_duration
+            longest = max(longest, o.timestamp - max(began, start))
+    return longest
+
+
+def trace_row(o: PerceptionObservation, start: float) -> list[Any]:
+    f, tm = o.features, o.temporal
+    pose = f.head_pose if f else None
+    return [
+        round(o.timestamp - start, 3),
+        o.status.value,
+        round(f.eye_openness, 4) if f else None,
+        round(f.mouth_openness, 4) if f else None,
+        round(pose.yaw, 1) if pose else None,
+        round(pose.pitch, 1) if pose else None,
+        round(o.quality, 2) if o.quality is not None else None,
+        tm.eyes_closed if tm else None,
+        tm.blink_completed if tm else None,
+        round(tm.eye_baseline, 4) if tm else None,
+    ]
+
+
+TRACE_COLUMNS = [
+    "t",
+    "status",
+    "ear",
+    "mouth",
+    "yaw",
+    "pitch",
+    "quality",
+    "eyes_closed",
+    "blink_completed",
+    "baseline",
+]
+
+
+def summarise(
+    obs: list[PerceptionObservation], presence: list[str], secs: float, start: float
+) -> dict[str, Any]:
     valid = [o for o in obs if o.is_valid and o.temporal and o.features]
     poses = [o.features.head_pose for o in valid if o.features and o.features.head_pose]
     blinks = [o.temporal.blink_count for o in valid if o.temporal]
@@ -97,9 +145,7 @@ def summarise(obs: list[PerceptionObservation], presence: list[str], secs: float
         "status_counts": dict(Counter(o.status.value for o in obs)),
         "valid_fraction": round(len(valid) / len(obs), 3) if obs else 0.0,
         "blinks_counted": (blinks[-1] - blinks[0]) if len(blinks) > 1 else 0,
-        "max_eye_closure_s": round(
-            max((o.temporal.eye_closure_duration for o in valid if o.temporal), default=0.0), 2
-        ),
+        "max_eye_closure_s": round(closure_in_window(valid, start), 2),
         "ear_range": [
             round(min((o.features.eye_openness for o in valid if o.features), default=0), 3),
             round(max((o.features.eye_openness for o in valid if o.features), default=0), 3),
@@ -119,11 +165,16 @@ def summarise(obs: list[PerceptionObservation], presence: list[str], secs: float
     }
 
 
-def main() -> int:
+def main() -> int:  # noqa: PLR0915 (one linear interactive script)
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=float, default=12.0)
     ap.add_argument("--only", nargs="*", default=None)
     ap.add_argument("--out", type=Path, default=Path("measurements"))
+    ap.add_argument(
+        "--trace",
+        action="store_true",
+        help="also save every observation's numbers (no images) for offline analysis",
+    )
     args = ap.parse_args()
     settings = PerceptionSettings()
     model = model_path(settings)
@@ -165,12 +216,16 @@ def main() -> int:
                 drain(sink, bus, 1.0)
             print("  recording", flush=True)
             changes.clear()
-            obs = drain(sink, bus, args.seconds)
-            summary = summarise(obs, list(changes), args.seconds)
+            start = time.monotonic()
+            obs = [o for o in drain(sink, bus, args.seconds) if o.timestamp >= start]
+            summary = summarise(obs, list(changes), args.seconds, start)
+            if args.trace:
+                summary["trace_columns"] = TRACE_COLUMNS
+                summary["trace"] = [trace_row(o, start) for o in obs]
             note = input("  Anything notable (optional, Enter to continue): ").strip()
             summary["tester_note"] = note
             results[sc.id] = summary
-            print(json.dumps(summary, indent=2))
+            print(json.dumps({k: v for k, v in summary.items() if k != "trace"}, indent=2))
     finally:
         engine.stop()
     args.out.mkdir(parents=True, exist_ok=True)
