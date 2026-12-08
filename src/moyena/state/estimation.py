@@ -22,6 +22,7 @@ from moyena.state.baseline import BaselineSnapshot, BaselineStatus
 from moyena.state.evidence import EvidenceSnapshot
 from moyena.state.schema import (
     ActivityState,
+    ComputerState,
     Estimate,
     FatigueEvidence,
     PresenceState,
@@ -97,11 +98,17 @@ class _Tracked:
 
 @dataclass(frozen=True, slots=True)
 class PresenceConfig:
+    """Physical presence only. Computer activity is a separate dimension.
+
+    Only the camera can say that someone has left. Inactivity, a locked screen
+    or a sleeping computer make presence UNKNOWN, never ABSENT (Phase 3.1).
+    """
+
     input_present: float = 5.0  # input this recent means someone is at the computer
     camera_absent_idle: float = 30.0  # camera "away" counts only without recent input
-    idle_absent: float = 900.0  # without a camera: this much idle reads as away (low)
     leave_dwell: float = 5.0  # PRESENT -> ABSENT must hold this long
-    unknown_dwell: float = 30.0  # PRESENT/ABSENT -> UNKNOWN must hold this long
+    present_to_unknown_dwell: float = 30.0  # PRESENT -> UNKNOWN (reading, thinking)
+    absent_to_unknown_dwell: float = 30.0  # ABSENT -> UNKNOWN (camera turned off)
 
 
 class PresenceEstimator:
@@ -121,9 +128,7 @@ class PresenceEstimator:
         idle = ctx.evidence.seconds_since_input
         w15 = ctx.evidence.windows[15]
         coverage = max(w15.face_seen_coverage, w15.activity_coverage)
-        if ctx.screen_locked:
-            return _Verdict("absent", ("screen locked",), Reliability.HIGH, coverage)
-        if idle is not None and idle <= c.input_present:
+        if not ctx.screen_locked and idle is not None and idle <= c.input_present:
             return _Verdict(
                 "present", (f"keyboard/mouse input {idle:.0f} s ago",), Reliability.HIGH, coverage
             )
@@ -137,21 +142,16 @@ class PresenceEstimator:
             if idle is not None:
                 facts.append(f"no input for {idle:.0f} s")
             return _Verdict("absent", tuple(facts), Reliability.MEDIUM, coverage)
-        if idle is not None and idle >= c.idle_absent:
-            return _Verdict(
-                "absent",
-                (f"no input for {idle / 60:.0f} min", "no camera evidence"),
-                Reliability.LOW,
-                coverage,
-            )
         reasons = []
+        if ctx.screen_locked:
+            reasons.append("screen locked (the computer is unavailable, not proof you left)")
         if ctx.camera is not SensorStatus.AVAILABLE:
             reasons.append(f"camera {ctx.camera.value}")
         elif ctx.camera_presence is not Presence.ABSENT:
             reasons.append(f"camera presence {ctx.camera_presence.value}")
         if idle is None:
             reasons.append("idle time unknown")
-        else:
+        elif not ctx.screen_locked:
             reasons.append(f"no input for {idle:.0f} s (could be reading or away)")
         return _Verdict("unknown", (), Reliability.LOW, coverage, "; ".join(reasons))
 
@@ -160,12 +160,57 @@ class PresenceEstimator:
         c = self.config
         current = self._t.state
         if v.state == "unknown":
-            dwell = c.unknown_dwell
+            dwell = (
+                c.present_to_unknown_dwell if current == "present" else c.absent_to_unknown_dwell
+            )
         elif v.state == "absent" and current == "present":
-            dwell = 0.0 if ctx.screen_locked else c.leave_dwell
+            dwell = c.leave_dwell
         else:
             dwell = 0.0  # arriving, or confirming, is immediate on positive evidence
         return self._t.propose(ctx.now, v, dwell)
+
+
+# -- computer session ------------------------------------------------------------
+
+
+class ComputerEstimator:
+    """Available, locked, or (after the fact) sleeping. Separate from presence."""
+
+    def __init__(self) -> None:
+        self._t = _Tracked("computer", ComputerState.UNKNOWN.value)
+        self._slept: tuple[float, float] | None = None  # (wake time, seconds asleep)
+
+    @property
+    def state(self) -> ComputerState:
+        return ComputerState(self._t.state)
+
+    def reset(self) -> None:
+        self._t = _Tracked("computer", ComputerState.UNKNOWN.value)
+        self._slept = None
+
+    def note_sleep(self, woke_at: float, seconds: float) -> None:
+        self._slept = (woke_at, seconds)
+
+    def update(self, ctx: Context) -> Estimate:
+        cov = ctx.evidence.windows[60].activity_coverage
+        if self._slept is not None:
+            woke_at, seconds = self._slept
+            self._slept = None
+            # Record the sleep as its own state, then leave it on this tick.
+            self._t.state, self._t.since = ComputerState.SLEEPING.value, woke_at - seconds
+            self._t.reason = f"{self._t.state} began {seconds / 60:.1f} min before wake"
+        if ctx.screen_locked is None:
+            v = _Verdict(
+                "unknown", (), Reliability.LOW, cov, "screen-lock state not available here"
+            )
+        elif ctx.screen_locked:
+            v = _Verdict("locked", ("screen locked",), Reliability.HIGH, cov)
+        else:
+            facts = ["screen unlocked"]
+            if self._t.state == ComputerState.SLEEPING.value:
+                facts.append("computer woke from sleep")
+            v = _Verdict("available", tuple(facts), Reliability.HIGH, cov)
+        return self._t.propose(ctx.now, v, 0.0)
 
 
 # -- activity ------------------------------------------------------------------

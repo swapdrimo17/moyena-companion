@@ -97,7 +97,16 @@ class EvidenceSnapshot:
 
 
 class EvidenceAggregator:
-    def __init__(self, *, min_rate_fraction: float = 0.5, min_rate_seconds: float = 10.0) -> None:
+    def __init__(
+        self,
+        *,
+        min_rate_fraction: float = 0.5,
+        min_rate_seconds: float = 10.0,
+        windows: tuple[int, ...] = WINDOWS,
+    ) -> None:
+        if not set(WINDOWS) <= set(windows):
+            raise ValueError(f"windows must include {WINDOWS}")
+        self.windows = tuple(sorted(windows))
         self.min_rate_fraction = min_rate_fraction
         self.min_rate_seconds = min_rate_seconds
         self._buckets: deque[_Bucket] = deque()
@@ -129,7 +138,7 @@ class EvidenceAggregator:
         elif self._buckets[-1].second > second:
             # Out-of-order sample: attribute it to the newest bucket.
             return self._buckets[-1]
-        while self._buckets and second - self._buckets[0].second >= max(WINDOWS):
+        while self._buckets and second - self._buckets[0].second >= self.windows[-1]:
             self._buckets.popleft()
         return self._buckets[-1]
 
@@ -239,7 +248,7 @@ class EvidenceAggregator:
             since_input = a.idle_seconds + max(0.0, now - a.timestamp)
         return EvidenceSnapshot(
             timestamp=now,
-            windows={w: self._window(now, w) for w in WINDOWS},
+            windows={w: self._window(now, w) for w in self.windows},
             idle_seconds=idle,
             seconds_since_input=since_input,
             last_visual_observation=self._last_valid,

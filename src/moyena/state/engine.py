@@ -16,6 +16,7 @@ from moyena.state.activity import ActivitySample, SystemEvent, SystemEventKind
 from moyena.state.baseline import BaselineSnapshot, PersonalBaseline
 from moyena.state.estimation import (
     ActivityEstimator,
+    ComputerEstimator,
     Context,
     FatigueEstimator,
     PresenceEstimator,
@@ -62,6 +63,8 @@ class HumanStateEngine:
         self.activity = activity or ActivityEstimator()
         self.fatigue = fatigue or FatigueEstimator()
         self.policy = policy or BehaviourPolicy()
+        self.computer = ComputerEstimator()
+        self._slept_note: str | None = None
         self._activity_sensor = (
             SensorStatus.AVAILABLE if activity_available else SensorStatus.UNAVAILABLE
         )
@@ -106,7 +109,10 @@ class HumanStateEngine:
         if event.kind is SystemEventKind.WOKE:
             self._last_wake = event.timestamp
             self.evidence.discontinuity()
-            self.policy.note_sleep(event.timestamp, event.seconds or 0.0)
+            seconds = event.seconds or 0.0
+            self.policy.note_sleep(event.timestamp, seconds)
+            self.computer.note_sleep(event.timestamp, seconds)
+            self._slept_note = f"computer: asleep for {seconds / 60:.1f} min (seen on wake)"
         elif event.kind is SystemEventKind.APP_PAUSED:
             self.policy.set_paused(True)
         elif event.kind is SystemEventKind.APP_RESUMED:
@@ -147,17 +153,24 @@ class HumanStateEngine:
             fatigue=self.fatigue.update(ctx),
             sensors=sensors,
             timestamp=now,
+            computer=self.computer.update(ctx),
         )
         elevated = state.fatigue.state == "elevated"
         self.baseline.hold = "fatigue evidence elevated" if elevated else None
         transitions = []
+        if self._slept_note is not None:
+            transitions.append(self._slept_note)
+            self._slept_note = None
         prev = self._previous
         if prev is not None:
-            for old, new in (
+            pairs = [
                 (prev.presence, state.presence),
                 (prev.activity, state.activity),
                 (prev.fatigue, state.fatigue),
-            ):
+            ]
+            if prev.computer is not None and state.computer is not None:
+                pairs.append((prev.computer, state.computer))
+            for old, new in pairs:
                 if old.state != new.state:
                     why = new.transition_reason or f"{old.state} -> {new.state}"
                     transitions.append(f"{new.dimension}: {why}")

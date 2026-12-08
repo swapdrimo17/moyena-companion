@@ -34,9 +34,11 @@ from moyena.state.evidence import EvidenceAggregator
 from moyena.state.policy import BehaviourPolicy, PolicyConfig
 from moyena.state.schema import (
     ActivityState,
+    ComputerState,
     DecisionKind,
     Estimate,
     FatigueEvidence,
+    GreetTrigger,
     HumanState,
     PresenceState,
     Reliability,
@@ -226,14 +228,21 @@ def test_presence_from_input_without_camera() -> None:
     assert "input" in est.evidence[0]
 
 
-def test_presence_lock_is_absent_and_long_idle_without_camera_is_unknown() -> None:
+def test_lock_and_long_idle_make_presence_unknown_never_absent() -> None:
+    """Phase 3.1: only the camera can say the user left. A locked screen or a
+    long idle stretch means the computer is unavailable or unused, not that
+    the person is gone."""
     p = PresenceEstimator()
     p.update(ctx(T0, idle=1.0))
-    assert p.update(ctx(T0 + 1, locked=True)).state == "absent"
+    states = {p.update(ctx(T0 + i, idle=1.0 + i, locked=True)).state for i in range(1, 3600, 10)}
+    assert states == {"present", "unknown"}
+    est = p.update(ctx(T0 + 3600, idle=3600.0, locked=True))
+    assert est.abstain_reason is not None and "screen locked" in est.abstain_reason
     q = PresenceEstimator()
     q.update(ctx(T0, idle=1.0))
-    for i in range(1, 200):
+    for i in range(1, 3600):
         est = q.update(ctx(T0 + i, idle=1.0 + i))
+        assert est.state != "absent"
     assert est.state == "unknown"
     assert est.abstain_reason is not None and "reading or away" in est.abstain_reason
 
@@ -363,7 +372,7 @@ def test_camera_off_operation_still_tracks_presence_and_activity() -> None:
         Generator(
             [
                 Phase(Kind.WORK, 120, camera=False),
-                Phase(Kind.LOCKED, 120, camera=False),
+                Phase(Kind.LOCKED, 400, camera=False),
                 Phase(Kind.WORK, 60, camera=False),
             ]
         ),
@@ -372,9 +381,86 @@ def test_camera_off_operation_still_tracks_presence_and_activity() -> None:
     assert out[100].state.activity.state == "active"
     assert out[100].state.fatigue.state == "insufficient"
     assert out[100].state.sensors.camera is SensorStatus.DISABLED
-    assert out[200].state.presence.state == "absent"
+    locked = out[300].state
+    assert locked.presence.state == "unknown"  # locked is not proof of leaving
+    assert locked.activity.state == "idle"
+    assert locked.computer is not None and locked.computer.state == ComputerState.LOCKED.value
     greets = [o for o in out if o.decision.kind is DecisionKind.GREET]
-    assert len(greets) == 1 and greets[0].state.timestamp >= T0 + 240
+    assert len(greets) == 1 and greets[0].state.timestamp >= T0 + 520
+    assert greets[0].decision.trigger is GreetTrigger.SESSION_RESUMED
+
+
+def test_short_lock_is_not_greeted() -> None:
+    eng = HumanStateEngine(activity_available=True, lock_available=True)
+    out = drive(
+        eng,
+        Generator(
+            [
+                Phase(Kind.WORK, 120, camera=False),
+                Phase(Kind.LOCKED, 120, camera=False),
+                Phase(Kind.WORK, 60, camera=False),
+            ]
+        ),
+    ).outputs
+    assert not any(o.decision.kind is DecisionKind.GREET for o in out)
+    assert any("computer unavailable only" in x for o in out for x in o.decision.suppressed)
+
+
+def test_reading_without_typing_is_never_greeted() -> None:
+    """Long reading with the camera off: presence goes unknown, then input
+    returns. That is not a return from anywhere."""
+    eng = HumanStateEngine(activity_available=True, lock_available=True)
+    out = drive(
+        eng,
+        Generator(
+            [
+                Phase(Kind.WORK, 120, camera=False),
+                Phase(Kind.READING, 1500, camera=False),
+                Phase(Kind.WORK, 120, camera=False),
+                Phase(Kind.READING, 1500, camera=False),
+                Phase(Kind.WORK, 120, camera=False),
+            ]
+        ),
+    ).outputs
+    assert not any(o.decision.kind is DecisionKind.GREET for o in out)
+    assert not any(o.state.presence.state == "absent" for o in out)
+
+
+def test_visual_return_is_greeted_with_its_own_trigger() -> None:
+    eng = HumanStateEngine(activity_available=True, lock_available=True)
+    out = drive(
+        eng,
+        Generator(
+            [
+                Phase(Kind.WORK, 120),
+                Phase(Kind.AWAY, 300),
+                Phase(Kind.WORK, 60),
+            ]
+        ),
+    ).outputs
+    greets = [o.decision for o in out if o.decision.kind is DecisionKind.GREET]
+    assert len(greets) == 1 and greets[0].trigger is GreetTrigger.VISUAL_RETURN
+
+
+def test_sleep_is_recorded_as_a_computer_state() -> None:
+    eng = HumanStateEngine(activity_available=True, lock_available=True)
+    out = drive(
+        eng,
+        Generator(
+            [
+                Phase(Kind.WORK, 60, camera=False),
+                Phase(Kind.SLEEP, 1800),
+                Phase(Kind.WORK, 60, camera=False),
+            ]
+        ),
+    ).outputs
+    log = [t for o in out for t in o.transitions]
+    assert any("asleep for 30.0 min" in t for t in log)
+    woke = next(o for o in out if any("asleep" in t for t in o.transitions))
+    assert woke.state.computer is not None
+    assert woke.state.computer.state == ComputerState.AVAILABLE.value
+    assert woke.state.computer.transition_reason is not None
+    assert woke.state.computer.transition_reason.startswith("sleeping -> available")
 
 
 def test_tracking_dropouts_cause_no_transitions_or_alerts() -> None:
@@ -443,7 +529,8 @@ def test_sleep_is_a_discontinuity_and_wake_can_greet() -> None:
         ),
     ).outputs
     assert any(e.kind is SystemEventKind.WOKE for e in eng.events)
-    assert [o.decision.kind for o in out].count(DecisionKind.GREET) == 1
+    greets = [o.decision for o in out if o.decision.kind is DecisionKind.GREET]
+    assert len(greets) == 1 and greets[0].trigger is GreetTrigger.SESSION_RESUMED
 
 
 def test_reset_baseline() -> None:
@@ -499,3 +586,18 @@ def test_enum_values_match_state_strings() -> None:
     assert {a.value for a in ActivityState} == {"active", "idle", "unknown"}
     assert {f.value for f in FatigueEvidence} == {"insufficient", "low", "elevated"}
     assert CameraState.ACTIVE.value == "active"
+
+
+def test_break_reminder_can_be_turned_off_and_its_interval_set() -> None:
+    def offers(policy: BehaviourPolicy) -> int:
+        eng = HumanStateEngine(policy=policy, activity_available=True, lock_available=True)
+        out = drive(eng, Generator([Phase(Kind.WORK, 2700, camera=False)])).outputs
+        return sum(o.decision.kind is DecisionKind.SUGGEST_BREAK for o in out)
+
+    assert offers(BehaviourPolicy()) == 0  # 45 min < default 60
+    short = BehaviourPolicy()
+    short.set_session_reminder(True, 30)
+    assert offers(short) == 1
+    off = BehaviourPolicy()
+    off.set_session_reminder(False, 30)
+    assert offers(off) == 0

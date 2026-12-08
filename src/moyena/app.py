@@ -112,6 +112,11 @@ class MoyenaApp:
         self.state = StateController(
             self.bus, activity_source=activity_source, policy_config=policy_config
         )
+        prefs = self.config.companion
+        self.state.set_quiet(prefs.quiet_mode)
+        self.state.engine.policy.set_session_reminder(
+            prefs.break_reminder, prefs.break_reminder_minutes
+        )
         self.state_reactions = StateReactions(self.bus, self.model, on_change=self._sync_overlay)
         self.state_reactions.attach()
         self.diagnostics_enabled = settings.diagnostics if diagnostics is None else diagnostics
@@ -124,8 +129,11 @@ class MoyenaApp:
             on_toggle_camera=self.perception.toggle,
             on_diagnostics=self.show_diagnostics if self.diagnostics_enabled else None,
             on_toggle_quiet=self.toggle_quiet,
+            on_toggle_break_reminder=self.toggle_break_reminder,
             on_reset_baseline=self.state.reset_baseline,
         )
+        self.menu.refresh_quiet(prefs.quiet_mode)
+        self.menu.refresh_break_reminder(prefs.break_reminder, prefs.break_reminder_minutes)
         self.tray = Tray(character_icon(self.renderer), self.menu)
 
         self.overlay.clicked.connect(self._on_click)
@@ -230,6 +238,22 @@ class MoyenaApp:
         self.menu.refresh_quiet(self.state.quiet)
         if self.state.quiet and self.model.dismiss_suggestion():
             self.overlay.sync()
+        self._save_preferences(quiet_mode=self.state.quiet)
+
+    def toggle_break_reminder(self) -> None:
+        prefs = self.config.companion
+        enabled = not prefs.break_reminder
+        self.state.engine.policy.set_session_reminder(enabled, prefs.break_reminder_minutes)
+        self.menu.refresh_break_reminder(enabled, prefs.break_reminder_minutes)
+        self._save_preferences(break_reminder=enabled)
+
+    def _save_preferences(self, **changes: object) -> None:
+        """Persist a preference at once (not only at quit), so a crash keeps it."""
+        self.config = self.config.with_companion(**changes)
+        try:
+            config_mod.save(self.config, self.config_path)
+        except OSError:
+            log.exception("Could not save preferences")
 
     def _refresh_menu(self) -> None:
         self.menu.refresh(

@@ -37,6 +37,16 @@ class PerceptionSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class CompanionSettings:
+    """User preferences about the companion's behaviour. Non-sensitive: no
+    measurement, baseline or anything about the user is ever stored here."""
+
+    quiet_mode: bool = False
+    break_reminder: bool = True  # time-on-task reminder (separate from fatigue)
+    break_reminder_minutes: int = 60
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     height: int = 120
     idle_fps: int = 24
@@ -44,9 +54,13 @@ class Config:
     reaction_seconds: float = 1.2
     position: Point | None = None
     perception: PerceptionSettings = field(default_factory=PerceptionSettings)
+    companion: CompanionSettings = field(default_factory=CompanionSettings)
 
     def with_position(self, position: Point | None) -> Config:
         return replace(self, position=position)
+
+    def with_companion(self, **changes: Any) -> Config:
+        return replace(self, companion=replace(self.companion, **changes))
 
 
 _LIMITS: dict[str, tuple[float, float]] = {
@@ -58,6 +72,7 @@ _LIMITS: dict[str, tuple[float, float]] = {
     "capture_width": (160, 1920),
     "capture_height": (120, 1080),
     "capture_fps": (5, 60),
+    "break_reminder_minutes": (15, 240),
 }
 
 MODEL_FILENAME = "face_landmarker.task"
@@ -148,6 +163,25 @@ def _perception(table: dict[str, Any]) -> PerceptionSettings:
     )
 
 
+def _bool(table: dict[str, Any], key: str, default: bool) -> bool:
+    value = table.get(key, default)
+    if not isinstance(value, bool):
+        log.warning("Config %s=%r is not true/false; using %r", key, value, default)
+        return default
+    return value
+
+
+def _companion(table: dict[str, Any]) -> CompanionSettings:
+    d = CompanionSettings()
+    return CompanionSettings(
+        quiet_mode=_bool(table, "quiet_mode", d.quiet_mode),
+        break_reminder=_bool(table, "break_reminder", d.break_reminder),
+        break_reminder_minutes=_number(
+            table, "break_reminder_minutes", d.break_reminder_minutes, int
+        ),
+    )
+
+
 def _table(data: dict[str, Any], key: str) -> dict[str, Any]:
     value = data.get(key, {})
     return value if isinstance(value, dict) else {}
@@ -169,11 +203,17 @@ def from_dict(data: dict[str, Any]) -> Config:
         reaction_seconds=_number(anim, "reaction_seconds", d.reaction_seconds, float),
         position=_position(window),
         perception=_perception(_table(data, "perception")),
+        companion=_companion(_table(data, "companion")),
     )
+
+
+def _toml_bool(value: bool) -> str:
+    return "true" if value else "false"
 
 
 def to_toml(config: Config) -> str:
     p = config.perception
+    c = config.companion
     lines = [
         "# Moyena settings. Edit while Moyena is not running.",
         "",
@@ -197,6 +237,13 @@ def to_toml(config: Config) -> str:
         f"capture_fps = {p.capture_fps}",
         f"model_path = {_toml_string(p.model_path)}",
         f"diagnostics = {'true' if p.diagnostics else 'false'}",
+        "",
+        "[companion]",
+        "# Preferences only. Nothing measured about you is ever written here.",
+        f"quiet_mode = {_toml_bool(c.quiet_mode)}",
+        "# A reminder after long continuous activity. It is not a fatigue estimate.",
+        f"break_reminder = {_toml_bool(c.break_reminder)}",
+        f"break_reminder_minutes = {c.break_reminder_minutes}",
         "",
     ]
     return "\n".join(lines)

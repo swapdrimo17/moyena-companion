@@ -42,6 +42,7 @@ class ControlMenu(QObject):
         on_toggle_camera: Callable[[], None] | None = None,
         on_diagnostics: Callable[[], None] | None = None,
         on_toggle_quiet: Callable[[], None] | None = None,
+        on_toggle_break_reminder: Callable[[], None] | None = None,
         on_reset_baseline: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
@@ -50,6 +51,7 @@ class ControlMenu(QObject):
         self.camera_action: QAction | None = None
         self.diagnostics_action: QAction | None = None
         self.quiet_action: QAction | None = None
+        self.break_reminder_action: QAction | None = None
         self.reset_baseline_action: QAction | None = None
         if on_toggle_camera is not None:
             self.camera_status_action = QAction("Camera: off", self.menu)
@@ -64,6 +66,11 @@ class ControlMenu(QObject):
             self.quiet_action.setCheckable(True)
             self.quiet_action.triggered.connect(on_toggle_quiet)
             self.menu.addAction(self.quiet_action)
+        if on_toggle_break_reminder is not None:
+            self.break_reminder_action = QAction("Break Reminders", self.menu)
+            self.break_reminder_action.setCheckable(True)
+            self.break_reminder_action.triggered.connect(on_toggle_break_reminder)
+            self.menu.addAction(self.break_reminder_action)
         if on_reset_baseline is not None:
             self.reset_baseline_action = QAction("Forget What Moyena Learned", self.menu)
             self.reset_baseline_action.setToolTip(
@@ -102,6 +109,14 @@ class ControlMenu(QObject):
     def refresh_quiet(self, quiet: bool) -> None:
         if self.quiet_action is not None:
             self.quiet_action.setChecked(quiet)
+
+    def refresh_break_reminder(self, enabled: bool, minutes: int) -> None:
+        if self.break_reminder_action is not None:
+            self.break_reminder_action.setChecked(enabled)
+            self.break_reminder_action.setToolTip(
+                f"Suggest a break after {minutes} min of continuous activity "
+                "(change the interval in config.toml)"
+            )
 
     def popup(self, pos: QPoint) -> None:
         self.menu.popup(pos)

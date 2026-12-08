@@ -33,6 +33,27 @@ class PresenceState(Enum):
     UNKNOWN = "unknown"
 
 
+class ComputerState(Enum):
+    """The computer session, which is not the same thing as the person.
+
+    A locked or sleeping computer says nothing certain about where the user
+    is. SLEEPING can only be known after the fact (nothing runs while the
+    computer sleeps); it appears in the transition log on the tick after wake.
+    """
+
+    AVAILABLE = "available"  # unlocked and awake
+    LOCKED = "locked"
+    SLEEPING = "sleeping"
+    UNKNOWN = "unknown"  # no lock sensor on this system
+
+
+class GreetTrigger(Enum):
+    """Why a greeting happened; kept separate so each can be evaluated."""
+
+    VISUAL_RETURN = "visual_return"  # camera saw the user leave and come back
+    SESSION_RESUMED = "session_resumed"  # unlocked or woke after a long gap, then input
+
+
 class ActivityState(Enum):
     ACTIVE = "active"
     IDLE = "idle"
@@ -74,6 +95,7 @@ class HumanState:
     fatigue: Estimate
     sensors: SensorReport
     timestamp: float
+    computer: Estimate | None = None
 
 
 class DecisionKind(Enum):
@@ -92,6 +114,7 @@ class BehaviourDecision:
     suppressed: tuple[str, ...] = ()
     # Seconds left on each cooldown that is currently running.
     cooldowns: dict[str, float] = field(default_factory=dict)
+    trigger: GreetTrigger | None = None  # set on GREET
 
     @property
     def proactive(self) -> bool:

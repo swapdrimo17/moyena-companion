@@ -39,6 +39,22 @@ class Kind(Enum):
 
 
 @dataclass(frozen=True)
+class FatigueStyle:
+    """How a FATIGUE phase looks. The default is the Phase 3 behaviour, where
+    every indicator moves together (they are correlated by construction).
+    Other styles move one indicator alone, and ``is_fatigue=False`` turns the
+    phase into a confounder (e.g. dry eyes, talking on a call) that looks
+    partly like fatigue but is not."""
+
+    blink_rate: float = 28.0  # per minute
+    blink_duration: tuple[float, float] = (0.2, 0.35)
+    long_every: tuple[float, float] | None = (40.0, 80.0)  # prolonged closures
+    long_duration: tuple[float, float] = (1.2, 2.5)
+    mouth_every: tuple[float, float] | None = (60.0, 120.0)  # long mouth openings
+    is_fatigue: bool = True
+
+
+@dataclass(frozen=True)
 class Phase:
     kind: Kind
     seconds: float
@@ -46,6 +62,7 @@ class Phase:
     dropout: float = 0.0  # share of frames lost to tracking problems
     obstructed: bool = False  # camera covered for the whole phase
     label: str = ""
+    style: FatigueStyle | None = None  # FATIGUE phases only; None = default style
 
 
 @dataclass(frozen=True)
@@ -98,25 +115,30 @@ class Generator:
         self.eyes = _Eyes()
         self.last_input = self.start - 1.0
 
-    def _features(self, t: float, kind: Kind) -> FaceFeatures:
+    def _features(self, t: float, kind: Kind, style: FatigueStyle | None = None) -> FaceFeatures:
         p, e, rng = self.profile, self.eyes, self.rng
         fatigue = kind is Kind.FATIGUE
-        if fatigue and math.isinf(e.next_long):
-            e.next_long = t + rng.uniform(10.0, 30.0)
-            e.next_mouth = t + rng.uniform(20.0, 60.0)
+        st = style or FatigueStyle()
+        if fatigue and math.isinf(e.next_long) and math.isinf(e.next_mouth):
+            if st.long_every is not None:
+                e.next_long = t + rng.uniform(10.0, 30.0)
+            if st.mouth_every is not None:
+                e.next_mouth = t + rng.uniform(20.0, 60.0)
         elif not fatigue:
             e.next_long = e.next_mouth = math.inf
-        rate = {Kind.READING: 8.0, Kind.FATIGUE: 28.0}.get(kind, p.blink_rate)
+        rate = {Kind.READING: 8.0 * p.blink_rate / 15.0, Kind.FATIGUE: st.blink_rate}.get(
+            kind, p.blink_rate
+        )
         if t >= e.next_blink and t >= e.closed_until:
-            dur = rng.uniform(0.2, 0.35) if fatigue else rng.uniform(0.1, 0.2)
+            dur = rng.uniform(*st.blink_duration) if fatigue else rng.uniform(0.1, 0.2)
             e.closed_until = t + dur
             e.next_blink = t + dur + rng.expovariate(rate / 60.0)
-        if fatigue and t >= e.next_long:
-            e.closed_until = t + rng.uniform(1.2, 2.5)  # prolonged closure
-            e.next_long = t + rng.uniform(40.0, 80.0)
-        if fatigue and t >= e.next_mouth:
+        if fatigue and st.long_every is not None and t >= e.next_long:
+            e.closed_until = t + rng.uniform(*st.long_duration)  # prolonged closure
+            e.next_long = t + rng.uniform(*st.long_every)
+        if fatigue and st.mouth_every is not None and t >= e.next_mouth:
             e.mouth_until = t + rng.uniform(1.8, 3.0)  # long mouth opening
-            e.next_mouth = t + rng.uniform(60.0, 120.0)
+            e.next_mouth = t + rng.uniform(*st.mouth_every)
         if kind is Kind.WORK and t >= e.next_down:
             e.down_until = t + rng.uniform(*p.look_down_for)
             e.next_down = e.down_until + rng.expovariate(1.0 / p.look_down_every)
@@ -144,7 +166,7 @@ class Generator:
                 (ObservationStatus.MISSING_FRAME, ObservationStatus.POOR_TRACKING)
             )
             return PerceptionObservation(status, t, face_count=int(status.value == "poor_tracking"))
-        f = self._features(t, ph.kind)
+        f = self._features(t, ph.kind, ph.style)
         snap = self.temporal.update(t, f)
         return PerceptionObservation(
             ObservationStatus.VALID, t, face_count=1, features=f, temporal=snap, quality=0.9
@@ -195,7 +217,8 @@ class Generator:
                             t,
                             present=ph.kind not in (Kind.AWAY, Kind.LOCKED),
                             active=ph.kind in (Kind.WORK, Kind.FATIGUE),
-                            fatigue=ph.kind is Kind.FATIGUE,
+                            fatigue=ph.kind is Kind.FATIGUE
+                            and (ph.style is None or ph.style.is_fatigue),
                             label=ph.label or ph.kind.value,
                         ),
                     )

@@ -563,3 +563,30 @@ def test_camera_off_human_state_still_ticks(rig: Rig) -> None:
     assert last.sensors.camera.value == "disabled"
     assert last.fatigue.state == "insufficient"
     assert last.activity.state == "unknown"  # no activity sensor in this test
+
+
+def test_preferences_persist_and_camera_still_starts_off(tmp_path: Path) -> None:
+    """Phase 3.1: quiet mode and the break reminder survive a restart; the
+    camera never does."""
+    from moyena import config as cfg  # noqa: PLC0415
+
+    r = Rig(tmp_path)
+    try:
+        assert r.app.menu.quiet_action is not None
+        assert r.app.menu.break_reminder_action is not None
+        assert r.app.menu.break_reminder_action.isChecked()
+        r.app.menu.quiet_action.trigger()
+        r.app.menu.break_reminder_action.trigger()
+        r.enable_and_wait_present()
+    finally:
+        r.app.lifecycle.stop()
+    saved = cfg.load(tmp_path / "config.toml").companion
+    assert saved.quiet_mode and not saved.break_reminder
+    r2 = Rig(tmp_path)
+    try:
+        assert r2.app.state.quiet
+        assert r2.app.menu.quiet_action is not None and r2.app.menu.quiet_action.isChecked()
+        assert not r2.app.state.engine.policy.config.session_reminder
+        assert not r2.app.perception.enabled and r2.camera_factory_calls == 0
+    finally:
+        r2.app.lifecycle.stop()
