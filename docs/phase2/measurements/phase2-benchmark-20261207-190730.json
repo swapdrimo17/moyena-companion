@@ -1,0 +1,165 @@
+{
+  "machine": {
+    "platform": "macOS-26.0.1-arm64-arm-64bit",
+    "machine": "arm64",
+    "python": "3.11.18"
+  },
+  "started": "2026-12-07T19:07:31-0500",
+  "baseline_cpu_pct": 3.88,
+  "baseline_rss_mb": 36.015625,
+  "camera_active": false,
+  "camera_detail": "Camera access is off for the app that started Moyena. Allow it in System Settings > Privacy & Security > Camera, then turn the camera on again.",
+  "enable_to_active_s": null,
+  "camera_open_to_first_frame_s": null,
+  "active": {
+    "seconds": 120.0,
+    "cpu_pct": 6.34,
+    "observations": 0,
+    "status_counts": {},
+    "updates_per_s": 0.0,
+    "valid_per_s": 0.0,
+    "inference": {
+      "mean_ms": null,
+      "p95_ms": null,
+      "max_ms": null
+    },
+    "capture_to_result": {
+      "mean_ms": null,
+      "p95_ms": null,
+      "max_ms": null
+    },
+    "frames": null,
+    "rss_mb_over_time": [
+      [
+        0.1,
+        67.4
+      ],
+      [
+        5.0,
+        49.4
+      ],
+      [
+        10.0,
+        51.3
+      ],
+      [
+        15.0,
+        42.6
+      ],
+      [
+        20.0,
+        42.4
+      ],
+      [
+        25.0,
+        56.9
+      ],
+      [
+        30.0,
+        47.2
+      ],
+      [
+        35.0,
+        41.8
+      ],
+      [
+        40.0,
+        37.4
+      ],
+      [
+        45.0,
+        36.5
+      ],
+      [
+        50.0,
+        36.4
+      ],
+      [
+        55.0,
+        36.4
+      ],
+      [
+        60.0,
+        36.0
+      ],
+      [
+        65.0,
+        33.5
+      ],
+      [
+        70.0,
+        33.2
+      ],
+      [
+        75.0,
+        34.7
+      ],
+      [
+        80.0,
+        33.1
+      ],
+      [
+        85.0,
+        33.8
+      ],
+      [
+        90.0,
+        32.7
+      ],
+      [
+        95.0,
+        32.9
+      ],
+      [
+        100.0,
+        32.0
+      ],
+      [
+        105.0,
+        32.5
+      ],
+      [
+        110.0,
+        32.5
+      ],
+      [
+        115.0,
+        32.6
+      ]
+    ],
+    "network_sockets_lsof": "none",
+    "diagnostics_png": "measurements/phase2-diagnostics-20261207-190730.png"
+  },
+  "paused": {
+    "camera_released": true,
+    "threads": [],
+    "cpu_pct": 1.67
+  },
+  "hidden": {
+    "camera_released": true,
+    "threads": [],
+    "cpu_pct": 1.57
+  },
+  "cycles": {
+    "count": 10,
+    "reached_active": 0,
+    "enable_to_active": {
+      "mean_ms": null,
+      "p95_ms": null,
+      "max_ms": null
+    },
+    "disable_and_join": {
+      "mean_ms": 22.72,
+      "p95_ms": 60.03,
+      "max_ms": 61.42
+    },
+    "threads_before": 1,
+    "threads_after": 1,
+    "perception_threads_after": []
+  },
+  "shutdown": {
+    "seconds": 0.146,
+    "perception_threads_after": []
+  },
+  "peak_rss_mb": 107.4
+}
