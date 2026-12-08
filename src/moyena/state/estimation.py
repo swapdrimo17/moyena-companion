@@ -1,0 +1,305 @@
+"""Rule-based, interpretable human-state estimation in separate dimensions.
+
+Presence, activity and fatigue evidence are estimated independently; nothing
+forces them into one mutually exclusive state. Every rule below is written so
+that a person can read the estimate's ``evidence`` and see why it holds.
+
+Principles:
+* Missing sensors abstain; they never count as evidence about the user.
+* A state must hold for a minimum time before it is reported (hysteresis),
+  and strong evidence (keyboard or mouse input) beats weak evidence.
+* Fatigue evidence needs several independent indicators at once, sustained
+  for a minimum time. No single blink, closure, mouth opening or idle period
+  can raise it. It describes evidence, not a diagnosis.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from moyena.interpretation.presence import Presence
+from moyena.state.baseline import BaselineSnapshot, BaselineStatus
+from moyena.state.evidence import EvidenceSnapshot
+from moyena.state.schema import (
+    ActivityState,
+    Estimate,
+    FatigueEvidence,
+    PresenceState,
+    Reliability,
+    SensorStatus,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Context:
+    """Everything an estimator may look at for one tick."""
+
+    now: float
+    evidence: EvidenceSnapshot
+    baseline: BaselineSnapshot
+    camera: SensorStatus
+    camera_presence: Presence  # debounced camera-only presence
+    activity_sensor: SensorStatus
+    screen_locked: bool | None
+    seconds_since_wake: float | None  # None if no sleep seen this session
+
+
+@dataclass(frozen=True, slots=True)
+class _Verdict:
+    state: str
+    evidence: tuple[str, ...]
+    reliability: Reliability
+    coverage: float
+    abstain: str | None = None
+
+
+class _Tracked:
+    """Holds a dimension's current state, when it began and why it changed."""
+
+    def __init__(self, dimension: str, initial: str) -> None:
+        self.dimension = dimension
+        self.state = initial
+        self.since: float | None = None
+        self.reason: str | None = None
+        self._candidate: str | None = None
+        self._candidate_since = 0.0
+
+    def propose(self, now: float, v: _Verdict, dwell: float) -> Estimate:
+        """Adopt ``v.state`` once it has been proposed continuously for ``dwell``."""
+        if self.since is None:
+            self.since = now
+        if v.state == self.state:
+            self._candidate = None
+        else:
+            if self._candidate != v.state:
+                self._candidate, self._candidate_since = v.state, now
+            if now - self._candidate_since >= dwell:
+                self.reason = f"{self.state} -> {v.state}: " + (
+                    "; ".join(v.evidence) or v.abstain or "no evidence"
+                )
+                self.state, self.since, self._candidate = v.state, now, None
+        current = v if v.state == self.state else None
+        return Estimate(
+            dimension=self.dimension,
+            state=self.state,
+            evidence=current.evidence if current else (f"holding; {v.state} pending",),
+            coverage=v.coverage,
+            reliability=current.reliability if current else Reliability.LOW,
+            timestamp=now,
+            since=self.since,
+            abstain_reason=current.abstain if current else None,
+            transition_reason=self.reason,
+        )
+
+
+# -- presence ------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class PresenceConfig:
+    input_present: float = 5.0  # input this recent means someone is at the computer
+    camera_absent_idle: float = 30.0  # camera "away" counts only without recent input
+    idle_absent: float = 900.0  # without a camera: this much idle reads as away (low)
+    leave_dwell: float = 5.0  # PRESENT -> ABSENT must hold this long
+    unknown_dwell: float = 30.0  # PRESENT/ABSENT -> UNKNOWN must hold this long
+
+
+class PresenceEstimator:
+    def __init__(self, config: PresenceConfig | None = None) -> None:
+        self.config = config or PresenceConfig()
+        self._t = _Tracked("presence", PresenceState.UNKNOWN.value)
+
+    @property
+    def state(self) -> PresenceState:
+        return PresenceState(self._t.state)
+
+    def reset(self) -> None:
+        self._t = _Tracked("presence", PresenceState.UNKNOWN.value)
+
+    def _verdict(self, ctx: Context) -> _Verdict:
+        c = self.config
+        idle = ctx.evidence.seconds_since_input
+        w15 = ctx.evidence.windows[15]
+        coverage = max(w15.face_seen_coverage, w15.activity_coverage)
+        if ctx.screen_locked:
+            return _Verdict("absent", ("screen locked",), Reliability.HIGH, coverage)
+        if idle is not None and idle <= c.input_present:
+            return _Verdict(
+                "present", (f"keyboard/mouse input {idle:.0f} s ago",), Reliability.HIGH, coverage
+            )
+        if ctx.camera_presence is Presence.PRESENT:
+            rel = Reliability.HIGH if w15.face_seen_coverage >= 0.5 else Reliability.MEDIUM
+            return _Verdict("present", ("face in view",), rel, coverage)
+        if ctx.camera_presence is Presence.ABSENT and (
+            idle is None or idle >= c.camera_absent_idle
+        ):
+            facts = ["no face in view"]
+            if idle is not None:
+                facts.append(f"no input for {idle:.0f} s")
+            return _Verdict("absent", tuple(facts), Reliability.MEDIUM, coverage)
+        if idle is not None and idle >= c.idle_absent:
+            return _Verdict(
+                "absent",
+                (f"no input for {idle / 60:.0f} min", "no camera evidence"),
+                Reliability.LOW,
+                coverage,
+            )
+        reasons = []
+        if ctx.camera is not SensorStatus.AVAILABLE:
+            reasons.append(f"camera {ctx.camera.value}")
+        elif ctx.camera_presence is not Presence.ABSENT:
+            reasons.append(f"camera presence {ctx.camera_presence.value}")
+        if idle is None:
+            reasons.append("idle time unknown")
+        else:
+            reasons.append(f"no input for {idle:.0f} s (could be reading or away)")
+        return _Verdict("unknown", (), Reliability.LOW, coverage, "; ".join(reasons))
+
+    def update(self, ctx: Context) -> Estimate:
+        v = self._verdict(ctx)
+        c = self.config
+        current = self._t.state
+        if v.state == "unknown":
+            dwell = c.unknown_dwell
+        elif v.state == "absent" and current == "present":
+            dwell = 0.0 if ctx.screen_locked else c.leave_dwell
+        else:
+            dwell = 0.0  # arriving, or confirming, is immediate on positive evidence
+        return self._t.propose(ctx.now, v, dwell)
+
+
+# -- activity ------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityConfig:
+    active_below: float = 60.0  # seconds since input
+    idle_above: float = 120.0  # hysteresis band between the two
+
+
+class ActivityEstimator:
+    def __init__(self, config: ActivityConfig | None = None) -> None:
+        self.config = config or ActivityConfig()
+        self._t = _Tracked("activity", ActivityState.UNKNOWN.value)
+
+    @property
+    def state(self) -> ActivityState:
+        return ActivityState(self._t.state)
+
+    def reset(self) -> None:
+        self._t = _Tracked("activity", ActivityState.UNKNOWN.value)
+
+    def update(self, ctx: Context) -> Estimate:
+        c = self.config
+        idle = ctx.evidence.seconds_since_input
+        cov = ctx.evidence.windows[60].activity_coverage
+        if ctx.screen_locked:
+            v = _Verdict("idle", ("screen locked",), Reliability.HIGH, cov)
+        elif idle is None:
+            why = (
+                "activity sensor not available on this system"
+                if ctx.activity_sensor is not SensorStatus.AVAILABLE
+                else "no recent activity reading"
+            )
+            v = _Verdict("unknown", (), Reliability.LOW, cov, why)
+        elif idle < c.active_below:
+            v = _Verdict("active", (f"input {idle:.0f} s ago",), Reliability.HIGH, cov)
+        elif idle >= c.idle_above:
+            v = _Verdict("idle", (f"no input for {idle:.0f} s",), Reliability.HIGH, cov)
+        else:  # inside the hysteresis band: keep whatever we had
+            kept = self._t.state if self._t.state != "unknown" else "active"
+            v = _Verdict(kept, (f"no input for {idle:.0f} s (holding)",), Reliability.MEDIUM, cov)
+        return self._t.propose(ctx.now, v, 0.0)
+
+
+# -- fatigue evidence ------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class FatigueConfig:
+    window: int = 300
+    min_eye_seconds: float = 120.0  # eye state measurable this long in the window
+    prolonged_closures: int = 2
+    slow_closures: int = 3
+    blink_rate_ratio: float = 1.5  # vs the personal typical rate
+    blink_rate_margin: float = 6.0  # and at least this many more per minute
+    blink_duration_ratio: float = 1.3
+    blink_duration_min_blinks: int = 10
+    long_mouth_openings: int = 2
+    min_indicators: int = 2
+    raise_after: float = 60.0  # indicators must hold this long before ELEVATED
+    clear_after: float = 120.0  # and must be gone this long before LOW again
+
+
+class FatigueEstimator:
+    def __init__(self, config: FatigueConfig | None = None) -> None:
+        self.config = config or FatigueConfig()
+        self.reset()
+
+    @property
+    def state(self) -> FatigueEvidence:
+        return FatigueEvidence(self._t.state)
+
+    def reset(self) -> None:
+        self._t = _Tracked("fatigue", FatigueEvidence.INSUFFICIENT.value)
+
+    def indicators(self, ctx: Context) -> list[str]:
+        """Independent indicators present in the window (each a readable fact)."""
+        c = self.config
+        w = ctx.evidence.windows[c.window]
+        b = ctx.baseline
+        found = []
+        if w.prolonged_closures >= c.prolonged_closures:
+            found.append(f"{w.prolonged_closures} eye closures over 1 s in 5 min")
+        if w.slow_closures >= c.slow_closures:
+            found.append(f"{w.slow_closures} slow eye closures (0.5-1 s) in 5 min")
+        if (
+            w.blink_rate is not None
+            and b.blink_rate is not None
+            and (
+                w.blink_rate >= b.blink_rate * c.blink_rate_ratio
+                and w.blink_rate - b.blink_rate >= c.blink_rate_margin
+            )
+        ):
+            found.append(f"blink rate {w.blink_rate:.0f}/min vs usual {b.blink_rate:.0f}/min")
+        if (
+            w.mean_blink_duration is not None
+            and b.blink_duration is not None
+            and w.blinks >= c.blink_duration_min_blinks
+            and w.mean_blink_duration >= b.blink_duration * c.blink_duration_ratio
+        ):
+            found.append(
+                f"blinks {w.mean_blink_duration * 1000:.0f} ms vs usual "
+                f"{b.blink_duration * 1000:.0f} ms"
+            )
+        if w.long_mouth_openings >= c.long_mouth_openings:
+            found.append(f"{w.long_mouth_openings} long mouth openings in 5 min")
+        return found
+
+    def update(self, ctx: Context) -> Estimate:
+        c = self.config
+        w = ctx.evidence.windows[c.window]
+        coverage = round(w.eye_known_seconds / c.window, 4)
+        reasons = []
+        if ctx.camera is not SensorStatus.AVAILABLE:
+            reasons.append(f"camera {ctx.camera.value}")
+        if w.eye_known_seconds < c.min_eye_seconds:
+            reasons.append(
+                f"eyes measurable {w.eye_known_seconds:.0f} s of the last 5 min "
+                f"(need {c.min_eye_seconds:.0f} s)"
+            )
+        if ctx.baseline.status is not BaselineStatus.READY:
+            reasons.append(f"personal baseline {ctx.baseline.status.value}")
+        if reasons:
+            v = _Verdict("insufficient", (), Reliability.LOW, coverage, "; ".join(reasons))
+            return self._t.propose(ctx.now, v, 0.0)
+        found = self.indicators(ctx)
+        rel = Reliability.HIGH if coverage >= 0.7 else Reliability.MEDIUM
+        if len(found) >= c.min_indicators:
+            v = _Verdict("elevated", tuple(found), rel, coverage)
+            dwell = c.raise_after
+        else:
+            facts = tuple(found) or ("no indicator present",)
+            v = _Verdict("low", facts, rel, coverage)
+            dwell = c.clear_after if self._t.state == "elevated" else 0.0
+        return self._t.propose(ctx.now, v, dwell)
