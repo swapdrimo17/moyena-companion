@@ -320,7 +320,7 @@ On the Mac, camera off, from `state_session.py`: the engine tick averaged 5.0 ms
 
 ```
 6002ef4 Merge Phase 2.1 fixes (eye threshold, report) into Phase 3
-(next)  Phase 3: follow the real pitch direction; report update
+b107854 Phase 3: follow the real pitch direction; finalize the report
 0dcf4a5 Phase 3 report: add Rimo's 30-minute camera-off session on the Mac
 6789e67 Add the Phase 3 report draft and synthetic evaluation results
 2513110 Add the Phase 3 synthetic evaluation and a voluntary local session script
