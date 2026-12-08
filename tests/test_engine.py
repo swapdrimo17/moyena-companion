@@ -195,3 +195,54 @@ def test_stop_is_fast_and_safe_when_never_started() -> None:
     started = time.monotonic()
     engine.stop()
     assert time.monotonic() - started < 0.5
+
+
+# -- Phase 2.1: shutdown safety (A4) ----------------------------------------
+
+SHORT = EngineConfig(
+    failures_before_reconnect=3, reconnect_delays=(0.02,), join_timeout=0.2, take_timeout=0.05
+)
+
+
+def test_stuck_camera_read_is_reported_not_hidden() -> None:
+    cam = FakeCamera()
+    sink = Sink()
+    engine = PerceptionEngine(lambda: cam, FakeExtractor, sink, config=SHORT)
+    engine.start()
+    wait_for(lambda: engine.state is CameraState.ACTIVE)
+    cam.stuck.set()
+    time.sleep(0.05)
+    assert engine.stop() is False
+    assert engine.state is CameraState.RELEASE_UNCONFIRMED
+    assert CameraState.DISABLED not in sink.states[sink.states.index(CameraState.ACTIVE) :]
+    assert not engine.release_confirmed
+    assert engine.start() is False  # never a second worker on the same device
+    assert not engine.reap()
+    cam.unstick.set()  # the driver eventually returns
+    wait_for(engine.reap)
+    assert engine.state is CameraState.DISABLED
+    assert cam.release_calls == 1 and not cam.is_open
+    assert engine.start() is True
+    wait_for(lambda: engine.state is CameraState.ACTIVE)
+    assert engine.stop() is True
+
+
+def test_failed_release_is_not_reported_as_disabled() -> None:
+    cam = FakeCamera()
+    engine = PerceptionEngine(lambda: cam, FakeExtractor, Sink(), config=SHORT)
+    engine.start()
+    wait_for(lambda: engine.state is CameraState.ACTIVE)
+    cam.fail_release = True
+    assert engine.stop() is False
+    assert engine.state is CameraState.RELEASE_UNCONFIRMED
+
+
+def test_stop_timing_with_one_second_reads() -> None:
+    """OpenCV's AVFoundation read waits at most 1 s; the 3 s default join covers it."""
+    cam = FakeCamera(read_delay=1.0)
+    engine = PerceptionEngine(lambda: cam, FakeExtractor, Sink())
+    engine.start()
+    wait_for(lambda: cam.read_calls >= 1 or cam.open_calls >= 1)
+    started = time.monotonic()
+    assert engine.stop() is True
+    assert time.monotonic() - started < EngineConfig().join_timeout

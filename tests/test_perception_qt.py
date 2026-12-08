@@ -390,3 +390,55 @@ def test_answer_after_user_turned_camera_off_is_ignored(tmp_path: Path) -> None:
     assert r.controller.camera_state is CameraState.DISABLED
     assert r.camera.open_calls == 0
     r.controller.shutdown()
+
+
+def test_stuck_camera_shows_release_unconfirmed_until_it_exits(tmp_path: Path) -> None:
+    """Phase 2.1 A4: the app must not claim the camera is off while a worker
+    may still hold it, and must not start a second session meanwhile."""
+    from moyena.core.event_bus import EventBus  # noqa: PLC0415
+    from moyena.core.lifecycle import Lifecycle  # noqa: PLC0415
+    from moyena.perception.engine import EngineConfig  # noqa: PLC0415
+
+    create_qt_app([])
+    bus = EventBus()
+    lifecycle = Lifecycle(bus)
+    lifecycle.start()
+    states: list[CameraState] = []
+    bus.subscribe(CameraStateChanged, lambda e: states.append(e.current))
+    cam = FakeCamera()
+    factory_calls: list[int] = []
+
+    def camera_factory() -> FakeCamera:
+        factory_calls.append(1)
+        return cam
+
+    controller = PerceptionController(
+        bus,
+        lifecycle,
+        PerceptionSettings(),
+        tmp_path / "unused.task",
+        camera_factory=camera_factory,
+        extractor_factory=FakeExtractor,
+        engine_config=EngineConfig(join_timeout=0.2, take_timeout=0.05),
+    )
+    try:
+        controller.set_enabled(True)
+        pump(lambda: controller.camera_state is CameraState.ACTIVE)
+        cam.stuck.set()
+        time.sleep(0.05)
+        controller.set_enabled(False)
+        assert controller.camera_state is CameraState.RELEASE_UNCONFIRMED
+        assert states[-1] is CameraState.RELEASE_UNCONFIRMED
+        assert not controller.release_confirmed
+        controller.set_enabled(True)  # user tries again at once
+        assert len(factory_calls) == 1 and not controller.running
+        cam.stuck.clear()
+        cam.unstick.set()
+        # Reaper sees the exit, reports DISABLED, then honours the pending enable.
+        pump(lambda: controller.camera_state is CameraState.ACTIVE)
+        assert CameraState.DISABLED in states[states.index(CameraState.RELEASE_UNCONFIRMED) :]
+        assert len(factory_calls) == 2
+    finally:
+        cam.unstick.set()
+        assert controller.shutdown() is True
+    assert perception_threads() == []

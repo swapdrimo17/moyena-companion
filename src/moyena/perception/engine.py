@@ -12,7 +12,13 @@ The sink is called from the worker threads. The Qt bridge forwards to the UI
 thread; nothing here touches Qt or the event bus.
 
 ``stop()`` is deterministic: it signals both threads, wakes them, joins them
-with a timeout, and only then reports DISABLED.
+with a timeout, and only then reports DISABLED. Python cannot cancel a thread
+that is blocked inside native camera code, so the guarantee rests on every
+blocking call being bounded: OpenCV's AVFoundation backend waits at most 1 s
+per ``read()`` (``grabFrame(1)`` in cap_avfoundation_mac.mm). If a worker still
+does not exit, or the camera's ``release()`` never returned, ``stop()`` reports
+RELEASE_UNCONFIRMED instead of DISABLED and the engine refuses to start again
+until the old workers are gone (``reap()``).
 """
 
 from __future__ import annotations
@@ -86,6 +92,8 @@ class PerceptionEngine:
         self._stop = threading.Event()
         self._buffer = LatestFrameBuffer()
         self._threads: list[threading.Thread] = []
+        self._lingering: list[threading.Thread] = []  # workers that missed the deadline
+        self._released = threading.Event()  # set once the capture thread let go
         self._captured = self._failures = self._reconnects = 0
 
     # -- control (any thread, normally the UI thread) --------------------
@@ -99,6 +107,21 @@ class PerceptionEngine:
     def running(self) -> bool:
         return any(t.is_alive() for t in self._threads)
 
+    @property
+    def release_confirmed(self) -> bool:
+        """False while a stopped worker may still hold the camera."""
+        return not any(t.is_alive() for t in self._lingering)
+
+    def reap(self) -> bool:
+        """Forget lingering workers that have since exited. Returns True when
+        none remain, and then reports DISABLED."""
+        self._lingering = [t for t in self._lingering if t.is_alive()]
+        if self._lingering:
+            return False
+        if self.state is CameraState.RELEASE_UNCONFIRMED:
+            self._set_state(CameraState.DISABLED, "camera released late")
+        return True
+
     def stats(self) -> EngineStats:
         return EngineStats(
             frames_captured=self._captured,
@@ -108,17 +131,25 @@ class PerceptionEngine:
             reconnects=self._reconnects,
         )
 
-    def start(self) -> None:
-        """Start both workers. Calling it while running does nothing."""
+    def start(self) -> bool:
+        """Start both workers. Calling it while running does nothing. Refuses
+        (returns False) while workers from a previous run may hold the camera."""
         if self.running:
-            return
+            return True
+        if not self.reap():
+            log.error("Not starting: a previous camera worker has not exited")
+            return False
         self._stop = threading.Event()
+        self._released = threading.Event()
         self._buffer = LatestFrameBuffer()
         self._captured = self._failures = self._reconnects = 0
-        stop, buffer = self._stop, self._buffer
+        stop, buffer, released = self._stop, self._buffer, self._released
         self._threads = [
             threading.Thread(
-                target=self._capture_loop, args=(stop, buffer), name="moyena-capture", daemon=True
+                target=self._capture_loop,
+                args=(stop, buffer, released),
+                name="moyena-capture",
+                daemon=True,
             ),
             threading.Thread(
                 target=self._inference_loop,
@@ -130,28 +161,38 @@ class PerceptionEngine:
         self._set_state(CameraState.STARTING)
         for t in self._threads:
             t.start()
+        return True
 
     def stop(self) -> bool:
-        """Stop and join both workers. Returns True if both exited in time."""
+        """Stop and join both workers. Returns True if both exited in time and the
+        camera was released; otherwise reports RELEASE_UNCONFIRMED."""
         if not self._threads:
-            self._set_state(CameraState.DISABLED)
-            return True
+            if self.reap():
+                self._set_state(CameraState.DISABLED)
+                return True
+            return False
         self._stop.set()
         self._buffer.close()
-        deadline = self._clock() + self.config.join_timeout
-        clean = True
+        deadline = time.monotonic() + self.config.join_timeout
         for t in self._threads:
-            t.join(max(0.0, deadline - self._clock()))
-            if t.is_alive():
-                clean = False
-                log.error(
-                    "Perception thread %s did not stop within %.1f s",
-                    t.name,
-                    self.config.join_timeout,
-                )
+            t.join(max(0.0, deadline - time.monotonic()))
+        late = [t for t in self._threads if t.is_alive()]
         self._threads = []
+        self._lingering.extend(late)
+        if late or not self._released.is_set():
+            names = ", ".join(t.name for t in late) or "none"
+            log.error(
+                "Camera release not confirmed %.1f s after stop (still running: %s)",
+                self.config.join_timeout,
+                names,
+            )
+            self._set_state(
+                CameraState.RELEASE_UNCONFIRMED,
+                f"worker did not stop within {self.config.join_timeout:.0f} s ({names})",
+            )
+            return False
         self._set_state(CameraState.DISABLED)
-        return clean
+        return True
 
     # -- shared helpers ---------------------------------------------------
 
@@ -177,7 +218,9 @@ class PerceptionEngine:
 
     # -- capture thread ---------------------------------------------------
 
-    def _capture_loop(self, stop: threading.Event, buffer: LatestFrameBuffer) -> None:
+    def _capture_loop(
+        self, stop: threading.Event, buffer: LatestFrameBuffer, released: threading.Event
+    ) -> None:
         camera: CameraSource | None = None
         attempt = 0
         sequence = 0
@@ -211,8 +254,12 @@ class PerceptionEngine:
             buffer.interrupt(self._clock())
             self._set_state(CameraState.UNAVAILABLE, "camera error; see log")
         finally:
-            if camera is not None:
-                camera.release()
+            try:
+                if camera is not None:
+                    camera.release()
+                released.set()
+            except Exception:
+                log.exception("Camera release failed")
             # If capture ended on its own (permission denied, error), end inference too.
             stop.set()
             buffer.close()

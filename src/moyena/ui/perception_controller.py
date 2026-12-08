@@ -13,6 +13,9 @@ Rules enforced here:
   delivered, so the event queue cannot grow.
 * A watchdog publishes STALE when the camera is supposedly on but no result has
   arrived for ``stale_after`` seconds.
+* If stopping cannot confirm that the camera was released (a worker missed its
+  deadline), the state is RELEASE_UNCONFIRMED, not DISABLED, and the camera
+  cannot be restarted until a reaper timer sees the old workers exit.
 """
 
 from __future__ import annotations
@@ -30,7 +33,7 @@ from moyena.core.event_bus import EventBus
 from moyena.core.events import PausedChanged, VisibilityChanged
 from moyena.core.lifecycle import Lifecycle
 from moyena.perception.camera import CameraSettings, CameraSource, OpenCVCamera
-from moyena.perception.engine import EngineStats, PerceptionEngine
+from moyena.perception.engine import EngineConfig, EngineStats, PerceptionEngine
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
 from moyena.perception.landmarks import LandmarkExtractor, MediaPipeFaceLandmarker
 from moyena.perception.macos_camera import (
@@ -91,8 +94,10 @@ class PerceptionController(QObject):
         stale_after: float = 1.0,
         authorization: AuthorizationCheck | None = None,
         request_access: AccessRequest | None = None,
+        engine_config: EngineConfig | None = None,
     ) -> None:
         super().__init__()
+        self._engine_config = engine_config
         self._bus = bus
         self._lifecycle = lifecycle
         self._model_path = model_path
@@ -134,6 +139,12 @@ class PerceptionController(QObject):
         self._watchdog.setInterval(max(1, round(stale_after * 1000)))
         self._watchdog.timeout.connect(self._on_watchdog)
 
+        # Checks whether workers that missed the stop deadline have exited since.
+        self._lingering: PerceptionEngine | None = None
+        self._reaper = QTimer(self)
+        self._reaper.setInterval(500)
+        self._reaper.timeout.connect(self._reap)
+
         self._unsubscribe = [
             bus.subscribe(PausedChanged, lambda _e: self._reconcile()),
             bus.subscribe(VisibilityChanged, lambda _e: self._reconcile()),
@@ -163,6 +174,10 @@ class PerceptionController(QObject):
         return self._last_init_seconds
 
     @property
+    def release_confirmed(self) -> bool:
+        return self._lingering is None
+
+    @property
     def model_available(self) -> bool:
         return self._model_path.is_file()
 
@@ -181,13 +196,18 @@ class PerceptionController(QObject):
     def toggle(self) -> None:
         self.set_enabled(not self._enabled)
 
-    def shutdown(self) -> None:
-        """Stop everything; used by the app's shutdown hook."""
+    def shutdown(self) -> bool:
+        """Stop everything; used by the app's shutdown hook. Returns False when
+        camera release could not be confirmed (the OS releases the device when
+        the process exits; the caller logs it)."""
         self._enabled = False
         self._stop_engine()
+        self._reap()
+        self._reaper.stop()
         for unsubscribe in self._unsubscribe:
             unsubscribe()
         self._unsubscribe = []
+        return self._lingering is None
 
     # -- engine management -------------------------------------------------
 
@@ -204,6 +224,9 @@ class PerceptionController(QObject):
     def _start_engine(self) -> None:
         if self._engine is not None:
             return
+        if self._lingering is not None:
+            log.error("Camera not started: the previous session has not released it")
+            return  # state stays RELEASE_UNCONFIRMED; the reaper retries
         if self._needs_model_file and not self.model_available:
             log.error("Face landmarker model missing at %s", self._model_path)
             self._report_unavailable(
@@ -218,6 +241,7 @@ class PerceptionController(QObject):
             self._camera_factory,
             self._extractor_factory,
             _SessionSink(self, self._generation),
+            config=self._engine_config,
         )
         self._engine = engine
         engine.start()
@@ -269,7 +293,7 @@ class PerceptionController(QObject):
     def _stop_engine(self) -> None:
         engine = self._engine
         if engine is None:
-            if self._camera_state is not CameraState.DISABLED:
+            if self._camera_state is not CameraState.DISABLED and self._lingering is None:
                 self._publish_disabled()
             return
         # Invalidate the session first, so nothing it still sends gets through.
@@ -284,7 +308,34 @@ class PerceptionController(QObject):
         log.info(
             "Perception stopped in %.0f ms (clean=%s)", (time.monotonic() - started) * 1000, clean
         )
+        if not clean:
+            self._lingering = engine
+            self._set_camera_state(
+                CameraStateChanged(
+                    self._camera_state,
+                    CameraState.RELEASE_UNCONFIRMED,
+                    "camera worker did not stop in time; release not confirmed",
+                )
+            )
+            self._bus.publish(
+                PerceptionObservation(ObservationStatus.CAMERA_UNAVAILABLE, time.monotonic())
+            )
+            self._reaper.start()
+            return
         self._publish_disabled()
+
+    def _reap(self) -> None:
+        engine = self._lingering
+        if engine is None:
+            self._reaper.stop()
+            return
+        if not engine.reap():
+            return
+        log.warning("Camera released late by the previous session")
+        self._lingering = None
+        self._reaper.stop()
+        self._publish_disabled()
+        self._reconcile()
 
     def _publish_disabled(self) -> None:
         self._set_camera_state(CameraStateChanged(self._camera_state, CameraState.DISABLED))

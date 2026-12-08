@@ -43,6 +43,7 @@ _CAMERA_STATUS = {
     CameraState.RECONNECTING: "reconnecting",
     CameraState.UNAVAILABLE: "unavailable",
     CameraState.PERMISSION_DENIED: "access denied",
+    CameraState.RELEASE_UNCONFIRMED: "stopping; release not confirmed",
 }
 
 
@@ -125,7 +126,7 @@ class MoyenaApp:
         self.lifecycle.add_shutdown_hook("save config", self._save_config)
         # Hooks run newest first: the camera is released before anything else.
         self.lifecycle.add_shutdown_hook("close diagnostics", self._close_diagnostics)
-        self.lifecycle.add_shutdown_hook("stop perception", self.perception.shutdown)
+        self.lifecycle.add_shutdown_hook("stop perception", self._stop_perception)
         self._install_signal_handlers()
 
     # -- lifecycle -------------------------------------------------------
@@ -215,6 +216,11 @@ class MoyenaApp:
         if p.enabled and not p.running and p.camera_state is CameraState.DISABLED:
             status = "released while paused or hidden"
         self.menu.refresh_camera(enabled=p.enabled, status=status)
+
+    def _stop_perception(self) -> None:
+        if not self.perception.shutdown():
+            # The OS releases the device when this process exits; say so plainly.
+            log.error("Camera release not confirmed at quit; the OS frees it on exit")
 
     def show_diagnostics(self) -> None:
         if self.diagnostics is None:
