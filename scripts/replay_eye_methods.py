@@ -23,6 +23,13 @@ Methods, each replayed through the real ``TemporalProcessor``:
              "normal" segment, i.e. a calibration at the start): UNKNOWN when
              the pitch moves more than N° in either direction
 
+  thr_F      no pitch gate; eyes count as closed below F x open-eye baseline
+             (shipped 0.65). Real data: closed eyes ~0.02 EAR, looking down
+             ~0.15-0.20, open ~0.29, so a deeper threshold may separate them
+  tilt_F_N   shipped threshold normally, but F x baseline once the pitch is
+             more than N degrees from neutral (deeper closure needed when the
+             head is tilted, instead of abstaining)
+
 Per segment the output also has EAR and pitch percentiles (aggregate only), so
 thresholds can be chosen from the distribution rather than guessed.
 
@@ -41,6 +48,7 @@ import sys
 import time
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -196,6 +204,28 @@ def pitch_shift(neutral: float, both: bool) -> Transform:
     return apply
 
 
+def threshold_config(fraction: float) -> TemporalConfig:
+    return TemporalConfig(
+        eye_gate_pitch_down=None,
+        close_fraction=fraction,
+        open_fraction=min(fraction + 0.15, 0.85),
+    )
+
+
+def tilt_scaler(neutral: float, limit: float, fraction: float) -> Transform:
+    """Scale EAR up when tilted so the shipped 0.65 threshold acts like ``fraction``.
+    Pitch is passed through unchanged (gate disabled in the paired config)."""
+    k = TemporalConfig().close_fraction / fraction
+
+    def apply(_t: float, f: FaceFeatures) -> FaceFeatures:
+        pose = f.head_pose
+        if pose is None or abs(pose.pitch - neutral) <= limit:
+            return f
+        return with_ear(f, f.eye_openness * k, pose)
+
+    return apply
+
+
 def gate_config(limit: float) -> TemporalConfig:
     return TemporalConfig(eye_gate_pitch_down=limit, eye_gate_pitch_release=max(limit - 2.0, 0.5))
 
@@ -282,6 +312,16 @@ def main() -> int:
         n = neutral
         for limit in (4.0, 6.0, 8.0, 10.0):
             methods[f"rel_gate_{limit:g}"] = (gate_config(limit), lambda: pitch_shift(n, both=True))
+    for frac in (0.5, 0.4, 0.3, 0.2):
+        methods[f"thr_{frac:g}"] = (threshold_config(frac), lambda: None)
+    if neutral is not None:
+        n = neutral
+        for frac in (0.4, 0.3):
+            for limit in (3.0, 5.0):
+                methods[f"tilt_{frac:g}_{limit:g}"] = (
+                    NO_GATE,
+                    partial(tilt_scaler, n, limit, frac),
+                )
     result: Row = {
         "source": "private labelled trace (not committed)",
         "neutral_pitch": None if neutral is None else round(neutral, 2),
