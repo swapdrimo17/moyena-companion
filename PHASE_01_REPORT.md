@@ -138,7 +138,7 @@ For reference only (not the Mac): in the Linux container on Qt's offscreen platf
 
 ## 8. Open technical questions
 
-1. **Which GitHub repository is the target?** I need its name and access to verify its identity and push. Note: your home folder `/Users/swapnanildas` is itself a git repository with no remote, and almost everything in it is untracked. `moyena/` is a separate nested repo, so it is unaffected. That home-level repo looks accidental and is worth checking.
+1. **Which GitHub repository is the target?** I need its name and access to verify its identity and push. Note: your home folder (`~`) is itself a git repository with no remote, and almost everything in it is untracked. `moyena/` is a separate nested repo, so it is unaffected. That home-level repo looks accidental and is worth checking.
 2. **Python 3.11 or newer?** Everything works on 3.11. PySide6 6.12 also supports 3.12–3.15. 3.11 security support ends in October 2027.
 3. **Packaging:** when should Moyena become a signed `.app`? That would give it a proper name in Activity Monitor, an `LSUIElement` Info.plist and login-item support.
 4. **Idle animation budget:** is 24 fps breathing and blinking acceptable, or should idle animate in short bursts (for example a blink every few seconds with no frames in between)? The second option cuts idle CPU to near zero.
