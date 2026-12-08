@@ -23,6 +23,7 @@ from moyena.perception.schema import CameraState, ObservationStatus
 class Presence(Enum):
     DISABLED = "disabled"  # camera switched off: no opinion at all
     UNAVAILABLE = "unavailable"  # camera on but not working
+    OBSTRUCTED = "obstructed"  # camera view blocked: no opinion about the user
     UNKNOWN = "unknown"  # camera working, not enough evidence yet
     PRESENT = "present"
     ABSENT = "absent"
@@ -107,6 +108,11 @@ class PresenceTracker:
             self._forget()
             self._set(Presence.UNAVAILABLE)
             return
+        if obs.status is ObservationStatus.CAMERA_OBSTRUCTED:
+            # A covered lens says nothing about the user, so never ABSENT.
+            self._forget()
+            self._set(Presence.OBSTRUCTED)
+            return
         if obs.status in _FACE_SEEN:
             self._last_evidence = t
             self._unseen_since = None
@@ -121,7 +127,9 @@ class PresenceTracker:
                 self._unseen_since = t
             if t - self._unseen_since >= self.absent_after:
                 self._set(Presence.ABSENT)
-        else:  # MISSING_FRAME or STALE: no evidence either way
+        else:  # missing, stale, unusable or too dark: no evidence either way
             self._seen_since = self._unseen_since = None
+            if self._state is Presence.OBSTRUCTED:
+                return  # stays until the view clears and real evidence arrives
             if self._last_evidence is None or t - self._last_evidence >= self.unknown_after:
                 self._set(Presence.UNKNOWN)

@@ -186,3 +186,31 @@ def test_reactions_attach_once(bus: EventBus, clock: FakeClock) -> None:
     assert bus.handler_count(PresenceChanged) == 1
     reactions.detach()
     assert bus.handler_count(PresenceChanged) == 0
+
+
+def test_covered_camera_never_means_absent(bus: EventBus) -> None:
+    """Phase 2 finding: a covered camera read as NO_FACE and the user went ABSENT."""
+    tracker = active_tracker(bus)
+    t = feed(tracker, S.VALID, 0.0, 1.0)
+    assert tracker.state is Presence.PRESENT
+    t = feed(tracker, S.UNUSABLE_FRAME, t, 1.0)
+    t = feed(tracker, S.CAMERA_OBSTRUCTED, t, 30.0)
+    assert tracker.state is Presence.OBSTRUCTED
+    t = feed(tracker, S.UNUSABLE_FRAME, t, 5.0)  # still covered: stays obstructed
+    assert tracker.state is Presence.OBSTRUCTED
+    feed(tracker, S.VALID, t, 1.0)
+    assert tracker.state is Presence.PRESENT
+
+
+def test_low_light_is_not_evidence_of_absence(bus: EventBus) -> None:
+    tracker = active_tracker(bus)
+    t = feed(tracker, S.VALID, 0.0, 1.0)
+    feed(tracker, S.LOW_LIGHT, t, 30.0)
+    assert tracker.state is Presence.UNKNOWN
+
+
+def test_obstruction_shows_the_unavailable_badge(bus: EventBus) -> None:
+    model = CharacterModel(bus)
+    PerceptionReactions(bus, model).attach()
+    bus.publish(PresenceChanged(Presence.PRESENT, Presence.OBSTRUCTED))
+    assert model.awareness is Awareness.UNAVAILABLE

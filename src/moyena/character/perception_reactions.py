@@ -5,6 +5,7 @@ This is deliberately minimal and not the character's personality:
     user appears           -> short GREETING, awareness WATCHING
     user leaves            -> awareness USER_AWAY (character idles)
     camera not working     -> awareness UNAVAILABLE (badge)
+    camera view blocked    -> awareness UNAVAILABLE (badge), never "user away"
     camera switched off    -> awareness OFF (normal Phase 1 behaviour)
 
 Presence is already debounced by ``PresenceTracker``. On top of that, a greeting
@@ -27,6 +28,7 @@ Clock = Callable[[], float]
 _AWARENESS = {
     Presence.DISABLED: Awareness.OFF,
     Presence.UNAVAILABLE: Awareness.UNAVAILABLE,
+    Presence.OBSTRUCTED: Awareness.UNAVAILABLE,
     Presence.UNKNOWN: Awareness.WATCHING,
     Presence.PRESENT: Awareness.WATCHING,
     Presence.ABSENT: Awareness.USER_AWAY,

@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from moyena.core.events import Event
+from moyena.perception.frame_quality import FrameStats
 from moyena.perception.schema import CameraState, FaceFeatures, ObservationStatus
 from moyena.perception.temporal import TemporalSnapshot
 
@@ -31,6 +32,7 @@ class PerceptionObservation(Event):
     latency: float | None = None  # capture to end of processing, seconds
     inference_time: float | None = None  # landmark model time only, seconds
     sequence: int | None = None  # camera frame number in this session
+    frame_stats: FrameStats | None = None  # whole-frame brightness/contrast/detail
 
     def __post_init__(self) -> None:
         valid = self.status is ObservationStatus.VALID

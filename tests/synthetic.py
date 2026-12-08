@@ -82,9 +82,21 @@ def result(*faces: FaceDetection) -> LandmarkResult:
     return LandmarkResult(faces=tuple(faces), frame_width=WIDTH, frame_height=HEIGHT)
 
 
+_TEXTURE = np.random.default_rng(7).integers(30, 220, size=(48, 64, 3), dtype=np.uint8)
+
+
 def frame(value: int = 0) -> Frame:
-    image: Frame = np.full((4, 4, 3), value % 256, dtype=np.uint8)
+    """A small textured frame (a uniform one would read as a covered camera)."""
+    image: Frame = np.roll(_TEXTURE, value % 64, axis=1)
     return image
+
+
+def uniform_frame(level: int = 5, noise: float = 0.0, seed: int = 0) -> Frame:
+    """A featureless frame, like a covered lens, with optional sensor noise."""
+    rng = np.random.default_rng(seed)
+    img = np.full((480, 640, 3), float(level)) + rng.normal(0.0, noise, (480, 640, 3))
+    out: Frame = np.clip(img, 0, 255).astype(np.uint8)
+    return out
 
 
 class FakeCamera:
@@ -106,6 +118,11 @@ class FakeCamera:
         self.is_open = False
         self.threads: set[str] = set()
         self._wake = threading.Event()
+        # Set ``stuck`` to make the next read block (like a wedged driver) until
+        # ``unstick`` is set. ``fail_release`` makes release() raise.
+        self.stuck = threading.Event()
+        self.unstick = threading.Event()
+        self.fail_release = False
 
     def open(self) -> OpenOutcome:
         self.threads.add(threading.current_thread().name)
@@ -117,12 +134,16 @@ class FakeCamera:
     def read(self) -> Frame | None:
         self.threads.add(threading.current_thread().name)
         self._wake.wait(self._delay)  # stands in for waiting on the next frame
+        if self.stuck.is_set():
+            self.unstick.wait()
         n = self.read_calls
         self.read_calls += 1
         return frame(n) if self._reads(n) else None
 
     def release(self) -> None:
         self.threads.add(threading.current_thread().name)
+        if self.fail_release:
+            raise RuntimeError("driver refused to release")
         if self.is_open:
             self.release_calls += 1
         self.is_open = False

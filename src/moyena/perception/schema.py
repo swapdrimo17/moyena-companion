@@ -25,6 +25,9 @@ class CameraState(Enum):
     RECONNECTING = "reconnecting"  # device lost; retrying with backoff
     UNAVAILABLE = "unavailable"  # no device, or it could not be opened
     PERMISSION_DENIED = "permission_denied"  # macOS camera access refused
+    # Stop was requested but a worker did not exit in time, so release of the
+    # device cannot be confirmed. Never reported as DISABLED until it is.
+    RELEASE_UNCONFIRMED = "release_unconfirmed"
 
 
 class ObservationStatus(Enum):
@@ -34,6 +37,9 @@ class ObservationStatus(Enum):
     NO_FACE = "no_face"
     MULTIPLE_FACES = "multiple_faces"
     POOR_TRACKING = "poor_tracking"
+    LOW_LIGHT = "low_light"  # no face found in a dark frame: not evidence of absence
+    UNUSABLE_FRAME = "unusable_frame"  # uniform frame, obstruction not yet confirmed
+    CAMERA_OBSTRUCTED = "camera_obstructed"  # uniform frames for long enough
     MISSING_FRAME = "missing_frame"
     STALE = "stale"
     CAMERA_UNAVAILABLE = "camera_unavailable"
