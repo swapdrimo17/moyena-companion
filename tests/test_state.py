@@ -106,7 +106,7 @@ def test_blink_rate_uses_only_eye_measurable_time() -> None:
     for _ in range(10):
         feed.blink()
         feed.valid(2.35)
-    feed.valid(29.0, feats(0.19, pitch=-22.0))  # looking down: eye state unknown
+    feed.valid(29.0, feats(0.19, pitch=22.0))  # steep look down: eye state unknown
     for o in feed.out:
         agg.add_observation(o)
     w = agg.snapshot(feed.t).windows[60]
@@ -152,7 +152,7 @@ def test_unknown_activity_is_not_inactivity() -> None:
 def test_baseline_learns_only_from_reliable_open_eyes_and_resets() -> None:
     b = PersonalBaseline(BaselineConfig(open_ear_min=50))
     feed = Feed()
-    feed.valid(5.0, feats(0.19, pitch=-25.0))  # pose-gated: not learned
+    feed.valid(5.0, feats(0.19, pitch=25.0))  # pose-gated: not learned
     for o in feed.out:
         b.add_observation(o)
     assert b.snapshot(feed.t).open_ear_samples == 0

@@ -2,14 +2,11 @@
 
 Branch `feat/phase-03-human-state`, pushed and not merged. Phase 4 has not been started.
 
-**Status: draft.** The engine, app integration, diagnostics, tests and the synthetic evaluation are complete. Two items still need Rimo at the Mac:
+**Status: complete, awaiting architectural review.** The engine, app integration, diagnostics, tests, the synthetic evaluation and one voluntary 30-minute session on the Mac (camera off) are done. Every evaluation number below is **exploratory**; none is validated.
 
-- the Phase 2.1 real-camera session, which gates the Phase 2 merge;
-- ~~one voluntary local session~~ (done: 30 minutes on the Mac, camera off, see section 11).
+**Branch base.** Phase 2 is **not yet merged into `main`**: Rimo chose to hold the merge for review of `PHASE_02_1_REPORT.md`. This branch therefore sits on `feat/phase-02-perception` and includes the Phase 2.1 fixes through a merge commit (`6002ef4`). When Phase 2 is merged into `main` with `--no-ff`, its commits stay identical and this branch needs no rebase.
 
-The Phase 2.1 results will be added here. Until then, every evaluation number below is **synthetic and exploratory**.
-
-The branch currently sits on top of `feat/phase-02-perception`. The brief asks for it to be created from `main` after the Phase 2 merge. Phase 2 is merged with `--no-ff`, so its commits stay identical. After the merge, only a rebase onto `main` is needed, and only for any Phase 2.1 fixes made in between.
+**Effect of the Phase 2.1 real-camera findings on this phase.** On the Mac, looking down reads as positive pitch (+2° to +12°), not the large negative pitch assumed here. Phase 2.1 fixed eye state by lowering the closure threshold (0.40 × the open-eye baseline) instead of relying on the pose gate. In this branch, the "looking down" diagnostic share now counts pitch above +5°, the simulator's keyboard glances now use +7° pitch, and two tests that assumed negative pitch were corrected. The synthetic evaluation was re-run: every number is unchanged, but the protection against keyboard glances now comes from the threshold rather than the pose gate.
 
 ## 1. Architecture decisions
 
@@ -216,7 +213,7 @@ As in Phase 2, the window subscribes to updates only while it is open.
 
 ## 10. Test results
 
-- 210 tests pass on Linux: 175 from Phase 2.1 and 35 new.
+- 212 tests pass on Linux: 177 from Phase 2.1 and 35 new.
 - Ruff and strict mypy are clean (73 files).
 - Three consecutive full runs passed.
 - New coverage includes:
@@ -239,11 +236,11 @@ As in Phase 2, the window subscribes to updates only while it is open.
   - no Qt in the package;
   - in Qt: greeting after a confirmed return, click-to-dismiss, the quiet-mode menu, and ticks with the camera off.
 
-Tests have **not yet been run on the Mac** for Phase 3. That will happen in the Mac session.
+Tests have **not been run on the Mac** for this branch; the Phase 2.1 tests were. The first full run in a freshly started container had timing-related failures (14 failed, 27 errors, 157 s run time under load); every later run passed. This is recorded as a flakiness risk of the camera-thread tests, not a Phase 3 defect.
 
 ## 11. Comparative evaluation (B8): synthetic, exploratory
 
-Source: `docs/phase3/evaluation/phase3-synthetic-20261208-043850.json`. It covers 7 scenarios × 3 seeds, about 7.8 simulated hours per seed. Both methods saw identical input streams.
+Source: `docs/phase3/evaluation/phase3-synthetic-20261208-230851.json` (re-run after the Phase 2.1 fixes; identical to the earlier `phase3-synthetic-20261208-043850.json`). It covers 7 scenarios × 3 seeds, about 7.8 simulated hours per seed. Both methods saw identical input streams.
 
 The **fixed-threshold baseline** works as follows:
 
@@ -280,7 +277,7 @@ Mac numbers will come from `state_session.py`.
 
 What this shows, and what it doesn't:
 
-- **What it shows.** The fixed rule's false alerts come from the synthetic keyboard glances, where EAR falls to about 0.19 at −20° pitch, which mirrors the Phase 2 Mac finding. The pose gate, the "≥ 2 indicators for 60 s" rule and the abstention rules remove them, at the cost of a **much slower detection: 305 s against 20 s**. That trade is deliberate, because the brief says to prioritise being unobtrusive.
+- **What it shows.** The fixed rule's false alerts come from the synthetic keyboard glances, where EAR falls to about 0.19 at +7° pitch, which mirrors the Phase 2.1 Mac finding. The 0.40 closure threshold, the "≥ 2 indicators for 60 s" rule and the abstention rules remove them, at the cost of a **much slower detection: 305 s against 20 s**. That trade is deliberate, because the brief says to prioritise being unobtrusive.
 - **Camera off.** The engine still knows presence 87% of the time. It **misses returns from 3- and 5-minute unlocked absences**, because without a camera or a lock it treats up to 15 minutes without input as "could be reading", not "away". A return after a lock or sleep is caught.
 - **What it doesn't show.** The simulator encodes my own assumptions about behaviour: blink rates, keyboard glances, and fatigue as more and longer blinks plus prolonged closures. Agreement on synthetic data says nothing about accuracy on people. None of these numbers is validated.
 
@@ -297,7 +294,7 @@ What this shows, and what it doesn't:
 
 ## 12. Performance benchmarks
 
-On the Mac, camera off, from `state_session.py`: the engine tick averaged 5.0 ms (max 160 ms) at 1 Hz, which is about 0.5% of one core. The Phase 2.1 benchmark with the UI-lag probe has not been run yet.
+On the Mac, camera off, from `state_session.py`: the engine tick averaged 5.0 ms (max 160 ms) at 1 Hz, which is about 0.5% of one core. The perception side, measured in Phase 2.1 (`PHASE_02_1_REPORT.md` section 6): 44% of one core with the camera on at 30 frames/s, UI tick lag max 100 ms with the camera on and 258 ms while toggling it. The state engine adds about 14 µs per observation on top.
 
 ## 13. Privacy considerations
 
@@ -317,10 +314,15 @@ On the Mac, camera off, from `state_session.py`: the engine tick averaged 5.0 ms
 6. The break bubble is a placeholder visual.
 7. The time-on-task break (60 minutes) uses a fixed constant, not the personal baseline.
 8. No Mac test run yet for this branch.
+9. The fatigue indicators depend on eye closures whose threshold was tuned on one person in Phase 2.1. A covered camera is reported as low light, not obstruction, on the Mac (safe: never absent).
 
 ## 15. Git commit history (Phase 3)
 
 ```
+6002ef4 Merge Phase 2.1 fixes (eye threshold, report) into Phase 3
+(next)  Phase 3: follow the real pitch direction; report update
+0dcf4a5 Phase 3 report: add Rimo's 30-minute camera-off session on the Mac
+6789e67 Add the Phase 3 report draft and synthetic evaluation results
 2513110 Add the Phase 3 synthetic evaluation and a voluntary local session script
 e7938c2 Wire the human-state engine into the app
 9870fac Add the human-state engine: evidence windows, baseline, estimates, policy

@@ -28,7 +28,9 @@ MAX_OBSERVATION_STEP = 0.3  # longer gaps between frames are not counted as obse
 MAX_ACTIVITY_STEP = 2.0  # activity polls are about 1 s apart
 ACTIVE_INPUT_SECONDS = 5.0  # input within this counts as "actively using the computer"
 LONG_MOUTH_OPENING = 1.5  # seconds; counted once per opening, not interpreted
-LOOKING_DOWN_PITCH = -12.0  # degrees (same as the eye-state pose gate)
+# Degrees. Diagnostic only (no rule uses it). On the real Mac camera looking
+# down reads as POSITIVE pitch: keyboard +2..+12, screen about -4..+1.
+LOOKING_DOWN_PITCH = 5.0
 
 _FACE_SEEN = (
     ObservationStatus.VALID,
@@ -164,7 +166,7 @@ class EvidenceAggregator:
             b.pitch_sum += pose.pitch
             b.yaw_sum += pose.yaw
             b.pose_n += 1
-            if pose.pitch < LOOKING_DOWN_PITCH:
+            if pose.pitch > LOOKING_DOWN_PITCH:
                 b.looking_down += step
 
     def _mouth(self, b: _Bucket, is_open: bool, duration: float) -> None:

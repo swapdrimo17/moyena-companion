@@ -121,11 +121,13 @@ class Generator:
             e.down_until = t + rng.uniform(*p.look_down_for)
             e.next_down = e.down_until + rng.expovariate(1.0 / p.look_down_every)
         down = t < e.down_until
+        # Real Mac data (Phase 2.1): looking down ~0.15-0.20 against ~0.29 open,
+        # at about +7 deg pitch; closed ~0.02.
         ear = p.open_ear * (0.63 if down else 1.0)
         if t < e.closed_until:
             ear = 0.06
         ear += rng.gauss(0.0, 0.01)
-        pitch = (-20.0 if down else -3.0) + rng.gauss(0.0, 1.5)
+        pitch = (7.0 if down else -2.0) + rng.gauss(0.0, 1.5)
         mouth = 0.45 if t < e.mouth_until else 0.03
         return FaceFeatures(ear, ear, mouth, HeadPose(rng.gauss(0, 3), pitch, 0.0), 0.3, 0.9)
 
