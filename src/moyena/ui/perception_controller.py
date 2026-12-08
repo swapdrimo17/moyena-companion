@@ -104,7 +104,7 @@ class PerceptionController(QObject):
         engine_config: EngineConfig | None = None,
     ) -> None:
         super().__init__()
-        self._engine_config = engine_config
+        self._engine_config = engine_config or EngineConfig(process_fps=settings.process_fps)
         self._bus = bus
         self._lifecycle = lifecycle
         self._model_path = model_path

@@ -28,6 +28,7 @@ until the old workers are gone (``reap()``).
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -65,6 +66,11 @@ class EngineConfig:
     reconnect_delays: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 15.0)
     join_timeout: float = 3.0
     take_timeout: float = 0.5
+    # Run the model on at most this many frames per second (None: every frame
+    # the inference thread can take). Frames in between are skipped on
+    # purpose and counted separately from frames dropped because inference
+    # was busy. 0 runs no inference at all (capture-cost measurement only).
+    process_fps: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +80,7 @@ class EngineStats:
     frames_dropped: int
     read_failures: int
     reconnects: int
+    frames_skipped: int = 0  # skipped by the process_fps cap
 
 
 class _Run:
@@ -136,7 +143,7 @@ class PerceptionEngine:
         self._threads: list[threading.Thread] = []
         # Workers that missed the stop deadline, with their run (for its done flag).
         self._lingering: list[tuple[threading.Thread, _Run]] = []
-        self._captured = self._failures = self._reconnects = 0
+        self._captured = self._failures = self._reconnects = self._skipped = 0
 
     # -- control (any thread, normally the UI thread) --------------------
 
@@ -171,10 +178,11 @@ class PerceptionEngine:
     def stats(self) -> EngineStats:
         return EngineStats(
             frames_captured=self._captured,
-            frames_processed=self._run.buffer.delivered,
+            frames_processed=self._run.buffer.delivered - self._skipped,
             frames_dropped=self._run.buffer.dropped,
             read_failures=self._failures,
             reconnects=self._reconnects,
+            frames_skipped=self._skipped,
         )
 
     def start(self) -> bool:
@@ -186,7 +194,7 @@ class PerceptionEngine:
             log.error("Not starting: a previous camera worker has not exited")
             return False
         run = self._run = _Run(2)
-        self._captured = self._failures = self._reconnects = 0
+        self._captured = self._failures = self._reconnects = self._skipped = 0
         stop, buffer, released = run.stop, run.buffer, run.released
         self._threads = [
             threading.Thread(
@@ -383,6 +391,12 @@ class PerceptionEngine:
 
     def _inference_loop(self, stop: threading.Event, buffer: LatestFrameBuffer) -> None:
         pipeline: PerceptionPipeline | None = None
+        rate = self.config.process_fps
+        # A frame is due once this much time has passed since the last one we
+        # processed. Small tolerance so 30 fps capture under a 30 fps cap is
+        # not thinned by timestamp jitter.
+        interval = (1.0 / rate) * 0.9 if rate else 0.0
+        next_due = -math.inf
         try:
             pipeline = PerceptionPipeline(self._extractor_factory(), clock=self._clock)
             while not stop.is_set():
@@ -395,6 +409,10 @@ class PerceptionEngine:
                 if isinstance(item, MissingFrame):
                     self._emit(pipeline.missing_frame(item.timestamp))
                 elif item is not None:
+                    if rate == 0 or (rate is not None and item.timestamp < next_due):
+                        self._skipped += 1
+                        continue
+                    next_due = item.timestamp + interval
                     self._emit(pipeline.process(item))
         except Exception:
             log.exception("Inference thread failed")

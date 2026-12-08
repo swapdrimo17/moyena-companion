@@ -135,6 +135,7 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
     ap.add_argument("--idle", type=float, default=20.0, help="seconds per idle phase")
     ap.add_argument("--cycles", type=int, default=10)
     ap.add_argument("--out", type=Path, default=Path("measurements"))
+    ap.add_argument("--prefix", default="phase31")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -188,7 +189,7 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
             next_sample += 5.0
         if shot is None and now >= screenshot_at and app.diagnostics is not None:
             app.diagnostics.refresh()
-            shot = args.out / f"phase21-diagnostics-{stamp}.png"
+            shot = args.out / f"{args.prefix}-diagnostics-{stamp}.png"
             app.diagnostics.grab().save(str(shot))
             sockets = (
                 run(["lsof", "-nP", "-a", "-i", "-p", str(os.getpid())])
@@ -228,10 +229,16 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
     if app.diagnostics is not None:
         app.diagnostics.close()
 
+    def released() -> bool:
+        p = app.perception
+        return p.camera_state is CameraState.DISABLED and p.release_confirmed
+
     print("paused", flush=True)
     app.toggle_paused()
+    t = time.monotonic()
     report["paused"] = {
-        "camera_released": not app.perception.running,
+        "camera_released": pump_until(released, 5.0),
+        "release_s": round(time.monotonic() - t, 3),
         "threads": perception_threads(),
         "cpu_pct": cpu_phase(args.idle),
     }
@@ -240,8 +247,10 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
 
     print("hidden", flush=True)
     app.lifecycle.set_visible(False)
+    t = time.monotonic()
     report["hidden"] = {
-        "camera_released": not app.perception.running,
+        "camera_released": pump_until(released, 5.0),
+        "release_s": round(time.monotonic() - t, 3),
         "threads": perception_threads(),
         "cpu_pct": cpu_phase(args.idle),
     }
@@ -250,9 +259,11 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
 
     print(f"cycles: {args.cycles} on/off", flush=True)
     app.perception.set_enabled(False)
+    pump_until(released, 5.0)
     threads_before = threading.active_count()
     starts: list[float] = []
-    stops: list[float] = []
+    stops: list[float] = []  # time set_enabled(False) blocks the UI thread
+    releases: list[float] = []  # time until the camera is confirmed released
     probe.start()
     for _ in range(args.cycles):
         t = time.monotonic()
@@ -263,13 +274,17 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
         t = time.monotonic()
         app.perception.set_enabled(False)
         stops.append(time.monotonic() - t)
+        if pump_until(released, 5.0):
+            releases.append(time.monotonic() - t)
     report["cycles"] = {
         "ui_lag_during_cycles": probe.stop(),
         "release_confirmed": app.perception.release_confirmed,
         "count": args.cycles,
         "reached_active": len(starts),
         "enable_to_active": stats(starts),
-        "disable_and_join": stats(stops),
+        "disable_call_blocks_ui": stats(stops),
+        "disable_to_confirmed_release": stats(releases),
+        "released": len(releases),
         "threads_before": threads_before,
         "threads_after": threading.active_count(),
         "perception_threads_after": perception_threads(),
@@ -285,7 +300,7 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
         "perception_threads_after": perception_threads(),
     }
     report["peak_rss_mb"] = round(peak_rss_mb(), 1)
-    path = args.out / f"phase21-benchmark-{stamp}.json"
+    path = args.out / f"{args.prefix}-benchmark-{stamp}.json"
     path.write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
     print(f"saved {path}")

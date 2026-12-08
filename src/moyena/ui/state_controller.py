@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import deque
 from collections.abc import Callable
 
 from PySide6.QtCore import QObject, QTimer
@@ -61,6 +62,8 @@ class StateController(QObject):
         )
         self.last: EngineOutput | None = None
         self.tick_seconds: list[float] = []  # recent tick costs, for diagnostics
+        # Per-stage wall times (s) of recent ticks, for profiling (Phase 3.1).
+        self.tick_stages: deque[dict[str, float]] = deque(maxlen=3600)
         self._timer = QTimer(self)
         self._timer.setInterval(max(1, round(interval * 1000)))
         self._timer.timeout.connect(self.tick)
@@ -117,18 +120,35 @@ class StateController(QObject):
         self.engine.on_system(SystemEvent(kind, self._clock()))
 
     def tick(self) -> None:
-        started = time.perf_counter()
+        pc = time.perf_counter
+        started, cpu0 = pc(), time.thread_time()
         woke = self._sleep.poll()
         if woke is not None:
             log.info("System woke after %.0f s asleep", woke.seconds or 0.0)
             self.engine.on_system(woke)
-        self.engine.on_activity(self.source.sample())
+        t1 = pc()
+        sample = self.source.sample()
+        t2 = pc()
+        self.engine.on_activity(sample)
         out = self.engine.tick(self._clock())
+        t3 = pc()
         self.last = out
         for t in out.transitions:
             log.info("State %s", t)
-        self.tick_seconds = [*self.tick_seconds[-59:], time.perf_counter() - started]
+        self.tick_seconds = [*self.tick_seconds[-59:], t3 - started]
         self._bus.publish(HumanStateUpdated(out))
         if out.decision.proactive:
             log.info("Decision %s: %s", out.decision.kind.value, out.decision.reason)
             self._bus.publish(BehaviourDecided(out.decision))
+        t4 = pc()
+        self.tick_stages.append(
+            {
+                "at": started,
+                "sleep_poll": t1 - started,
+                "sensor_poll": t2 - t1,
+                "engine": t3 - t2,
+                "publish": t4 - t3,
+                "total": t4 - started,
+                "cpu": time.thread_time() - cpu0,
+            }
+        )

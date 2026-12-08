@@ -318,3 +318,38 @@ def test_finish_stop_before_exit_reports_release_unconfirmed_then_reaps() -> Non
     cam.unstick.set()
     wait_for(engine.reap)
     assert engine.state is CameraState.DISABLED and not cam.is_open
+
+
+# -- Phase 3.1: processing-rate cap -------------------------------------------
+
+
+def test_process_fps_caps_inference_and_counts_skips_separately() -> None:
+    cam = FakeCamera(read_delay=0.005)  # about 200 frames/s
+    ex = FakeExtractor()
+    cfg = EngineConfig(take_timeout=0.05, process_fps=10.0)
+    engine = track(PerceptionEngine(lambda: cam, lambda: ex, Sink(), config=cfg), cam)
+    engine.start()
+    wait_for(lambda: ex.calls >= 3)
+    started, calls0 = time.monotonic(), ex.calls
+    wait_for(lambda: time.monotonic() - started >= 1.0)
+    rate = (ex.calls - calls0) / (time.monotonic() - started)
+    engine.stop()
+    stats = engine.stats()
+    assert rate <= 12.0  # about 10/s (0.9 x interval tolerance)
+    assert stats.frames_skipped > 0
+    assert stats.frames_processed == ex.calls
+
+
+def test_process_fps_zero_runs_no_inference() -> None:
+    ex = FakeExtractor()
+    engine, cam, _, _ = make(extractor=ex)
+    engine = track(
+        PerceptionEngine(
+            lambda: cam, lambda: ex, Sink(), config=EngineConfig(take_timeout=0.05, process_fps=0)
+        ),
+        cam,
+    )
+    engine.start()
+    wait_for(lambda: engine.stats().frames_skipped >= 20)
+    engine.stop()
+    assert ex.calls == 0
