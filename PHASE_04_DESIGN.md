@@ -1,6 +1,6 @@
 # Phase 4 design: character behaviour architecture
 
-Status: design only, for review. Nothing here is implemented. No assets, animation libraries or new dependencies are proposed for download until Rimo approves.
+Status: approved and implemented in Phase 4 (branch `feat/phase-04-character-intelligence`). Section 8 lists where the build differs from this design. No assets, animation libraries or new dependencies were added.
 
 ## 1. What exists today
 
@@ -91,11 +91,11 @@ This table replaces the scattered `if self._state is not IDLE` checks. It lives 
 @dataclass(frozen=True)
 class AmbientBehaviour:
     name: str
-    duration: tuple[float, float]      # seconds, randomised within the range
+    duration: tuple[float, float]  # seconds, randomised within the range
     base_weight: float
-    cooldown: float                    # seconds before it may play again
-    requires: frozenset[str] = frozenset()   # e.g. {"user_idle"}, {"camera_off"}
-    blocks_after: int = 2              # not among the last N clips
+    cooldown: float  # seconds before it may play again
+    requires: frozenset[str] = frozenset()  # e.g. {"user_idle"}, {"camera_off"}
+    blocks_after: int = 2  # not among the last N clips
 ```
 
 Score = base weight × personality multiplier × context multiplier, zero if on cooldown, in the last N clips, or a requirement is unmet. Then draw by weight with a seeded RNG. Seeding makes every test deterministic and lets a bug report include the seed.
@@ -128,7 +128,7 @@ Context the selector may read is limited to what already exists in `HumanState` 
 - **Break offer not shown.** Feeding "not shown" back to the policy changes Phase 3 semantics slightly (an episode can be retried). It needs a test that it cannot loop.
 - **CPU.** Selection runs once per clip, not per frame, so the cost is negligible. Rendering cost is unchanged while animating. I would still measure idle CPU before and after on the Mac.
 
-## 7. Proposed Phase 4 steps (not started)
+## 7. Proposed Phase 4 steps (done)
 
 1. Move interruption rules into a data table; keep the current six states; prove behaviour is unchanged with the existing tests.
 2. Add the Ambient parent and the utility selector with three clips (Breathe, Blink with jitter, LookAround). Seeded RNG, cooldowns, no-repeat window.
@@ -138,3 +138,19 @@ Context the selector may read is limited to what already exists in `HumanState` 
 6. Mac session with Rimo: one working day with the character on, then decide on gaps and clip set.
 
 Each step is small enough to review on its own.
+
+## 8. As built: differences from this design
+
+1. **Pose blending** is a `PoseBlender` in the renderer keyed by `model.revision`, not an extra argument to `pose_for`. Eye style switches at once instead of blending, because a 150 ms blend would swallow a 150 ms blink.
+2. **Interrupted break offers are not reported as "not shown".** The brief settled this: an interruption after the offer was displayed counts as delivered. The character reports how each timed state ended (`ExitCause`), and the policy's request ledger decides. A request the character *refused* (busy) is retried within a budget.
+3. **A redundant resume no longer ends a reaction or greeting.** RESUME only wakes SLEEPING.
+4. **Quiet mode** turns stretch and fidget off and cuts look-around to a quarter; doze stays, because it is calm. In practice that leaves long quiet periods with almost no flourishes while the user types. That may be right; Rimo's real-use feedback decides.
+5. **Quiet mode withdraws a break offer as CANCELLED**, not DISMISSED, so turning quiet on is not treated as "not now" and does not start the dismissal snooze.
+6. **Session length and time of day are not selector inputs.** History, cooldowns and "settled" time already give enough variety; time of day would need a decision about what a late-night character should do, which belongs with tuning.
+7. **The ambient seed comes from `os.urandom`**, not `secrets`: importing `secrets` loaded OpenSSL and cost 4 MB.
+8. **Hidden blocks proactive requests**, like pause. Before, a hidden companion "delivered" greetings to an invisible window.
+9. **After real use: a hop flourish and shorter gaps.** Rimo's first hour: not distracting, too still. A seventh behaviour, `hop` (three hops in place, energy trait, off in quiet and calm mode), was added, and flourish gaps went from 20–40 s to 12–25 s. Behaviours gained a `fast_frames` flag so the hop draws at the active frame rate.
+10. **The overlay joins every Space and floats over full-screen apps** (macOS collection behaviour plus status-window level), because Qt's stay-on-top flag alone kept it on one desktop.
+11. **Only one copy runs per config folder** (a `QLockFile` next to the config).
+12. **Rolling across the screen stays out of Phase 4**, as the brief says; Rimo chose Phase 5 for it.
+13. **An arrival jump on app and desktop switches (macOS).** Rimo asked for an animation when switching apps. Behaviours gained an `on_demand` flag: the selector never picks such a behaviour, and the app asks for it. A `SwitchWatcher` listens to NSWorkspace's Space-changed and app-activated notifications through a ctypes NSObject subclass, with no polling and no permission, and ignores Moyena itself coming to the front. The first version waited 180 ms and played a 1.3–1.5 s crouch, jump and glance. After trying it Rimo asked for one jump without delay, so `arrive` is now one jump of 0.55–0.65 s, played at once, with a 1 s cooldown, cutting any running ambient clip. It plays only in IDLE, never in quiet or calm mode, with the screen locked or while hidden. It counts as a flourish, so it pushes the next random flourish back.

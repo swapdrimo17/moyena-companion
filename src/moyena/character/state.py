@@ -9,6 +9,14 @@ States:
     SUGGESTING_BREAK  optional break offer; a click dismisses it, and it ends
               by itself after ``suggestion_duration`` (that is not a dismissal)
 
+Which state may follow which is decided by the transition table in
+``moyena.character.transitions``; the methods here only name the trigger and
+run the entry and exit actions.
+
+With ``ambient=True`` an ``AmbientDirector`` plays varied ambient behaviours
+(breathing, blinking, looking around, ...) while the state is IDLE. The public
+state stays IDLE; the current behaviour is exposed separately as ``ambient``.
+
 Separately from the state, ``awareness`` says what the camera currently tells
 the character (off, watching, user away, unavailable). It only changes the
 drawing.
@@ -21,12 +29,38 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 
+from moyena.character.ambient import AmbientDirector, AmbientSnapshot, AmbientView
+from moyena.character.personality import Personality
+from moyena.character.transitions import MODE_OF, TABLE, TIMED, Mode, Rule, Trigger, resolve_target
 from moyena.core.event_bus import EventBus
-from moyena.core.events import Awareness, AwarenessChanged, CharacterState, CharacterStateChanged
+from moyena.core.events import (
+    Awareness,
+    AwarenessChanged,
+    CharacterState,
+    CharacterStateChanged,
+    ExitCause,
+)
+from moyena.state.schema import ActivityState, ComputerState
 
 Clock = Callable[[], float]
-_TIMED = (CharacterState.REACTING, CharacterState.GREETING, CharacterState.SUGGESTING_BREAK)
+
+
+@dataclass(frozen=True, slots=True)
+class CharacterSnapshot:
+    """Everything a diagnostics view needs, built on request (cheap; nothing
+    is collected while nobody asks)."""
+
+    state: CharacterState
+    mode: Mode
+    priority: int
+    paused: bool
+    awareness: Awareness
+    revision: int
+    deadline_in: float | None  # seconds until update() is next needed
+    last_interruption: str  # the last timed state cut off by a higher mode
+    ambient: AmbientSnapshot | None  # None when ambient behaviour is off
 
 
 class CharacterModel:
@@ -38,6 +72,9 @@ class CharacterModel:
         greeting_duration: float = 1.6,
         suggestion_duration: float = 45.0,
         clock: Clock = time.monotonic,
+        ambient: bool = False,
+        personality: Personality | None = None,
+        seed: int | None = None,
     ) -> None:
         if reaction_duration <= 0 or greeting_duration <= 0:
             raise ValueError("reaction and greeting durations must be positive")
@@ -46,14 +83,24 @@ class CharacterModel:
         self._reaction_duration = reaction_duration
         self._state = CharacterState.IDLE
         self._paused = False
-        self._reaction_started: float | None = None
+        self._reaction_started: float | None = None  # start of the current timed state
         self._greeting_duration = greeting_duration
         self._suggestion_duration = suggestion_duration
         self._awareness = Awareness.OFF
+        self._revision = 0
+        self.last_interruption = ""  # why the last timed state was cut off, for diagnostics
+        self._director: AmbientDirector | None = None
+        if ambient:
+            self._director = AmbientDirector(personality=personality, seed=seed)
+            self._director.enter(clock())
 
     @property
     def state(self) -> CharacterState:
         return self._state
+
+    @property
+    def mode(self) -> Mode:
+        return MODE_OF[self._state]
 
     @property
     def paused(self) -> bool:
@@ -63,16 +110,54 @@ class CharacterModel:
     def awareness(self) -> Awareness:
         return self._awareness
 
+    @property
+    def revision(self) -> int:
+        """Increments on every state entry or restart. The renderer starts a
+        pose blend whenever it changes."""
+        return self._revision
+
+    # -- transitions ---------------------------------------------------------
+
+    def _fire(self, trigger: Trigger, cause: ExitCause | None = None) -> bool:
+        """Apply the table row for ``trigger``. True if a state was entered.
+        ``cause`` overrides the row's exit cause (the guard still applies)."""
+        rule = TABLE[(self._state, trigger)]
+        if cause is not None and not rule.refused:
+            rule = replace(rule, cause=cause)
+        target = resolve_target(rule, paused=self._paused)
+        if target is None or (target is self._state and not rule.restart):
+            return False
+        self._enter(target, rule, trigger)
+        return True
+
+    def _enter(self, target: CharacterState, rule: Rule, trigger: Trigger) -> None:
+        now = self._clock()
+        old = self._state
+        self._revision += 1
+        if target is old:  # restart: fresh deadline, no state change to announce
+            self._reaction_started = now
+            return
+        # Exit actions.
+        if self._director is not None and MODE_OF[old] is Mode.AMBIENT:
+            self._director.leave(now, trigger.value)
+        if rule.cause is ExitCause.INTERRUPTED:
+            self.last_interruption = f"{old.value} interrupted by {trigger.value} ({rule.note})"
+        # Entry actions.
+        self._state = target
+        self._reaction_started = now if target in TIMED else None
+        if self._director is not None and MODE_OF[target] is Mode.AMBIENT:
+            self._director.enter(now)
+        self._bus.publish(CharacterStateChanged(old, target, rule.cause))
+
+    # -- public API ----------------------------------------------------------
+
     def set_awareness(self, awareness: Awareness) -> None:
         if awareness is self._awareness:
             return
         old, self._awareness = self._awareness, awareness
-        if awareness is not Awareness.WATCHING and self._state is CharacterState.GREETING:
-            self._transition(self._rest_state())  # nobody left to greet
+        if awareness is not Awareness.WATCHING:
+            self._fire(Trigger.AWARENESS_LOST)  # ends a greeting: nobody left to greet
         self._bus.publish(AwarenessChanged(old, awareness))
-
-    def _timed(self) -> bool:
-        return self._state in _TIMED
 
     def _duration(self) -> float:
         if self._state is CharacterState.GREETING:
@@ -81,72 +166,51 @@ class CharacterModel:
             return self._suggestion_duration
         return self._reaction_duration
 
-    def _rest_state(self) -> CharacterState:
-        return CharacterState.SLEEPING if self._paused else CharacterState.IDLE
-
-    def _transition(self, new: CharacterState) -> None:
-        if new is self._state:
-            return
-        old = self._state
-        self._state = new
-        if new not in _TIMED:
-            self._reaction_started = None
-        self._bus.publish(CharacterStateChanged(old, new))
-
     def click(self) -> bool:
         """Start (or restart) a reaction. Returns True if a reaction started."""
-        if self._state in (CharacterState.SLEEPING, CharacterState.DRAGGING):
-            return False
-        self._reaction_started = self._clock()
-        self._transition(CharacterState.REACTING)
-        return True
+        return self._fire(Trigger.CLICK)
 
     def greet(self) -> bool:
         """Acknowledge the user's arrival. Only from plain IDLE, so it never
-        interrupts a click reaction, a drag or sleep."""
-        if self._state is not CharacterState.IDLE:
-            return False
-        self._reaction_started = self._clock()
-        self._transition(CharacterState.GREETING)
-        return True
+        interrupts a click reaction, a drag or sleep. True if it is now shown."""
+        return self._fire(Trigger.GREET)
 
     def suggest_break(self) -> bool:
         """Offer a break. Only from plain IDLE: never over a reaction, a drag,
-        a greeting or sleep."""
-        if self._state is not CharacterState.IDLE:
-            return False
-        self._reaction_started = self._clock()
-        self._transition(CharacterState.SUGGESTING_BREAK)
-        return True
+        a greeting or sleep. True if it is now shown."""
+        return self._fire(Trigger.SUGGEST_BREAK)
 
     def dismiss_suggestion(self) -> bool:
         """The user dismissed the break offer. Returns True if one was showing."""
-        if self._state is not CharacterState.SUGGESTING_BREAK:
-            return False
-        self._transition(self._rest_state())
-        return True
+        return self._fire(Trigger.DISMISS)
+
+    def withdraw_suggestion(self) -> bool:
+        """The app withdraws the break offer (e.g. quiet mode turned on). Same
+        guard as a dismissal, but the offer ends CANCELLED: the user did not
+        say "not now", so no dismissal snooze follows. True if one was showing."""
+        return self._fire(Trigger.DISMISS, ExitCause.CANCELLED)
 
     def begin_drag(self) -> None:
-        self._transition(CharacterState.DRAGGING)
+        self._fire(Trigger.DRAG_START)
 
     def end_drag(self) -> None:
-        if self._state is CharacterState.DRAGGING:
-            self._transition(self._rest_state())
+        self._fire(Trigger.DRAG_END)
 
     def set_paused(self, paused: bool) -> None:
         self._paused = paused
-        if self._state is not CharacterState.DRAGGING:
-            self._transition(self._rest_state())
+        self._fire(Trigger.PAUSE if paused else Trigger.RESUME)
 
     def next_deadline(self) -> float | None:
         """Monotonic time at which ``update()`` must next be called, if any."""
-        if self._timed() and self._reaction_started is not None:
+        if self._state in TIMED and self._reaction_started is not None:
             return self._reaction_started + self._duration()
+        if self._director is not None:
+            return self._director.deadline  # end of the current ambient clip
         return None
 
     def reaction_progress(self) -> float:
         """Progress of the current reaction or greeting in [0, 1], else 0."""
-        if not self._timed() or self._reaction_started is None:
+        if self._state not in TIMED or self._reaction_started is None:
             return 0.0
         elapsed = self._clock() - self._reaction_started
         return min(max(elapsed / self._duration(), 0.0), 1.0)
@@ -155,5 +219,112 @@ class CharacterModel:
         """Apply any expired deadline and return the current state."""
         deadline = self.next_deadline()
         if deadline is not None and self._clock() >= deadline:
-            self._transition(self._rest_state())
+            if self._state in TIMED:
+                self._fire(Trigger.DEADLINE)
+            elif self._director is not None and self._director.advance(self._clock()):
+                self._revision += 1
         return self._state
+
+    # -- ambient behaviour ---------------------------------------------------
+
+    @property
+    def ambient(self) -> AmbientView | None:
+        """The ambient behaviour being played (id, progress, mirrored), or None
+        when the character is not in Ambient or ambient behaviour is off."""
+        if self._director is None:
+            return None
+        return self._director.view(self._clock())
+
+    @property
+    def personality(self) -> Personality | None:
+        return None if self._director is None else self._director.personality
+
+    @property
+    def seed(self) -> int | None:
+        return None if self._director is None else self._director.seed
+
+    def set_context(
+        self,
+        *,
+        activity: ActivityState | None = None,
+        computer: ComputerState | None = None,
+        quiet: bool | None = None,
+        calm: bool | None = None,
+    ) -> bool:
+        """Update what the ambient selector may consider; None keeps a value.
+
+        Only the character's own behaviour depends on this. Returns True when
+        the running clip changed (the caller should re-sync its timers).
+        """
+        if self._director is None:
+            return False
+        old = self._director.context
+        new = replace(
+            old,
+            activity=old.activity if activity is None else activity,
+            computer=old.computer if computer is None else computer,
+            quiet=old.quiet if quiet is None else quiet,
+            calm=old.calm if calm is None else calm,
+        )
+        if new == old:
+            return False
+        changed = self._director.set_context(new, self._clock())
+        if changed:
+            self._revision += 1
+        return changed
+
+    def set_preferences(self, *, hop_frequency: str, arrival: bool) -> None:
+        """The user's animation preferences (see AmbientDirector.set_preferences)."""
+        if self._director is not None:
+            self._director.set_preferences(hop_frequency=hop_frequency, arrival=arrival)
+
+    def set_ambient_suspended(self, suspended: bool) -> bool:
+        """Stop choosing ambient clips while the character cannot be seen
+        (hidden, covered, locked screen). True if the deadline changed."""
+        if self._director is None:
+            return False
+        changed = self._director.set_suspended(suspended, self._clock())
+        if changed:
+            self._revision += 1
+        return changed
+
+    def arrive(self) -> str | None:
+        """The user switched app or desktop and the character is now seen on
+        the new screen: play the arrival. Only in plain IDLE, so it never
+        overrides a click, drag, pause, greeting or break offer. Returns None
+        if it started, else why not (for the log)."""
+        if self._director is None:
+            return "ambient behaviour is off"
+        if self._state is not CharacterState.IDLE:
+            return f"character is {self._state.value}"
+        reason = self._director.play("arrive", self._clock())
+        if reason is None:
+            self._revision += 1
+        return reason
+
+    def preview(self, behaviour_id: str) -> bool:
+        """DEVELOPER ONLY. Play one ambient behaviour now, regardless of utility,
+        cooldowns, calm or quiet mode. Refused (False) unless the character is
+        in Ambient, so it never overrides a click, drag, pause or offer. It does
+        not touch the human state or the behaviour policy."""
+        if self._director is None or self._state is not CharacterState.IDLE:
+            return False
+        if not self._director.preview(behaviour_id, self._clock()):
+            return False
+        self._revision += 1
+        return True
+
+    def snapshot(self) -> CharacterSnapshot:
+        now = self._clock()
+        deadline = self.next_deadline()
+        return CharacterSnapshot(
+            state=self._state,
+            mode=self.mode,
+            priority=self.mode.priority,
+            paused=self._paused,
+            awareness=self._awareness,
+            revision=self._revision,
+            deadline_in=None if deadline is None else deadline - now,
+            last_interruption=self.last_interruption,
+            ambient=None if self._director is None else self._director.snapshot(now),
+        )

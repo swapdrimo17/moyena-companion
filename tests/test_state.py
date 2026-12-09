@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from moyena.character.interactions import InteractionOutcome
 from moyena.interpretation.presence import Presence
 from moyena.perception.events import PerceptionObservation
 from moyena.perception.schema import CameraState, FaceFeatures, HeadPose, ObservationStatus
@@ -313,7 +314,10 @@ def test_short_absence_and_cooldown_suppress_greeting() -> None:
     d = pol.decide(human(T0 + 20, "present", T0 + 20))
     assert d.kind is DecisionKind.NONE and "away only" in d.suppressed[0]
     pol.decide(human(T0 + 30, "absent", T0 + 30, "idle"))
-    assert pol.decide(human(T0 + 200, "present", T0 + 200)).kind is DecisionKind.GREET
+    d = pol.decide(human(T0 + 200, "present", T0 + 200))
+    assert d.kind is DecisionKind.GREET and d.request_id is not None
+    # Phase 4: the cooldown starts when the greeting is shown, not when decided.
+    assert pol.acknowledge(d.request_id, InteractionOutcome.DISPLAYED, T0 + 200)
     pol.decide(human(T0 + 210, "absent", T0 + 210, "idle"))
     d = pol.decide(human(T0 + 400, "present", T0 + 400))
     assert d.kind is DecisionKind.NONE and "cooldown" in d.suppressed[0]

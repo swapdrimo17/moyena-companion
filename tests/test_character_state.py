@@ -4,8 +4,8 @@ import pytest
 
 from moyena.character.state import CharacterModel
 from moyena.core.event_bus import EventBus
+from moyena.core.events import Awareness, CharacterStateChanged, ExitCause
 from moyena.core.events import CharacterState as S
-from moyena.core.events import CharacterStateChanged
 from tests.conftest import FakeClock, Recorder
 
 
@@ -78,10 +78,119 @@ def test_transitions_publish_events(bus: EventBus, model: CharacterModel, clock:
     model.update()  # no change, no event
     assert rec.events == [
         CharacterStateChanged(S.IDLE, S.REACTING),
-        CharacterStateChanged(S.REACTING, S.IDLE),
+        CharacterStateChanged(S.REACTING, S.IDLE, ExitCause.COMPLETED),
     ]
 
 
 def test_rejects_non_positive_duration(bus: EventBus) -> None:
     with pytest.raises(ValueError):
         CharacterModel(bus, reaction_duration=0)
+
+
+# -- Phase 4 contract: how a timed state ended -------------------------------------
+
+
+def _causes(bus: EventBus) -> Recorder:
+    return Recorder(bus, CharacterStateChanged)
+
+
+def _last(rec: Recorder) -> CharacterStateChanged:
+    event = rec.events[-1]
+    assert isinstance(event, CharacterStateChanged)
+    return event
+
+
+@pytest.mark.parametrize("start", ["click", "greet", "suggest_break"])
+def test_deadline_ends_with_completed(bus: EventBus, clock: FakeClock, start: str) -> None:
+    model = CharacterModel(bus, reaction_duration=1.0, suggestion_duration=5.0, clock=clock)
+    rec = _causes(bus)
+    assert getattr(model, start)() is True
+    entered = _last(rec)
+    assert entered.cause is ExitCause.NONE  # leaving IDLE: nothing to report
+    deadline = model.next_deadline()
+    assert deadline is not None
+    clock.now = deadline
+    model.update()
+    assert _last(rec) == CharacterStateChanged(entered.current, S.IDLE, ExitCause.COMPLETED)
+
+
+@pytest.mark.parametrize("start", ["click", "greet", "suggest_break"])
+@pytest.mark.parametrize("cut", ["begin_drag", "pause"])
+def test_drag_or_pause_interrupts(bus: EventBus, clock: FakeClock, start: str, cut: str) -> None:
+    model = CharacterModel(bus, clock=clock)
+    rec = _causes(bus)
+    getattr(model, start)()
+    shown = model.state
+    if cut == "pause":
+        model.set_paused(True)
+    else:
+        model.begin_drag()
+    assert _last(rec).previous is shown
+    assert _last(rec).cause is ExitCause.INTERRUPTED
+    assert model.next_deadline() is None
+
+
+def test_click_on_greeting_interrupts(bus: EventBus, clock: FakeClock) -> None:
+    model = CharacterModel(bus, clock=clock)
+    rec = _causes(bus)
+    model.greet()
+    assert model.click()
+    assert _last(rec) == CharacterStateChanged(S.GREETING, S.REACTING, ExitCause.INTERRUPTED)
+
+
+def test_dismissed_break_offer(bus: EventBus, clock: FakeClock) -> None:
+    model = CharacterModel(bus, clock=clock)
+    rec = _causes(bus)
+    model.suggest_break()
+    assert model.dismiss_suggestion()
+    assert _last(rec) == CharacterStateChanged(S.SUGGESTING_BREAK, S.IDLE, ExitCause.DISMISSED)
+    assert not model.dismiss_suggestion()  # nothing left to dismiss, no second event
+    assert len(rec.events) == 2
+
+
+def test_awareness_change_cancels_greeting(bus: EventBus, clock: FakeClock) -> None:
+    model = CharacterModel(bus, clock=clock)
+    model.set_awareness(Awareness.WATCHING)
+    rec = _causes(bus)
+    model.greet()
+    model.set_awareness(Awareness.USER_AWAY)
+    assert _last(rec) == CharacterStateChanged(S.GREETING, S.IDLE, ExitCause.CANCELLED)
+
+
+def test_awareness_change_leaves_break_offer(bus: EventBus, clock: FakeClock) -> None:
+    model = CharacterModel(bus, clock=clock)
+    model.suggest_break()
+    model.set_awareness(Awareness.USER_AWAY)
+    assert model.state is S.SUGGESTING_BREAK
+
+
+def test_greet_and_suggest_return_true_only_when_shown(bus: EventBus, clock: FakeClock) -> None:
+    model = CharacterModel(bus, clock=clock)
+    rec = _causes(bus)
+    model.click()
+    assert not model.greet()
+    assert not model.suggest_break()
+    model.begin_drag()
+    assert not model.greet()
+    model.end_drag()
+    model.set_paused(True)
+    assert not model.suggest_break()
+    model.set_paused(False)
+    assert model.suggest_break()
+    assert not model.greet()  # never over an offer
+    assert [e.current for e in rec.events if isinstance(e, CharacterStateChanged)] == [
+        S.REACTING,
+        S.DRAGGING,
+        S.IDLE,
+        S.SLEEPING,
+        S.IDLE,
+        S.SUGGESTING_BREAK,
+    ]
+
+
+def test_restart_publishes_nothing(bus: EventBus, clock: FakeClock) -> None:
+    model = CharacterModel(bus, clock=clock)
+    model.click()
+    rec = _causes(bus)
+    model.click()
+    assert rec.events == []

@@ -36,13 +36,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from moyena.character.interactions import InteractionOutcome
 from moyena.core.event_bus import EventBus
 from moyena.interpretation.presence import Presence, PresenceChanged, PresenceTracker
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
 from moyena.perception.schema import CameraState
 from moyena.state.activity import ActivitySample, SystemEvent
 from moyena.state.engine import HumanStateEngine
-from moyena.state.schema import DecisionKind
+from moyena.state.schema import BehaviourDecision, DecisionKind
 from moyena.state.simulation import Generator, Item, Kind, Phase, Truth
 
 MIN_ABSENCE = 60.0
@@ -139,6 +140,17 @@ class FixedThreshold:
             self.tally.presence.append((payload, state))
 
 
+def deliver_at_once(engine: HumanStateEngine, decision: BehaviourDecision) -> None:
+    """There is no character here: act as one that is always free. A proactive
+    decision is displayed at once, so cooldowns start at the decision, exactly
+    as in Phase 3 (Phase 4 starts them only when the character reports
+    DISPLAYED)."""
+    rid = decision.request_id
+    if decision.proactive and rid is not None:
+        for outcome in (InteractionOutcome.ACCEPTED, InteractionOutcome.DISPLAYED):
+            engine.policy.acknowledge(rid, outcome, decision.timestamp, "offline evaluation")
+
+
 class EngineRunner:
     def __init__(self, activity: bool) -> None:
         self.engine = HumanStateEngine(activity_available=activity, lock_available=activity)
@@ -178,6 +190,7 @@ class EngineRunner:
             c0 = time.process_time()
             out = e.tick(payload)
             self.tick_cpu += time.process_time() - c0
+            deliver_at_once(e, out.decision)
             self.tick_n += 1
             self.tally.presence.append((payload, out.state.presence.state))
             if out.decision.kind is DecisionKind.GREET:

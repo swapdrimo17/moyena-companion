@@ -6,11 +6,16 @@ import logging
 import signal
 import socket
 import sys
+import time
 from collections.abc import Callable
+from dataclasses import replace
+from enum import Enum
 from pathlib import Path
 from types import FrameType
+from typing import TypeVar
 
 from PySide6.QtCore import QPoint, QSocketNotifier, Qt, QTimer
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
 
 from moyena import config as config_mod
@@ -24,9 +29,11 @@ from moyena.core.lifecycle import Lifecycle
 from moyena.interpretation.presence import PresenceTracker
 from moyena.perception.schema import CameraState
 from moyena.state.activity import ActivitySource
+from moyena.state.events import HumanStateUpdated
 from moyena.state.policy import PolicyConfig
+from moyena.state.schema import ActivityState, ComputerState
 from moyena.ui.diagnostics import DiagnosticsPanel
-from moyena.ui.macos import LaunchFocusGuard, make_accessory_app
+from moyena.ui.macos import IS_MACOS, LaunchFocusGuard, SwitchWatcher, make_accessory_app
 from moyena.ui.overlay import OverlayWindow
 from moyena.ui.perception_controller import (
     CameraFactory,
@@ -38,6 +45,17 @@ from moyena.ui.state_controller import StateController
 from moyena.ui.tray import ControlMenu, Tray, character_icon
 
 log = logging.getLogger(__name__)
+
+# Notifications closer together than this are one switch (a swipe posts a Space
+# change and an app activation, sometimes well apart on a slow swipe).
+SWITCH_BURST = 1.0
+SWITCH_STARTUP_GRACE = 2.0  # seconds after start when switches are not the user's
+# During a Space swipe macOS briefly reports the window as not exposed, and a
+# hidden character does not animate. Retry this often, for this long, until
+# the window is drawn on the new Space again.
+ARRIVAL_RETRY_MS = 40
+ARRIVAL_RETRY_FOR = 1.5
+ARRIVAL_NOT_SEEN = "ambient is not running"
 
 _CAMERA_STATUS = {
     CameraState.DISABLED: "off",
@@ -72,7 +90,7 @@ class MoyenaApp:
             self.config = self.config.with_position(None)
         self.bus = EventBus()
         self.lifecycle = Lifecycle(self.bus)
-        self.model = CharacterModel(self.bus, reaction_duration=self.config.reaction_seconds)
+        self.model = self._create_model()
         self.renderer = CharacterRenderer()
 
         qt_app.setQuitOnLastWindowClosed(False)
@@ -90,6 +108,7 @@ class MoyenaApp:
             height=self.config.height,
             idle_fps=self.config.idle_fps,
             active_fps=self.config.active_fps,
+            window_mode=self.config.window_mode,
         )
         # Perception: camera -> observations -> presence -> character reactions.
         settings = self.config.perception
@@ -117,23 +136,15 @@ class MoyenaApp:
         self.state.engine.policy.set_session_reminder(
             prefs.break_reminder, prefs.break_reminder_minutes
         )
-        self.state_reactions = StateReactions(self.bus, self.model, on_change=self._sync_overlay)
+        self.state_reactions = StateReactions(
+            self.bus, self.model, on_change=self._sync_overlay, policy=self.state.engine.policy
+        )
         self.state_reactions.attach()
+        self._context_unsubscribe = self._attach_character_context()
         self.diagnostics_enabled = settings.diagnostics if diagnostics is None else diagnostics
         self.diagnostics: DiagnosticsPanel | None = None
 
-        self.menu = ControlMenu(
-            on_toggle_visible=self.toggle_visible,
-            on_toggle_paused=self.toggle_paused,
-            on_quit=lambda: self.lifecycle.request_quit("menu"),
-            on_toggle_camera=self.perception.toggle,
-            on_diagnostics=self.show_diagnostics if self.diagnostics_enabled else None,
-            on_toggle_quiet=self.toggle_quiet,
-            on_toggle_break_reminder=self.toggle_break_reminder,
-            on_reset_baseline=self.state.reset_baseline,
-        )
-        self.menu.refresh_quiet(prefs.quiet_mode)
-        self.menu.refresh_break_reminder(prefs.break_reminder, prefs.break_reminder_minutes)
+        self.menu = self._build_menu()
         self.tray = Tray(character_icon(self.renderer), self.menu)
 
         self.overlay.clicked.connect(self._on_click)
@@ -151,10 +162,57 @@ class MoyenaApp:
         self.lifecycle.add_shutdown_hook("close overlay", self._close_overlay)
         self.lifecycle.add_shutdown_hook("save config", self._save_config)
         self.lifecycle.add_shutdown_hook("stop human state", self.state.stop)
+        self.lifecycle.add_shutdown_hook("detach character context", self._context_unsubscribe)
         # Hooks run newest first: the camera is released before anything else.
         self.lifecycle.add_shutdown_hook("close diagnostics", self._close_diagnostics)
         self.lifecycle.add_shutdown_hook("stop perception", self._stop_perception)
         self._install_signal_handlers()
+
+    def _create_model(self) -> CharacterModel:
+        model = CharacterModel(
+            self.bus,
+            reaction_duration=self.config.reaction_seconds,
+            ambient=True,
+            personality=self.config.character.personality,
+        )
+        ch = self.config.character
+        model.set_preferences(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
+        log.info("Character seed %d", model.seed)  # quote it in bug reports
+        return model
+
+    def _attach_character_context(self) -> Callable[[], None]:
+        """The character's ambient behaviour follows the existing human-state
+        output (which works with the camera off); it never asks for more sensing."""
+        self.model.set_context(
+            quiet=self.config.companion.quiet_mode, calm=self.config.character.calm_mode
+        )
+        return self.bus.subscribe(HumanStateUpdated, self._on_human_state)
+
+    def _build_menu(self) -> ControlMenu:
+        prefs = self.config.companion
+        menu = ControlMenu(
+            on_toggle_visible=self.toggle_visible,
+            on_toggle_paused=self.toggle_paused,
+            on_quit=lambda: self.lifecycle.request_quit("menu"),
+            on_toggle_camera=self.perception.toggle,
+            on_diagnostics=self.show_diagnostics if self.diagnostics_enabled else None,
+            on_toggle_quiet=self.toggle_quiet,
+            on_toggle_break_reminder=self.toggle_break_reminder,
+            on_reset_baseline=self.state.reset_baseline,
+            on_toggle_calm=self.toggle_calm,
+            on_hop_frequency=self.set_hop_frequency,
+            on_toggle_arrival=self.toggle_arrival,
+            on_toggle_window_mode=self.toggle_window_mode if IS_MACOS else None,
+        )
+        menu.refresh_quiet(prefs.quiet_mode)
+        menu.refresh_calm(self.config.character.calm_mode)
+        menu.refresh_animation(
+            hop_frequency=self.config.character.hop_frequency,
+            arrival=self.config.character.arrival_jump,
+        )
+        menu.refresh_window_mode(self.config.window_mode)
+        menu.refresh_break_reminder(prefs.break_reminder, prefs.break_reminder_minutes)
+        return menu
 
     # -- lifecycle -------------------------------------------------------
 
@@ -165,6 +223,7 @@ class MoyenaApp:
         self.overlay.show()
         self.overlay.set_animating(self.lifecycle.is_active)
         self._refresh_menu()
+        self._watch_switches()
         log.info("Moyena started at (%d, %d)", self.overlay.x(), self.overlay.y())
 
     def run(self, on_started: Callable[[], None] | None = None) -> int:
@@ -236,9 +295,47 @@ class MoyenaApp:
     def toggle_quiet(self) -> None:
         self.state.set_quiet(not self.state.quiet)
         self.menu.refresh_quiet(self.state.quiet)
-        if self.state.quiet and self.model.dismiss_suggestion():
+        # Quiet mode withdraws an offer on screen; that is not the user's "not
+        # now", so it ends CANCELLED and no dismissal snooze is applied.
+        if self.state.quiet and self.model.withdraw_suggestion():
+            self.overlay.sync()
+        if self.model.set_context(quiet=self.state.quiet):
             self.overlay.sync()
         self._save_preferences(quiet_mode=self.state.quiet)
+
+    def toggle_calm(self) -> None:
+        calm = not self.config.character.calm_mode
+        if self.model.set_context(calm=calm):
+            self.overlay.sync()
+        self.menu.refresh_calm(calm)
+        self.config = self.config.with_character(calm_mode=calm)
+        self._save_config_now("calm mode")
+
+    def set_hop_frequency(self, level: str) -> None:
+        self.config = self.config.with_character(hop_frequency=level)
+        self._apply_animation_preferences()
+        self._save_config_now("hop frequency")
+
+    def toggle_arrival(self) -> None:
+        self.config = self.config.with_character(
+            arrival_jump=not self.config.character.arrival_jump
+        )
+        self._apply_animation_preferences()
+        self._save_config_now("arrival jump")
+
+    def _apply_animation_preferences(self) -> None:
+        ch = self.config.character
+        self.model.set_preferences(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
+        self.menu.refresh_animation(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
+        log.info("Hops %s; arrival jump %s", ch.hop_frequency, "on" if ch.arrival_jump else "off")
+
+    def toggle_window_mode(self) -> None:
+        mode = "floating" if self.config.window_mode == "always_visible" else "always_visible"
+        self.config = replace(self.config, window_mode=mode)
+        self.overlay.set_window_mode(mode)
+        self.menu.refresh_window_mode(mode)
+        self._save_config_now("window mode")
+        log.info("Window mode %s", mode)
 
     def toggle_break_reminder(self) -> None:
         prefs = self.config.companion
@@ -250,10 +347,13 @@ class MoyenaApp:
     def _save_preferences(self, **changes: object) -> None:
         """Persist a preference at once (not only at quit), so a crash keeps it."""
         self.config = self.config.with_companion(**changes)
+        self._save_config_now("preferences")
+
+    def _save_config_now(self, what: str) -> None:
         try:
             config_mod.save(self.config, self.config_path)
         except OSError:
-            log.exception("Could not save preferences")
+            log.exception("Could not save %s", what)
 
     def _refresh_menu(self) -> None:
         self.menu.refresh(
@@ -277,6 +377,7 @@ class MoyenaApp:
             self.diagnostics = DiagnosticsPanel(
                 self.bus, self.perception, self.model, lambda: self.presence.state, self.state
             )
+            self.diagnostics.on_preview = self._sync_overlay  # re-time the overlay after a preview
         self.diagnostics.show()
         self.diagnostics.raise_()
 
@@ -288,7 +389,68 @@ class MoyenaApp:
     def _sync_overlay(self) -> None:
         self.overlay.sync()
 
+    def _watch_switches(self) -> None:
+        """macOS: a jump the moment the user switches app or desktop. A swipe
+        sends a Space change and an app activation close together; the first
+        plays the jump at once and later ones in the same burst are dropped."""
+        self._last_switch_note = float("-inf")
+        # At launch Moyena hands focus back to the app it was started from,
+        # which macOS reports as an app switch; that is not the user's.
+        self._switch_quiet_until = time.monotonic() + SWITCH_STARTUP_GRACE
+        self._arrival_retry = QTimer(self.qt)
+        self._arrival_retry.setSingleShot(True)
+        self._arrival_retry.setInterval(ARRIVAL_RETRY_MS)
+        self._arrival_retry.timeout.connect(self._try_arrival)
+        self._arrival_deadline = 0.0
+        self.switches = SwitchWatcher(self._on_switched)
+        if QGuiApplication.platformName() == "cocoa" and not self.switches.start():
+            log.warning("Not watching for app and desktop switches: no arrival jump")
+        self.lifecycle.add_shutdown_hook("stop switch watcher", self._stop_switch_watcher)
+
+    def _stop_switch_watcher(self) -> None:
+        self._arrival_retry.stop()
+        self.switches.stop()
+
+    def _on_switched(self) -> None:
+        """The user switched app or desktop: the character arrives with them."""
+        now = time.monotonic()
+        burst = now - self._last_switch_note < SWITCH_BURST
+        self._last_switch_note = now
+        if burst or now < self._switch_quiet_until or not self.overlay.isVisible():
+            return
+        if not self.config.character.arrival_jump:
+            return  # turned off in the menu; nothing to log on every switch
+        self._arrival_deadline = now + ARRIVAL_RETRY_FOR
+        self._try_arrival()
+
+    def _try_arrival(self) -> None:
+        """Play the arrival as soon as the character is seen on the new screen."""
+        if not self.overlay.isVisible():
+            return
+        self.overlay.sync()  # wakes the ambient director once the window is exposed
+        reason = self.model.arrive()
+        if reason is None:
+            log.info("Arrival jump after an app or desktop switch")
+            self.overlay.sync()
+        elif reason == ARRIVAL_NOT_SEEN and time.monotonic() < self._arrival_deadline:
+            self._arrival_retry.start()  # still mid-swipe: try again in a moment
+        else:
+            log.info("No arrival jump after a switch: %s", reason)
+
     # -- event handlers --------------------------------------------------
+
+    def _on_human_state(self, event: HumanStateUpdated) -> None:
+        """Feed the character's ambient selector from the once-a-second human
+        state. Unknown stays unknown: the selector treats it as neutral."""
+        s = event.output.state
+        computer = s.computer.state if s.computer is not None else ComputerState.UNKNOWN.value
+        changed = self.model.set_context(
+            activity=_enum(ActivityState, s.activity.state, ActivityState.UNKNOWN),
+            computer=_enum(ComputerState, computer, ComputerState.UNKNOWN),
+            quiet=self.state.quiet,
+        )
+        if changed:
+            self.overlay.sync()
 
     def _on_click(self) -> None:
         if self.model.dismiss_suggestion():
@@ -323,6 +485,16 @@ class MoyenaApp:
         self.overlay.set_animating(self.lifecycle.is_active)
         self._refresh_menu()
         log.info("Shown" if event.visible else "Hidden")
+
+
+_E = TypeVar("_E", bound=Enum)
+
+
+def _enum(kind: type[_E], value: str, default: _E) -> _E:
+    try:
+        return kind(value)
+    except ValueError:
+        return default
 
 
 def create_qt_app(argv: list[str] | None = None) -> QApplication:

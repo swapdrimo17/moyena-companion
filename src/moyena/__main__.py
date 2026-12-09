@@ -115,6 +115,12 @@ def main(argv: list[str] | None = None) -> int:
 
     # Import Qt only after logging is configured, so import errors are logged.
     from moyena.app import MoyenaApp, create_qt_app  # noqa: PLC0415
+    from moyena.core.single_instance import acquire_instance_lock  # noqa: PLC0415
+
+    instance_lock = acquire_instance_lock(config_path.parent)
+    if instance_lock is None:
+        log.warning("Moyena is already running with %s; this copy exits", config_path)
+        return 3
 
     try:
         app = MoyenaApp(
@@ -131,6 +137,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         log.critical("Moyena failed", exc_info=True)
         return 1
+    finally:
+        instance_lock.unlock()
     log.info("Exited with code %d", code)
     return code
 

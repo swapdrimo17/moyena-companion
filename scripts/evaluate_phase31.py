@@ -48,6 +48,7 @@ from itertools import combinations, pairwise
 from pathlib import Path
 from typing import Any
 
+from moyena.character.interactions import InteractionOutcome
 from moyena.core.event_bus import EventBus
 from moyena.interpretation.presence import PresenceChanged, PresenceTracker
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
@@ -58,7 +59,7 @@ from moyena.state.engine import HumanStateEngine
 from moyena.state.estimation import Context, FatigueConfig, FatigueEstimator
 from moyena.state.evidence import EvidenceAggregator
 from moyena.state.policy import BehaviourPolicy, PolicyConfig
-from moyena.state.schema import DecisionKind
+from moyena.state.schema import BehaviourDecision, DecisionKind
 from moyena.state.simulation import Generator, Item, Kind, Phase, Profile, Truth
 
 try:  # absent from the Phase 3 code, so the presence experiment can run there too
@@ -170,6 +171,17 @@ ENGINE_METHODS = ("engine", "engine_fast", "engine_w180", "engine_strong1")
 RULE_METHODS = ("closure_rule", "fixed_strict", "fixed_naive")
 
 
+def deliver_at_once(engine: HumanStateEngine, decision: BehaviourDecision) -> None:
+    """There is no character here: act as one that is always free. A proactive
+    decision is displayed at once, so cooldowns start at the decision, exactly
+    as in Phase 3 (Phase 4 starts them only when the character reports
+    DISPLAYED)."""
+    rid = decision.request_id
+    if decision.proactive and rid is not None:
+        for outcome in (InteractionOutcome.ACCEPTED, InteractionOutcome.DISPLAYED):
+            engine.policy.acknowledge(rid, outcome, decision.timestamp, "offline evaluation")
+
+
 class EngineMethod:
     def __init__(self, method: str, engine: HumanStateEngine | None = None) -> None:
         self.engine = engine or make_engine(method)
@@ -202,6 +214,7 @@ class EngineMethod:
             assert isinstance(payload, float)
             out = e.tick(payload)
             d = out.decision
+            deliver_at_once(e, d)
             if d.kind is DecisionKind.SUGGEST_BREAK and d.reason.startswith("fatigue"):
                 self.alerts.append(payload)
             f = out.state.fatigue
@@ -459,6 +472,7 @@ def presence_run(phases: list[Phase], seed: int, dwell: float | None) -> dict[st
         if kind == "tick":
             assert isinstance(payload, float)
             out = engine.tick(payload)
+            deliver_at_once(engine, out.decision)
             presence.append(out.state.presence.state)
             d = out.decision
             if d.kind is DecisionKind.GREET:

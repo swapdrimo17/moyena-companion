@@ -56,6 +56,20 @@ Camera and turn the camera on again.
 - Paused: the character sleeps and does no animation work.
 - Hidden: the window is gone and no timers run. Show it again from the menu bar icon.
 - `Ctrl+C` in the terminal or `kill <pid>` (SIGTERM) shuts down cleanly.
+- Left alone, it breathes and blinks, and every 12 to 25 seconds it looks
+  around, does a few excited hops in place, stretches, fidgets or dozes off.
+  It stays where you put it, above other apps, on every desktop and over
+  full-screen apps, and only one copy runs at a time. On macOS it jumps once
+  when you switch app or desktop, except in Calm and Quiet Mode. These are the
+  character's own behaviours. They say nothing about you.
+- **Calm Mode** (menu) keeps it to breathing and blinking. **Quiet Mode** also
+  turns off the livelier movements (hops, stretches, fidgets) and any break or welcome-back offers.
+- Its temperament is in the `[character]` table of the config file: `energy`,
+  `curiosity`, `sleepiness` and `restraint`, each from 0 to 1. The default is
+  calm, a little curious and very restrained.
+- With `--diagnostics`, the diagnostics window has a **Character** tab that
+  shows why it chose what it is doing, plus a developer preview that plays a
+  single animation.
 
 ## Files it writes
 
@@ -100,6 +114,7 @@ uv run mypy              # strict type check
 uv run python scripts/measure.py   # startup, CPU, memory, shutdown measurements
 uv run python scripts/benchmark_perception.py   # real-camera performance and cleanup
 uv run python scripts/manual_check.py           # guided manual camera scenarios
+uv run python scripts/check_overlay_macos.py    # macOS: character stays over all apps and Spaces
 ```
 
 See [docs/architecture.md](docs/architecture.md) for how the code is organised.

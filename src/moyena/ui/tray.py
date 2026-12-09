@@ -6,9 +6,10 @@ import logging
 from collections.abc import Callable
 
 from PySide6.QtCore import QObject, QPoint, Qt
-from PySide6.QtGui import QAction, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QAction, QActionGroup, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
+from moyena.character.behaviours import HOP_FREQUENCIES
 from moyena.core.events import CharacterState
 from moyena.ui.renderer import CharacterRenderer
 
@@ -44,6 +45,10 @@ class ControlMenu(QObject):
         on_toggle_quiet: Callable[[], None] | None = None,
         on_toggle_break_reminder: Callable[[], None] | None = None,
         on_reset_baseline: Callable[[], None] | None = None,
+        on_toggle_calm: Callable[[], None] | None = None,
+        on_hop_frequency: Callable[[str], None] | None = None,
+        on_toggle_arrival: Callable[[], None] | None = None,
+        on_toggle_window_mode: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self.menu = QMenu()
@@ -52,7 +57,11 @@ class ControlMenu(QObject):
         self.diagnostics_action: QAction | None = None
         self.quiet_action: QAction | None = None
         self.break_reminder_action: QAction | None = None
+        self.calm_action: QAction | None = None
         self.reset_baseline_action: QAction | None = None
+        self.hop_actions: dict[str, QAction] = {}
+        self.arrival_action: QAction | None = None
+        self.always_visible_action: QAction | None = None
         if on_toggle_camera is not None:
             self.camera_status_action = QAction("Camera: off", self.menu)
             self.camera_status_action.setEnabled(False)  # a label, not a command
@@ -62,15 +71,15 @@ class ControlMenu(QObject):
             self.menu.addAction(self.camera_action)
             self.menu.addSeparator()
         if on_toggle_quiet is not None:
-            self.quiet_action = QAction("Quiet Mode", self.menu)
-            self.quiet_action.setCheckable(True)
-            self.quiet_action.triggered.connect(on_toggle_quiet)
-            self.menu.addAction(self.quiet_action)
+            self.quiet_action = self._checkable("Quiet Mode", on_toggle_quiet)
         if on_toggle_break_reminder is not None:
-            self.break_reminder_action = QAction("Break Reminders", self.menu)
-            self.break_reminder_action.setCheckable(True)
-            self.break_reminder_action.triggered.connect(on_toggle_break_reminder)
-            self.menu.addAction(self.break_reminder_action)
+            self.break_reminder_action = self._checkable(
+                "Break Reminders", on_toggle_break_reminder
+            )
+        if on_toggle_calm is not None:
+            self.calm_action = self._checkable("Calm Mode", on_toggle_calm)
+            self.calm_action.setToolTip("Only breathing and blinking; no other idle animation")
+        self._add_animation_items(on_hop_frequency, on_toggle_arrival, on_toggle_window_mode)
         if on_reset_baseline is not None:
             self.reset_baseline_action = QAction("Forget What Moyena Learned", self.menu)
             self.reset_baseline_action.setToolTip(
@@ -95,6 +104,41 @@ class ControlMenu(QObject):
         self.menu.addSeparator()
         self.menu.addAction(self.quit_action)
 
+    def _add_animation_items(
+        self,
+        on_hop_frequency: Callable[[str], None] | None,
+        on_toggle_arrival: Callable[[], None] | None,
+        on_toggle_window_mode: Callable[[], None] | None,
+    ) -> None:
+        if on_hop_frequency is not None:
+            hops = self.menu.addMenu("Hops")
+            group = QActionGroup(hops)
+            for level in HOP_FREQUENCIES:
+                action = QAction(level.capitalize(), hops)
+                action.setCheckable(True)
+                action.triggered.connect(lambda _c=False, lv=level: on_hop_frequency(lv))
+                group.addAction(action)
+                hops.addAction(action)
+                self.hop_actions[level] = action
+        if on_toggle_arrival is not None:
+            self.arrival_action = self._checkable("Jump When Switching Apps", on_toggle_arrival)
+            self.arrival_action.setToolTip("One jump when you switch app or desktop")
+        if on_toggle_window_mode is not None:
+            self.always_visible_action = self._checkable(
+                "Keep Above Everything", on_toggle_window_mode
+            )
+            self.always_visible_action.setToolTip(
+                "On: above every app, full-screen ones included. "
+                "Off: a gentler level, below menus, dialogs and alerts"
+            )
+
+    def _checkable(self, text: str, on_toggle: Callable[[], None]) -> QAction:
+        action = QAction(text, self.menu)
+        action.setCheckable(True)
+        action.triggered.connect(on_toggle)
+        self.menu.addAction(action)
+        return action
+
     def refresh(self, *, visible: bool, paused: bool, can_hide: bool) -> None:
         self.visibility_action.setText("Hide Moyena" if visible else "Show Moyena")
         self.visibility_action.setEnabled(can_hide or not visible)
@@ -109,6 +153,20 @@ class ControlMenu(QObject):
     def refresh_quiet(self, quiet: bool) -> None:
         if self.quiet_action is not None:
             self.quiet_action.setChecked(quiet)
+
+    def refresh_calm(self, calm: bool) -> None:
+        if self.calm_action is not None:
+            self.calm_action.setChecked(calm)
+
+    def refresh_animation(self, *, hop_frequency: str, arrival: bool) -> None:
+        if hop_frequency in self.hop_actions:
+            self.hop_actions[hop_frequency].setChecked(True)
+        if self.arrival_action is not None:
+            self.arrival_action.setChecked(arrival)
+
+    def refresh_window_mode(self, mode: str) -> None:
+        if self.always_visible_action is not None:
+            self.always_visible_action.setChecked(mode == "always_visible")
 
     def refresh_break_reminder(self, enabled: bool, minutes: int) -> None:
         if self.break_reminder_action is not None:
