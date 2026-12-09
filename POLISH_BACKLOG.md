@@ -19,7 +19,10 @@ confirm.
   per frame. Idle CPU is unchanged. A cached face layer per expression and
   blend step would remove most of it. Moves into the current phase if the Mac
   measurement shows a significant regression.
-  (`docs/phase5/BENCHMARK_P4_VS_P5.md`)
+  (`docs/phase5/BENCHMARK_P4_VS_P5.md`). Mac, 9 December, median of 3 under
+  heavy swap and a busy machine: animation 2.51 % to 5.60 %, idle 1.78 % to
+  2.56 %, paint about 0.6 ms instead of 0.2 ms. Judged not a blocker: under
+  6 % of one core while animating. Re-measure on a quiet Mac.
 - **Peak RSS +3.6 MB** in the 5A benchmark, not explained. (PHASE_05A_REPORT)
 - **The rolling window costs about 3.9 % CPU while moving** on Linux. Movement
   is off by default. WindowServer cost on the Mac is unmeasured. (PHASE_05B_REPORT, Mac)
@@ -42,6 +45,15 @@ confirm.
 - Marks over busy wallpapers have not been checked. (Mac)
 
 ## Movement
+
+- Rolling home can show the eyes facing the wrong way when the trip started
+  away from the resting place (`locomotion.py`, `facing = -facing`).
+  Found by code reading on the Mac verification pass; cosmetic.
+- Possible, not reproduced: a right-click during a drag might leave the
+  character "held" until the next full drag. Needs a test.
+- Explore needs about 2 minutes without keyboard or mouse input, so with
+  movement on it can look as if nothing happens while the Mac is in use.
+  Document in the menu tooltip or reconsider the threshold.
 
 - Pressing near the edge of a moving window might miss, because the window
   moves between the OS hit test and Qt's event. (Mac)
@@ -66,6 +78,16 @@ confirm.
   renderer argument or a pose post-processor.
 
 ## Phase 4 leftovers
+
+- **Launch focus.** Qt makes Moyena the active app at launch and Moyena hands
+  focus back once without checking. On the Mac the overlay check failed 1 of 6
+  hands-off runs on Phase 4 and Phase 5 alike. Setting
+  `QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM=1` stopped the activation
+  in 10 of 10 runs; before adopting it, check the menu bar icon, the context
+  menu, the diagnostics panel and a Finder launch.
+- One unexplained +5.4 MB cleanup result in 6 Mac movement-check runs (the
+  others went down 5 to 13 MB), measured with 10 to 15 GB of swap in use.
+  Re-check on a quiet Mac.
 
 - The Mac overlay check reads the window level only at show and at the end,
   so a brief drop in between would not show.
