@@ -107,7 +107,7 @@ class PresenceConfig:
     input_present: float = 5.0  # input this recent means someone is at the computer
     camera_absent_idle: float = 30.0  # camera "away" counts only without recent input
     leave_dwell: float = 5.0  # PRESENT -> ABSENT must hold this long
-    present_to_unknown_dwell: float = 30.0  # PRESENT -> UNKNOWN (reading, thinking)
+    present_to_unknown_dwell: float = 120.0  # PRESENT -> UNKNOWN (reading); Phase 3.1 study
     absent_to_unknown_dwell: float = 30.0  # ABSENT -> UNKNOWN (camera turned off)
 
 
@@ -272,7 +272,7 @@ class FatigueConfig:
     blink_duration_min_blinks: int = 10
     long_mouth_openings: int = 2
     min_indicators: int = 2
-    raise_after: float = 60.0  # indicators must hold this long before ELEVATED
+    raise_after: float = 30.0  # indicators must hold this long before ELEVATED (Phase 3.1 study)
     clear_after: float = 120.0  # and must be gone this long before LOW again
 
 

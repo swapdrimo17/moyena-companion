@@ -614,3 +614,25 @@ def test_looking_down_share_counts_positive_pitch_only() -> None:
         agg.add_observation(o)
     w = agg.snapshot(feed.t).windows[60]
     assert w.looking_down_share == pytest.approx(1 / 3, abs=0.05)
+
+
+def test_short_pause_in_input_keeps_presence_without_camera() -> None:
+    """Phase 3.1 churn study: with the camera off, presence holds for 120 s
+    without input before it becomes unknown (was 30 s), and never absent."""
+    eng = HumanStateEngine(activity_available=True, lock_available=True)
+    out = drive(
+        eng,
+        Generator([Phase(Kind.WORK, 120, camera=False), Phase(Kind.READING, 400, camera=False)]),
+    ).outputs
+    reading = [o for o in out if o.state.timestamp - out[0].state.timestamp > 120]
+    first_unknown = next(o for o in reading if o.state.presence.state == "unknown")
+    gap = first_unknown.state.timestamp - out[0].state.timestamp - 120
+    assert gap >= 120  # never sooner than the dwell; the simulated reader scrolls now and then
+    assert not any(o.state.presence.state == "absent" for o in out)
+
+
+def test_phase31_fatigue_timing_defaults() -> None:
+    from moyena.state.estimation import FatigueConfig  # noqa: PLC0415
+
+    assert FatigueConfig().raise_after == 30.0
+    assert PolicyConfig().fatigue_min_duration == 60.0

@@ -45,7 +45,7 @@ class PolicyConfig:
     min_absence: float = 60.0  # camera-confirmed absence before a return is greeted
     min_session_gap: float = 300.0  # lock or sleep this long before a resume is greeted
     greet_cooldown: float = 600.0
-    fatigue_min_duration: float = 120.0
+    fatigue_min_duration: float = 60.0  # Phase 3.1 study: no added false alerts
     session_limit: float = 3600.0  # continuous activity before a break is offered
     session_reminder: bool = True  # the time-on-task reminder (user preference)
     break_resets_session: float = 300.0  # an idle/away stretch this long is a break
