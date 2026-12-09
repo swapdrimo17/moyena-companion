@@ -176,8 +176,11 @@ TABLE: dict[tuple[CharacterState, Trigger], Rule] = {
     (S.DRAGGING, Trigger.DISMISS): _no("no break offer showing"),
     (S.DRAGGING, Trigger.DRAG_START): _no("already held"),
     (S.DRAGGING, Trigger.DRAG_END): Rule(_REST, note="dropped"),
-    (S.DRAGGING, Trigger.PAUSE): _no("pause takes effect on drop"),
-    (S.DRAGGING, Trigger.RESUME): _no("resume takes effect on drop"),
+    # The app pauses camera and offers at once (lifecycle, perception and
+    # policy all see PausedChanged); only the character's own state waits for
+    # the drop, so the drag in the user's hand is never cut off.
+    (S.DRAGGING, Trigger.PAUSE): _no("held: camera and offers pause now; asleep on drop"),
+    (S.DRAGGING, Trigger.RESUME): _no("held: awake on drop"),
     (S.DRAGGING, Trigger.AWARENESS_LOST): _no("not greeting"),
     (S.DRAGGING, Trigger.DEADLINE): _no("untimed"),
     # -- SLEEPING (Asleep) ---------------------------------------------------
