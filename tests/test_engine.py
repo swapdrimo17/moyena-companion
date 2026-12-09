@@ -353,3 +353,29 @@ def test_process_fps_zero_runs_no_inference() -> None:
     wait_for(lambda: engine.stats().frames_skipped >= 20)
     engine.stop()
     assert ex.calls == 0
+
+
+@pytest.mark.parametrize("rate", [5.0, 10.0, 15.0, 20.0, 30.0])
+def test_frame_rate_cap_keeps_the_target_rate_from_jittery_capture(rate: float) -> None:
+    """Measured on the M3: the camera delivers ~22.5 fps with jitter. The old
+    'interval since last kept' rule kept ~11/s under a 20 fps cap."""
+    import random  # noqa: PLC0415
+
+    from moyena.perception.engine import FrameRateCap  # noqa: PLC0415
+
+    rng = random.Random(7)
+    cap = FrameRateCap(rate)
+    t, kept, seconds = 0.0, 0, 120.0
+    while t < seconds:
+        t += rng.uniform(0.030, 0.059)  # mean 44.5 ms, about 22.5 fps
+        kept += cap.admit(t)
+    expected = min(rate, 1 / 0.0445)
+    assert kept / seconds == pytest.approx(expected, rel=0.05)
+
+
+def test_frame_rate_cap_never_bursts_after_a_pause() -> None:
+    from moyena.perception.engine import FrameRateCap  # noqa: PLC0415
+
+    cap = FrameRateCap(5.0)
+    assert cap.admit(0.0)
+    assert [cap.admit(10.0), cap.admit(10.01), cap.admit(10.02)] == [True, True, False]

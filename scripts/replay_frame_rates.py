@@ -3,10 +3,9 @@
 Usage:  uv run python scripts/replay_frame_rates.py TRACE [--out measurements]
 
 TRACE is a private ``*.trace.json`` from scripts/labelled_session.py, recorded
-at the camera's full rate (about 30 fps). For each target rate the trace is
-thinned the way the engine's ``process_fps`` cap thins frames (keep a frame
-once 0.9 x the interval has passed since the last kept one) and replayed
-through the real ``TemporalProcessor``. The 30 fps replay is the reference.
+at the camera's full rate (22-23 fps measured on the M3, not 30). For each target rate the trace is
+thinned by the engine's own ``FrameRateCap`` (the ``process_fps`` cap) and replayed
+through the real ``TemporalProcessor``. The 30 fps replay keeps every frame and is the reference.
 
 Per segment and rate (aggregate only, safe to share):
   * blinks counted, and recall against the 30 fps reference: a reference
@@ -29,19 +28,15 @@ from typing import Any
 
 from replay_eye_methods import rows, to_features
 
+from moyena.perception.engine import FrameRateCap
 from moyena.perception.temporal import ClosureEvent, ClosureKind, TemporalProcessor
 
 RATES = (30.0, 20.0, 15.0, 10.0, 7.5, 5.0)
 
 
 def thin(samples: list[tuple[float, Any]], rate: float) -> list[tuple[float, Any]]:
-    interval = 0.9 / rate
-    kept, next_due = [], -1e9
-    for t, f in samples:
-        if t >= next_due:
-            kept.append((t, f))
-            next_due = t + interval
-    return kept
+    cap = FrameRateCap(rate)
+    return [(t, f) for t, f in samples if cap.admit(t)]
 
 
 def replay(samples: list[tuple[float, Any]]) -> list[ClosureEvent]:

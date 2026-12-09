@@ -28,7 +28,6 @@ until the old workers are gone (``reap()``).
 from __future__ import annotations
 
 import logging
-import math
 import threading
 import time
 from collections.abc import Callable
@@ -58,6 +57,35 @@ class PerceptionSink(Protocol):
     def camera_state(
         self, previous: CameraState, current: CameraState, detail: str, init_seconds: float | None
     ) -> None: ...
+
+
+class FrameRateCap:
+    """Admits at most ``rate`` frames per second from an irregular stream.
+
+    A token bucket: credit grows with elapsed time at ``rate`` per second and
+    each admitted frame spends one. Credit is capped at 2, so a pause never
+    turns into a burst. Unlike "keep a frame once 1/rate has passed since the
+    last one", this does not alias: 22 fps of jittery capture under a 20 fps
+    cap keeps about 20 per second, not 11 (measured on the M3 in Phase 3.1).
+    """
+
+    MAX_CREDIT = 2.0
+
+    def __init__(self, rate: float) -> None:
+        if rate <= 0:
+            raise ValueError("rate must be positive")
+        self.rate = rate
+        self._credit = 1.0
+        self._last: float | None = None
+
+    def admit(self, t: float) -> bool:
+        if self._last is not None:
+            self._credit = min(self.MAX_CREDIT, self._credit + max(0.0, t - self._last) * self.rate)
+        self._last = t
+        if self._credit >= 1.0:
+            self._credit -= 1.0
+            return True
+        return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -392,11 +420,7 @@ class PerceptionEngine:
     def _inference_loop(self, stop: threading.Event, buffer: LatestFrameBuffer) -> None:
         pipeline: PerceptionPipeline | None = None
         rate = self.config.process_fps
-        # A frame is due once this much time has passed since the last one we
-        # processed. Small tolerance so 30 fps capture under a 30 fps cap is
-        # not thinned by timestamp jitter.
-        interval = (1.0 / rate) * 0.9 if rate else 0.0
-        next_due = -math.inf
+        cap = FrameRateCap(rate) if rate else None
         try:
             pipeline = PerceptionPipeline(self._extractor_factory(), clock=self._clock)
             while not stop.is_set():
@@ -409,10 +433,9 @@ class PerceptionEngine:
                 if isinstance(item, MissingFrame):
                     self._emit(pipeline.missing_frame(item.timestamp))
                 elif item is not None:
-                    if rate == 0 or (rate is not None and item.timestamp < next_due):
+                    if rate == 0 or (cap is not None and not cap.admit(item.timestamp)):
                         self._skipped += 1
                         continue
-                    next_due = item.timestamp + interval
                     self._emit(pipeline.process(item))
         except Exception:
             log.exception("Inference thread failed")
