@@ -8,9 +8,9 @@ Only system totals are recorded; no process or app names.
 
 from __future__ import annotations
 
+import platform
 import re
 import subprocess
-import platform
 from typing import Any
 
 

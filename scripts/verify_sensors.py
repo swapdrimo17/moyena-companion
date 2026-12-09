@@ -142,13 +142,18 @@ def main() -> int:  # noqa: PLR0915 (one linear script)
             now["decision"] = out.decision.kind.value if out.decision.proactive else None
             now["trigger"] = out.decision.trigger.value if out.decision.trigger else None
         diff = {k: (prev.get(k), now.get(k)) for k in FIELDS if prev.get(k) != now.get(k)}
-        if diff:
+        # A change can happen and undo itself within one tick (the computer is
+        # recorded as SLEEPING at wake, then becomes locked or available), so
+        # engine transitions are logged even when no sampled field differs.
+        notes = list(out.transitions) if out is not None else []
+        if diff or notes:
             row = {"t_s": round(wall - t0, 1), **{k: v[1] for k, v in diff.items()}}
-            if out is not None and out.transitions:
-                row["why"] = list(out.transitions)
+            if notes:
+                row["why"] = notes
             changes.append(row)
             stamp = time.strftime("%H:%M:%S")
-            print(stamp, "  ".join(f"{k}: {a} -> {b}" for k, (a, b) in diff.items()), flush=True)
+            parts = [f"{k}: {a} -> {b}" for k, (a, b) in diff.items()] or notes
+            print(stamp, "  ".join(parts), flush=True)
         prev.update(now)
 
     app.state._timer.timeout.disconnect()

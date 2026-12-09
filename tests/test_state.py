@@ -636,3 +636,30 @@ def test_phase31_fatigue_timing_defaults() -> None:
 
     assert FatigueConfig().raise_after == 30.0
     assert PolicyConfig().fatigue_min_duration == 60.0
+
+
+def test_sleep_while_locked_as_measured_on_the_mac() -> None:
+    """Phase 3.1 Mac run: locked 4 min with an 81 s sleep inside. The wake is
+    recorded (sleeping, then locked), and with lock + sleep under 5 min there
+    is no greeting on unlock."""
+    eng = HumanStateEngine(activity_available=True, lock_available=True)
+    out = drive(
+        eng,
+        Generator(
+            [
+                Phase(Kind.WORK, 120, camera=False),
+                Phase(Kind.LOCKED, 60, camera=False),
+                Phase(Kind.SLEEP, 81),
+                Phase(Kind.LOCKED, 100, camera=False),
+                Phase(Kind.WORK, 60, camera=False),
+            ]
+        ),
+    ).outputs
+    log = [t for o in out for t in o.transitions]
+    assert any("asleep for 1.4 min" in t or "asleep for 1.3 min" in t for t in log)
+    woke = next(o for o in out if any("asleep" in t for t in o.transitions))
+    assert woke.state.computer is not None
+    assert woke.state.computer.transition_reason is not None
+    assert woke.state.computer.transition_reason.startswith("sleeping -> locked")
+    assert not any(o.decision.kind is DecisionKind.GREET for o in out)
+    assert not any(o.state.presence.state == "absent" for o in out)
