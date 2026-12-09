@@ -257,6 +257,13 @@ SCENARIO: list[Scene] = [
         requires="model.preview",
         stills=((0.4, "03b-hopping"),),
     ),
+    Scene(
+        "Switching app or desktop (macOS): one jump at once",
+        2.5,
+        call("model.arrive"),
+        requires="model.arrive",
+        stills=((0.25, "03c-arrival"),),
+    ),
     Scene("A click: a short reaction", 2.5, call("model.click"), stills=((0.35, "04-click"),)),
     Scene(
         "Dragged: held while it moves, then put down",
