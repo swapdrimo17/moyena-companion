@@ -122,6 +122,7 @@ class _Run:
         self._lock = threading.Lock()
         self._left = workers
         self._on_finished: Callable[[], None] | None = None
+        self.stop_requested_at: float | None = None  # time.monotonic(), for diagnostics
         if workers == 0:
             self.done.set()
 
@@ -129,6 +130,12 @@ class _Run:
         try:
             loop(*args)
         finally:
+            if self.stop_requested_at is not None:
+                log.info(
+                    "Worker %s left %.0f ms after the stop request",
+                    threading.current_thread().name,
+                    (time.monotonic() - self.stop_requested_at) * 1000,
+                )
             with self._lock:
                 self._left -= 1
                 finished = self._left == 0
@@ -249,6 +256,8 @@ class PerceptionEngine:
         if they already have. It must be cheap and thread-safe (the Qt side emits
         a queued signal)."""
         run = self._run
+        if run.stop_requested_at is None:
+            run.stop_requested_at = time.monotonic()
         run.stop.set()
         run.buffer.close()
         if on_finished is not None:
