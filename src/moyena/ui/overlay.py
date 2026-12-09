@@ -20,7 +20,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 from moyena.character.movement import Point, Rect, Size, constrain, restore_position
 from moyena.character.state import CharacterModel
 from moyena.core.events import CharacterState
-from moyena.ui.renderer import CharacterRenderer
+from moyena.ui.renderer import BLEND_SECONDS, CharacterRenderer
 
 log = logging.getLogger(__name__)
 
@@ -94,6 +94,12 @@ class OverlayWindow(QWidget):
         self._frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._frame_timer.timeout.connect(self._on_frame)
         self.frame_ticks = 0
+        # After the frame timer stops (paused), a few repaints finish the pose
+        # blend into the resting pose, then stop by themselves.
+        self._settle_timer = QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.timeout.connect(self._settle_frame)
+        self._settle_until = 0.0
         # Single-shot timer for the model's next deadline (no polling).
         self._deadline_timer = QTimer(self)
         self._deadline_timer.setSingleShot(True)
@@ -147,6 +153,9 @@ class OverlayWindow(QWidget):
 
     def sync(self) -> None:
         """Apply model deadlines and choose timer settings for the state."""
+        # Ambient clips are only chosen while someone can see them, so a hidden
+        # or covered character has no ambient deadline and no timer at all.
+        self._model.set_ambient_suspended(not (self._animating and self.is_exposed()))
         state = self._model.update()
         deadline = self._model.next_deadline()
         if deadline is not None:
@@ -158,7 +167,13 @@ class OverlayWindow(QWidget):
         if not self._animating or state is CharacterState.SLEEPING or not self.is_exposed():
             # Nothing would be drawn: covered, on a locked screen, hidden or paused.
             self._frame_timer.stop()
+            if self.isVisible() and self.is_exposed():
+                self._settle_until = time.monotonic() + BLEND_SECONDS
+                self._settle_timer.start(self._active_interval)
+            else:
+                self._settle_timer.stop()
         else:
+            self._settle_timer.stop()
             fast = state in (
                 CharacterState.REACTING,
                 CharacterState.DRAGGING,
@@ -190,10 +205,16 @@ class OverlayWindow(QWidget):
         self.frame_ticks += 1
         self.update()
 
+    def _settle_frame(self) -> None:
+        self.update()
+        if time.monotonic() < self._settle_until:
+            self._settle_timer.start(self._active_interval)
+
     def shutdown(self) -> None:
         """Stop all timers and close without scheduling another repaint."""
         self._animating = False
-        for timer in (self._frame_timer, self._deadline_timer, self._reclamp_timer):
+        timers = (self._frame_timer, self._deadline_timer, self._reclamp_timer, self._settle_timer)
+        for timer in timers:
             timer.stop()
         self.hide()
         self.close()
@@ -201,6 +222,14 @@ class OverlayWindow(QWidget):
     @property
     def frame_timer_active(self) -> bool:
         return self._frame_timer.isActive()
+
+    @property
+    def settle_timer_active(self) -> bool:
+        return self._settle_timer.isActive()
+
+    @property
+    def deadline_timer_active(self) -> bool:
+        return self._deadline_timer.isActive()
 
     # -- painting --------------------------------------------------------
 
@@ -218,6 +247,8 @@ class OverlayWindow(QWidget):
                 t=time.monotonic() - self._t0,
                 reaction_progress=self._model.reaction_progress(),
                 awareness=self._model.awareness,
+                ambient=self._model.ambient,
+                key=self._model.revision,
             )
         finally:
             painter.end()
