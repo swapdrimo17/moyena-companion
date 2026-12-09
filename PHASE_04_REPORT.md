@@ -4,6 +4,7 @@ Branch: `feat/phase-04-character-intelligence` (pushed, not merged).
 Base: `main` at `964dbfa` (Phase 3 and 3.1 merged with `--no-ff`).
 Design: [PHASE_04_DESIGN.md](PHASE_04_DESIGN.md), section 8 lists where the build differs from it.
 Next phase (design only): [PHASE_05_DESIGN.md](PHASE_05_DESIGN.md).
+Final verification after ChatGPT's review (Part A: bounded memory, pause during a drag, quiet mode, end-to-end delivery tests, animation and window preferences, clean benchmarks): [PHASE_04_FINAL_VERIFICATION.md](PHASE_04_FINAL_VERIFICATION.md).
 
 Status: built, tested, benchmarked, tuned once after Rimo's first real use, then given a jump on app and desktop switches at Rimo's request (section 13). Ready for review.
 
