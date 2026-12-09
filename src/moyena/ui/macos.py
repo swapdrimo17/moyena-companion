@@ -3,7 +3,8 @@
 Makes Moyena an "accessory" app: no Dock icon and no app menu. Also hands
 keyboard focus back after launch: when started from a terminal (or any app
 that is frontmost), Qt activates Moyena in that app's place, which would take
-focus away from the user. Elsewhere these are no-ops.
+focus away from the user. Keeps the character window over every app, on every
+desktop Space, including full-screen apps. Elsewhere these are no-ops.
 """
 
 from __future__ import annotations
@@ -20,6 +21,26 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY = 1
+
+# NSWindowCollectionBehavior flags (NSUInteger).
+NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES = 1 << 0
+NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY = 1 << 4
+NS_WINDOW_COLLECTION_BEHAVIOR_IGNORES_CYCLE = 1 << 6
+NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY = 1 << 8
+OVERLAY_COLLECTION_BEHAVIOR = (
+    NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES  # shown on every Space
+    | NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY  # stays put in Mission Control
+    | NS_WINDOW_COLLECTION_BEHAVIOR_IGNORES_CYCLE  # not part of Cmd-` cycling
+    | NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY  # allowed over full-screen apps
+)
+# NSStatusWindowLevel (NSInteger). Qt gives a stay-on-top tool window
+# NSModalPanelWindowLevel (8), which other apps' floating panels and modal
+# panels share, so they can cover the character. The status level (25) is
+# above those, the Dock (20) and the main menu (24), but below pop-up menus
+# (101), the screen saver and system alerts, so menus, the lock screen and
+# system UI still cover it. The window never sits over the menu bar or the
+# Dock: its position is kept inside each screen's available area.
+NS_STATUS_WINDOW_LEVEL = 25
 IS_MACOS: bool = sys.platform == "darwin"
 
 
@@ -29,6 +50,10 @@ class _ObjC:
     send0: Callable[..., Any]
     send_long: Callable[..., Any]
     send_int: Callable[..., Any]
+    # Setters: void return, one NSUInteger / NSInteger / BOOL argument.
+    set_ulong: Callable[..., Any]
+    set_long: Callable[..., Any]
+    set_bool: Callable[..., Any]
 
     def cls(self, name: bytes) -> int | None:
         result: int | None = self.lib.objc_getClass(name)
@@ -57,6 +82,9 @@ def _objc() -> _ObjC | None:
         send0=ctypes.CFUNCTYPE(vp, vp, sel)(addr),
         send_long=ctypes.CFUNCTYPE(ctypes.c_bool, vp, sel, ctypes.c_long)(addr),
         send_int=ctypes.CFUNCTYPE(ctypes.c_int, vp, sel)(addr),
+        set_ulong=ctypes.CFUNCTYPE(None, vp, sel, ctypes.c_ulong)(addr),
+        set_long=ctypes.CFUNCTYPE(None, vp, sel, ctypes.c_long)(addr),
+        set_bool=ctypes.CFUNCTYPE(None, vp, sel, ctypes.c_bool)(addr),
     )
 
 
@@ -79,6 +107,33 @@ def make_accessory_app() -> bool:
         return ok
     except Exception:
         log.exception("Could not set macOS accessory activation policy")
+        return False
+
+
+def float_above_all_spaces(win_id: int) -> bool:
+    """Show the window on every Space and over full-screen apps, above floating panels.
+
+    ``win_id`` is ``QWidget.winId()``: on macOS an ``NSView*`` whose window is
+    changed. Only window properties are set; the window is not ordered front
+    or made key and the app is not activated, so focus stays where it is.
+    Returns False (and logs) on failure, and off macOS.
+    """
+    if not IS_MACOS or not win_id:
+        return False
+    try:
+        objc = _objc()
+        if objc is None:
+            return False
+        window = objc.send0(win_id, objc.sel(b"window"))
+        if not window:
+            log.warning("Overlay view has no NSWindow yet; cannot set Spaces behaviour")
+            return False
+        objc.set_ulong(window, objc.sel(b"setCollectionBehavior:"), OVERLAY_COLLECTION_BEHAVIOR)
+        objc.set_long(window, objc.sel(b"setLevel:"), NS_STATUS_WINDOW_LEVEL)
+        objc.set_bool(window, objc.sel(b"setHidesOnDeactivate:"), False)
+        return True
+    except Exception:
+        log.exception("Could not keep the window above all Spaces")
         return False
 
 
