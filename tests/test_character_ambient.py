@@ -200,6 +200,16 @@ def test_curves_are_continuous() -> None:
                 prev = pose
 
 
+def test_look_around_and_fidget_are_visible_but_small() -> None:
+    """Owner feedback: too still. A glance now perks up a little and goes
+    all the way to the side; a fidget wiggles a bit wider. Still subtle."""
+    look = [pose_of("look_around", i / 200, 0.0) for i in range(201)]
+    assert max(abs(p.look) for p in look) == pytest.approx(1.0)
+    assert 1.03 < max(p.stretch for p in look) <= 1.04
+    wiggle = [pose_of("fidget", i / 400, 0.0).squash - 1.0 for i in range(401)]
+    assert 0.03 < max(abs(w) for w in wiggle) < 0.05
+
+
 def test_unknown_pose_falls_back_to_breathing() -> None:
     assert pose_of("juggle", 0.5, 1.0) == pose_of(FALLBACK, 0.5, 1.0)
 

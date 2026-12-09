@@ -102,16 +102,18 @@ def _blink(_p: float, t: float, _m: bool) -> Pose:
     return Pose(0.0, 1.0 + breath(t), "closed")
 
 
-def _look_around(p: float, t: float, mirrored: bool) -> Pose:
-    """Glance to one side, then briefly to the other, then back."""
-    side = -1.0 if mirrored else 1.0
-    look = side * (0.9 * bump(p, 0.04, 0.5) - 0.6 * bump(p, 0.55, 0.92))
-    return Pose(0.0, 1.0 + breath(t), "open", look=look)
-
-
 def _hold(p: float, rise: float = 0.35) -> float:
     """Envelope that eases up, holds, and eases back down."""
     return smoothstep(min(p, 1.0 - p) / rise)
+
+
+def _look_around(p: float, t: float, mirrored: bool) -> Pose:
+    """Perk up a little and glance to one side, then briefly to the other,
+    then settle back."""
+    side = -1.0 if mirrored else 1.0
+    look = side * (bump(p, 0.04, 0.5) - 0.7 * bump(p, 0.55, 0.92))
+    perk = _hold(p, rise=0.15)  # sits up a touch taller while looking
+    return Pose(0.0, 1.0 + breath(t), "open", look=look, stretch=1.0 + 0.035 * perk)
 
 
 def _stretch(p: float, t: float, _m: bool) -> Pose:
@@ -125,8 +127,8 @@ def _fidget(p: float, t: float, mirrored: bool) -> Pose:
     side = -1.0 if mirrored else 1.0
     fade = (1.0 - p) * smoothstep(p / 0.1)
     wiggle = math.sin(p * math.pi * 6.0) * fade
-    look = side * 0.3 * math.sin(p * math.pi * 4.0) * fade
-    return Pose(0.0, 1.0 + 0.035 * wiggle + breath(t), "open", look=look)
+    look = side * 0.4 * math.sin(p * math.pi * 4.0) * fade
+    return Pose(0.0, 1.0 + 0.05 * wiggle + breath(t), "open", look=look)
 
 
 # The hop: (kind, length, value) segments in relative time. "ground" squashes by
