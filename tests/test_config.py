@@ -157,3 +157,65 @@ def test_preferences_store_nothing_about_the_user(tmp_path: Path) -> None:
     assert keys == {"quiet_mode", "break_reminder", "break_reminder_minutes"}
     for word in ("ear", "blink", "baseline", "camera_enabled", "enabled ="):
         assert word not in section.replace("break_reminder", "")
+
+
+# -- Phase 4: the character's personality and calm mode ------------------------------
+
+
+def test_character_defaults_are_calm_and_restrained(tmp_path: Path) -> None:
+    c = cfg.load(tmp_path / "missing.toml").character
+    assert (c.energy, c.curiosity, c.sleepiness, c.restraint, c.calm_mode) == (
+        0.3,
+        0.5,
+        0.3,
+        0.8,
+        False,
+    )
+    assert c.personality.gap_scale() == pytest.approx(1.0)
+
+
+def test_character_round_trip(tmp_path: Path) -> None:
+    path = tmp_path / "c.toml"
+    conf = cfg.Config().with_character(energy=0.9, curiosity=0, restraint=1.0, calm_mode=True)
+    cfg.save(conf, path)
+    assert cfg.load(path) == conf
+    table = tomllib.loads(path.read_text())["character"]
+    assert table["calm_mode"] is True and table["energy"] == 0.9
+
+
+@pytest.mark.parametrize(
+    ("body", "expected", "warned"),
+    [
+        ("energy = 1.5", 0.3, True),  # above 1
+        ("curiosity = -0.1", 0.5, True),  # below 0
+        ('sleepiness = "high"', 0.3, True),  # not a number
+        ("restraint = true", 0.8, True),  # a boolean is not a number
+        ("restraint = nan", 0.8, True),
+        ("energy = inf", 0.3, True),
+        ("energy = 1", 1.0, False),  # integers are fine
+        ('calm_mode = "yes"', False, True),
+        ("calm_mode = true", True, False),
+    ],
+)
+def test_invalid_character_values_fall_back(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    body: str,
+    expected: object,
+    warned: bool,
+) -> None:
+    field = body.split("=", maxsplit=1)[0].strip()
+    path = tmp_path / "c.toml"
+    path.write_text(f"[character]\n{body}\n")
+    c = cfg.load(path).character
+    assert getattr(c, field) == expected
+    assert c.personality is not None  # whatever was in the file, it is valid
+    assert ("Config" in caplog.text) is warned
+
+
+def test_character_table_holds_only_the_characters_own_settings(tmp_path: Path) -> None:
+    path = tmp_path / "c.toml"
+    cfg.save(cfg.Config(), path)
+    section = path.read_text().split("[character]")[1].split("[")[0]
+    keys = {ln.split("=")[0].strip() for ln in section.splitlines() if "=" in ln}
+    assert keys == {"energy", "curiosity", "sleepiness", "restraint", "calm_mode"}

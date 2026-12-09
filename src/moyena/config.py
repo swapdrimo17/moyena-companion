@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from moyena.character.movement import Point
+from moyena.character.personality import Personality
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +48,25 @@ class CompanionSettings:
     break_reminder_minutes: int = 60
 
 
+_PERSONALITY = Personality()
+
+
+@dataclass(frozen=True, slots=True)
+class CharacterSettings:
+    """The character's own temperament, each in [0, 1], and calm mode. These
+    describe Moyena, never the user; nothing learned or measured goes here."""
+
+    energy: float = _PERSONALITY.energy
+    curiosity: float = _PERSONALITY.curiosity
+    sleepiness: float = _PERSONALITY.sleepiness
+    restraint: float = _PERSONALITY.restraint
+    calm_mode: bool = False  # breathing and blinking only
+
+    @property
+    def personality(self) -> Personality:
+        return Personality(self.energy, self.curiosity, self.sleepiness, self.restraint)
+
+
 @dataclass(frozen=True, slots=True)
 class Config:
     height: int = 120
@@ -56,12 +76,16 @@ class Config:
     position: Point | None = None
     perception: PerceptionSettings = field(default_factory=PerceptionSettings)
     companion: CompanionSettings = field(default_factory=CompanionSettings)
+    character: CharacterSettings = field(default_factory=CharacterSettings)
 
     def with_position(self, position: Point | None) -> Config:
         return replace(self, position=position)
 
     def with_companion(self, **changes: Any) -> Config:
         return replace(self, companion=replace(self.companion, **changes))
+
+    def with_character(self, **changes: Any) -> Config:
+        return replace(self, character=replace(self.character, **changes))
 
 
 _LIMITS: dict[str, tuple[float, float]] = {
@@ -75,6 +99,10 @@ _LIMITS: dict[str, tuple[float, float]] = {
     "capture_fps": (5, 60),
     "process_fps": (5, 60),
     "break_reminder_minutes": (15, 240),
+    "energy": (0.0, 1.0),
+    "curiosity": (0.0, 1.0),
+    "sleepiness": (0.0, 1.0),
+    "restraint": (0.0, 1.0),
 }
 
 MODEL_FILENAME = "face_landmarker.task"
@@ -185,6 +213,17 @@ def _companion(table: dict[str, Any]) -> CompanionSettings:
     )
 
 
+def _character(table: dict[str, Any]) -> CharacterSettings:
+    d = CharacterSettings()
+    return CharacterSettings(
+        energy=_number(table, "energy", d.energy, float),
+        curiosity=_number(table, "curiosity", d.curiosity, float),
+        sleepiness=_number(table, "sleepiness", d.sleepiness, float),
+        restraint=_number(table, "restraint", d.restraint, float),
+        calm_mode=_bool(table, "calm_mode", d.calm_mode),
+    )
+
+
 def _table(data: dict[str, Any], key: str) -> dict[str, Any]:
     value = data.get(key, {})
     return value if isinstance(value, dict) else {}
@@ -207,6 +246,7 @@ def from_dict(data: dict[str, Any]) -> Config:
         position=_position(window),
         perception=_perception(_table(data, "perception")),
         companion=_companion(_table(data, "companion")),
+        character=_character(_table(data, "character")),
     )
 
 
@@ -217,6 +257,7 @@ def _toml_bool(value: bool) -> str:
 def to_toml(config: Config) -> str:
     p = config.perception
     c = config.companion
+    ch = config.character
     lines = [
         "# Moyena settings. Edit while Moyena is not running.",
         "",
@@ -241,6 +282,15 @@ def to_toml(config: Config) -> str:
         f"process_fps = {p.process_fps}",
         f"model_path = {_toml_string(p.model_path)}",
         f"diagnostics = {'true' if p.diagnostics else 'false'}",
+        "",
+        "[character]",
+        "# Moyena's own temperament, each from 0 to 1. It describes the character, not you.",
+        f"energy = {ch.energy!r}",
+        f"curiosity = {ch.curiosity!r}",
+        f"sleepiness = {ch.sleepiness!r}",
+        f"restraint = {ch.restraint!r}",
+        "# Calm mode keeps only the gentlest idle animation.",
+        f"calm_mode = {_toml_bool(ch.calm_mode)}",
         "",
         "[companion]",
         "# Preferences only. Nothing measured about you is ever written here.",
