@@ -149,3 +149,7 @@ Each step is small enough to review on its own.
 6. **Session length and time of day are not selector inputs.** History, cooldowns and "settled" time already give enough variety; time of day would need a decision about what a late-night character should do, which belongs with tuning.
 7. **The ambient seed comes from `os.urandom`**, not `secrets`: importing `secrets` loaded OpenSSL and cost 4 MB.
 8. **Hidden blocks proactive requests**, like pause. Before, a hidden companion "delivered" greetings to an invisible window.
+9. **After real use: a hop flourish and shorter gaps.** Rimo's first hour: not distracting, too still. A seventh behaviour, `hop` (three hops in place, energy trait, off in quiet and calm mode), was added, and flourish gaps went from 20–40 s to 12–25 s. Behaviours gained a `fast_frames` flag so the hop draws at the active frame rate.
+10. **The overlay joins every Space and floats over full-screen apps** (macOS collection behaviour plus status-window level), because Qt's stay-on-top flag alone kept it on one desktop.
+11. **Only one copy runs per config folder** (a `QLockFile` next to the config).
+12. **Rolling across the screen stays out of Phase 4**, as the brief says; Rimo chose Phase 5 for it.

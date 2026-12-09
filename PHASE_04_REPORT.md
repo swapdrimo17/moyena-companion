@@ -5,7 +5,7 @@ Base: `main` at `964dbfa` (Phase 3 and 3.1 merged with `--no-ff`).
 Design: [PHASE_04_DESIGN.md](PHASE_04_DESIGN.md), section 8 lists where the build differs from it.
 Next phase (design only): [PHASE_05_DESIGN.md](PHASE_05_DESIGN.md).
 
-Status: built, tested and benchmarked. **Not finished.** The brief asks for real use before behaviour frequency is final, and Rimo's feedback has not come in yet. Section 13 is the open part.
+Status: built, tested, benchmarked, and tuned once after Rimo's first real use (section 13). Ready for review.
 
 ## 1. Summary
 
@@ -18,12 +18,13 @@ Under that sit two pieces that are easier to judge from the code than from the d
 
 Numbers:
 
-- Tests: 247 on `main`, 546 on the branch. All pass on Linux and twice on the Mac at `9c82b3b`. Ruff and strict mypy are clean.
+- Tests: 247 on `main`, 571 on the branch. All pass on Linux at `351f2ce`; the Mac passed 546 twice at `9c82b3b` (see section 10 for the re-run). Ruff and strict mypy are clean.
 - CPU: no measurable change on Linux (idle 2.27 → 2.33 %, within run-to-run spread). On the Mac, idle 5.215 → 5.207 % under memory pressure (section 11 has the caveats).
 - Memory: +0.6 MB resident on Linux after one fix. +6.3 MB peak on the Mac, not explained yet.
-- Simulated 8-hour days: 4 seeds, all checks pass. About 100–108 flourishes per hour of ambient time, gaps 20–40 s, except in quiet mode where gaps run to 400–635 s.
+- Simulated 8-hour days: 4 seeds, all checks pass. After tuning, about 154–169 flourishes per hour of ambient time (was 100–108), gaps 12–25 s with a median of 19 s, except in quiet mode where gaps run to 350–630 s.
+- Real use: one hour by Rimo. Not distracting, too still, liked the blinking, nothing broken. That led to a hop, livelier glances and fidgets, shorter gaps, and keeping the window above every app (section 13).
 
-What I can't claim: that the character feels natural. Tests show it follows its rules. Whether those rules make a pleasant companion or a distracting one is Rimo's call after using it.
+What I can't claim: that the character feels natural. One hour of use said "not distracting but too still". The tuned version hasn't had its hour yet.
 
 ## 2. Architecture
 
@@ -91,11 +92,12 @@ Examples of how the table reads:
 | look_around | 2.5–4.5 | 1.0 | 45 | curiosity trait; ×0.8 while the user is active; ×0.25 in quiet mode |
 | stretch | 2.5–4.0 | 0.6 | 180 | settled for 60 s; not in the last 2 clips; energy trait; off in quiet mode |
 | fidget | 1.0–1.8 | 0.7 | 60 | energy trait; off in quiet mode |
+| hop | 1.6–2.2 | 0.7 | 50 | three hops in place, happy eyes; energy trait; ×0.6 while active, ×1.2 idle; off in quiet and calm mode; drawn at 60 fps |
 | doze | 10–20 | 0.5 | 300 | no recent input; settled for 120 s; sleepiness trait; ×1.6 when idle |
 
 Score = base weight × personality affinity × context factor × freshness. Affinity is `0.25 + 1.5 × trait`, so a trait of 0 still leaves a quarter weight and a trait of 1 gives 1.75×. Freshness falls for anything used recently, using a bounded history.
 
-Flourishes (look_around, stretch, fidget, doze) are spaced 20–40 s apart. Restraint lengthens that gap and energy shortens it; quiet mode stretches it another 1.5×. Between flourishes only breathe and blink run.
+Flourishes (look_around, stretch, fidget, hop, doze) are spaced 12–25 s apart (20–40 s before the real-use feedback). Restraint lengthens that gap and energy shortens it; quiet mode stretches it another 1.5×. Between flourishes only breathe and blink run.
 
 The selector runs only when the current clip ends, never per frame. Each pick stores its rationale: every candidate's score, and why each excluded one was excluded (cooldown with seconds left, "not in the last 2", "quiet mode", "calm mode", and so on). If every candidate is excluded, breathe wins. Missing context (no camera, no activity data yet) gives neutral factors of 1.0, not guesses.
 
@@ -155,25 +157,30 @@ The developer preview (developer mode only) plays any one catalogue behaviour on
 
 ## 10. Tests and simulated days
 
-- 247 tests on `main`, 546 on the branch. None were removed or skipped.
-- Linux at `9c82b3b`: 546 passed; Ruff and mypy (strict) clean.
-- Mac at `9c82b3b`: 546 passed twice (49.9 s and 47.5 s).
+- 247 tests on `main`, 571 on the branch. None were removed or skipped.
+- Linux at `351f2ce`: 571 passed; Ruff and mypy (strict) clean.
+- Mac at `9c82b3b` (before the feedback changes): 546 passed twice (49.9 s and 47.5 s).
+- Mac at `351f2ce`: not run yet (a copy of Moyena was running for the feedback hour).
 - `ea352ed` and `a2a271a` change only Markdown.
 
 The new tests cover the full transition table, every exit cause, selection with a fixed seed, history bounds, calm and quiet exclusions, the fallback, pose blending, the request lifecycle (including duplicates, out-of-order acks, TTL expiry, retry limits and dismissal), hidden and quiet interactions, the Character tab, and a footprint test that fails if the character core starts importing `secrets` or `hashlib`.
 
-`scripts/simulate_character_day.py` runs the whole stack (policy, app glue, character, ledger) on a fake clock with a scripted day of work, reading, lock, away, clicks, drags, pauses, hides and quiet toggles. Results at `a2a271a`:
+`scripts/simulate_character_day.py` runs the whole stack (policy, app glue, character, ledger) on a fake clock with a scripted day of work, reading, lock, away, clicks, drags, pauses, hides and quiet toggles. Results after tuning, at `351f2ce`:
 
-| Seed | Camera | Ambient h | Clips | Flourishes (look/fidget/stretch/doze) | Per ambient h | Gap min/median/max (s) | Requests shown → completed/dismissed/interrupted | Retries | Checks |
+| Seed | Camera | Ambient h | Clips | Flourishes (look/fidget/hop/stretch/doze) | Per ambient h | Gap min/median/max (s) | Requests shown → completed/dismissed/interrupted | Retries | Checks |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 | off | 6.23 | 9361 | 308/261/92/4 | 107 | 20.0 / 30.5 / 40.0 | 5 → 4/1/0 | 0 | pass |
-| 2 | off | 6.63 | 9891 | 311/250/98/7 | 100 | 20.0 / 30.5 / 634.5 | 5 → 2/3/0 | 0 | pass |
-| 3 | off | 6.21 | 9319 | 293/238/87/9 | 101 | 20.0 / 30.3 / 400.0 | 5 → 3/1/1 | 0 | pass |
-| 4 | on | 4.75 | 7090 | 236/195/75/9 | 108 | 20.0 / 30.4 / 39.9 | 7 → 4/1/2 | 0 | pass |
+| 1 | off | 6.23 | 9705 | 364/266/280/103/8 | 164 | 12.0 / 19.3 / 39.6 | 5 → 4/1/0 | 0 | pass |
+| 2 | off | 6.63 | 10264 | 367/265/282/101/7 | 154 | 12.0 / 19.2 / 633.0 | 5 → 2/3/0 | 0 | pass |
+| 3 | off | 6.21 | 9550 | 333/247/276/95/10 | 155 | 12.0 / 18.8 / 347.6 | 5 → 3/1/1 | 0 | pass |
+| 4 | on | 4.75 | 7376 | 276/212/226/80/8 | 169 | 12.0 / 18.8 / 31.9 | 7 → 4/1/2 | 0 | pass |
+
+Before tuning (`a2a271a`) the same seeds gave 100–108 flourishes per ambient hour with gaps of 20.0 / 30.5 / 40.0 s outside quiet mode.
 
 After every event the simulation checks that: every timed state has a deadline and ends within its limit; a visible idle character always has an ambient deadline armed and a paused or hidden one never does; no deadline is overdue or stuck; event-bus subscriptions don't leak; the ledger stays within capacity with at most one undelivered request per kind. The table also shows no flourish ever followed another directly (longest flourish run 1). The two long gaps are quiet-mode stretches (section 14).
 
 ## 11. Performance: Phase 3 against Phase 4
+
+These comparisons were made before the real-use tuning; section 13 has the cost of the tuning itself.
 
 `scripts/benchmark_character.py` runs idle, animation (scripted clicks), paused and hidden phases and records CPU, RSS, frame timing, paint time, timer wake-ups, transitions and selection latency. The same script ran against `main` and the branch, alternating, under the same conditions.
 
@@ -231,23 +238,43 @@ Idle and animation CPU are the same within noise. Paused is up 0.14 points, from
 12. Paused: asleep, animation timers stopped
 13. Resumed
 
+The video was rendered before the real-use tuning, so it shows the 20–40 s spacing and has no hop. `record_demo.py` now has a hop scene; the video hasn't been re-rendered.
+
 The demo, stills and these reports are in the project files, not the repository.
 
-## 13. Real use: pending
+## 13. Real use and what changed
 
-The brief says to collect feedback before finalising frequency, and not to call the character natural on the strength of tests. Rimo has been asked to run it for at least an hour of normal work, try Calm and Quiet Mode, and answer:
+The brief says to collect feedback before finalising frequency, and not to call the character natural on the strength of tests. Rimo ran it for about an hour of normal work and answered four questions:
 
-1. Did the movement ever pull your attention away from work?
-2. Was it too lively, too still, or about right?
-3. Did anything look broken or jumpy?
-4. Was there any behaviour you liked or disliked?
+| Question | Answer |
+|---|---|
+| Did the movement pull your attention away from work? | No. |
+| Too lively, too still, or about right? | Too still; "very minimal". Expected excited jumping, and rolling across the screen. |
+| Anything broken or jumpy? | No. |
+| Liked or disliked? | Liked the blinking. Wants the character above all apps. |
 
-No answers yet. The current numbers (a flourish every 20–40 s, about 100 an hour) are a starting guess. Tuning is a config and catalogue change, not a code change, and it'll go in as its own commit with this section updated.
+Rimo also found two copies running and noticed it says nothing and shows little expression.
+
+What changed, in order:
+
+1. **One copy only** (`0b01110`). Nothing stopped `uv run moyena` and `Moyena.app` running together: two characters, one config file written by both, and a fight over the camera if it's on. A lock next to the config now makes a second copy log "already running" and exit with code 3 before opening a window. A lock left by a crashed copy is taken over.
+2. **Above every app** (`79d249a`, `ceb0dcd`, `82f3329`). Qt's stay-on-top flag keeps the window on one desktop and out of full-screen apps. The overlay now sets the macOS window to join all Spaces, sit beside full-screen apps, skip window cycling, and never hide when another app is active, at the status-window level (25). It doesn't activate the app or take focus; a test checks that no such message is sent. `scripts/check_overlay_macos.py` reads the settings back on a real Mac.
+3. **Livelier** (`03d3712`, `b40916f`, `a4f773c`, `351f2ce`):
+   - a new **hop** flourish: three hops in place, each lower than the last, with a crouch before and a squash on landing, happy eyes, at most 11 % of the window height. It plays at 60 fps because 24 fps steps looked choppy on paper (about 4 % of the height per frame);
+   - flourishes **12–25 s apart** instead of 20–40 s;
+   - **look_around** sits up a little taller while it looks, and glances slightly further;
+   - **fidget** wiggles about 40 % more.
+4. **Rolling across the screen is not in Phase 4.** The brief says the character never moves its screen position, and rolling is the change most likely to distract. Rimo chose to put it in Phase 5.
+5. **Speech and facial expression are not in Phase 4** either (voice and emotion features are excluded by the brief). The character's only text is the "break?" bubble and the "z" while paused. This is the biggest gap between what Rimo expected and what Phase 4 is; `PHASE_05_DESIGN.md` covers expressions as data and art options.
+
+Cost of the tuning (Linux, offscreen, one 120 s run per phase each side, `a2a271a` against `351f2ce`): idle CPU 1.90 → 1.95 %, animation 3.26 → 3.48 %, paused and hidden unchanged (0.18 and 0.16 %). Idle frame wake-ups rose about 2.6 % because hops draw at 60 fps. That's within the noise of single runs, and far below what the Mac's own run-to-run spread was.
+
+Not yet known: whether the tuned version still doesn't distract. It needs another hour of use. About 45 hops an hour (one every 80 s or so) may be too many; raising the hop cooldown from 50 s to 90–120 s is the first knob if it is.
 
 ## 14. Known issues
 
-1. **Quiet mode starves flourishes.** With stretch and fidget off and look_around at a quarter, quiet stretches go 400–635 s with nothing but breathing and blinking. That may be exactly what quiet should mean; it waits on feedback.
-2. **Flourish rate against distraction is unknown.** About 100 an hour in ambient time. See section 13.
+1. **Quiet mode starves flourishes.** With stretch, fidget and hop off and look_around at a quarter, quiet stretches go 350–630 s with nothing but breathing and blinking. That may be exactly what quiet should mean. Rimo didn't comment on quiet mode.
+2. **The tuned rate is untested by a person.** About 155–169 flourishes per ambient hour, a quarter of them hops. See section 13.
 3. **Retries never happened in simulation.** The retry path is covered by unit tests, but no simulated day produced a rejected or expired request, so it's untested end to end.
 4. **Doze is rare:** 4–9 per 8-hour day. It needs 120 s settled and no recent input, which a scripted day rarely gives. Possibly fine; possibly invisible.
 5. **Paused CPU +0.14 points on the Mac** from the settle repaint.
@@ -256,12 +283,14 @@ No answers yet. The current numbers (a flourish every 20–40 s, about 100 an ho
 8. **Quit via AppleScript returns -128** although the app exits.
 9. **`_suggested_episodes` in the policy grows without bound.** It holds one entry per break episode, so it's tiny in practice, but it's the one unbounded structure left and should be capped.
 10. **PyInstaller build warnings** (missing optional modules) were not cleaned up. The app runs.
-11. **Fixed after hand-off: two copies could run at once.** Rimo found two Moyena instances. Nothing stopped `uv run moyena` and `Moyena.app` from both running, which means two characters, one config file written by both, and a fight over the camera if it's on. `0b01110` adds a lock next to the config: a second copy logs "already running" and exits with code 3 before opening a window, and a lock left by a crashed copy is taken over. Five tests; 551 pass on Linux. Not yet re-run on the Mac, and the app bundle needs rebuilding to include it.
-12. **From Phase 3.1, still open:** the intermittent test failure seen twice and the 7.9 s freeze. Neither came back during Phase 4 testing; neither is explained.
+11. **The 12–25 s gap leans on the hop.** Without it, cooldowns on the other flourishes push about a fifth of gaps past 25 s. Making the hop rarer later will lengthen gaps unless other cooldowns shrink.
+12. **The over-all-apps settings are only partly proven.** Tests use a fake Objective-C runtime; `scripts/check_overlay_macos.py` confirms the values on the Mac (section 10), but whether it looks right over every full-screen app is Rimo's eyes.
+13. **The app bundle is out of date.** `dist/Moyena.app` predates the timer fix, the single-instance lock, the over-all-apps change and the tuning. Rebuild before sharing it.
+14. **From Phase 3.1, still open:** the intermittent test failure seen twice and the 7.9 s freeze. Neither came back during Phase 4 testing; neither is explained.
 
 ## 15. Approaches considered and rejected
 
-- **Behaviour trees.** Good for long chains of conditional actions. Moyena has six short ambient clips and a handful of modes; a tree would add a tick loop and a framework's worth of structure for that. It also makes priorities implicit in tree order, and the brief wanted them in one table.
+- **Behaviour trees.** Good for long chains of conditional actions. Moyena has seven short ambient clips and a handful of modes; a tree would add a tick loop and a framework's worth of structure for that. It also makes priorities implicit in tree order, and the brief wanted them in one table.
 - **Pure utility AI for everything.** Scores are fine for "what to do while idle", but being held or paused must win every time. Expressing that as scores means tuning weights to fake a guarantee. Modes give the guarantee directly.
 - **Choosing a new behaviour every frame or tick.** Wasteful, and it makes the rationale meaningless. Selection runs only when a clip ends.
 - **Per-frame random jitter for "liveliness".** Looks nervous, and it would keep the frame timer awake all the time.
@@ -277,7 +306,7 @@ Nothing in Phase 4 reads keystroke content, screen contents, documents, browser 
 
 ## 17. Commits
 
-29 commits on the branch since `main` (42 files, +6,930 / −157). Top level, oldest first:
+Top-level commits on the branch since `main`, oldest first:
 
 | Commit | What |
 |---|---|
@@ -289,6 +318,11 @@ Nothing in Phase 4 reads keystroke content, screen contents, documents, browser 
 | `9c82b3b` | Precise deadline timer; sub-10 s cooldowns shown with a decimal |
 | `ea352ed` | Design as-built section; Phase 5 design (design only) |
 | `a2a271a` | README |
+| `2730a42` | This report |
+| `0b01110` | One Moyena per config: a second copy exits at once |
+| `aa1f260` | Merge: keep the character over all apps and on every Space (macOS) |
+| `03d3712`, `b40916f`, `a4f773c`, `467732d` | Hop flourish; 12–25 s gaps; livelier glance and fidget; hop demo scene |
+| `351f2ce` | Hop drawn at the active frame rate |
 
 The merges are local merges of parallel work branches into the Phase 4 branch; the branches were deleted after merging. Nothing was force-pushed and no public history was rewritten.
 
@@ -297,5 +331,6 @@ The merges are local merges of parallel work branches into the Phase 4 branch; t
 1. Is the mode table the right place for "pause during a drag takes effect on drop", or should pause always win?
 2. Is a display-time cooldown right for break offers that get interrupted a second after appearing? Today that counts as delivered.
 3. Should quiet mode keep some look-arounds, or is near-stillness the point?
-4. Is about 100 flourishes per ambient hour a sensible starting point before Rimo's feedback, or should the default restraint be higher?
+4. Rimo found 100 flourishes an hour too still and not distracting. Is 155–169 an hour, about a quarter of them hops, a sensible next step, or should the hop be rarer?
 5. Should the Mac memory and CPU comparison be repeated on a clean boot before merge, or is the Linux result enough given the Mac run's caveats?
+6. Is the status-window level (25) right for an always-visible companion, or should it stay at the floating level (3) and rely on the Spaces settings alone? Level 25 also sits above other apps' modal panels.

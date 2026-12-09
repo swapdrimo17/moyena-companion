@@ -51,7 +51,7 @@ Grow the INTERACTING mode, which is already reserved at priority 80:
 
 ### 5.5 Movement (optional, behind a setting)
 
-Let the character walk short distances along the bottom edge of the screen, or settle near the corner it was dragged to. Rules:
+Rimo asked for this after the Phase 4 real-use hour: the ball rolling from the right edge of the screen to the left, and jumping in an excited mode (the in-place hop is in Phase 4 already). Let the character roll short distances along the bottom edge of the screen, or settle near the corner it was dragged to. Rules:
 
 - never cover the cursor or a focused text field (that would need accessibility APIs, so the rule becomes "stay at the edge");
 - never move during typing;
@@ -84,5 +84,5 @@ LLM integration, voice, microphone, screen understanding, emotion recognition, l
 
 1. Art direction: option A, B or C, and who makes the artwork.
 2. Whether the opt-in local behaviour log is acceptable.
-3. Whether movement is wanted at all, even behind a setting.
+3. How often the character may roll across the screen, and whether it should be on by default (Rimo wants it; the Phase 4 hour said the current, still character does not distract).
 4. How long the real-use tuning period should be before tuning starts.
