@@ -116,6 +116,7 @@ def main() -> int:  # noqa: PLR0915 (one linear script)
     ticks: list[dict[str, float]] = []
     original_tick = app.state.tick
     last_start: list[float | None] = [None]
+    t_zero = time.perf_counter()
 
     def profiled_tick() -> None:
         current.clear()
@@ -126,6 +127,7 @@ def main() -> int:  # noqa: PLR0915 (one linear script)
         stage = dict(app.state.tick_stages[-1]) if app.state.tick_stages else {}
         stage.update(current)
         stage["timer_late"] = late if late is not None else 0.0
+        stage["t"] = start - t_zero
         ticks.append(stage)
 
     app.state._timer.timeout.disconnect()
@@ -155,7 +157,7 @@ def main() -> int:  # noqa: PLR0915 (one linear script)
     app.run(on_started)
     gc.callbacks.remove(on_gc)
 
-    keys = sorted({k for t in ticks for k in t if k != "at"})
+    keys = sorted({k for t in ticks for k in t if k not in ("at", "t")})
     per_stage = {k: stats([t[k] for t in ticks if k in t]) for k in keys}
     slowest = sorted(ticks, key=lambda t: t.get("total", 0.0), reverse=True)[:10]
     detail = []
@@ -166,7 +168,8 @@ def main() -> int:  # noqa: PLR0915 (one linear script)
         ]
         detail.append(
             {
-                **{k: round(v * 1000, 3) for k, v in t.items() if k != "at"},
+                **{k: round(v * 1000, 3) for k, v in t.items() if k not in ("at", "t")},
+                "t_s": round(t.get("t", 0.0), 1),
                 "gc_during_tick_ms_gen": overlapping,
                 "wall_minus_cpu_ms": round((total - t.get("cpu", 0.0)) * 1000, 3),
             }
@@ -190,6 +193,20 @@ def main() -> int:  # noqa: PLR0915 (one linear script)
             },
         },
         "slowest_ticks_ms": detail,
+        # Late starts are a scheduling question, not a computation one: when
+        # they happened, and how many there were, says more than the maximum.
+        "timer": {
+            "type": app.state._timer.timerType().name,
+            "late_over_50ms": sum(1 for t in ticks if t.get("timer_late", 0.0) > 0.05),
+            "latest_starts": [
+                {
+                    "t_s": round(t.get("t", 0.0), 1),
+                    "late_ms": round(t.get("timer_late", 0.0) * 1000, 1),
+                    "total_ms": round(t.get("total", 0.0) * 1000, 2),
+                }
+                for t in sorted(ticks, key=lambda t: t.get("timer_late", 0.0), reverse=True)[:10]
+            ],
+        },
     }
     args.out.mkdir(parents=True, exist_ok=True)
     out = args.out / f"phase31-tick-profile-{time.strftime('%Y%m%d-%H%M%S')}.json"
