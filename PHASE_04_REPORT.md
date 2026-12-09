@@ -165,7 +165,7 @@ The developer preview (developer mode only) plays any one catalogue behaviour on
 - Mac at `2992ec2`: 572 passed twice (54.0 s and 50.9 s). `scripts/check_overlay_macos.py` passes: collection behaviour 337, level 25, hidesOnDeactivate false, both right after show and 3 s later.
 - Linux at `f55afb0` (the arrival): 586 passed, 1 skipped; Ruff and mypy (strict) clean.
 - Mac at `f55afb0`: 587 passed (50.7 s); `check_overlay_macos.py` passes. App rebuilt from it.
-- Linux after the review fixes: 592 passed, 2 skipped (two macOS-only tests, one of which posts a real Space-change notification end to end). Mac: pending.
+- After the review fixes (`b28c9da`): Linux 592 passed, 2 skipped (two macOS-only tests); Mac 594 passed (49.7 s), including the test that posts a real Space-change notification end to end. `check_overlay_macos.py` passes; the app is rebuilt from `b28c9da`, ad-hoc signed and valid.
 - `ea352ed` and `a2a271a` change only Markdown.
 
 The new tests cover the full transition table, every exit cause, selection with a fixed seed, history bounds, calm and quiet exclusions, the fallback, pose blending, the request lifecycle (including duplicates, out-of-order acks, TTL expiry, retry limits and dismissal), hidden and quiet interactions, the Character tab, a footprint test that fails if the character core starts importing `secrets` or `hashlib`, the arrival (never chosen by utility, refused above IDLE, in quiet and calm mode and with the screen locked, the cooldown, one jump with no crouch, Moyena's own activation ignored), and a privacy scan (section 16).
