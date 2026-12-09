@@ -13,6 +13,10 @@ Which state may follow which is decided by the transition table in
 ``moyena.character.transitions``; the methods here only name the trigger and
 run the entry and exit actions.
 
+With ``ambient=True`` an ``AmbientDirector`` plays varied ambient behaviours
+(breathing, blinking, looking around, ...) while the state is IDLE. The public
+state stays IDLE; the current behaviour is exposed separately as ``ambient``.
+
 Separately from the state, ``awareness`` says what the camera currently tells
 the character (off, watching, user away, unavailable). It only changes the
 drawing.
@@ -25,7 +29,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 
+from moyena.character.ambient import AmbientDirector, AmbientSnapshot, AmbientView
+from moyena.character.personality import Personality
 from moyena.character.transitions import MODE_OF, TABLE, TIMED, Mode, Rule, Trigger, resolve_target
 from moyena.core.event_bus import EventBus
 from moyena.core.events import (
@@ -35,8 +42,25 @@ from moyena.core.events import (
     CharacterStateChanged,
     ExitCause,
 )
+from moyena.state.schema import ActivityState, ComputerState
 
 Clock = Callable[[], float]
+
+
+@dataclass(frozen=True, slots=True)
+class CharacterSnapshot:
+    """Everything a diagnostics view needs, built on request (cheap; nothing
+    is collected while nobody asks)."""
+
+    state: CharacterState
+    mode: Mode
+    priority: int
+    paused: bool
+    awareness: Awareness
+    revision: int
+    deadline_in: float | None  # seconds until update() is next needed
+    last_interruption: str  # the last timed state cut off by a higher mode
+    ambient: AmbientSnapshot | None  # None when ambient behaviour is off
 
 
 class CharacterModel:
@@ -48,6 +72,9 @@ class CharacterModel:
         greeting_duration: float = 1.6,
         suggestion_duration: float = 45.0,
         clock: Clock = time.monotonic,
+        ambient: bool = False,
+        personality: Personality | None = None,
+        seed: int | None = None,
     ) -> None:
         if reaction_duration <= 0 or greeting_duration <= 0:
             raise ValueError("reaction and greeting durations must be positive")
@@ -62,6 +89,10 @@ class CharacterModel:
         self._awareness = Awareness.OFF
         self._revision = 0
         self.last_interruption = ""  # why the last timed state was cut off, for diagnostics
+        self._director: AmbientDirector | None = None
+        if ambient:
+            self._director = AmbientDirector(personality=personality, seed=seed)
+            self._director.enter(clock())
 
     @property
     def state(self) -> CharacterState:
@@ -104,11 +135,15 @@ class CharacterModel:
             self._reaction_started = now
             return
         # Exit actions.
+        if self._director is not None and MODE_OF[old] is Mode.AMBIENT:
+            self._director.leave(now, trigger.value)
         if rule.cause is ExitCause.INTERRUPTED:
             self.last_interruption = f"{old.value} interrupted by {trigger.value} ({rule.note})"
         # Entry actions.
         self._state = target
         self._reaction_started = now if target in TIMED else None
+        if self._director is not None and MODE_OF[target] is Mode.AMBIENT:
+            self._director.enter(now)
         self._bus.publish(CharacterStateChanged(old, target, rule.cause))
 
     # -- public API ----------------------------------------------------------
@@ -160,6 +195,8 @@ class CharacterModel:
         """Monotonic time at which ``update()`` must next be called, if any."""
         if self._state in TIMED and self._reaction_started is not None:
             return self._reaction_started + self._duration()
+        if self._director is not None:
+            return self._director.deadline  # end of the current ambient clip
         return None
 
     def reaction_progress(self) -> float:
@@ -173,5 +210,93 @@ class CharacterModel:
         """Apply any expired deadline and return the current state."""
         deadline = self.next_deadline()
         if deadline is not None and self._clock() >= deadline:
-            self._fire(Trigger.DEADLINE)
+            if self._state in TIMED:
+                self._fire(Trigger.DEADLINE)
+            elif self._director is not None and self._director.advance(self._clock()):
+                self._revision += 1
         return self._state
+
+    # -- ambient behaviour ---------------------------------------------------
+
+    @property
+    def ambient(self) -> AmbientView | None:
+        """The ambient behaviour being played (id, progress, mirrored), or None
+        when the character is not in Ambient or ambient behaviour is off."""
+        if self._director is None:
+            return None
+        return self._director.view(self._clock())
+
+    @property
+    def personality(self) -> Personality | None:
+        return None if self._director is None else self._director.personality
+
+    @property
+    def seed(self) -> int | None:
+        return None if self._director is None else self._director.seed
+
+    def set_context(
+        self,
+        *,
+        activity: ActivityState | None = None,
+        computer: ComputerState | None = None,
+        quiet: bool | None = None,
+        calm: bool | None = None,
+    ) -> bool:
+        """Update what the ambient selector may consider; None keeps a value.
+
+        Only the character's own behaviour depends on this. Returns True when
+        the running clip changed (the caller should re-sync its timers).
+        """
+        if self._director is None:
+            return False
+        old = self._director.context
+        new = replace(
+            old,
+            activity=old.activity if activity is None else activity,
+            computer=old.computer if computer is None else computer,
+            quiet=old.quiet if quiet is None else quiet,
+            calm=old.calm if calm is None else calm,
+        )
+        if new == old:
+            return False
+        changed = self._director.set_context(new, self._clock())
+        if changed:
+            self._revision += 1
+        return changed
+
+    def set_ambient_suspended(self, suspended: bool) -> bool:
+        """Stop choosing ambient clips while the character cannot be seen
+        (hidden, covered, locked screen). True if the deadline changed."""
+        if self._director is None:
+            return False
+        changed = self._director.set_suspended(suspended, self._clock())
+        if changed:
+            self._revision += 1
+        return changed
+
+    def preview(self, behaviour_id: str) -> bool:
+        """DEVELOPER ONLY. Play one ambient behaviour now, regardless of utility,
+        cooldowns, calm or quiet mode. Refused (False) unless the character is
+        in Ambient, so it never overrides a click, drag, pause or offer. It does
+        not touch the human state or the behaviour policy."""
+        if self._director is None or self._state is not CharacterState.IDLE:
+            return False
+        if not self._director.preview(behaviour_id, self._clock()):
+            return False
+        self._revision += 1
+        return True
+
+    def snapshot(self) -> CharacterSnapshot:
+        now = self._clock()
+        deadline = self.next_deadline()
+        return CharacterSnapshot(
+            state=self._state,
+            mode=self.mode,
+            priority=self.mode.priority,
+            paused=self._paused,
+            awareness=self._awareness,
+            revision=self._revision,
+            deadline_in=None if deadline is None else deadline - now,
+            last_interruption=self.last_interruption,
+            ambient=None if self._director is None else self._director.snapshot(now),
+        )
