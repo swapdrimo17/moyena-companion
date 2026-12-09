@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from moyena import config as cfg
+from moyena.appearance.skins import DEFAULT_SKIN, PREFERRED_SKIN, skin_named
 from moyena.character.movement import Point
 
 
@@ -222,3 +223,12 @@ def test_character_table_holds_only_the_characters_own_settings(tmp_path: Path) 
         "energy", "curiosity", "sleepiness", "restraint", "calm_mode",
         "hop_frequency", "arrival_jump", "skin",
     }  # fmt: skip
+
+
+def test_a_new_config_starts_with_jelly_mochi_and_classic_stays_the_fallback(
+    tmp_path: Path,
+) -> None:
+
+    assert PREFERRED_SKIN == "jelly_mochi" and DEFAULT_SKIN == "classic"
+    assert cfg.load(tmp_path / "missing.toml").character.skin == "jelly_mochi"
+    assert skin_named("no such skin").id == "classic"

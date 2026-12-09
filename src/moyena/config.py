@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from moyena.appearance.skins import DEFAULT_SKIN, SKINS
+from moyena.appearance.skins import PREFERRED_SKIN, SKINS
 from moyena.character.behaviours import (
     DEFAULT_EXPLORE_FREQUENCY,
     DEFAULT_HOP_FREQUENCY,
@@ -77,7 +77,7 @@ class CharacterSettings:
     hop_frequency: str = DEFAULT_HOP_FREQUENCY  # off, fewer, normal or more
     arrival_jump: bool = True  # jump once on an app or desktop switch (macOS)
     # Phase 5A: appearance preset. "classic" until Rimo approves other artwork.
-    skin: str = DEFAULT_SKIN
+    skin: str = PREFERRED_SKIN
 
     @property
     def personality(self) -> Personality:
@@ -274,7 +274,7 @@ def _character(table: dict[str, Any]) -> CharacterSettings:
         calm_mode=_bool(table, "calm_mode", d.calm_mode),
         hop_frequency=_choice(table, "hop_frequency", d.hop_frequency, tuple(HOP_FREQUENCIES)),
         arrival_jump=_bool(table, "arrival_jump", d.arrival_jump),
-        # Phase 5A: an unknown skin falls back to classic with a warning.
+        # Phase 5A: an unknown skin falls back to the preferred skin with a warning.
         skin=_choice(table, "skin", d.skin, tuple(SKINS)),
     )
 
@@ -364,7 +364,7 @@ def to_toml(config: Config) -> str:
         f"hop_frequency = {_toml_string(ch.hop_frequency)}",
         "# One jump when you switch app or desktop (macOS).",
         f"arrival_jump = {_toml_bool(ch.arrival_jump)}",
-        "# Appearance: classic (default), or a prototype: jelly_mochi, fluffy_puff, cosmic_bubble.",
+        "# Appearance: jelly_mochi (default), classic, or a prototype: fluffy_puff, cosmic_bubble.",
         f"skin = {_toml_string(ch.skin)}",
         "",
         "[movement]",

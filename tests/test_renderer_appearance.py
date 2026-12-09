@@ -199,14 +199,14 @@ def test_skin_config_defaults_round_trips_and_falls_back(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     path = tmp_path / "config.toml"
-    assert cfg.load(path).character.skin == "classic"
+    assert cfg.load(path).character.skin == "jelly_mochi"  # Rimo's preferred appearance
     cfg.save(cfg.Config().with_character(skin="cosmic_bubble"), path)
     assert 'skin = "cosmic_bubble"' in path.read_text()
     assert cfg.load(path).character.skin == "cosmic_bubble"
     with caplog.at_level(logging.WARNING):
         for bad in ('"sparkly_unicorn"', "3", "true", '""'):
             path.write_text(f"[character]\nskin = {bad}\n")
-            assert cfg.load(path).character.skin == "classic", bad
+            assert cfg.load(path).character.skin == "jelly_mochi", bad
     assert caplog.text.count("skin=") == 4
 
 
@@ -220,15 +220,16 @@ def app(tmp_path: Path) -> Iterator[MoyenaApp]:
 def test_menu_switches_and_saves_the_skin_with_the_camera_off(app: MoyenaApp) -> None:
     menu = app.menu
     assert list(menu.skin_actions) == list(SKINS)
-    assert menu.skin_actions["classic"].isChecked()
-    assert app.renderer.skin.id == "classic"
-    assert "prototype" in menu.skin_actions["jelly_mochi"].text()
-    assert "prototype" not in menu.skin_actions["classic"].text()
-    menu.skin_actions["jelly_mochi"].trigger()
-    assert app.renderer.skin.id == "jelly_mochi"
     assert menu.skin_actions["jelly_mochi"].isChecked()
-    assert not menu.skin_actions["classic"].isChecked()
-    assert cfg.load(app.config_path).character.skin == "jelly_mochi"
+    assert app.renderer.skin.id == "jelly_mochi"
+    assert "prototype" in menu.skin_actions["fluffy_puff"].text()
+    assert "prototype" not in menu.skin_actions["jelly_mochi"].text()
+    assert "prototype" not in menu.skin_actions["classic"].text()
+    menu.skin_actions["classic"].trigger()
+    assert app.renderer.skin.id == "classic"
+    assert menu.skin_actions["classic"].isChecked()
+    assert not menu.skin_actions["jelly_mochi"].isChecked()
+    assert cfg.load(app.config_path).character.skin == "classic"
     assert not app.perception.enabled  # the camera was never involved
 
 

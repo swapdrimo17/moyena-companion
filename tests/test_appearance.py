@@ -98,7 +98,7 @@ def test_the_four_skins_are_valid_and_classic_is_the_default() -> None:
     for skin_id, skin in SKINS.items():
         assert isinstance(skin, Skin) and skin.id == skin_id and skin.name and skin.description
     # Artwork is not final until Rimo approves it: only the existing pebble is.
-    assert [s.id for s in SKINS.values() if s.approved] == ["classic"]
+    assert [s.id for s in SKINS.values() if s.approved] == ["classic", "jelly_mochi"]
 
 
 def test_classic_skin_keeps_the_phase_4_look() -> None:
