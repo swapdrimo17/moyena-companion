@@ -5,6 +5,10 @@ or ``--diagnostics`` is given. The panel is created on first open. While it is
 closed it has no bus subscriptions and no timer, and while it is hidden no
 timer, so it costs nothing. Its timer refreshes only the tab that is showing.
 It shows numbers only, never camera images.
+
+The Character tab shows why the character does what it does (mode, ambient
+behaviour, utility candidates and exclusions, personality, cooldowns, the
+random seed) and how the policy's interaction requests were delivered.
 """
 
 from __future__ import annotations
@@ -20,12 +24,17 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from moyena.character.state import CharacterModel
+from moyena.character.ambient import AmbientSnapshot
+from moyena.character.interactions import InteractionLedger, LedgerSnapshot
+from moyena.character.personality import TRAITS
+from moyena.character.state import CharacterModel, CharacterSnapshot
+from moyena.character.utility import Selection
 from moyena.core.event_bus import EventBus
 from moyena.interpretation.presence import Presence
 from moyena.perception.events import PerceptionObservation
@@ -90,6 +99,183 @@ STATE_ROWS = (
     ("tick", "Engine tick mean / max"),
 )
 
+CHARACTER_ROWS = (
+    ("ch_mode", "Mode (priority)"),
+    ("ch_state", "Character state"),
+    ("ch_behaviour", "Ambient behaviour"),
+    ("ch_history", "Recent behaviours (newest first)"),
+    ("ch_flourishes", "Recent flourishes (newest first)"),
+    ("ch_selection", "Last selection"),
+    ("ch_eligible", "Eligible: utility score (share)"),
+    ("ch_excluded", "Excluded"),
+    ("ch_timing", "Next flourish in / settled for"),
+    ("ch_context", "Context"),
+    ("ch_personality", "Personality"),
+    ("ch_cooldowns", "Cooldowns"),
+    ("ch_latency", "Selection time last / mean / max"),
+    ("ch_seed", "Random seed (developer)"),
+    ("ch_interrupt", "Last interruption: character"),
+    ("ch_clip_interrupt", "Last interruption: ambient clip"),
+    ("ch_pending", "Pending interaction requests"),
+    ("ch_delivery", "Delivery status"),
+    ("ch_delivery_interrupt", "Last interruption: delivery"),
+    ("ch_finished", "Recent finished requests"),
+    ("ch_outcomes", "Recent outcomes (newest first)"),
+    ("ch_totals", "Outcome totals / ignored acks"),
+)
+AMBIENT_ROWS = (
+    "ch_behaviour",
+    "ch_history",
+    "ch_flourishes",
+    "ch_selection",
+    "ch_eligible",
+    "ch_excluded",
+    "ch_timing",
+    "ch_context",
+    "ch_personality",
+    "ch_cooldowns",
+    "ch_latency",
+    "ch_seed",
+    "ch_clip_interrupt",
+)
+LEDGER_ROWS = (
+    "ch_pending",
+    "ch_delivery",
+    "ch_delivery_interrupt",
+    "ch_finished",
+    "ch_outcomes",
+    "ch_totals",
+)
+HISTORY_SHOWN = 12
+NO_AMBIENT = "ambient behaviour off"
+
+
+def _on(flag: bool) -> str:
+    return "on" if flag else "off"
+
+
+def character_text(snap: CharacterSnapshot) -> dict[str, str]:
+    """Label text for the character rows of the Character tab."""
+    deadline = NA if snap.deadline_in is None else f"{snap.deadline_in:.1f} s"
+    paused = ", paused" if snap.paused else ""
+    out = {
+        "ch_mode": f"{snap.mode.value} ({snap.priority})",
+        "ch_state": (
+            f"{snap.state.value}{paused}; awareness {snap.awareness.value}; "
+            f"revision {snap.revision}; next update in {deadline}"
+        ),
+        "ch_interrupt": snap.last_interruption or "none",
+    }
+    a = snap.ambient
+    if a is None:
+        out.update(dict.fromkeys(AMBIENT_ROWS, NO_AMBIENT))
+    else:
+        out.update(ambient_text(a))
+    return out
+
+
+def selection_text(sel: Selection | None) -> dict[str, str]:
+    """The last utility selection: winner, eligible scores, exclusion reasons."""
+    if sel is None:
+        return dict.fromkeys(("ch_selection", "ch_eligible", "ch_excluded"), "no selection yet")
+    fallback = "; FALLBACK: nothing optional was eligible" if sel.fallback else ""
+    due = "due" if sel.flourish_due else "not due"
+    eligible = sorted((c for c in sel.candidates if c.excluded is None), key=lambda c: -c.score)
+    total = sum(c.score for c in eligible)
+    if eligible:
+        scores = "\n".join(f"{c.id} {c.score:.2f} ({c.score / total:.0%})" for c in eligible)
+    elif sel.source == "preview":
+        scores = "not scored: developer preview"
+    else:
+        scores = "none"
+    excluded = [c for c in sel.candidates if c.excluded is not None]
+    return {
+        "ch_selection": (
+            f"{sel.chosen} via {sel.source}{fallback}; flourish {due}; "
+            f"draw #{sel.draw}, roll {sel.roll:.3f}"
+        ),
+        "ch_eligible": scores,
+        "ch_excluded": "\n".join(f"{c.id}: {c.excluded}" for c in excluded) or "none",
+    }
+
+
+def ambient_text(a: AmbientSnapshot) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if a.behaviour is not None:
+        out["ch_behaviour"] = f"{a.behaviour} {a.progress:.0%} (source: {a.source})"
+    else:
+        out["ch_behaviour"] = "none: not in Ambient, or hidden"
+    out["ch_history"] = _recent(a.history)
+    out["ch_flourishes"] = _recent(a.recent_flourishes)
+    out.update(selection_text(a.selection))
+    nxt = a.next_flourish_in
+    if nxt is None:
+        due_text = NA
+    elif nxt < 0:
+        due_text = f"overdue by {-nxt:.0f} s (none eligible yet)"
+    else:
+        due_text = f"{nxt:.1f} s"
+    out["ch_timing"] = f"{due_text} / {a.settled_for:.0f} s"
+    c = a.context
+    out["ch_context"] = (
+        f"activity {c.activity.value}, computer {c.computer.value}, "
+        f"quiet {_on(c.quiet)}, calm {_on(c.calm)}"
+    )
+    p = a.personality
+    traits = ", ".join(f"{t} {getattr(p, t):.2f}" for t in TRAITS)
+    out["ch_personality"] = f"{traits}; gap scale {p.gap_scale():.2f}"
+    out["ch_cooldowns"] = (
+        ", ".join(f"{bid} {left:.0f} s" for bid, left in sorted(a.cooldowns.items())) or "none"
+    )
+    lat = a.latency
+    out["ch_latency"] = (
+        f"{lat.last_us:.0f} / {lat.mean_us:.0f} / {lat.max_us:.0f} µs ({lat.count} selections)"
+        if lat.count
+        else "no selections yet"
+    )
+    out["ch_seed"] = f"{a.seed} (same seed + same events = same clips)"
+    out["ch_clip_interrupt"] = a.last_interruption or "none"
+    return out
+
+
+def ledger_text(ledger: LedgerSnapshot | None, now: float) -> dict[str, str]:
+    """Label text for the interaction-delivery rows of the Character tab."""
+    if ledger is None:
+        return dict.fromkeys(LEDGER_ROWS, "not available (no behaviour policy)")
+    pending = []
+    for r in ledger.open:
+        detail = f": {r.detail}" if r.detail else ""
+        pending.append(
+            f"#{r.id} {r.kind.value} {r.status.value}{detail} (attempt {r.attempts}, "
+            f"expires in {r.expires_at - now:.0f} s); {r.reason}"
+        )
+    finished = [
+        f"#{r.id} {r.kind.value} {r.status.value}, "
+        f"{'delivered' if r.delivered else 'not delivered'}"
+        for r in ledger.recent[:4]
+    ]
+    outcomes = [
+        f"#{e.request_id} {e.outcome.value}" + (f": {e.detail}" if e.detail else "")
+        for e in ledger.log[:6]
+    ]
+    totals = ", ".join(f"{k} {v}" for k, v in sorted(ledger.totals.items())) or "none"
+    return {
+        "ch_pending": "\n".join(pending) or "none",
+        "ch_delivery": ledger.delivery,
+        "ch_delivery_interrupt": ledger.last_interruption or "none",
+        "ch_finished": "\n".join(finished) or "none",
+        "ch_outcomes": "\n".join(outcomes) or "none",
+        "ch_totals": f"{totals} / {ledger.ignored}",
+    }
+
+
+def _recent(ids: tuple[str, ...]) -> str:
+    if not ids:
+        return "none yet"
+    shown = ", ".join(reversed(ids[-HISTORY_SHOWN:]))
+    more = len(ids) - HISTORY_SHOWN
+    return f"{shown} (+{more} older)" if more > 0 else shown
+
 
 def _ms(seconds: float | None) -> str:
     return NA if seconds is None else f"{seconds * 1000:.1f} ms"
@@ -122,8 +308,12 @@ class DiagnosticsPanel(QWidget):
         state: StateController | None = None,
         *,
         clock: Clock = time.monotonic,
+        ledger: InteractionLedger | None = None,
     ) -> None:
+        """``ledger`` overrides the interaction ledger, which otherwise is the
+        behaviour policy's (``state.engine.policy.interactions``)."""
         super().__init__(None)
+        self._ledger = ledger
         self._state = state
         self._state_unsubscribe: Callable[[], None] | None = None
         self._last_state: EngineOutput | None = None
@@ -142,32 +332,18 @@ class DiagnosticsPanel(QWidget):
 
         self.setWindowTitle("Moyena: diagnostics")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
-        mono = QFont("Menlo")
-        mono.setStyleHint(QFont.StyleHint.Monospace)
         self.labels: dict[str, QLabel] = {}
         self.pages: dict[str, QWidget] = {}
         self.tabs = QTabWidget(self)
         outer = QVBoxLayout(self)
         outer.addWidget(self.tabs)
-        pages: list[tuple[str, tuple[tuple[str, str], ...]]] = [("Perception", ROWS)]
+        self._add_page("Perception", ROWS)
         if state is not None:
-            pages.append(("Human state", STATE_ROWS))
-        for name, rows in pages:
-            page = QWidget()
-            layout = QFormLayout(page)
-            for key, title in rows:
-                label = QLabel(NA)
-                label.setFont(mono)
-                label.setWordWrap(True)
-                label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-                layout.addRow(title, label)
-                self.labels[key] = label
-            if name == "Human state":
-                self.reset_button = QPushButton("Forget personal baseline")
-                self.reset_button.clicked.connect(self._reset_baseline)
-                layout.addRow("", self.reset_button)
-            self.tabs.addTab(page, name)
-            self.pages[name] = page
+            layout = self._add_page("Human state", STATE_ROWS)
+            self.reset_button = QPushButton("Forget personal baseline")
+            self.reset_button.clicked.connect(self._reset_baseline)
+            layout.addRow("", self.reset_button)
+        self._add_page("Character", CHARACTER_ROWS, scroll=True)
         self.tabs.currentChanged.connect(lambda _index: self.refresh())
         # Wide enough for the longest values (camera description, three angles).
         self.setMinimumWidth(600)
@@ -175,6 +351,30 @@ class DiagnosticsPanel(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(250)
         self._timer.timeout.connect(self.refresh)
+
+    def _add_page(
+        self, name: str, rows: tuple[tuple[str, str], ...], *, scroll: bool = False
+    ) -> QFormLayout:
+        mono = QFont("Menlo")
+        mono.setStyleHint(QFont.StyleHint.Monospace)
+        page = QWidget()
+        layout = QFormLayout(page)
+        for key, title in rows:
+            label = QLabel(NA)
+            label.setFont(mono)
+            label.setWordWrap(True)
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            layout.addRow(title, label)
+            self.labels[key] = label
+        tab: QWidget = page
+        if scroll:  # a tall page scrolls rather than growing the window
+            area = QScrollArea()
+            area.setWidgetResizable(True)
+            area.setWidget(page)
+            tab = area
+        self.tabs.addTab(tab, name)
+        self.pages[name] = tab
+        return layout
 
     @property
     def subscribed(self) -> bool:
@@ -251,6 +451,22 @@ class DiagnosticsPanel(QWidget):
             self._refresh_perception(now)
         elif self._showing("Human state"):
             self._refresh_state()
+        elif self._showing("Character"):
+            self._refresh_character(now)
+
+    def _interactions(self) -> InteractionLedger | None:
+        if self._ledger is not None:
+            return self._ledger
+        return None if self._state is None else self._state.engine.policy.interactions
+
+    def _refresh_character(self, now: float) -> None:
+        """Built from snapshots taken on request; nothing is collected while the
+        tab is not showing."""
+        ledger = self._interactions()
+        rows = character_text(self._model.snapshot())
+        rows.update(ledger_text(None if ledger is None else ledger.snapshot(), now))
+        for key, text in rows.items():
+            self._set(key, text)
 
     def _refresh_perception(self, now: float) -> None:
         c = self._controller
