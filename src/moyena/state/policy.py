@@ -102,7 +102,13 @@ class BehaviourPolicy:
         self._last_greet: float | None = None
         self._last_break: float | None = None
         self._snoozed_until: float | None = None
-        self._suggested_episodes: set[tuple[str, float]] = set()
+        # Break episodes already spoken for, one entry per episode kind
+        # ("fatigue", "session"): the start time of the latest one offered.
+        # An episode key is (kind, start) and starts only move forward, so an
+        # episode that started at or before the stored time is either that
+        # episode or one that has already ended; neither is offered again.
+        # Two entries at most, however long the app runs.
+        self._offered_until: dict[str, float] = {}
         self._session_start: float | None = None
         self._inactive_since: float | None = None
         self._last_state: HumanState | None = None
@@ -173,6 +179,15 @@ class BehaviourPolicy:
             elif now >= req.expires_at:
                 self.interactions.record(request_id, InteractionOutcome.EXPIRED, now, "too late")
         return True
+
+    def _already_offered(self, episode: tuple[str, float]) -> bool:
+        kind, start = episode
+        last = self._offered_until.get(kind)
+        return last is not None and start <= last
+
+    def offered_episodes(self) -> dict[str, float]:
+        """Per episode kind, the start of the latest break episode offered."""
+        return dict(self._offered_until)
 
     def _pending(self, kind: InteractionKind) -> InteractionRequest | None:
         found = self.interactions.undelivered(kind)
@@ -343,7 +358,7 @@ class BehaviourPolicy:
                 retry = self._retry(InteractionKind.SUGGEST_BREAK, now, blocked, suppressed)
                 if retry is not None:
                     return self._request(DecisionKind.SUGGEST_BREAK, retry, now, suppressed)
-            elif episode_key in self._suggested_episodes:
+            elif self._already_offered(episode_key):
                 suppressed.append("break: already suggested for this episode")
             elif blocked:
                 suppressed.append(f"break: {blocked}")
@@ -354,7 +369,7 @@ class BehaviourPolicy:
             elif presence != PresenceState.PRESENT.value:
                 suppressed.append("break: presence not confirmed")
             else:
-                self._suggested_episodes.add(episode_key)  # spoken for, delivered or not
+                self._offered_until[episode_key[0]] = episode_key[1]  # spoken for
                 req = self.interactions.issue(
                     InteractionKind.SUGGEST_BREAK,
                     reason,
