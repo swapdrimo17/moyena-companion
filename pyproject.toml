@@ -41,6 +41,8 @@ addopts = "-ra"
 line-length = 100
 target-version = "py311"
 src = ["src", "tests"]
+# Build outputs of scripts/build_macos_app.sh (bundled third-party code).
+extend-exclude = ["dist", "dist2", "build"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "N", "PL"]

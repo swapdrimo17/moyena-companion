@@ -5,8 +5,14 @@ Rules enforced here:
 
 * The camera starts disabled and only runs after ``set_enabled(True)``, which
   comes from an explicit menu action.
-* It runs only while the app is visible and not paused. Pausing, hiding,
-  disabling or quitting stops and joins the workers, which releases the camera.
+* It runs only while the app is visible and not paused. Pausing, hiding or
+  disabling asks the workers to stop without waiting on the UI thread: the state
+  is STOPPING (camera badge still shown) until the last worker reports that it
+  has exited and the camera was released; only then is it DISABLED. Quitting
+  stops and joins the workers (bounded), since the process is about to end.
+* Only one camera session at a time: a new one cannot start until the previous
+  one has finished stopping. Rapid toggles are coalesced: the newest choice is
+  applied once the old session is gone.
 * Each camera session has a generation number. Anything a worker sends after
   its session ended is dropped, so a late result can never reach the character.
 * Observations are coalesced: if the UI thread is busy, only the newest one is
@@ -79,6 +85,7 @@ class PerceptionController(QObject):
     _observation_signal = Signal()
     _camera_signal = Signal(object)
     _permission_signal = Signal(bool)
+    _workers_done_signal = Signal()
     #: emitted on the UI thread after the user-facing camera state changes
     state_changed = Signal()
 
@@ -97,7 +104,7 @@ class PerceptionController(QObject):
         engine_config: EngineConfig | None = None,
     ) -> None:
         super().__init__()
-        self._engine_config = engine_config
+        self._engine_config = engine_config or EngineConfig(process_fps=settings.process_fps)
         self._bus = bus
         self._lifecycle = lifecycle
         self._model_path = model_path
@@ -127,20 +134,31 @@ class PerceptionController(QObject):
         self._pending: tuple[int, PerceptionObservation] | None = None
         self._pending_lock = threading.Lock()
         self._last_stats: EngineStats | None = None
+        self._last_stop_ms: float | None = None
 
         # Queued connections: emitted from worker threads, run on the UI thread.
         queued = Qt.ConnectionType.QueuedConnection
         self._observation_signal.connect(self._deliver_observation, queued)
         self._camera_signal.connect(self._deliver_camera_state, queued)
         self._permission_signal.connect(self._on_permission_answer, queued)
+        self._workers_done_signal.connect(self._on_workers_done, queued)
 
         self._watchdog = QTimer(self)
         self._watchdog.setSingleShot(True)
         self._watchdog.setInterval(max(1, round(stale_after * 1000)))
         self._watchdog.timeout.connect(self._on_watchdog)
 
-        # Checks whether workers that missed the stop deadline have exited since.
-        self._lingering: PerceptionEngine | None = None
+        # The session being stopped, until its workers have exited and released
+        # the camera. While set, no new session may start.
+        self._retiring: PerceptionEngine | None = None
+        self._retire_started = 0.0
+        self._join_timeout = (engine_config or EngineConfig()).join_timeout
+        # Fires if the workers miss the stop deadline: RELEASE_UNCONFIRMED.
+        self._retire_deadline = QTimer(self)
+        self._retire_deadline.setSingleShot(True)
+        self._retire_deadline.setInterval(max(1, round(self._join_timeout * 1000)))
+        self._retire_deadline.timeout.connect(self._on_retire_deadline)
+        # Backstop while RELEASE_UNCONFIRMED: checks whether late workers exited.
         self._reaper = QTimer(self)
         self._reaper.setInterval(500)
         self._reaper.timeout.connect(self._reap)
@@ -175,7 +193,12 @@ class PerceptionController(QObject):
 
     @property
     def release_confirmed(self) -> bool:
-        return self._lingering is None
+        return self._retiring is None
+
+    @property
+    def last_stop_ms(self) -> float | None:
+        """Request-to-release time of the last completed stop, in ms."""
+        return self._last_stop_ms
 
     @property
     def model_available(self) -> bool:
@@ -202,12 +225,20 @@ class PerceptionController(QObject):
         the process exits; the caller logs it)."""
         self._enabled = False
         self._stop_engine()
-        self._reap()
+        engine = self._retiring
+        if engine is not None:
+            # Quitting: wait (bounded) for the workers instead of returning to
+            # an event loop that is about to end.
+            remaining = self._join_timeout - (time.monotonic() - self._retire_started)
+            if not engine.workers_finished:
+                engine.stop_wait(max(0.0, remaining))
+            self._conclude_retirement(final=True)
+        self._retire_deadline.stop()
         self._reaper.stop()
         for unsubscribe in self._unsubscribe:
             unsubscribe()
         self._unsubscribe = []
-        return self._lingering is None
+        return self._retiring is None
 
     # -- engine management -------------------------------------------------
 
@@ -224,9 +255,11 @@ class PerceptionController(QObject):
     def _start_engine(self) -> None:
         if self._engine is not None:
             return
-        if self._lingering is not None:
-            log.error("Camera not started: the previous session has not released it")
-            return  # state stays RELEASE_UNCONFIRMED; the reaper retries
+        if self._retiring is not None:
+            # One session at a time. _conclude_retirement() reconciles again
+            # once the old workers have exited and released the camera.
+            log.info("Camera start deferred: the previous session is still stopping")
+            return
         if self._needs_model_file and not self.model_available:
             log.error("Face landmarker model missing at %s", self._model_path)
             self._report_unavailable(
@@ -293,7 +326,7 @@ class PerceptionController(QObject):
     def _stop_engine(self) -> None:
         engine = self._engine
         if engine is None:
-            if self._camera_state is not CameraState.DISABLED and self._lingering is None:
+            if self._camera_state is not CameraState.DISABLED and self._retiring is None:
                 self._publish_disabled()
             return
         # Invalidate the session first, so nothing it still sends gets through.
@@ -302,40 +335,85 @@ class PerceptionController(QObject):
         self._watchdog.stop()
         with self._pending_lock:
             self._pending = None
-        started = time.monotonic()
-        clean = engine.stop()
         self._last_stats = engine.stats()
-        log.info(
-            "Perception stopped in %.0f ms (clean=%s)", (time.monotonic() - started) * 1000, clean
+        self._retiring = engine
+        self._retire_started = time.monotonic()
+        self._set_camera_state(
+            CameraStateChanged(self._camera_state, CameraState.STOPPING, "turning the camera off")
         )
-        if not clean:
-            self._lingering = engine
-            self._set_camera_state(
-                CameraStateChanged(
-                    self._camera_state,
-                    CameraState.RELEASE_UNCONFIRMED,
-                    "camera worker did not stop in time; release not confirmed",
-                )
-            )
-            self._bus.publish(
-                PerceptionObservation(ObservationStatus.CAMERA_UNAVAILABLE, time.monotonic())
-            )
-            self._reaper.start()
-            return
-        self._publish_disabled()
+        self._retire_deadline.start()
+        # Returns at once; the last worker to exit emits _workers_done_signal.
+        engine.request_stop(self._workers_done_signal.emit)
 
-    def _reap(self) -> None:
-        engine = self._lingering
+    def _on_workers_done(self) -> None:
+        """UI thread: the retiring session's workers have left their loops."""
+        if self._retiring is not None:
+            self._conclude_retirement()
+
+    def _on_retire_deadline(self) -> None:
+        engine = self._retiring
+        if engine is None or self._camera_state is CameraState.RELEASE_UNCONFIRMED:
+            return
+        if engine.workers_finished:
+            self._conclude_retirement()
+            return
+        engine.finish_stop()  # keeps the late workers; reports RELEASE_UNCONFIRMED
+        log.error(
+            "Camera release not confirmed %.1f s after stop was requested", self._join_timeout
+        )
+        self._set_camera_state(
+            CameraStateChanged(
+                self._camera_state,
+                CameraState.RELEASE_UNCONFIRMED,
+                "camera worker did not stop in time; release not confirmed",
+            )
+        )
+        self._bus.publish(
+            PerceptionObservation(ObservationStatus.CAMERA_UNAVAILABLE, time.monotonic())
+        )
+        self._reaper.start()
+
+    def _conclude_retirement(self, final: bool = False) -> None:
+        engine = self._retiring
         if engine is None:
-            self._reaper.stop()
             return
-        if not engine.reap():
+        if self._camera_state is CameraState.RELEASE_UNCONFIRMED:
+            clean = engine.reap()
+            if clean:
+                log.warning("Camera released late by the previous session")
+        else:
+            clean = engine.finish_stop()
+            if not clean:
+                # Workers exited but release() did not confirm (it raised).
+                self._set_camera_state(
+                    CameraStateChanged(
+                        self._camera_state,
+                        CameraState.RELEASE_UNCONFIRMED,
+                        "camera release not confirmed",
+                    )
+                )
+                self._bus.publish(
+                    PerceptionObservation(ObservationStatus.CAMERA_UNAVAILABLE, time.monotonic())
+                )
+                if not final:
+                    self._reaper.start()
+                return
+        if not clean:
             return
-        log.warning("Camera released late by the previous session")
-        self._lingering = None
+        self._last_stop_ms = (time.monotonic() - self._retire_started) * 1000
+        log.info("Perception stopped; camera released after %.0f ms", self._last_stop_ms)
+        self._retiring = None
+        self._retire_deadline.stop()
         self._reaper.stop()
         self._publish_disabled()
-        self._reconcile()
+        if not final:
+            self._reconcile()
+
+    def _reap(self) -> None:
+        if self._retiring is None:
+            self._reaper.stop()
+            return
+        self._conclude_retirement()
 
     def _publish_disabled(self) -> None:
         self._set_camera_state(CameraStateChanged(self._camera_state, CameraState.DISABLED))

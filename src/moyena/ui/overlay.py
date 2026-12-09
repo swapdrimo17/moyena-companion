@@ -163,7 +163,7 @@ class OverlayWindow(QWidget):
                 CharacterState.REACTING,
                 CharacterState.DRAGGING,
                 CharacterState.GREETING,
-            )
+            )  # SUGGESTING_BREAK sways slowly: the idle frame rate is enough
             interval = self._active_interval if fast else self._idle_interval
             if not self._frame_timer.isActive() or self._frame_timer.interval() != interval:
                 self._frame_timer.start(interval)

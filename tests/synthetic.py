@@ -122,6 +122,7 @@ class FakeCamera:
         # ``unstick`` is set. ``fail_release`` makes release() raise.
         self.stuck = threading.Event()
         self.unstick = threading.Event()
+        self.blocked = threading.Event()  # set once a read is actually stuck
         self.fail_release = False
 
     def open(self) -> OpenOutcome:
@@ -135,6 +136,7 @@ class FakeCamera:
         self.threads.add(threading.current_thread().name)
         self._wake.wait(self._delay)  # stands in for waiting on the next frame
         if self.stuck.is_set():
+            self.blocked.set()
             self.unstick.wait()
         n = self.read_calls
         self.read_calls += 1

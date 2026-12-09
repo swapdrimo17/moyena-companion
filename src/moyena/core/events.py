@@ -21,6 +21,7 @@ class CharacterState(Enum):
     DRAGGING = "dragging"
     SLEEPING = "sleeping"
     GREETING = "greeting"  # brief acknowledgement that the user arrived
+    SUGGESTING_BREAK = "suggesting_break"  # optional, dismissible break offer
 
 
 class Awareness(Enum):

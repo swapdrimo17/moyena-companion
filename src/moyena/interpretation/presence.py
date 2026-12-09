@@ -93,7 +93,8 @@ class PresenceTracker:
         self._forget()
         if event.current is CameraState.DISABLED:
             self._set(Presence.DISABLED)
-        elif event.current in (CameraState.ACTIVE, CameraState.STARTING):
+        elif event.current in (CameraState.ACTIVE, CameraState.STARTING, CameraState.STOPPING):
+            # STOPPING: the camera may still be on, so the badge must stay visible.
             self._set(Presence.UNKNOWN)
         else:
             self._set(Presence.UNAVAILABLE)

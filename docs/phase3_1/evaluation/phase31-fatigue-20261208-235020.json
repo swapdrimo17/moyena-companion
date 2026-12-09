@@ -1,0 +1,2208 @@
+{
+  "kind": "Phase 3.1 fatigue evaluation (synthetic, held-out seeds)",
+  "seeds": [
+    101,
+    102,
+    103
+  ],
+  "python": "3.11.18",
+  "machine": "x86_64",
+  "cases": 144,
+  "summary": {
+    "engine": {
+      "false_alerts_per_h": 0.125,
+      "negative_hours": 48.0,
+      "detected": "38/72",
+      "median_delay_s": 363.0,
+      "p90_delay_s": 451.7,
+      "per_style": {
+        "phase3_style": {
+          "detected": "15/18",
+          "median_delay_s": 287.0
+        },
+        "mild": {
+          "detected": "15/18",
+          "median_delay_s": 389.0
+        },
+        "closures_only": {
+          "detected": "3/18",
+          "median_delay_s": 828.0
+        },
+        "blinks_only": {
+          "detected": "5/18",
+          "median_delay_s": 301.0
+        },
+        "dry_eyes": {
+          "false_alerts_per_h": 0.0
+        },
+        "video_call": {
+          "false_alerts_per_h": 0.334
+        },
+        "resting_eyes": {
+          "false_alerts_per_h": 0.334
+        },
+        "normal_work": {
+          "false_alerts_per_h": 0.0
+        }
+      }
+    },
+    "engine_fast": {
+      "false_alerts_per_h": 0.125,
+      "negative_hours": 48.0,
+      "detected": "38/72",
+      "median_delay_s": 273.0,
+      "p90_delay_s": 361.7,
+      "per_style": {
+        "phase3_style": {
+          "detected": "15/18",
+          "median_delay_s": 197.0
+        },
+        "mild": {
+          "detected": "15/18",
+          "median_delay_s": 299.0
+        },
+        "closures_only": {
+          "detected": "3/18",
+          "median_delay_s": 506.0
+        },
+        "blinks_only": {
+          "detected": "5/18",
+          "median_delay_s": 211.0
+        },
+        "dry_eyes": {
+          "false_alerts_per_h": 0.0
+        },
+        "video_call": {
+          "false_alerts_per_h": 0.334
+        },
+        "resting_eyes": {
+          "false_alerts_per_h": 0.334
+        },
+        "normal_work": {
+          "false_alerts_per_h": 0.0
+        }
+      }
+    },
+    "engine_w180": {
+      "false_alerts_per_h": 0.125,
+      "negative_hours": 48.0,
+      "detected": "31/72",
+      "median_delay_s": 284.0,
+      "p90_delay_s": 602.8,
+      "per_style": {
+        "phase3_style": {
+          "detected": "15/18",
+          "median_delay_s": 274.0
+        },
+        "mild": {
+          "detected": "6/18",
+          "median_delay_s": 330.0
+        },
+        "closures_only": {
+          "detected": "3/18",
+          "median_delay_s": 636.0
+        },
+        "blinks_only": {
+          "detected": "7/18",
+          "median_delay_s": 291.0
+        },
+        "dry_eyes": {
+          "false_alerts_per_h": 0.0
+        },
+        "video_call": {
+          "false_alerts_per_h": 0.334
+        },
+        "resting_eyes": {
+          "false_alerts_per_h": 0.334
+        },
+        "normal_work": {
+          "false_alerts_per_h": 0.0
+        }
+      }
+    },
+    "engine_strong1": {
+      "false_alerts_per_h": 0.375,
+      "negative_hours": 48.0,
+      "detected": "50/72",
+      "median_delay_s": 330.0,
+      "p90_delay_s": 404.5,
+      "per_style": {
+        "phase3_style": {
+          "detected": "15/18",
+          "median_delay_s": 287.0
+        },
+        "mild": {
+          "detected": "15/18",
+          "median_delay_s": 389.0
+        },
+        "closures_only": {
+          "detected": "15/18",
+          "median_delay_s": 330.0
+        },
+        "blinks_only": {
+          "detected": "5/18",
+          "median_delay_s": 301.0
+        },
+        "dry_eyes": {
+          "false_alerts_per_h": 0.0
+        },
+        "video_call": {
+          "false_alerts_per_h": 0.334
+        },
+        "resting_eyes": {
+          "false_alerts_per_h": 1.668
+        },
+        "normal_work": {
+          "false_alerts_per_h": 0.0
+        }
+      }
+    },
+    "closure_rule": {
+      "false_alerts_per_h": 0.313,
+      "negative_hours": 48.0,
+      "detected": "45/72",
+      "median_delay_s": 165.4,
+      "p90_delay_s": 470.1,
+      "per_style": {
+        "phase3_style": {
+          "detected": "15/18",
+          "median_delay_s": 159.9
+        },
+        "mild": {
+          "detected": "15/18",
+          "median_delay_s": 325.8
+        },
+        "closures_only": {
+          "detected": "15/18",
+          "median_delay_s": 147.6
+        },
+        "blinks_only": {
+          "detected": "0/18",
+          "median_delay_s": null
+        },
+        "dry_eyes": {
+          "false_alerts_per_h": 0.0
+        },
+        "video_call": {
+          "false_alerts_per_h": 0.0
+        },
+        "resting_eyes": {
+          "false_alerts_per_h": 1.668
+        },
+        "normal_work": {
+          "false_alerts_per_h": 0.0
+        }
+      }
+    },
+    "fixed_strict": {
+      "false_alerts_per_h": 0.313,
+      "negative_hours": 48.0,
+      "detected": "32/72",
+      "median_delay_s": 318.7,
+      "p90_delay_s": 866.6,
+      "per_style": {
+        "phase3_style": {
+          "detected": "14/18",
+          "median_delay_s": 228.5
+        },
+        "mild": {
+          "detected": "4/18",
+          "median_delay_s": 772.4
+        },
+        "closures_only": {
+          "detected": "14/18",
+          "median_delay_s": 346.7
+        },
+        "blinks_only": {
+          "detected": "0/18",
+          "median_delay_s": null
+        },
+        "dry_eyes": {
+          "false_alerts_per_h": 0.0
+        },
+        "video_call": {
+          "false_alerts_per_h": 0.0
+        },
+        "resting_eyes": {
+          "false_alerts_per_h": 1.668
+        },
+        "normal_work": {
+          "false_alerts_per_h": 0.0
+        }
+      }
+    },
+    "fixed_naive": {
+      "false_alerts_per_h": 28.857,
+      "negative_hours": 48.0,
+      "detected": "47/72",
+      "median_delay_s": 21.3,
+      "p90_delay_s": 103.8,
+      "per_style": {
+        "phase3_style": {
+          "detected": "16/18",
+          "median_delay_s": 21.4
+        },
+        "mild": {
+          "detected": "16/18",
+          "median_delay_s": 21.4
+        },
+        "closures_only": {
+          "detected": "15/18",
+          "median_delay_s": 21.3
+        },
+        "blinks_only": {
+          "detected": "0/18",
+          "median_delay_s": null
+        },
+        "dry_eyes": {
+          "false_alerts_per_h": 13.341
+        },
+        "video_call": {
+          "false_alerts_per_h": 13.341
+        },
+        "resting_eyes": {
+          "false_alerts_per_h": 35.575
+        },
+        "normal_work": {
+          "false_alerts_per_h": 38.243
+        }
+      }
+    }
+  },
+  "by_dropout": {
+    "0.0": {
+      "engine": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "7/12",
+        "median_delay_s": 367.0,
+        "p90_delay_s": 463.4,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 287.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 389.0
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "1/3",
+            "median_delay_s": 367.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_fast": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "7/12",
+        "median_delay_s": 277.0,
+        "p90_delay_s": 373.4,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 197.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 299.0
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "1/3",
+            "median_delay_s": 277.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_w180": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "5/12",
+        "median_delay_s": 280.0,
+        "p90_delay_s": 330.2,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 277.0
+          },
+          "mild": {
+            "detected": "1/3",
+            "median_delay_s": 319.0
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "1/3",
+            "median_delay_s": 291.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_strong1": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "10/12",
+        "median_delay_s": 347.0,
+        "p90_delay_s": 444.8,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 287.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 389.0
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 341.0
+          },
+          "blinks_only": {
+            "detected": "1/3",
+            "median_delay_s": 367.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "closure_rule": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "9/12",
+        "median_delay_s": 170.5,
+        "p90_delay_s": 627.7,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 165.4
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 464.4
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 159.0
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "fixed_strict": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "6/12",
+        "median_delay_s": 325.6,
+        "p90_delay_s": 363.3,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 318.7
+          },
+          "mild": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 346.7
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "fixed_naive": {
+        "false_alerts_per_h": 31.401,
+        "negative_hours": 8.0,
+        "detected": "9/12",
+        "median_delay_s": 19.5,
+        "p90_delay_s": 26.7,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 19.5
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 19.5
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 19.5
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 14.675
+          },
+          "video_call": {
+            "false_alerts_per_h": 14.675
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 41.356
+          },
+          "normal_work": {
+            "false_alerts_per_h": 38.021
+          }
+        }
+      }
+    },
+    "0.25": {
+      "engine": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "0/12",
+        "median_delay_s": null,
+        "p90_delay_s": null,
+        "per_style": {
+          "phase3_style": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "mild": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_fast": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "0/12",
+        "median_delay_s": null,
+        "p90_delay_s": null,
+        "per_style": {
+          "phase3_style": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "mild": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_w180": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "0/12",
+        "median_delay_s": null,
+        "p90_delay_s": null,
+        "per_style": {
+          "phase3_style": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "mild": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_strong1": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "0/12",
+        "median_delay_s": null,
+        "p90_delay_s": null,
+        "per_style": {
+          "phase3_style": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "mild": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "closure_rule": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "0/12",
+        "median_delay_s": null,
+        "p90_delay_s": null,
+        "per_style": {
+          "phase3_style": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "mild": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "fixed_strict": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "0/12",
+        "median_delay_s": null,
+        "p90_delay_s": null,
+        "per_style": {
+          "phase3_style": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "mild": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "fixed_naive": {
+        "false_alerts_per_h": 0.125,
+        "negative_hours": 8.0,
+        "detected": "2/12",
+        "median_delay_s": 698.2,
+        "p90_delay_s": 1144.4,
+        "per_style": {
+          "phase3_style": {
+            "detected": "1/3",
+            "median_delay_s": 512.3
+          },
+          "mild": {
+            "detected": "1/3",
+            "median_delay_s": 884.2
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.667
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      }
+    }
+  },
+  "by_person": {
+    "typical": {
+      "engine": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "7/12",
+        "median_delay_s": 367.0,
+        "p90_delay_s": 463.4,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 287.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 389.0
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "1/3",
+            "median_delay_s": 367.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_fast": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "7/12",
+        "median_delay_s": 277.0,
+        "p90_delay_s": 373.4,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 197.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 299.0
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "1/3",
+            "median_delay_s": 277.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_w180": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "5/12",
+        "median_delay_s": 280.0,
+        "p90_delay_s": 330.2,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 277.0
+          },
+          "mild": {
+            "detected": "1/3",
+            "median_delay_s": 319.0
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "1/3",
+            "median_delay_s": 291.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_strong1": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "10/12",
+        "median_delay_s": 347.0,
+        "p90_delay_s": 444.8,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 287.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 389.0
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 341.0
+          },
+          "blinks_only": {
+            "detected": "1/3",
+            "median_delay_s": 367.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "closure_rule": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "9/12",
+        "median_delay_s": 170.5,
+        "p90_delay_s": 627.7,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 165.4
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 464.4
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 159.0
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "fixed_strict": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "6/12",
+        "median_delay_s": 325.6,
+        "p90_delay_s": 363.3,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 318.7
+          },
+          "mild": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 346.7
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "fixed_naive": {
+        "false_alerts_per_h": 31.401,
+        "negative_hours": 8.0,
+        "detected": "9/12",
+        "median_delay_s": 19.5,
+        "p90_delay_s": 26.7,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 19.5
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 19.5
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 19.5
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 14.675
+          },
+          "video_call": {
+            "false_alerts_per_h": 14.675
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 41.356
+          },
+          "normal_work": {
+            "false_alerts_per_h": 38.021
+          }
+        }
+      }
+    },
+    "narrow_eyes": {
+      "engine": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "7/12",
+        "median_delay_s": 367.0,
+        "p90_delay_s": 463.4,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 287.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 389.0
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "1/3",
+            "median_delay_s": 367.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_fast": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "7/12",
+        "median_delay_s": 277.0,
+        "p90_delay_s": 373.4,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 197.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 299.0
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "1/3",
+            "median_delay_s": 277.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_w180": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "5/12",
+        "median_delay_s": 280.0,
+        "p90_delay_s": 330.2,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 277.0
+          },
+          "mild": {
+            "detected": "1/3",
+            "median_delay_s": 319.0
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "1/3",
+            "median_delay_s": 291.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_strong1": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "10/12",
+        "median_delay_s": 347.0,
+        "p90_delay_s": 444.8,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 287.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 389.0
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 341.0
+          },
+          "blinks_only": {
+            "detected": "1/3",
+            "median_delay_s": 367.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "closure_rule": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "9/12",
+        "median_delay_s": 170.5,
+        "p90_delay_s": 627.7,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 165.4
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 464.4
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 159.0
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "fixed_strict": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "6/12",
+        "median_delay_s": 325.6,
+        "p90_delay_s": 363.3,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 318.7
+          },
+          "mild": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 346.7
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "fixed_naive": {
+        "false_alerts_per_h": 50.042,
+        "negative_hours": 8.0,
+        "detected": "9/12",
+        "median_delay_s": 19.5,
+        "p90_delay_s": 26.7,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 19.5
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 19.5
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 19.5
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 24.68
+          },
+          "video_call": {
+            "false_alerts_per_h": 24.68
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 51.362
+          },
+          "normal_work": {
+            "false_alerts_per_h": 67.371
+          }
+        }
+      }
+    },
+    "low_blinker": {
+      "engine": {
+        "false_alerts_per_h": 0.751,
+        "negative_hours": 8.0,
+        "detected": "12/12",
+        "median_delay_s": 331.0,
+        "p90_delay_s": 986.2,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 278.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 367.0
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 828.0
+          },
+          "blinks_only": {
+            "detected": "3/3",
+            "median_delay_s": 297.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 2.001
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_fast": {
+        "false_alerts_per_h": 0.751,
+        "negative_hours": 8.0,
+        "detected": "12/12",
+        "median_delay_s": 241.0,
+        "p90_delay_s": 668.4,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 188.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 277.0
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 506.0
+          },
+          "blinks_only": {
+            "detected": "3/3",
+            "median_delay_s": 207.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 2.001
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_w180": {
+        "false_alerts_per_h": 0.751,
+        "negative_hours": 8.0,
+        "detected": "12/12",
+        "median_delay_s": 291.5,
+        "p90_delay_s": 792.1,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 252.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 336.0
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 636.0
+          },
+          "blinks_only": {
+            "detected": "3/3",
+            "median_delay_s": 245.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 2.001
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_strong1": {
+        "false_alerts_per_h": 0.751,
+        "negative_hours": 8.0,
+        "detected": "12/12",
+        "median_delay_s": 308.5,
+        "p90_delay_s": 368.4,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 278.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 367.0
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 323.0
+          },
+          "blinks_only": {
+            "detected": "3/3",
+            "median_delay_s": 297.0
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 2.001
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "closure_rule": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "9/12",
+        "median_delay_s": 148.6,
+        "p90_delay_s": 463.8,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 136.9
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 286.8
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 140.8
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "fixed_strict": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "8/12",
+        "median_delay_s": 270.3,
+        "p90_delay_s": 1019.8,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 171.1
+          },
+          "mild": {
+            "detected": "2/3",
+            "median_delay_s": 815.0
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 355.6
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "fixed_naive": {
+        "false_alerts_per_h": 24.646,
+        "negative_hours": 8.0,
+        "detected": "9/12",
+        "median_delay_s": 21.5,
+        "p90_delay_s": 140.8,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 21.5
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 21.5
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 21.5
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 10.673
+          },
+          "video_call": {
+            "false_alerts_per_h": 10.673
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 37.354
+          },
+          "normal_work": {
+            "false_alerts_per_h": 30.017
+          }
+        }
+      }
+    },
+    "high_blinker": {
+      "engine": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "6/12",
+        "median_delay_s": 339.5,
+        "p90_delay_s": 406.5,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 298.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 400.0
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_fast": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "6/12",
+        "median_delay_s": 249.5,
+        "p90_delay_s": 316.5,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 208.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 310.0
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_w180": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "4/12",
+        "median_delay_s": 300.5,
+        "p90_delay_s": 551.5,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 294.0
+          },
+          "mild": {
+            "detected": "1/3",
+            "median_delay_s": 470.0
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_strong1": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "9/12",
+        "median_delay_s": 314.0,
+        "p90_delay_s": 405.0,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 298.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 400.0
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 303.0
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "closure_rule": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "9/12",
+        "median_delay_s": 159.9,
+        "p90_delay_s": 478.6,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 159.9
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 325.8
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 120.8
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "fixed_strict": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "7/12",
+        "median_delay_s": 361.7,
+        "p90_delay_s": 905.7,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 361.7
+          },
+          "mild": {
+            "detected": "1/3",
+            "median_delay_s": 811.8
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 253.1
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "fixed_naive": {
+        "false_alerts_per_h": 29.399,
+        "negative_hours": 8.0,
+        "detected": "9/12",
+        "median_delay_s": 27.7,
+        "p90_delay_s": 177.4,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 27.5
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 27.7
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 27.7
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 13.341
+          },
+          "video_call": {
+            "false_alerts_per_h": 13.341
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 40.022
+          },
+          "normal_work": {
+            "false_alerts_per_h": 36.687
+          }
+        }
+      }
+    },
+    "keyboard_heavy": {
+      "engine": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "6/12",
+        "median_delay_s": 359.5,
+        "p90_delay_s": 472.1,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 317.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 411.0
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_fast": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "6/12",
+        "median_delay_s": 269.5,
+        "p90_delay_s": 382.1,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 227.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 321.0
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_w180": {
+        "false_alerts_per_h": 0.0,
+        "negative_hours": 8.0,
+        "detected": "5/12",
+        "median_delay_s": 270.0,
+        "p90_delay_s": 435.0,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 268.0
+          },
+          "mild": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "closures_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "blinks_only": {
+            "detected": "2/3",
+            "median_delay_s": 367.5
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "engine_strong1": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "9/12",
+        "median_delay_s": 330.0,
+        "p90_delay_s": 458.0,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 317.0
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 411.0
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 330.0
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "closure_rule": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "9/12",
+        "median_delay_s": 149.0,
+        "p90_delay_s": 659.8,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 134.3
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 319.4
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 147.6
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "fixed_strict": {
+        "false_alerts_per_h": 0.375,
+        "negative_hours": 8.0,
+        "detected": "5/12",
+        "median_delay_s": 219.4,
+        "p90_delay_s": 747.7,
+        "per_style": {
+          "phase3_style": {
+            "detected": "2/3",
+            "median_delay_s": 155.6
+          },
+          "mild": {
+            "detected": "1/3",
+            "median_delay_s": 296.9
+          },
+          "closures_only": {
+            "detected": "2/3",
+            "median_delay_s": 419.2
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 0.0
+          },
+          "video_call": {
+            "false_alerts_per_h": 0.0
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 2.001
+          },
+          "normal_work": {
+            "false_alerts_per_h": 0.0
+          }
+        }
+      },
+      "fixed_naive": {
+        "false_alerts_per_h": 37.531,
+        "negative_hours": 8.0,
+        "detected": "9/12",
+        "median_delay_s": 19.7,
+        "p90_delay_s": 23.6,
+        "per_style": {
+          "phase3_style": {
+            "detected": "3/3",
+            "median_delay_s": 19.7
+          },
+          "mild": {
+            "detected": "3/3",
+            "median_delay_s": 19.7
+          },
+          "closures_only": {
+            "detected": "3/3",
+            "median_delay_s": 19.7
+          },
+          "blinks_only": {
+            "detected": "0/3",
+            "median_delay_s": null
+          },
+          "dry_eyes": {
+            "false_alerts_per_h": 16.676
+          },
+          "video_call": {
+            "false_alerts_per_h": 16.676
+          },
+          "resting_eyes": {
+            "false_alerts_per_h": 42.69
+          },
+          "normal_work": {
+            "false_alerts_per_h": 57.365
+          }
+        }
+      }
+    }
+  },
+  "indicator_correlation": {
+    "fatigue": {
+      "ticks": 79784,
+      "share_with_each": {
+        "blink_duration": 0.409,
+        "blink_rate": 0.217,
+        "mouth": 0.301,
+        "prolonged": 0.562,
+        "slow": 0.038
+      },
+      "share_with_2_or_more": 0.4128,
+      "phi": {
+        "blink_duration~blink_rate": 0.434,
+        "blink_duration~mouth": 0.672,
+        "blink_duration~prolonged": 0.368,
+        "blink_duration~slow": 0.154,
+        "blink_rate~mouth": 0.297,
+        "blink_rate~prolonged": 0.161,
+        "blink_rate~slow": 0.105,
+        "mouth~prolonged": 0.561,
+        "mouth~slow": 0.145,
+        "prolonged~slow": 0.03
+      },
+      "top_pairs": [
+        [
+          [
+            "blink_duration",
+            "mouth",
+            "prolonged"
+          ],
+          11104
+        ],
+        [
+          [
+            "blink_duration",
+            "blink_rate",
+            "mouth",
+            "prolonged"
+          ],
+          8653
+        ],
+        [
+          [
+            "blink_duration",
+            "blink_rate"
+          ],
+          2971
+        ],
+        [
+          [
+            "blink_duration",
+            "prolonged"
+          ],
+          2734
+        ],
+        [
+          [
+            "mouth",
+            "prolonged"
+          ],
+          1804
+        ]
+      ]
+    },
+    "not_fatigue": {
+      "ticks": 104885,
+      "share_with_each": {
+        "blink_duration": 0.0,
+        "blink_rate": 0.072,
+        "mouth": 0.158,
+        "prolonged": 0.151,
+        "slow": 0.0
+      },
+      "share_with_2_or_more": 0.0414,
+      "phi": {
+        "blink_duration~blink_rate": -0.004,
+        "blink_duration~mouth": -0.006,
+        "blink_duration~prolonged": -0.006,
+        "blink_duration~slow": null,
+        "blink_rate~mouth": 0.15,
+        "blink_rate~prolonged": 0.054,
+        "blink_rate~slow": null,
+        "mouth~prolonged": -0.183,
+        "mouth~slow": null,
+        "prolonged~slow": null
+      },
+      "top_pairs": [
+        [
+          [
+            "blink_rate",
+            "mouth"
+          ],
+          2677
+        ],
+        [
+          [
+            "blink_rate",
+            "prolonged"
+          ],
+          1670
+        ]
+      ]
+    }
+  },
+  "seconds": 737.4
+}

@@ -1,0 +1,207 @@
+{
+  "kind": "Phase 3.1 presence evaluation (synthetic, held-out seeds)",
+  "seeds": [
+    101,
+    102,
+    103
+  ],
+  "python": "3.11.18",
+  "machine": "x86_64",
+  "scenarios": {
+    "work_day_camera_on": {
+      "default": {
+        "hours": 1.726,
+        "presence_flips_per_h": 3.477,
+        "camera_presence_changes_per_h": 4.636,
+        "unknown_share": 0.0,
+        "absent_share": 0.071,
+        "greets_per_h": 1.159,
+        "false_greets_per_h": 0.0,
+        "greet_triggers": {
+          "visual_return": 6
+        },
+        "true_returns": 2.0,
+        "returns_greeted": 2.0,
+        "visible_reactions_per_h": 1.739,
+        "runs": 3
+      },
+      "dwell_120": {
+        "hours": 1.726,
+        "presence_flips_per_h": 3.477,
+        "camera_presence_changes_per_h": 4.636,
+        "unknown_share": 0.0,
+        "absent_share": 0.071,
+        "greets_per_h": 1.159,
+        "false_greets_per_h": 0.0,
+        "greet_triggers": {
+          "visual_return": 6
+        },
+        "true_returns": 2.0,
+        "returns_greeted": 2.0,
+        "visible_reactions_per_h": 1.739,
+        "runs": 3
+      },
+      "dwell_300": {
+        "hours": 1.726,
+        "presence_flips_per_h": 3.477,
+        "camera_presence_changes_per_h": 4.636,
+        "unknown_share": 0.0,
+        "absent_share": 0.071,
+        "greets_per_h": 1.159,
+        "false_greets_per_h": 0.0,
+        "greet_triggers": {
+          "visual_return": 6
+        },
+        "true_returns": 2.0,
+        "returns_greeted": 2.0,
+        "visible_reactions_per_h": 1.739,
+        "runs": 3
+      }
+    },
+    "work_day_camera_off": {
+      "default": {
+        "hours": 1.726,
+        "presence_flips_per_h": 8.113,
+        "camera_presence_changes_per_h": 0.0,
+        "unknown_share": 0.135,
+        "absent_share": 0.0,
+        "greets_per_h": 0.0,
+        "false_greets_per_h": 0.0,
+        "greet_triggers": {},
+        "true_returns": 2.0,
+        "returns_greeted": 0.0,
+        "visible_reactions_per_h": 0.58,
+        "runs": 3
+      },
+      "dwell_120": {
+        "hours": 1.726,
+        "presence_flips_per_h": 3.863,
+        "camera_presence_changes_per_h": 0.0,
+        "unknown_share": 0.067,
+        "absent_share": 0.0,
+        "greets_per_h": 0.0,
+        "false_greets_per_h": 0.0,
+        "greet_triggers": {},
+        "true_returns": 2.0,
+        "returns_greeted": 0.0,
+        "visible_reactions_per_h": 0.58,
+        "runs": 3
+      },
+      "dwell_300": {
+        "hours": 1.726,
+        "presence_flips_per_h": 0.773,
+        "camera_presence_changes_per_h": 0.0,
+        "unknown_share": 0.004,
+        "absent_share": 0.0,
+        "greets_per_h": 0.0,
+        "false_greets_per_h": 0.0,
+        "greet_triggers": {},
+        "true_returns": 2.0,
+        "returns_greeted": 0.0,
+        "visible_reactions_per_h": 0.58,
+        "runs": 3
+      }
+    },
+    "reading_day_camera_off": {
+      "default": {
+        "hours": 1.5,
+        "presence_flips_per_h": 29.339,
+        "camera_presence_changes_per_h": 0.0,
+        "unknown_share": 0.54,
+        "absent_share": 0.0,
+        "greets_per_h": 0.667,
+        "false_greets_per_h": 0.0,
+        "greet_triggers": {
+          "session_resumed": 3
+        },
+        "true_returns": 1.0,
+        "returns_greeted": 1.0,
+        "visible_reactions_per_h": 1.334,
+        "runs": 3
+      },
+      "dwell_120": {
+        "hours": 1.5,
+        "presence_flips_per_h": 13.336,
+        "camera_presence_changes_per_h": 0.0,
+        "unknown_share": 0.272,
+        "absent_share": 0.0,
+        "greets_per_h": 0.667,
+        "false_greets_per_h": 0.0,
+        "greet_triggers": {
+          "session_resumed": 3
+        },
+        "true_returns": 1.0,
+        "returns_greeted": 1.0,
+        "visible_reactions_per_h": 1.334,
+        "runs": 3
+      },
+      "dwell_300": {
+        "hours": 1.5,
+        "presence_flips_per_h": 2.667,
+        "camera_presence_changes_per_h": 0.0,
+        "unknown_share": 0.126,
+        "absent_share": 0.0,
+        "greets_per_h": 0.667,
+        "false_greets_per_h": 0.0,
+        "greet_triggers": {
+          "session_resumed": 3
+        },
+        "true_returns": 1.0,
+        "returns_greeted": 1.0,
+        "visible_reactions_per_h": 1.334,
+        "runs": 3
+      }
+    },
+    "reading_day_camera_on": {
+      "default": {
+        "hours": 1.5,
+        "presence_flips_per_h": 1.334,
+        "camera_presence_changes_per_h": 2.667,
+        "unknown_share": 0.0,
+        "absent_share": 0.164,
+        "greets_per_h": 0.667,
+        "false_greets_per_h": 0.0,
+        "greet_triggers": {
+          "visual_return": 3
+        },
+        "true_returns": 1.0,
+        "returns_greeted": 1.0,
+        "visible_reactions_per_h": 1.111,
+        "runs": 3
+      },
+      "dwell_120": {
+        "hours": 1.5,
+        "presence_flips_per_h": 1.334,
+        "camera_presence_changes_per_h": 2.667,
+        "unknown_share": 0.0,
+        "absent_share": 0.164,
+        "greets_per_h": 0.667,
+        "false_greets_per_h": 0.0,
+        "greet_triggers": {
+          "visual_return": 3
+        },
+        "true_returns": 1.0,
+        "returns_greeted": 1.0,
+        "visible_reactions_per_h": 1.111,
+        "runs": 3
+      },
+      "dwell_300": {
+        "hours": 1.5,
+        "presence_flips_per_h": 1.334,
+        "camera_presence_changes_per_h": 2.667,
+        "unknown_share": 0.0,
+        "absent_share": 0.164,
+        "greets_per_h": 0.667,
+        "false_greets_per_h": 0.0,
+        "greet_triggers": {
+          "visual_return": 3
+        },
+        "true_returns": 1.0,
+        "returns_greeted": 1.0,
+        "visible_reactions_per_h": 1.111,
+        "runs": 3
+      }
+    }
+  },
+  "seconds": 470.3
+}

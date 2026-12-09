@@ -5,7 +5,9 @@ States:
     REACTING  temporary reaction after a click, ends at a monotonic deadline
     DRAGGING  user is moving the character
     SLEEPING  app is paused
-    GREETING  temporary acknowledgement when the user arrives (camera on)
+    GREETING  temporary acknowledgement when the user returns
+    SUGGESTING_BREAK  optional break offer; a click dismisses it, and it ends
+              by itself after ``suggestion_duration`` (that is not a dismissal)
 
 Separately from the state, ``awareness`` says what the camera currently tells
 the character (off, watching, user away, unavailable). It only changes the
@@ -24,6 +26,7 @@ from moyena.core.event_bus import EventBus
 from moyena.core.events import Awareness, AwarenessChanged, CharacterState, CharacterStateChanged
 
 Clock = Callable[[], float]
+_TIMED = (CharacterState.REACTING, CharacterState.GREETING, CharacterState.SUGGESTING_BREAK)
 
 
 class CharacterModel:
@@ -33,6 +36,7 @@ class CharacterModel:
         *,
         reaction_duration: float = 1.2,
         greeting_duration: float = 1.6,
+        suggestion_duration: float = 45.0,
         clock: Clock = time.monotonic,
     ) -> None:
         if reaction_duration <= 0 or greeting_duration <= 0:
@@ -44,6 +48,7 @@ class CharacterModel:
         self._paused = False
         self._reaction_started: float | None = None
         self._greeting_duration = greeting_duration
+        self._suggestion_duration = suggestion_duration
         self._awareness = Awareness.OFF
 
     @property
@@ -67,11 +72,13 @@ class CharacterModel:
         self._bus.publish(AwarenessChanged(old, awareness))
 
     def _timed(self) -> bool:
-        return self._state in (CharacterState.REACTING, CharacterState.GREETING)
+        return self._state in _TIMED
 
     def _duration(self) -> float:
         if self._state is CharacterState.GREETING:
             return self._greeting_duration
+        if self._state is CharacterState.SUGGESTING_BREAK:
+            return self._suggestion_duration
         return self._reaction_duration
 
     def _rest_state(self) -> CharacterState:
@@ -82,7 +89,7 @@ class CharacterModel:
             return
         old = self._state
         self._state = new
-        if new not in (CharacterState.REACTING, CharacterState.GREETING):
+        if new not in _TIMED:
             self._reaction_started = None
         self._bus.publish(CharacterStateChanged(old, new))
 
@@ -101,6 +108,22 @@ class CharacterModel:
             return False
         self._reaction_started = self._clock()
         self._transition(CharacterState.GREETING)
+        return True
+
+    def suggest_break(self) -> bool:
+        """Offer a break. Only from plain IDLE: never over a reaction, a drag,
+        a greeting or sleep."""
+        if self._state is not CharacterState.IDLE:
+            return False
+        self._reaction_started = self._clock()
+        self._transition(CharacterState.SUGGESTING_BREAK)
+        return True
+
+    def dismiss_suggestion(self) -> bool:
+        """The user dismissed the break offer. Returns True if one was showing."""
+        if self._state is not CharacterState.SUGGESTING_BREAK:
+            return False
+        self._transition(self._rest_state())
         return True
 
     def begin_drag(self) -> None:

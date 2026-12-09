@@ -24,11 +24,15 @@ from moyena.perception.camera import OpenOutcome
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
 from moyena.perception.macos_camera import CameraAuthorization
 from moyena.perception.schema import CameraState, LandmarkResult, ObservationStatus
+from moyena.state.activity import NullActivitySource
+from moyena.state.policy import PolicyConfig
 from moyena.ui.perception_controller import PerceptionController
 from tests.synthetic import FakeCamera, FakeExtractor, make_face, result
 
 
-def pump(cond: Callable[[], bool], timeout: float = 3.0) -> None:
+def pump(cond: Callable[[], bool], timeout: float = 10.0) -> None:
+    """Run the Qt event loop until ``cond`` holds. The timeout only bounds a
+    failure; a passing test returns as soon as the condition is met."""
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         QCoreApplication.processEvents()
@@ -60,6 +64,9 @@ class Rig:
             diagnostics=True,
             camera_factory=camera_factory,
             extractor_factory=lambda: FakeExtractor(self.script),
+            # Deterministic: no real idle time, and a short "confirmed absence".
+            activity_source=NullActivitySource(),
+            policy_config=PolicyConfig(min_absence=0.5),
         )
         self.app.bus.subscribe(PerceptionObservation, self._record)
         self.app.start()
@@ -76,13 +83,39 @@ class Rig:
         self.controller.set_enabled(True)
         pump(lambda: self.app.presence.state is Presence.PRESENT)
 
+    def wait_released(self) -> None:
+        """Stopping is asynchronous: wait for the confirmed release."""
+        wait_released(self.controller)
+
+
+def wait_released(controller: PerceptionController) -> None:
+    pump(
+        lambda: (
+            controller.camera_state is CameraState.DISABLED
+            and controller.release_confirmed
+            and perception_threads() == []
+        )
+    )
+
+
+@pytest.fixture(autouse=True)
+def no_leaked_threads() -> Iterator[None]:
+    """A failed test must not leave workers that break the following tests."""
+    yield
+    for t in threading.enumerate():
+        if t.name.startswith("moyena-"):
+            t.join(5.0)
+    assert perception_threads() == []
+
 
 @pytest.fixture
 def rig(tmp_path: Path) -> Iterator[Rig]:
     r = Rig(tmp_path)
-    yield r
-    r.app.lifecycle.stop()
-    assert perception_threads() == []
+    try:
+        yield r
+    finally:
+        r.camera.unstick.set()
+        r.app.lifecycle.stop()
 
 
 def test_camera_is_off_by_default(rig: Rig) -> None:
@@ -97,11 +130,12 @@ def test_camera_is_off_by_default(rig: Rig) -> None:
     assert rig.app.menu.camera_action.text() == "Turn Camera On"
 
 
-def test_enabling_delivers_events_on_the_ui_thread_and_greets(rig: Rig) -> None:
+def test_enabling_delivers_events_on_the_ui_thread(rig: Rig) -> None:
     rig.enable_and_wait_present()
     assert rig.handler_threads == {threading.main_thread().name}
     assert any(o.is_valid for o in rig.observations)
-    assert rig.app.model.state is CharacterState.GREETING
+    # Phase 3: appearing when the camera starts is not a return, so no greeting.
+    assert rig.app.model.state is CharacterState.IDLE
     assert rig.app.model.awareness is Awareness.WATCHING
     assert rig.app.menu.camera_action is not None
     assert rig.app.menu.camera_action.text() == "Turn Camera Off"
@@ -125,14 +159,16 @@ def test_camera_indicator_is_drawn_while_camera_is_on(rig: Rig) -> None:
 def test_pause_and_hide_release_the_camera_and_resume_restarts(rig: Rig) -> None:
     rig.enable_and_wait_present()
     rig.app.toggle_paused()
-    assert not rig.controller.running and not rig.camera.is_open
-    assert perception_threads() == []
+    assert not rig.controller.running
+    rig.wait_released()
+    assert not rig.camera.is_open
     assert rig.app.model.awareness is Awareness.OFF
     rig.app.toggle_paused()
     pump(lambda: rig.controller.camera_state is CameraState.ACTIVE)
     assert rig.camera.open_calls == 2
     rig.app.lifecycle.set_visible(False)
-    assert not rig.camera.is_open and perception_threads() == []
+    rig.wait_released()
+    assert not rig.camera.is_open
     rig.app.lifecycle.set_visible(True)
     pump(lambda: rig.controller.camera_state is CameraState.ACTIVE)
     assert rig.controller.enabled  # the user's choice survived pause and hide
@@ -141,6 +177,7 @@ def test_pause_and_hide_release_the_camera_and_resume_restarts(rig: Rig) -> None
 def test_disabling_publishes_disabled_and_stops_everything(rig: Rig) -> None:
     rig.enable_and_wait_present()
     rig.controller.set_enabled(False)
+    rig.wait_released()
     assert rig.observations[-1].status is ObservationStatus.CAMERA_DISABLED
     assert rig.controller.camera_state is CameraState.DISABLED
     assert rig.app.presence.state is Presence.DISABLED
@@ -157,6 +194,7 @@ def test_late_results_from_an_old_session_are_dropped(rig: Rig) -> None:
     rig.enable_and_wait_present()
     old_generation = rig.controller._generation
     rig.controller.set_enabled(False)
+    rig.wait_released()
     count = len(rig.observations)
     late = PerceptionObservation(ObservationStatus.NO_FACE, time.monotonic())
     rig.controller._post_observation(old_generation, late)
@@ -193,8 +231,45 @@ def test_repeated_toggling_is_clean(rig: Rig) -> None:
         rig.controller.set_enabled(True)
         pump(lambda: rig.controller.camera_state is CameraState.ACTIVE)
         rig.controller.set_enabled(False)
-        assert perception_threads() == []
+        rig.wait_released()
     assert rig.camera.open_calls == rig.camera.release_calls == 10
+
+
+def test_turning_off_does_not_block_and_never_claims_off_early(rig: Rig) -> None:
+    """Phase 3.1: disabling returns at once even if the driver is stuck in a
+    read, and the camera is not reported off until it is really released."""
+    rig.enable_and_wait_present()
+    rig.camera.stuck.set()
+    assert rig.camera.blocked.wait(5.0)
+    started = time.monotonic()
+    rig.controller.set_enabled(False)
+    took = time.monotonic() - started
+    assert took < 0.5  # the old blocking stop would wait for the 3 s join
+    assert rig.controller.camera_state is CameraState.STOPPING
+    assert rig.camera.is_open and not rig.controller.release_confirmed
+    QCoreApplication.processEvents()
+    assert rig.app.model.awareness is not Awareness.OFF  # badge still shown
+    assert rig.app.menu.camera_status_action is not None
+    assert rig.app.menu.camera_status_action.text() == "Camera: turning off"
+    rig.camera.unstick.set()
+    rig.wait_released()
+    assert not rig.camera.is_open
+    assert rig.app.model.awareness is Awareness.OFF
+    assert rig.controller.last_stop_ms is not None
+
+
+def test_rapid_toggle_waits_for_release_before_reopening(rig: Rig) -> None:
+    rig.enable_and_wait_present()
+    rig.camera.stuck.set()
+    assert rig.camera.blocked.wait(5.0)
+    rig.controller.set_enabled(False)
+    rig.controller.set_enabled(True)  # while the old session still holds the device
+    assert rig.camera.open_calls == 1 and not rig.controller.running
+    rig.camera.stuck.clear()
+    rig.camera.unstick.set()
+    pump(lambda: rig.controller.camera_state is CameraState.ACTIVE)
+    assert rig.camera.open_calls == 2 and rig.camera.release_calls == 1
+    assert rig.controller.enabled
 
 
 def test_permission_denied_is_shown_and_camera_not_retried(tmp_path: Path) -> None:
@@ -425,9 +500,10 @@ def test_stuck_camera_shows_release_unconfirmed_until_it_exits(tmp_path: Path) -
         controller.set_enabled(True)
         pump(lambda: controller.camera_state is CameraState.ACTIVE)
         cam.stuck.set()
-        time.sleep(0.05)
+        assert cam.blocked.wait(5.0)
         controller.set_enabled(False)
-        assert controller.camera_state is CameraState.RELEASE_UNCONFIRMED
+        assert controller.camera_state is CameraState.STOPPING  # returned at once
+        pump(lambda: controller.camera_state is CameraState.RELEASE_UNCONFIRMED)
         assert states[-1] is CameraState.RELEASE_UNCONFIRMED
         assert not controller.release_confirmed
         controller.set_enabled(True)  # user tries again at once
@@ -442,3 +518,75 @@ def test_stuck_camera_shows_release_unconfirmed_until_it_exits(tmp_path: Path) -
         cam.unstick.set()
         assert controller.shutdown() is True
     assert perception_threads() == []
+
+
+def test_greets_after_a_confirmed_return(rig: Rig) -> None:
+    """Phase 3: the behaviour policy greets once the user was away and is back."""
+    from moyena.state.events import BehaviourDecided  # noqa: PLC0415
+
+    decisions: list[str] = []
+    rig.app.bus.subscribe(BehaviourDecided, lambda e: decisions.append(e.decision.kind.value))
+    away = threading.Event()
+    rig.script = lambda _n: result() if away.is_set() else result(make_face())
+    rig.enable_and_wait_present()
+    away.set()  # user leaves
+    pump(lambda: rig.app.presence.state is Presence.ABSENT, 6.0)
+    pump(lambda: rig.app.state.engine.presence.state.value == "absent", 9.0)  # 5 s dwell
+    away.clear()  # and comes back
+    pump(lambda: rig.app.model.state is CharacterState.GREETING, 6.0)
+    assert decisions == ["greet"]
+
+
+def test_break_offer_is_dismissed_by_a_click(rig: Rig) -> None:
+    rig.app.model.suggest_break()
+    assert rig.app.model.state is CharacterState.SUGGESTING_BREAK
+    rig.app._on_click()
+    assert rig.app.model.state is CharacterState.IDLE
+    assert "dismissed" in rig.app.state.engine.policy.cooldowns(time.monotonic())
+
+
+def test_quiet_mode_from_the_menu(rig: Rig) -> None:
+    assert rig.app.menu.quiet_action is not None
+    rig.app.menu.quiet_action.trigger()
+    assert rig.app.state.quiet and rig.app.menu.quiet_action.isChecked()
+    rig.app.menu.quiet_action.trigger()
+    assert not rig.app.state.quiet
+
+
+def test_camera_off_human_state_still_ticks(rig: Rig) -> None:
+    from moyena.state.events import HumanStateUpdated  # noqa: PLC0415
+
+    seen: list[HumanStateUpdated] = []
+    rig.app.bus.subscribe(HumanStateUpdated, seen.append)
+    pump(lambda: len(seen) >= 2, 3.0)
+    last = seen[-1].output.state
+    assert last.sensors.camera.value == "disabled"
+    assert last.fatigue.state == "insufficient"
+    assert last.activity.state == "unknown"  # no activity sensor in this test
+
+
+def test_preferences_persist_and_camera_still_starts_off(tmp_path: Path) -> None:
+    """Phase 3.1: quiet mode and the break reminder survive a restart; the
+    camera never does."""
+    from moyena import config as cfg  # noqa: PLC0415
+
+    r = Rig(tmp_path)
+    try:
+        assert r.app.menu.quiet_action is not None
+        assert r.app.menu.break_reminder_action is not None
+        assert r.app.menu.break_reminder_action.isChecked()
+        r.app.menu.quiet_action.trigger()
+        r.app.menu.break_reminder_action.trigger()
+        r.enable_and_wait_present()
+    finally:
+        r.app.lifecycle.stop()
+    saved = cfg.load(tmp_path / "config.toml").companion
+    assert saved.quiet_mode and not saved.break_reminder
+    r2 = Rig(tmp_path)
+    try:
+        assert r2.app.state.quiet
+        assert r2.app.menu.quiet_action is not None and r2.app.menu.quiet_action.isChecked()
+        assert not r2.app.state.engine.policy.config.session_reminder
+        assert not r2.app.perception.enabled and r2.camera_factory_calls == 0
+    finally:
+        r2.app.lifecycle.stop()

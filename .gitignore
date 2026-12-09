@@ -5,10 +5,13 @@ __pycache__/
 .ruff_cache/
 .pytest_cache/
 dist/
+dist2/
 build/
 *.egg-info/
 .DS_Store
 measurements/*.raw
+# Local measurement output; aggregate results are copied into docs/ on purpose.
+measurements/
 
 # Downloaded models (fetch with scripts/fetch_model.py; never committed)
 models/
@@ -20,3 +23,9 @@ private/
 *.private.json
 *.trace.json
 recordings/
+
+# Personal working notes. The progress summary lives with the project files,
+# not in this public repository (Phase 3.1 incident). Checked by
+# tests/test_repository_hygiene.py and .githooks/pre-commit.
+PROGRESS_SUMMARY.md
+*.local.md

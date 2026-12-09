@@ -108,3 +108,52 @@ def test_camera_is_never_enabled_from_config() -> None:
 def test_model_path_default_and_override() -> None:
     assert cfg.model_path(cfg.PerceptionSettings()) == cfg.default_model_path()
     assert cfg.model_path(cfg.PerceptionSettings(model_path="/m/x.task")) == Path("/m/x.task")
+
+
+# -- Phase 3.1: companion preferences ---------------------------------------------
+
+
+def test_companion_preferences_default_and_round_trip(tmp_path: Path) -> None:
+    path = tmp_path / "c.toml"
+    d = cfg.load(path).companion
+    assert (d.quiet_mode, d.break_reminder, d.break_reminder_minutes) == (False, True, 60)
+    conf = cfg.Config().with_companion(
+        quiet_mode=True, break_reminder=False, break_reminder_minutes=90
+    )
+    cfg.save(conf, path)
+    back = cfg.load(path).companion
+    assert (back.quiet_mode, back.break_reminder, back.break_reminder_minutes) == (True, False, 90)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ('quiet_mode = "yes"', (False, True, 60)),  # not a boolean
+        ("break_reminder = 1", (False, True, 60)),  # not a boolean
+        ("break_reminder_minutes = 5", (False, True, 60)),  # below 15
+        ("break_reminder_minutes = 600", (False, True, 60)),  # above 240
+        ("break_reminder_minutes = 45.5", (False, True, 60)),  # not an integer
+        ("break_reminder_minutes = true", (False, True, 60)),
+        ("quiet_mode = true\nbreak_reminder_minutes = 30", (True, True, 30)),
+    ],
+)
+def test_invalid_companion_values_fall_back(
+    tmp_path: Path, body: str, expected: tuple[bool, bool, int]
+) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text(f"[companion]\n{body}\n")
+    c = cfg.load(path).companion
+    assert (c.quiet_mode, c.break_reminder, c.break_reminder_minutes) == expected
+
+
+def test_preferences_store_nothing_about_the_user(tmp_path: Path) -> None:
+    """Only the three preference keys exist in [companion]; no measurement,
+    baseline or camera-on flag can be written to the config."""
+    path = tmp_path / "c.toml"
+    cfg.save(cfg.Config().with_companion(quiet_mode=True), path)
+    text = path.read_text()
+    section = text.split("[companion]")[1]
+    keys = {ln.split("=")[0].strip() for ln in section.splitlines() if "=" in ln}
+    assert keys == {"quiet_mode", "break_reminder", "break_reminder_minutes"}
+    for word in ("ear", "blink", "baseline", "camera_enabled", "enabled ="):
+        assert word not in section.replace("break_reminder", "")

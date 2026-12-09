@@ -48,6 +48,10 @@ def pose_for(state: CharacterState, t: float, reaction_progress: float) -> Pose:
         p = reaction_progress
         bob = abs(math.sin(p * math.pi * 2.0)) * (1.0 - p)
         return Pose(bob * BOUNCE_FRACTION * 0.45, 1.0 - bob * 0.03, "happy")
+    if state is CharacterState.SUGGESTING_BREAK:
+        # A slow, calm sway: noticeable without being insistent.
+        sway = math.sin(t * 2.0 * math.pi / 3.0) * 0.02
+        return Pose(0.0, 1.0 + sway, "open")
     if state is CharacterState.REACTING:
         p = reaction_progress
         hop = math.sin(min(p * 2.0, 1.0) * math.pi)  # one hop in the first half
@@ -124,7 +128,24 @@ class CharacterRenderer:
             painter.setPen(OUTLINE)
             painter.drawText(QPointF(body.right() - bw * 0.12, by + bh * 0.05), "z")
 
+        if state is CharacterState.SUGGESTING_BREAK:
+            self._bubble(painter, body, height, "break?")
         self._badge(painter, width, height, awareness)
+
+    def _bubble(self, painter: QPainter, body: QRectF, height: float, text: str) -> None:
+        """A small speech bubble above the character's head."""
+        font = QFont()
+        font.setPixelSize(max(8, int(height * 0.11)))
+        font.setBold(True)
+        painter.setFont(font)
+        w = body.width() * 0.62
+        h = height * 0.17
+        box = QRectF(body.center().x() - w / 2.0, max(1.0, body.top() - h * 1.15), w, h)
+        painter.setPen(QPen(OUTLINE, max(1.0, height / 80.0)))
+        painter.setBrush(QColor(255, 255, 255, 235))
+        painter.drawRoundedRect(box, h * 0.4, h * 0.4)
+        painter.setPen(OUTLINE)
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
     def _badge(self, painter: QPainter, width: float, height: float, awareness: Awareness) -> None:
         """Camera indicator in the top-right corner. Green whenever the camera is
