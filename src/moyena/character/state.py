@@ -273,6 +273,11 @@ class CharacterModel:
             self._revision += 1
         return changed
 
+    def set_preferences(self, *, hop_frequency: str, arrival: bool) -> None:
+        """The user's animation preferences (see AmbientDirector.set_preferences)."""
+        if self._director is not None:
+            self._director.set_preferences(hop_frequency=hop_frequency, arrival=arrival)
+
     def set_ambient_suspended(self, suspended: bool) -> bool:
         """Stop choosing ambient clips while the character cannot be seen
         (hidden, covered, locked screen). True if the deadline changed."""

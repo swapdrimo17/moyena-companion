@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 from moyena.character.personality import TRAITS
@@ -316,6 +316,27 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
 )
 
 BY_ID: dict[str, AmbientBehaviour] = {b.id: b for b in CATALOGUE}
+
+# How often the character hops, a user preference. Each level is the hop's
+# (base weight, cooldown in seconds); "off" takes it out of selection. "normal"
+# is the Phase 4 tuning. The arrival jump has its own on/off preference.
+HOP_FREQUENCIES: dict[str, tuple[float, float] | None] = {
+    "off": None,
+    "fewer": (0.4, 120.0),
+    "normal": (0.7, 50.0),
+    "more": (1.0, 30.0),
+}
+DEFAULT_HOP_FREQUENCY = "normal"
+
+
+def hop_for(level: str) -> AmbientBehaviour:
+    """The hop record for a frequency level (unchanged for "off", which the
+    director excludes instead)."""
+    tuning = HOP_FREQUENCIES[level]
+    if tuning is None:
+        return BY_ID["hop"]
+    weight, cooldown = tuning
+    return replace(BY_ID["hop"], base_weight=weight, cooldown=cooldown)
 
 
 def pose_of(behaviour_id: str, progress: float, t: float, mirrored: bool = False) -> Pose:

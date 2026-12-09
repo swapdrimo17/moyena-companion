@@ -288,7 +288,8 @@ def test_shown_overlay_floats_above_all_spaces_on_macos(
 
     calls: list[int] = []
 
-    def record(win_id: int) -> bool:
+    def record(win_id: int, mode: str = "always_visible") -> bool:
+        assert mode == "always_visible"
         calls.append(win_id)
         return True
 

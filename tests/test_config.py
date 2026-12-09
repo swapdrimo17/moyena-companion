@@ -218,4 +218,7 @@ def test_character_table_holds_only_the_characters_own_settings(tmp_path: Path) 
     cfg.save(cfg.Config(), path)
     section = path.read_text().split("[character]")[1].split("[")[0]
     keys = {ln.split("=")[0].strip() for ln in section.splitlines() if "=" in ln}
-    assert keys == {"energy", "curiosity", "sleepiness", "restraint", "calm_mode"}
+    assert keys == {
+        "energy", "curiosity", "sleepiness", "restraint", "calm_mode",
+        "hop_frequency", "arrival_jump",
+    }  # fmt: skip

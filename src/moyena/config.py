@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from moyena.character.behaviours import DEFAULT_HOP_FREQUENCY, HOP_FREQUENCIES
 from moyena.character.movement import Point
 from moyena.character.personality import Personality
 
@@ -61,15 +62,24 @@ class CharacterSettings:
     sleepiness: float = _PERSONALITY.sleepiness
     restraint: float = _PERSONALITY.restraint
     calm_mode: bool = False  # breathing and blinking only
+    hop_frequency: str = DEFAULT_HOP_FREQUENCY  # off, fewer, normal or more
+    arrival_jump: bool = True  # jump once on an app or desktop switch (macOS)
 
     @property
     def personality(self) -> Personality:
         return Personality(self.energy, self.curiosity, self.sleepiness, self.restraint)
 
 
+# macOS window behaviour. "always_visible": on every desktop and above
+# full-screen apps, at the status-window level. "floating": on every desktop
+# too, but at the ordinary floating level, below menus, panels and alerts.
+WINDOW_MODES = ("always_visible", "floating")
+
+
 @dataclass(frozen=True, slots=True)
 class Config:
     height: int = 120
+    window_mode: str = WINDOW_MODES[0]
     idle_fps: int = 24
     active_fps: int = 60
     reaction_seconds: float = 1.2
@@ -202,6 +212,14 @@ def _bool(table: dict[str, Any], key: str, default: bool) -> bool:
     return value
 
 
+def _choice(table: dict[str, Any], key: str, default: str, allowed: tuple[str, ...]) -> str:
+    value = table.get(key, default)
+    if value not in allowed:
+        log.warning("Config %s=%r is not one of %s; using %r", key, value, allowed, default)
+        return default
+    return str(value)
+
+
 def _companion(table: dict[str, Any]) -> CompanionSettings:
     d = CompanionSettings()
     return CompanionSettings(
@@ -221,6 +239,8 @@ def _character(table: dict[str, Any]) -> CharacterSettings:
         sleepiness=_number(table, "sleepiness", d.sleepiness, float),
         restraint=_number(table, "restraint", d.restraint, float),
         calm_mode=_bool(table, "calm_mode", d.calm_mode),
+        hop_frequency=_choice(table, "hop_frequency", d.hop_frequency, tuple(HOP_FREQUENCIES)),
+        arrival_jump=_bool(table, "arrival_jump", d.arrival_jump),
     )
 
 
@@ -240,6 +260,7 @@ def from_dict(data: dict[str, Any]) -> Config:
     anim = _table(data, "animation")
     return Config(
         height=_number(window, "height", d.height, int),
+        window_mode=_choice(window, "mode", d.window_mode, WINDOW_MODES),
         idle_fps=_number(anim, "idle_fps", d.idle_fps, int),
         active_fps=_number(anim, "active_fps", d.active_fps, int),
         reaction_seconds=_number(anim, "reaction_seconds", d.reaction_seconds, float),
@@ -263,6 +284,9 @@ def to_toml(config: Config) -> str:
         "",
         "[window]",
         f"height = {config.height}",
+        "# always_visible: above every app, full-screen ones included (macOS).",
+        "# floating: a gentler level, below menus, dialogs and alerts.",
+        f"mode = {_toml_string(config.window_mode)}",
     ]
     if config.position is not None:
         lines += [f"x = {config.position.x}", f"y = {config.position.y}"]
@@ -291,6 +315,10 @@ def to_toml(config: Config) -> str:
         f"restraint = {ch.restraint!r}",
         "# Calm mode keeps only the gentlest idle animation.",
         f"calm_mode = {_toml_bool(ch.calm_mode)}",
+        "# How often Moyena hops: off, fewer, normal or more.",
+        f"hop_frequency = {_toml_string(ch.hop_frequency)}",
+        "# One jump when you switch app or desktop (macOS).",
+        f"arrival_jump = {_toml_bool(ch.arrival_jump)}",
         "",
         "[companion]",
         "# Preferences only. Nothing measured about you is ever written here.",

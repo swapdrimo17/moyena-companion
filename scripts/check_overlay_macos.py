@@ -26,8 +26,7 @@ from moyena.character.state import CharacterModel
 from moyena.core.event_bus import EventBus
 from moyena.ui.macos import (
     IS_MACOS,
-    NS_STATUS_WINDOW_LEVEL,
-    OVERLAY_COLLECTION_BEHAVIOR,
+    WINDOW_MODE_SETTINGS,
     _objc,
     make_accessory_app,
 )
@@ -57,30 +56,31 @@ def read_window(win_id: int) -> dict[str, int | bool] | None:
     }
 
 
-EXPECTED: dict[str, int | bool] = {
-    "collectionBehavior": OVERLAY_COLLECTION_BEHAVIOR,
-    "level": NS_STATUS_WINDOW_LEVEL,
-    "hidesOnDeactivate": False,
-}
+def expected(mode: str) -> dict[str, int | bool]:
+    behavior, level = WINDOW_MODE_SETTINGS[mode]
+    return {"collectionBehavior": behavior, "level": level, "hidesOnDeactivate": False}
 
 
-def report(label: str, values: dict[str, int | bool] | None) -> bool:
+def report(label: str, values: dict[str, int | bool] | None, want: dict[str, int | bool]) -> bool:
     print(f"{label}:")
     if values is None:
         print("  could not read the NSWindow")
         return False
     ok = True
-    for key, expected in EXPECTED.items():
+    for key, value in want.items():
         actual = values[key]
-        match = actual == expected
+        match = actual == value
         ok = ok and match
-        print(f"  {key:<20} {actual!s:<6} expected {expected!s:<6} {'ok' if match else 'MISMATCH'}")
+        print(f"  {key:<20} {actual!s:<6} expected {value!s:<6} {'ok' if match else 'MISMATCH'}")
     return ok
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check the overlay's macOS window settings.")
     parser.add_argument("--seconds", type=float, default=2.0, help="how long to show the window")
+    parser.add_argument(
+        "--mode", choices=sorted(WINDOW_MODE_SETTINGS), default="always_visible", help="window mode"
+    )
     args = parser.parse_args()
     if not IS_MACOS:
         print("This check needs macOS.")
@@ -89,17 +89,20 @@ def main() -> int:
     qt = QApplication(sys.argv[:1])
     make_accessory_app()
     model = CharacterModel(EventBus(), ambient=False, seed=1)
-    window = OverlayWindow(model, CharacterRenderer(), height=120, idle_fps=24, active_fps=60)
+    window = OverlayWindow(
+        model, CharacterRenderer(), height=120, idle_fps=24, active_fps=60, window_mode=args.mode
+    )
+    want = expected(args.mode)
     area = primary_area()
     window.move(area.x + area.width // 2, area.y + area.height // 2)
     window.show()
     window.set_animating(True)
-    report("Right after show (before Qt finished showing)", read_window(int(window.winId())))
+    report("Right after show (before Qt finished showing)", read_window(int(window.winId())), want)
 
     result: list[bool] = []
 
     def check() -> None:
-        result.append(report(f"After {args.seconds:g} s", read_window(int(window.winId()))))
+        result.append(report(f"After {args.seconds:g} s", read_window(int(window.winId())), want))
         window.shutdown()
         qt.quit()
 

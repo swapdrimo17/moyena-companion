@@ -70,8 +70,10 @@ class OverlayWindow(QWidget):
         height: int,
         idle_fps: int,
         active_fps: int,
+        window_mode: str = "always_visible",
     ) -> None:
         super().__init__(None)
+        self._window_mode = window_mode
         self._model = model
         self._renderer = renderer
         self._idle_interval = max(1, round(1000 / idle_fps))
@@ -218,9 +220,19 @@ class OverlayWindow(QWidget):
             self._float_above_all_spaces()
             QTimer.singleShot(0, self, self._float_above_all_spaces)
 
+    @property
+    def window_mode(self) -> str:
+        return self._window_mode
+
+    def set_window_mode(self, mode: str) -> None:
+        """Switch between "always_visible" and the gentler "floating" (macOS)."""
+        self._window_mode = mode
+        if _native_macos_window() and self.isVisible():
+            self._float_above_all_spaces()
+
     def _float_above_all_spaces(self) -> None:
         """macOS: stay on every Space and over full-screen apps. Never activates."""
-        ok = float_above_all_spaces(int(self.winId()))
+        ok = float_above_all_spaces(int(self.winId()), self._window_mode)
         if not self._spaces_logged:
             self._spaces_logged = True
             log.debug("Overlay set to show on all Spaces: %s", ok)

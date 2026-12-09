@@ -63,6 +63,10 @@ class Inputs:
     recent: Sequence[str]  # recent clips, oldest first
     recent_flourishes: Sequence[str]  # recent flourishes, oldest first
     last_started: Mapping[str, float]  # behaviour id -> monotonic start time
+    disabled: frozenset[str] = frozenset()  # turned off by the user's preferences
+
+
+TURNED_OFF = "turned off in settings"
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +123,8 @@ def _in_recent(history: Sequence[str], behaviour_id: str, window: int) -> bool:
 def score(b: AmbientBehaviour, inputs: Inputs) -> Candidate:
     if b.on_demand:
         return Candidate(b.id, 0.0, "plays only when the app asks for it")
+    if b.id in inputs.disabled:
+        return Candidate(b.id, 0.0, TURNED_OFF)
     reason = suppression(b, inputs.context)
     if reason is None and b.flourish and not inputs.flourish_due:
         reason = f"not due (next flourish in {max(inputs.flourish_in, 0.0):.0f} s)"

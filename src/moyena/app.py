@@ -8,6 +8,7 @@ import socket
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from enum import Enum
 from pathlib import Path
 from types import FrameType
@@ -32,7 +33,7 @@ from moyena.state.events import HumanStateUpdated
 from moyena.state.policy import PolicyConfig
 from moyena.state.schema import ActivityState, ComputerState
 from moyena.ui.diagnostics import DiagnosticsPanel
-from moyena.ui.macos import LaunchFocusGuard, SwitchWatcher, make_accessory_app
+from moyena.ui.macos import IS_MACOS, LaunchFocusGuard, SwitchWatcher, make_accessory_app
 from moyena.ui.overlay import OverlayWindow
 from moyena.ui.perception_controller import (
     CameraFactory,
@@ -107,6 +108,7 @@ class MoyenaApp:
             height=self.config.height,
             idle_fps=self.config.idle_fps,
             active_fps=self.config.active_fps,
+            window_mode=self.config.window_mode,
         )
         # Perception: camera -> observations -> presence -> character reactions.
         settings = self.config.perception
@@ -173,6 +175,8 @@ class MoyenaApp:
             ambient=True,
             personality=self.config.character.personality,
         )
+        ch = self.config.character
+        model.set_preferences(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
         log.info("Character seed %d", model.seed)  # quote it in bug reports
         return model
 
@@ -196,9 +200,17 @@ class MoyenaApp:
             on_toggle_break_reminder=self.toggle_break_reminder,
             on_reset_baseline=self.state.reset_baseline,
             on_toggle_calm=self.toggle_calm,
+            on_hop_frequency=self.set_hop_frequency,
+            on_toggle_arrival=self.toggle_arrival,
+            on_toggle_window_mode=self.toggle_window_mode if IS_MACOS else None,
         )
         menu.refresh_quiet(prefs.quiet_mode)
         menu.refresh_calm(self.config.character.calm_mode)
+        menu.refresh_animation(
+            hop_frequency=self.config.character.hop_frequency,
+            arrival=self.config.character.arrival_jump,
+        )
+        menu.refresh_window_mode(self.config.window_mode)
         menu.refresh_break_reminder(prefs.break_reminder, prefs.break_reminder_minutes)
         return menu
 
@@ -299,6 +311,32 @@ class MoyenaApp:
         self.config = self.config.with_character(calm_mode=calm)
         self._save_config_now("calm mode")
 
+    def set_hop_frequency(self, level: str) -> None:
+        self.config = self.config.with_character(hop_frequency=level)
+        self._apply_animation_preferences()
+        self._save_config_now("hop frequency")
+
+    def toggle_arrival(self) -> None:
+        self.config = self.config.with_character(
+            arrival_jump=not self.config.character.arrival_jump
+        )
+        self._apply_animation_preferences()
+        self._save_config_now("arrival jump")
+
+    def _apply_animation_preferences(self) -> None:
+        ch = self.config.character
+        self.model.set_preferences(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
+        self.menu.refresh_animation(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
+        log.info("Hops %s; arrival jump %s", ch.hop_frequency, "on" if ch.arrival_jump else "off")
+
+    def toggle_window_mode(self) -> None:
+        mode = "floating" if self.config.window_mode == "always_visible" else "always_visible"
+        self.config = replace(self.config, window_mode=mode)
+        self.overlay.set_window_mode(mode)
+        self.menu.refresh_window_mode(mode)
+        self._save_config_now("window mode")
+        log.info("Window mode %s", mode)
+
     def toggle_break_reminder(self) -> None:
         prefs = self.config.companion
         enabled = not prefs.break_reminder
@@ -380,6 +418,8 @@ class MoyenaApp:
         self._last_switch_note = now
         if burst or now < self._switch_quiet_until or not self.overlay.isVisible():
             return
+        if not self.config.character.arrival_jump:
+            return  # turned off in the menu; nothing to log on every switch
         self._arrival_deadline = now + ARRIVAL_RETRY_FOR
         self._try_arrival()
 

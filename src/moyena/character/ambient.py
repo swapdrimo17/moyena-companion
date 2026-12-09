@@ -20,9 +20,17 @@ from collections import deque
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from moyena.character.behaviours import CATALOGUE, FALLBACK, AmbientBehaviour, Interruption
+from moyena.character.behaviours import (
+    CATALOGUE,
+    DEFAULT_HOP_FREQUENCY,
+    FALLBACK,
+    HOP_FREQUENCIES,
+    AmbientBehaviour,
+    Interruption,
+    hop_for,
+)
 from moyena.character.personality import Personality
-from moyena.character.utility import Context, Inputs, Selection, select, suppression
+from moyena.character.utility import TURNED_OFF, Context, Inputs, Selection, select, suppression
 
 # Seconds between flourishes at the default personality. Was 20-40 s; the first
 # hour of real use (Phase 4) found it not distracting, but too still.
@@ -109,6 +117,8 @@ class AmbientDirector:
         self._rng = random.Random(self.seed)
         self._catalogue = catalogue
         self._by_id = {b.id: b for b in catalogue}
+        self._disabled: frozenset[str] = frozenset()  # user preferences
+        self.hop_frequency = DEFAULT_HOP_FREQUENCY
         self._gap = gap
         self.context = Context()
         self._in_mode = False  # the HSM is in Ambient
@@ -206,6 +216,28 @@ class AmbientDirector:
         self._start(self._choose(now), now)
         return True
 
+    def set_preferences(self, *, hop_frequency: str, arrival: bool) -> None:
+        """Apply the user's animation preferences: how often to hop ("off",
+        "fewer", "normal", "more") and whether to jump on app or desktop
+        switches. A clip already running finishes as it is."""
+        if hop_frequency not in HOP_FREQUENCIES:
+            raise ValueError(f"unknown hop frequency {hop_frequency!r}")
+        self.hop_frequency = hop_frequency
+        if "hop" in self._by_id:
+            hop = hop_for(hop_frequency)
+            self._catalogue = tuple(hop if b.id == "hop" else b for b in self._catalogue)
+            self._by_id["hop"] = hop
+        disabled = set()
+        if HOP_FREQUENCIES[hop_frequency] is None:
+            disabled.add("hop")
+        if not arrival:
+            disabled.add("arrive")
+        self._disabled = frozenset(disabled)
+
+    @property
+    def disabled(self) -> frozenset[str]:
+        return self._disabled
+
     def preview(self, behaviour_id: str, now: float) -> bool:
         """Developer only: play ``behaviour_id`` now, ignoring utility, cooldowns,
         history, calm and quiet. Refused unless Ambient is running, so it never
@@ -232,6 +264,8 @@ class AmbientDirector:
         behaviour = self._by_id.get(behaviour_id)
         if behaviour is None or not behaviour.on_demand:
             return f"{behaviour_id!r} is not an on-demand behaviour"
+        if behaviour_id in self._disabled:
+            return TURNED_OFF
         if not self.running:
             return "ambient is not running"
         reason = suppression(behaviour, self.context)
@@ -264,6 +298,7 @@ class AmbientDirector:
             recent=self._recent,
             recent_flourishes=self._recent_flourishes,
             last_started=self._last_started,
+            disabled=self._disabled,
         )
         started = time.perf_counter_ns()
         selection = select(self._catalogue, inputs, self._rng, seed=self.seed, draw=self._draws)

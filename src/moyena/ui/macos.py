@@ -42,6 +42,20 @@ OVERLAY_COLLECTION_BEHAVIOR = (
 # system UI still cover it. The window never sits over the menu bar or the
 # Dock: its position is kept inside each screen's available area.
 NS_STATUS_WINDOW_LEVEL = 25
+# The optional, less intrusive "floating" mode: NSFloatingWindowLevel (3),
+# below other apps' panels, sheets and alerts, and not over full-screen apps.
+# It still follows the user to every desktop Space.
+NS_FLOATING_WINDOW_LEVEL = 3
+FLOATING_COLLECTION_BEHAVIOR = (
+    NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES
+    | NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY
+    | NS_WINDOW_COLLECTION_BEHAVIOR_IGNORES_CYCLE
+)
+# Window mode (config ``[window] mode``) -> (collection behaviour, level).
+WINDOW_MODE_SETTINGS: dict[str, tuple[int, int]] = {
+    "always_visible": (OVERLAY_COLLECTION_BEHAVIOR, NS_STATUS_WINDOW_LEVEL),
+    "floating": (FLOATING_COLLECTION_BEHAVIOR, NS_FLOATING_WINDOW_LEVEL),
+}
 IS_MACOS: bool = sys.platform == "darwin"
 
 
@@ -111,8 +125,11 @@ def make_accessory_app() -> bool:
         return False
 
 
-def float_above_all_spaces(win_id: int) -> bool:
+def float_above_all_spaces(win_id: int, mode: str = "always_visible") -> bool:
     """Show the window on every Space and over full-screen apps, above floating panels.
+
+    ``mode`` "floating" is gentler: every Space, but at the floating level and
+    not over full-screen apps (``WINDOW_MODE_SETTINGS``).
 
     ``win_id`` is ``QWidget.winId()``: on macOS an ``NSView*`` whose window is
     changed. Only window properties are set; the window is not ordered front
@@ -129,8 +146,9 @@ def float_above_all_spaces(win_id: int) -> bool:
         if not window:
             log.warning("Overlay view has no NSWindow yet; cannot set Spaces behaviour")
             return False
-        objc.set_ulong(window, objc.sel(b"setCollectionBehavior:"), OVERLAY_COLLECTION_BEHAVIOR)
-        objc.set_long(window, objc.sel(b"setLevel:"), NS_STATUS_WINDOW_LEVEL)
+        behavior, level = WINDOW_MODE_SETTINGS[mode]
+        objc.set_ulong(window, objc.sel(b"setCollectionBehavior:"), behavior)
+        objc.set_long(window, objc.sel(b"setLevel:"), level)
         objc.set_bool(window, objc.sel(b"setHidesOnDeactivate:"), False)
         return True
     except Exception:
