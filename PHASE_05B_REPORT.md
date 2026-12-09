@@ -1,6 +1,6 @@
 # Phase 5B report: autonomous desktop movement
 
-Branch `p5b-movement`, based on `7fe965e`. Everything here was built and
+Built on branch `p5b-movement` (from `7fe965e`) and merged into `feat/phase-05-expressive-intelligence` (from main at 5937369). Everything here was built and
 measured on Linux (x86_64, Qt `offscreen` platform). Nothing in this phase has
 run on a Mac yet; the list of what only a real Mac can confirm is in
 "Known issues".
@@ -25,7 +25,8 @@ and the default paint path is unchanged.
   changes all stop it, at once or by easing to a stop.
 - `[movement]` settings and a **Movement** submenu: Stay Put / Explore a
   Little, how often, and Return to Resting Place.
-- Tests: 108 new (735 passed, 2 skipped on Linux; 625 passed at `7fe965e`).
+- Tests: 108 new (735 passed, 2 skipped on Linux on `p5b-movement`; 625 passed at
+  `7fe965e`; 807 passed, 2 skipped on the integrated Phase 5 branch).
   Benchmarks and an offscreen demo are below.
 
 ## What was built
@@ -215,15 +216,17 @@ between clips are not disturbed by the motion. The movement layer is
 applied after the blend, because the controller's values are already
 continuous.
 
-The current placeholder renderer does not draw `Pose.roll`. That is 5A's
-work. So the rotation itself is not visible in the app yet; the hop, gaze
-and squash are. The demo draws its own seam ticks turned by the roll angle,
-labelled as such on screen.
+On `p5b-movement` alone the renderer did not draw `Pose.roll`. On the
+integrated branch it does: 5A's skin painter turns the body texture, sheen
+and gloss by `Pose.roll` (`SkinPainter.draw_body`) while the silhouette and
+face stay upright, so the face stays readable during a roll. The merge kept
+`MotionBlender` as the seam; it still wraps `renderer.blender`.
 
 ## Tests
 
-735 passed, 2 skipped (macOS only) on Linux with `QT_QPA_PLATFORM=offscreen`.
-At `7fe965e` it was 625 passed, 2 skipped.
+735 passed, 2 skipped (macOS only) on Linux with `QT_QPA_PLATFORM=offscreen`
+on `p5b-movement`. At `7fe965e` it was 625 passed, 2 skipped. On the
+integrated Phase 5 branch (5A + 5B on Phase 4): 807 passed, 2 skipped.
 
 New tests (108):
 
@@ -390,11 +393,15 @@ the process CPU figure. That needs a Mac.
 
 ## Demo
 
-All files are in `/mnt/project-files/moyena-phase5/demo/`:
+Files are in `/mnt/project-files/moyena-phase5/demo/`:
 
-- `p5b-movement-demo.mp4`: H.264, 960×540, 30 fps, 21 s, 630 frames
-- `p5b-movement-stills/`: 10 PNG stills
-- `p5b-movement-contact-sheet.png`: the stills side by side
+- `integrated/p5b-movement-demo.mp4` and `integrated/stills/`: the current
+  demo, re-rendered on the integrated branch. The roll is drawn by the real
+  renderer with the Jelly Mochi skin (`--skin`, default `jelly_mochi`).
+- `p5b-movement-demo.mp4`, `p5b-movement-stills/`,
+  `p5b-movement-contact-sheet.png`: the earlier version from `p5b-movement`
+  (H.264, 960×540, 30 fps, 21 s), which drew seam ticks because the
+  renderer could not draw roll yet. Superseded.
 
 It was made with:
 
@@ -417,8 +424,7 @@ Scenes:
 5. Paused mid-roll: it coasts to a stop, then sleeps.
 
 The window stayed on one row, between x = 365 and x = 620 in a 960 px wide
-area. Because the renderer does not draw roll yet, the demo draws seam ticks
-turned by the controller's roll angle. The video says so.
+area.
 
 ## Known issues
 
@@ -450,10 +456,10 @@ turned by the controller's roll angle. The video says so.
 
 ### Other
 
-- **Roll is not drawn yet.** The renderer does not draw `Pose.roll` (5A). The
-  roll reaches the pose through `MotionBlender`, which depends on
+- **The motion seam.** The roll reaches the pose through `MotionBlender`,
+  which depends on
   `CharacterRenderer.blender` being a `PoseBlender` with
-  `pose(key, target, t)`. If 5A replaces the renderer (for example with a
+  `pose(key, target, t)`. If a later phase replaces the renderer (for example with a
   `Renderer` protocol), this seam must move. Two options are a
   `paint(..., motion=...)` argument or a pose post-processor hook. The body
   radius comes from `renderer.body_rect()` when the overlay is created.
@@ -488,10 +494,10 @@ turned by the controller's roll angle. The video says so.
 4. **Stay Put.** Should switching to Stay Put also roll the character back to
    its resting place? Now it stays where the trip stopped, and Return to
    Resting Place is separate.
-5. **The 5A interface.** 5A should confirm the convention: `Pose.roll` in
-   radians, positive clockwise on screen, cumulative and never wrapped, with
-   the face upright. 5A should also say whether the motion seam stays
-   `MotionBlender` or becomes an explicit renderer argument.
+5. **The motion seam.** The integrated renderer uses the same convention
+   (`Pose.roll` in radians, positive clockwise on screen, cumulative and never
+   wrapped, face upright). Open: should the seam stay `MotionBlender` or
+   become an explicit renderer argument?
 6. **Other displays.** Should exploration ever be allowed to cross to
    another display? Now it never does.
 7. **Range unit.** Is a share of the screen width right, or would a fixed

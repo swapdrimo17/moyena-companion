@@ -1,6 +1,6 @@
 # Phase 5A report: expressions and appearance engine
 
-Branch `p5a-appearance`, based on 7fe965e. Linux only: nothing in this phase was run on a Mac.
+Built on branch `p5a-appearance` (from 7fe965e) and merged into `feat/phase-05-expressive-intelligence`, which starts from main at 5937369 (Phase 4). Linux only: nothing in this phase was run on a Mac.
 
 ## Summary
 
@@ -135,7 +135,7 @@ Automated proxy: at 102 x 120 px every pair of expressions differs in at least 1
 
 ## Tests
 
-`uv run pytest -q` (Linux, offscreen Qt): **694 passed, 2 skipped** (the same two macOS-only tests). Before: 625 passed.
+`uv run pytest -q` (Linux, offscreen Qt): **694 passed, 2 skipped** on `p5a-appearance` (the same two macOS-only tests). Before: 625 passed. On the integrated Phase 5 branch, with 5B merged as well: **807 passed, 2 skipped**.
 
 New tests: 69.
 
