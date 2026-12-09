@@ -15,16 +15,14 @@ Scenes: stay put (the default); explore a little (roll, stop and look, a
 short hop, turn, roll back); a press stops a roll at once; return to the
 resting place; a pause lets a roll coast to a stop.
 
-The renderer does not draw ``Pose.roll`` yet (the body's look is Phase 5A).
-So that the rolling can be seen, the demo draws small "seam" ticks round the
-body, turned by the roll angle the movement controller sets. Those ticks are
-drawn by this script only and say so on screen.
+The renderer draws ``Pose.roll`` (Phase 5A): the skin's texture and gloss
+turn with the roll while the face stays upright. ``--skin`` picks the skin
+(default jelly_mochi, whose speckles make the rotation easy to see).
 """
 
 from __future__ import annotations
 
 import argparse
-import math
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -39,6 +37,7 @@ from PySide6.QtWidgets import QApplication
 from record_demo import VirtualClock, to_bgr, to_h264
 
 import moyena.ui.overlay as overlay_module
+from moyena.appearance.skins import skin_named
 from moyena.character.behaviours import EXPLORE
 from moyena.character.locomotion import Locomotion, Trip
 from moyena.character.movement import Point, Rect
@@ -54,6 +53,7 @@ DOCK = 62
 # bar, above the Dock.
 AREA = Rect(0, MENU_BAR, SIZE[0], SIZE[1] - MENU_BAR - DOCK)
 HEIGHT = 120  # the default character window height
+SKIN_ID = "jelly_mochi"  # set from --skin
 HOME = Point(620, AREA.bottom - HEIGHT - 8)
 RANGE = 0.3  # of the screen width
 
@@ -63,7 +63,6 @@ DOCK_FILL = QColor(250, 250, 252, 200)
 CAPTION = QColor(46, 52, 64)
 NOTE = QColor(110, 118, 132)
 HOME_MARK = QColor(120, 160, 150)
-TICK = QColor(40, 70, 66, 170)
 
 
 @dataclass
@@ -218,6 +217,7 @@ def find_seed(clock: VirtualClock, wanted: frozenset[str], limit: int = 400) -> 
 def make_rig(clock: VirtualClock, seed: int) -> Rig:
     model = CharacterModel(EventBus(), clock=clock, ambient=True, seed=seed)
     renderer = CharacterRenderer()
+    renderer.set_skin(skin_named(SKIN_ID))
     overlay = OverlayWindow(model, renderer, height=HEIGHT, idle_fps=24, active_fps=60)
     overlay.place(HOME)
     overlay.show()  # offscreen platform: nothing appears on any real screen
@@ -225,27 +225,6 @@ def make_rig(clock: VirtualClock, seed: int) -> Rig:
     for _ in range(3):
         QApplication.processEvents()
     return Rig(clock, model, overlay, renderer)
-
-
-def draw_roll_ticks(p: QPainter, rig: Rig, origin: QPoint) -> None:
-    """Seam ticks round the body, turned by the controller's roll angle.
-    Drawn by the demo only; the renderer does not draw roll yet (Phase 5A)."""
-    motion = rig.loco.pose_motion(rig.clock.now)
-    roll = 0.0 if motion is None else motion.roll
-    lift = 0.0 if motion is None else motion.lift
-    w, h = rig.overlay.width(), rig.overlay.height()
-    body = rig.renderer.body_rect(w, h)
-    cx = origin.x() + body.center().x()
-    cy = origin.y() + body.center().y() - lift * h
-    rx, ry = body.width() / 2.0, body.height() / 2.0
-    p.setPen(QPen(TICK, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    for i in range(8):
-        a = roll + i * math.pi / 4.0
-        c, s = math.cos(a), math.sin(a)
-        p.drawLine(
-            QPointF(cx + c * rx * 0.80, cy + s * ry * 0.80),
-            QPointF(cx + c * rx * 0.93, cy + s * ry * 0.93),
-        )
 
 
 def compose(rig: Rig, caption: str, fonts: tuple[QFont, QFont]) -> QImage:
@@ -270,7 +249,6 @@ def compose(rig: Rig, caption: str, fonts: tuple[QFont, QFont]) -> QImage:
             p.drawRoundedRect(mark, 3, 3)
         origin = QPoint(rig.overlay.x(), rig.overlay.y())
         p.drawPixmap(origin, sprite)
-        draw_roll_ticks(p, rig, origin)
         p.setPen(CAPTION)
         p.setFont(fonts[0])
         p.drawText(QRect(0, MENU_BAR + 18, w, 34), int(Qt.AlignmentFlag.AlignHCenter), caption)
@@ -280,11 +258,7 @@ def compose(rig: Rig, caption: str, fonts: tuple[QFont, QFont]) -> QImage:
         motion = rig.loco.pose_motion(rig.clock.now)
         status = f"moving: {trip.purpose}, {motion.phase}" if trip and motion else "still"
         roll = motion.roll if motion is not None else rig.loco.roll
-        note = (
-            f"{status}   |   roll {roll:+.2f} rad"
-            "   |   seam ticks drawn by this demo (the renderer draws roll in Phase 5A)"
-            "   |   dashed mark: resting place"
-        )
+        note = f"{status}   |   roll {roll:+.2f} rad   |   dashed mark: resting place"
         p.drawText(QRect(0, MENU_BAR + 54, w, 24), int(Qt.AlignmentFlag.AlignHCenter), note)
     finally:
         p.end()
@@ -389,7 +363,10 @@ def main() -> int:
     ap.add_argument("--seed", type=int, help="model seed (default: first that hops and turns)")
     ap.add_argument("--stills", type=Path, help="also save PNG stills here")
     ap.add_argument("--h264", action="store_true", help="re-encode with ffmpeg (H.264)")
+    ap.add_argument("--skin", default="jelly_mochi", help="skin id (default jelly_mochi)")
     args = ap.parse_args()
+    global SKIN_ID  # noqa: PLW0603 (a script-wide choice, set once)
+    SKIN_ID = args.skin
     result = record(args.out, fps=args.fps, seed=args.seed, stills=args.stills)
     if args.h264 and to_h264(args.out):
         result["bytes"] = args.out.stat().st_size
