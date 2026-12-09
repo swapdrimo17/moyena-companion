@@ -42,6 +42,26 @@ def primary_area() -> Rect:
     return _rect(screen.availableGeometry()) if screen else Rect(0, 0, 1280, 800)
 
 
+def window_flags(mode: str) -> Qt.WindowType:
+    """Qt flags for a window mode. On macOS Qt gives a stay-on-top tool window
+    the modal-panel level (8) and re-applies that level when it sees fit (the
+    Mac check found a floating window back at 8 three seconds after show).
+    So the floating mode drops the stay-on-top hint: Qt's own level for a
+    plain tool window is then the floating level (3), the one we set, and
+    nothing can raise it. "always_visible" keeps the hint; its level 25 is
+    above Qt's 8 and held in every Mac check. Off macOS every mode stays on
+    top, since nothing else would keep the window above other apps."""
+    flags = (
+        Qt.WindowType.FramelessWindowHint
+        | Qt.WindowType.Tool
+        | Qt.WindowType.WindowDoesNotAcceptFocus
+        | Qt.WindowType.NoDropShadowWindowHint
+    )
+    if mode != "floating" or not IS_MACOS:
+        flags |= Qt.WindowType.WindowStaysOnTopHint
+    return flags
+
+
 def _native_macos_window() -> bool:
     """True only on macOS with Qt's Cocoa platform. Under the offscreen platform
     (tests, benchmarks) ``winId()`` is not an ``NSView``, and sending it an
@@ -87,13 +107,7 @@ class OverlayWindow(QWidget):
         self._spaces_logged = False
 
         self.setWindowTitle("Moyena")
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-            | Qt.WindowType.WindowDoesNotAcceptFocus
-            | Qt.WindowType.NoDropShadowWindowHint
-        )
+        self.setWindowFlags(window_flags(window_mode))
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
@@ -227,7 +241,15 @@ class OverlayWindow(QWidget):
     def set_window_mode(self, mode: str) -> None:
         """Switch between "always_visible" and the gentler "floating" (macOS)."""
         self._window_mode = mode
-        if _native_macos_window() and self.isVisible():
+        flags = window_flags(mode)
+        if flags != self.windowFlags():
+            # Changing flags hides the window; show it again without activating
+            # (WA_ShowWithoutActivating). showEvent re-applies the native settings.
+            shown = self.isVisible()
+            self.setWindowFlags(flags)
+            if shown:
+                self.show()
+        elif _native_macos_window() and self.isVisible():
             self._float_above_all_spaces()
 
     def _float_above_all_spaces(self) -> None:

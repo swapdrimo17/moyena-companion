@@ -26,7 +26,7 @@ import ctypes
 import os
 import sys
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 from moyena.character.state import CharacterModel
@@ -34,6 +34,7 @@ from moyena.core.event_bus import EventBus
 from moyena.ui.macos import (
     IS_MACOS,
     WINDOW_MODE_SETTINGS,
+    LaunchFocusGuard,
     _objc,
     make_accessory_app,
 )
@@ -121,6 +122,18 @@ def main() -> int:
     before = frontmost_pid()
     qt = QApplication(sys.argv[:1])
     make_accessory_app()
+    # As the app does (MoyenaApp): note the frontmost app now and hand focus
+    # back to it if launching makes Moyena active. The check then confirms
+    # that nothing after launch (showing, animating) takes focus again.
+    guard = LaunchFocusGuard()
+    guard.remember()
+
+    def on_state(state: Qt.ApplicationState) -> None:
+        if state is Qt.ApplicationState.ApplicationActive:
+            qt.applicationStateChanged.disconnect(on_state)
+            print(f"Launch activated the app; focus handed back: {guard.restore()}")
+
+    qt.applicationStateChanged.connect(on_state)
     model = CharacterModel(EventBus(), ambient=False, seed=1)
     window = OverlayWindow(
         model, CharacterRenderer(), height=120, idle_fps=24, active_fps=60, window_mode=args.mode

@@ -179,3 +179,35 @@ def test_preferences_from_config_reach_the_character(tmp_path: Path) -> None:
         assert a.menu.hop_actions["off"].isChecked()
     finally:
         a.lifecycle.stop()
+
+
+def test_floating_mode_drops_stay_on_top_only_on_macos(monkeypatch: pytest.MonkeyPatch) -> None:
+    from PySide6.QtCore import Qt  # noqa: PLC0415
+
+    from moyena.ui import overlay as overlay_module  # noqa: PLC0415
+
+    top = Qt.WindowType.WindowStaysOnTopHint
+    monkeypatch.setattr(overlay_module, "IS_MACOS", True)
+    assert overlay_module.window_flags("always_visible") & top
+    assert not overlay_module.window_flags("floating") & top
+    assert overlay_module.window_flags("floating") & Qt.WindowType.WindowDoesNotAcceptFocus
+    monkeypatch.setattr(overlay_module, "IS_MACOS", False)
+    assert overlay_module.window_flags("floating") & top  # nothing else keeps it on top
+
+
+def test_switching_mode_keeps_the_window_shown(
+    app: MoyenaApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtCore import Qt  # noqa: PLC0415
+
+    from moyena.ui import overlay as overlay_module  # noqa: PLC0415
+
+    monkeypatch.setattr(overlay_module, "IS_MACOS", True)
+    app.start()
+    assert app.overlay.isVisible()
+    app.toggle_window_mode()
+    assert app.overlay.isVisible()
+    assert not app.overlay.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+    app.toggle_window_mode()
+    assert app.overlay.isVisible()
+    assert app.overlay.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
