@@ -9,19 +9,21 @@ Every number below is labelled as one of four kinds, because the brief asked for
 - **Synthetic**: produced by the simulator in `state/simulation.py`. It tells us how the rules behave on data we designed, not how they behave on people.
 - **Hypothesis**: an explanation I think is likely but have not proven.
 
-> Sections marked **PENDING** wait for the hands-on Mac session (sensors with lock and sleep, frame rates, the async-stop benchmark and the camera scenarios). They will be filled in from the measurement files, or marked untested.
+> Mac measurement files are in `measurements/` on Rimo's Mac, which Git ignores. The numbers that matter are copied into this report. Per-frame camera data stayed in the private folder and is not in Git.
+>
+> **Context for every Mac timing below:** the Mac has 8 GB of RAM and had about 10 GB of swap in use, with roughly 60 MB free, during these runs. Timings are therefore worst-case-ish and noisy (section 8).
 
 ## 1. Summary
 
 | Item | Outcome |
 |---|---|
 | Branch check, Phase 2.1 merge | Done. `610fccd` and `ed2469c` verified, no extra commits; merged with `--no-ff`. |
-| Test instability (14 failed, 27 errors) | Root cause found and reproduced: one stalled worker plus a fixed 3 s wait cascaded into every later leak check. Fixed. One unexplained single failure on the Mac remains open (section 3). |
-| Presence semantics | Rewritten. Inactivity and lock now give *unknown*, never *absent*. Computer state (available, locked, sleeping) is separate. Greetings carry a trigger. |
+| Test instability (14 failed, 27 errors) | Root cause found and reproduced: one stalled worker plus a fixed 3 s wait cascaded into every later leak check. Fixed. One intermittent single failure remains open, seen once on the Mac and once on Linux, test not yet identified (section 3). |
+| Presence semantics | Rewritten and verified on the Mac: idle and lock give *unknown*, never *absent*; a 10 min lock got one `session_resumed` greeting, a short lock none; an 81 s sleep was measured within 1 s. |
 | Fatigue | Kept the conservative multi-indicator engine. Shortened its hold times, which cuts median detection delay from 363 s to 273 s on held-out synthetic data with no added false alerts. |
-| Frame rates | Tooling done (`process_fps` cap, Mac benchmark, offline replay). **PENDING** Mac numbers; default stays 30 fps until then. |
-| Camera shutdown stall | Asynchronous now. The UI never waits for the camera thread; the badge stays on until the device is released. **PENDING** before/after on the Mac. |
-| 160 ms tick | Not reproduced. Ten minutes on the Mac: p99 6.5 ms, max 7.0 ms. One tick *started* 293 ms late, which is scheduling, not computation. |
+| Frame rates | Measured. The M3 camera delivers 22–23 fps, not 30. Below 15 fps, short-blink recall falls fast (0.25–0.64 at 5 fps) while CPU barely drops. Long closures survive at every rate. **Default kept at 30, i.e. every frame the camera delivers.** The benchmark also exposed an aliasing bug in the rate cap, now fixed. |
+| Camera shutdown stall | Fixed. On the Mac, the disable call now blocks the UI for at most 8.5 ms (was 258 ms). Release is confirmed in about 134 ms. One unexplained 7.9 s freeze with the camera on, most likely paging (section 6). |
+| 160 ms tick | Not reproduced. Ten minutes on the Mac: p99 6.5 ms, max 7.0 ms. One tick *started* 293 ms late, which is scheduling (probably paging on a swapping Mac), not computation. |
 | Preferences | Quiet mode, break reminder on/off and its interval are saved in TOML. The camera is still off at every launch. |
 | Pitch contradiction | The code was right (+5°, positive is head down). Section 5 of the Phase 3 report said −12°; fixed and pinned by a test. |
 | Phase 4 design | `PHASE_04_DESIGN.md`: hierarchical state machine for modes, utility selection inside the ambient mode. |
@@ -66,9 +68,11 @@ With the same 3.5 s stall injected, all 42 engine and controller tests pass. Wit
 | Mac, no load, `-rf` | 4 | 234 passed ×4 |
 | Mac, 6 busy loops on 8 cores | 15 | 234 passed ×15 (45–47 s each) |
 
+**Linux, after the last changes:** 1 failure in the first of 16 full runs (62 s, slower than the usual 53 s), then 15 passes, 6 of them under CPU load. Again without the test name, because that run was not using `-rf`; every run since has.
+
 **Remaining flaky test: one, unidentified.** The failing run's output was cut to its last line, so I don't know which test it was. It has not come back in 19 later runs, including 15 under CPU load. That run and the one before it were much slower than normal (77.8 s and 64.6 s), and six busy loops only slowed the suite to 47 s, so the cause was probably heavier pressure than CPU alone: memory, I/O, or another app (hypothesis). I am reporting it as open, not fixed. Next step: run the suite with full output under memory pressure (`memory_pressure`) and with `taskpolicy -b` until it fails.
 
-Current totals: 237 tests on Linux, all passing; Ruff and strict mypy clean on 79 files, including `mypy --platform darwin`.
+Current totals: 244 tests on Linux; Ruff and strict mypy clean on 79 files, including `mypy --platform darwin`.
 
 ## 4. Presence semantics
 
@@ -76,7 +80,7 @@ Current totals: 237 tests on Linux, all passing; Ruff and strict mypy clean on 7
 
 - Only the camera can conclude ABSENT. It needs no face for 5 s *and* no input for 30 s, so someone typing with their face out of frame is not away.
 - Without the camera, recent input (5 s) gives PRESENT. No input for 120 s gives UNKNOWN. Nothing gives ABSENT.
-- A locked screen gives UNKNOWN with the reason "screen locked". Locked is not absent.
+- A locked screen gives UNKNOWN with the reason "screen locked" once the 120 s dwell has passed. Locked is never absent.
 - Computer state is its own estimate: `available`, `locked`, `sleeping` (recorded at wake, with the sleep length), `unknown`.
 - A greeting needs PRESENT again and carries a trigger: `visual_return` (camera saw absence for ≥ 60 s, then a face) or `session_resumed` (locked or asleep for ≥ 5 min, then unlocked and active). One greeting covers both, preferring the visual one. Cooldown 10 min.
 - A reader who is not typing never gets a greeting, because they never left. With the camera off they go to UNKNOWN, and UNKNOWN does not start an absence. Tested in `test_reading_without_typing_is_never_greeted`.
@@ -103,7 +107,28 @@ What this says:
 - Raising the PRESENT → UNKNOWN dwell from 30 s to 120 s halves the flips with the camera off and changes nothing visible, so I made 120 s the default. A 300 s dwell cuts flips further (0.8 and 2.7 per h), but then the engine claims "present" for five minutes after the last input with no other evidence, which I think overstates what it knows.
 - Results files: `docs/phase3_1/evaluation/phase31-presence-*.json`.
 
-**On the Mac: PENDING.** Idle counts correctly (measured: 210.6 s then 215.7 s five seconds later, matching `ioreg`). Lock, unlock, sleep and wake wait for `scripts/verify_sensors.py`.
+**On the Mac (measured, `scripts/verify_sensors.py`, 22 min, camera off; a second recorder running at the same time gave identical results):**
+
+| Step | What happened |
+|---|---|
+| Idle | HIDIdleTime counted up correctly (210.6 s → 215.7 s in 5 s; `ioreg` agreed). After 120 s without input, activity went idle; 5 s later presence went unknown with "could be reading or away". Input brought both back at once. Never absent. |
+| Lock, 104 s | Computer locked → available. Presence stayed present (the lock was shorter than the 120 s dwell) and never went absent. No greeting. |
+| Lock, 10.3 min | Presence went unknown 121 s after locking, reason "screen locked (the computer is unavailable, not proof you left)". On unlock and typing: **one greeting, trigger `session_resumed`**. |
+| Lock with sleep inside, 4 min | Slept 81.2 s by the wall clock. `time.monotonic()` advanced **1.0 s**, so it stops during macOS sleep, as assumed. The sleep-inclusive clock measured 81.2 s; the SleepDetector reported 80.2 s (one tick short). HIDIdleTime also excludes sleep. No greeting, correctly: lock plus sleep was under 5 min. No false wakes. |
+| Pause | paused true → false after 37 s. |
+| Camera on/off | Not done in this run; camera transitions are covered by the benchmark in section 6. |
+
+What these steps measured:
+
+- A lock is a locked computer, not an absence. A long lock gives one greeting with the right trigger, and a short one gives none.
+- The sleep-clock assumption from Phase 3 holds on real hardware.
+- **One gap in the tooling, now fixed.** The engine records SLEEPING at the wake tick and then moves to locked in the same tick. The recorder only logged when a sampled field changed, so the sleeping state did not show. The recorder now logs every engine transition, and a new test reproduces the measured case (lock, 81 s sleep, lock, unlock: SLEEPING then LOCKED, no greeting).
+
+**Not verified on the Mac:**
+
+- sleep while unlocked;
+- a sleep longer than 81 s;
+- the sensor-unavailable path. That is only reachable without a GUI session, for example over SSH, and is covered by `test_null_activity_source_reports_unknown` and `test_without_activity_sensor_activity_is_unknown_not_idle` on Linux.
 
 ## 5. Fatigue review
 
@@ -170,7 +195,24 @@ What is preserved from Phase 2.1:
 
 **Tests (Linux):** `test_turning_off_does_not_block_and_never_claims_off_early` and `test_request_stop_returns_while_a_worker_is_still_blocked` (the call returns while a fake camera is stuck in `read()`), rapid on/off toggles, pause, hide, quit during STOPPING, delayed thread termination reaching RELEASE_UNCONFIRMED, and no worker leaks.
 
-**On the Mac: PENDING** (`benchmark_perception.py --prefix phase31` separates "how long the disable call blocks the UI" from "how long until release is confirmed").
+**On the Mac (measured, `benchmark_perception.py --prefix phase31`):**
+
+| | Phase 2.1 | Phase 3.1 |
+|---|---|---|
+| UI blocked by the disable call, 10 toggles | max 258 ms | mean 1.5 ms, p95 5.4 ms, **max 8.5 ms** |
+| Disable to confirmed release | (inside the 258 ms) | mean 134 ms, p95 184 ms, max 195 ms |
+| UI lag during the toggle cycles | max 258 ms | max 121 ms (3 of 1730 ticks over 50 ms) |
+| Toggles that reached active / released | | 10/10 and 10/10, no threads left |
+| Release on hide | | 0.095 s |
+| Release on pause | | **4.68 s** |
+| Quit | | 0.13 s, no perception threads left |
+
+The badge stays on throughout STOPPING, so a slow release is visible, not hidden. Two things are not explained:
+
+- **Release on pause took 4.68 s**, against 0.1–0.2 s everywhere else. It is one sample.
+- **One 7.9 s freeze of the whole process while the camera was on.** Inference max (7965 ms) and UI lag max (7883 ms) line up, so both threads stopped together. There were 38 UI ticks over 50 ms in that minute. RSS fell from 164 MB to 65 MB in the first 10 s of the active phase, while the app was busy. That is the OS taking pages away, which fits the 10 GB of swap in use. My working explanation is paging (hypothesis, strongly suggested but not proven). Both benchmarks now record swap and free memory at start and end, so the next run can confirm or rule it out.
+
+Neither is a correctness problem: the camera was released and no thread leaked. But a 7.9 s freeze would be visible to a user. It must be re-measured on a Mac that is not swapping before anyone concludes the app is fine.
 
 ## 7. Frame rates
 
@@ -180,9 +222,42 @@ What is preserved from Phase 2.1:
 - `scripts/benchmark_fps.py` measures CPU, RSS, model time, capture-to-result latency, captured/processed/skipped/dropped frames, valid observations and UI timer lateness, at 0, 5, 10, 15, 20 and 30 fps.
 - `scripts/replay_frame_rates.py` thins a 30 fps labelled trace to each rate and replays it through the real temporal processor, reporting blink recall against the 30 fps reference and prolonged-closure duration error. This is how blink reliability is measured without recording the same person five times.
 
-**Smoke test (synthetic trace, Linux):** blink recall 1.0 at 30, 20, 15, 10 and 7.5 fps, 0.83 at 5 fps; every prolonged closure matched. This only proves the tool works.
+**A bug the benchmark found.** The M3 camera delivers 22–23 fps, not 30 (875–931 frames in 40 s at every setting). The first cap rule ("keep a frame once 0.9 × the interval has passed since the last one") aliased against that jittery stream. A 20 fps cap processed 10.9 frames/s, the same as 15 fps, and 10 fps gave 7.9/s. It is now a token bucket (`FrameRateCap`). A test with 22.5 fps jittered input checks that every cap from 5 to 30 keeps its target within 5%. The CPU rows below were measured with the old rule, so the 10, 15 and 20 rows ran at lower rates than their labels.
 
-**On the Mac: PENDING.** The default stays 30 fps until the Mac numbers say otherwise. Adaptive rates are not evaluated yet, as the brief says, because they depend on this baseline. The app never turns the camera on by itself; the benchmark does so only because the person started it.
+**Cost (measured, Mac, 40 s per setting, under the memory pressure above):**
+
+| Setting | Model runs/s | CPU (% of one core) | RSS mean MB | Model time mean / p95 ms | UI lag ticks > 50 ms |
+|---|---|---|---|---|---|
+| camera off | 0 | 8.9 | | | |
+| 0 (capture only) | 0 | 14.3 | 53 | | 5 |
+| 5 | 4.6 | 25.9 | 83 | 33 / 64 | 6 |
+| 10 | 7.9 | 34.9 | 86 | 30 / 46 | 1 |
+| 15 | 11.1 | 37.8 | 101 | 28 / 46 | 6 |
+| 20 (cap aliased) | 10.9 | 31.7 | 87 | 35 / 53 | 9 |
+| 30 (every frame) | 21.3 | 35.9 | 76 | 17 / 33 | 9 |
+
+Capture alone costs about 5 points over camera-off, and the model costs 11–23 points more. But the CPU column does not fall cleanly with the rate: 7.9 runs/s cost about the same as 21.3. On a swapping machine with 40 s samples that is noise as much as signal. Also, poor tracking was 62 observations at 10 fps and 0 at 30 fps. I would not read a CPU saving into these numbers.
+
+**Accuracy (measured, Mac, offline replay of Rimo's Phase 2.1 labelled session, thinned with the new cap):**
+
+| Segment (capture rate) | full | 20 | 15 | 10 | 7.5 | 5 |
+|---|---|---|---|---|---|---|
+| normal (29.7 fps), blink recall | 1.0 (14) | 0.93 | 0.86 | 0.86 | 0.79 | 0.64 |
+| keyboard (23.1 fps) | 1.0 (13) | 0.92 | 0.92 | 0.77 | 0.69 | 0.46 |
+| cued blinks (23.1 fps) | 1.0 (20) | 0.95 | 0.90 | 0.70 | 0.60 | **0.25** |
+| closures (23.1 fps): prolonged found | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 |
+| closure length error, mean / max s | 0 | 0.015 / 0.044 | 0.045 / 0.046 | 0.029 / 0.043 | 0.088 / 0.089 | 0.062 / 0.088 |
+
+Recall is measured against the same trace at full rate, not against ground truth (the cued segment found 20 blinks for 12 cues; the rest are natural blinks). One person, one session, 13–20 blinks per segment.
+
+**Decision: keep the default at 30, which on this camera means every frame it delivers.**
+
+- Long closures, the fatigue signal, survive at every rate with under 0.09 s error. So a lower rate would not hurt the closure rule.
+- Short blinks do not survive. 10 fps loses 14–30%, and 5 fps loses up to 75%. The brief says not to destroy short-blink detection, and blink rate and duration are two of the engine's five indicators.
+- The CPU benefit of going lower is not shown by these measurements.
+- 20 fps keeps 92–95% recall. It is the only lower rate worth a second look, and only after a clean CPU measurement on a Mac that is not swapping.
+
+Adaptive rates are not evaluated, as the brief says, because the baseline has to be clean first. The app never turns the camera on by itself; the benchmark did so only because Rimo started it.
 
 ## 8. The 160 ms tick
 
@@ -203,7 +278,7 @@ Garbage collection: four pauses in ten minutes, the longest 1.13 ms, none in gen
 
 **What it is.** No tick took longer than 7 ms. The ten slowest ticks were half CPU and half waiting, split between the sensor poll and the evidence windows. The one large number is a tick that *started* 293 ms late. It did not overlap a GC pause or a slow stage, so the delay came from the event loop or the OS, not from the engine.
 
-**Uncertainty.** I could not reproduce 160 ms. The earlier 160 ms came from the Phase 3 `state_session` run, which measured wall time around the tick. My best explanation is that the same kind of scheduling delay landed inside the measured interval (hypothesis). A Qt `CoarseTimer` allows 5% slack (50 ms on 1 s) and macOS can delay timers further for an app that isn't in front (App Nap and timer coalescing), but I have not proven either one is the cause. The profiler now records when late starts happen and how many exceed 50 ms, so the next run can line them up with what the Mac was doing. Linux, for comparison: about 0.27 ms per tick.
+**Uncertainty.** I could not reproduce 160 ms. Later the same evening I found the Mac had about 10 GB of swap in use on 8 GB of RAM, so a late start or a slow tick can come from the OS paging the app back in. The earlier 160 ms came from the Phase 3 `state_session` run, which measured wall time around the tick. My best explanation is that the same kind of scheduling delay landed inside the measured interval (hypothesis). A Qt `CoarseTimer` allows 5% slack (50 ms on 1 s) and macOS can delay timers further for an app that isn't in front (App Nap and timer coalescing), but I have not proven either one is the cause. The profiler now records when late starts happen and how many exceed 50 ms, so the next run can line them up with what the Mac was doing. Linux, for comparison: about 0.27 ms per tick.
 
 **Does it matter?** A 1 s state tick that starts 300 ms late once in ten minutes has no visible effect: all timing inside the engine uses timestamps, not tick counts. I don't recommend changing the timer type without evidence.
 
@@ -221,17 +296,30 @@ The eye-state pose gate is separate: it marks eye state unknown above +15° and 
 
 ## 11. Real-camera scenarios
 
-**PENDING.** Planned with `scripts/labelled_session.py`: normal reading, looking down at the keyboard, cued blinks and closures, prescription glasses, a second person, covered lens, a genuinely dark room. No video is recorded. Per-frame numbers go to the private folder outside the repository; only aggregates are committed. Anything not done will be listed as untested. Nobody is asked to be tired.
+No new labelled session was recorded in Phase 3.1. The frame-rate replay reused Rimo's Phase 2.1 session from 8 December (normal, keyboard, cued blinks, cued closures).
+
+| Scenario | Status in Phase 3.1 |
+|---|---|
+| Normal reading at the screen | reused from Phase 2.1 (replay above) |
+| Looking down at the keyboard | reused from Phase 2.1 (replay above) |
+| Prescription glasses | **untested** |
+| Multiple people | **untested** |
+| Genuine low light | **untested** |
+| Covered camera | **untested** |
+
+No video was recorded. Per-frame numbers stayed in the private folder outside the repository. Nobody was asked to be tired.
 
 ## 12. Mac and Linux checks
 
 | Check | Linux | Mac (M3) |
 |---|---|---|
-| pytest | 237 passed | 234 passed at `21cafe6` (before the last three test additions); stability in section 3 |
+| pytest | 244 passed (see section 3 for the one intermittent failure) | 234 passed at `21cafe6`, before the later test additions; stability in section 3 |
 | Ruff | clean | clean |
-| strict mypy | clean (79 files, also `--platform darwin`) | clean (77 files at `21cafe6`) |
+| strict mypy | clean (80 files, also `--platform darwin`) | clean (77 files at `21cafe6`) |
 | idle sensor | n/a | counts up correctly, matches `ioreg` |
-| lock, sleep, pause, camera | n/a | **PENDING** |
+| lock, sleep, pause | n/a | verified (section 4) |
+| camera stop, toggles, quit | fake camera | verified (section 6) |
+| frame rates | n/a | measured (section 7) |
 
 Side note: `uv sync` on the Mac removed PyInstaller from the environment because packaging is an optional group. Building the app bundle needs `uv sync --group packaging` first.
 
@@ -239,23 +327,38 @@ Side note: `uv sync` on the Mac removed PyInstaller from the environment because
 
 - Every fatigue and presence comparison is synthetic. The simulator was written by the same person who wrote the rules, so it shares their assumptions.
 - Closures-only fatigue is mostly missed (3/18), and nothing detects fatigue with 25% frame dropout.
-- One Mac test failure is unexplained.
+- One intermittent test failure (once on the Mac, once on Linux) is unexplained.
+- Every Mac timing was taken on a machine that was swapping heavily. The 7.9 s freeze and the 4.7 s release on pause are not explained.
+- Prescription glasses, multiple people, low light and a covered camera were not tested in this phase.
 - The 160 ms tick was not reproduced, so its cause is a hypothesis.
 - The break offer is marked delivered even if the character was too busy to show it (Phase 4).
 
 ## 14. Recommendations
 
-1. Merge Phase 3 only after the PENDING Mac sections are filled and reviewed.
+1. Before merging Phase 3, repeat `benchmark_perception.py` on a Mac that is not swapping (restart, close other apps). If the multi-second freeze returns with free memory, it is a blocker.
 2. Keep the conservative engine with the shorter hold. Do not add a closures-only shortcut until there is real data on resting eyes against tired eyes.
-3. Choose the default frame rate from the Mac benchmark and the replay together: the lowest rate whose blink recall stays at or above 0.95 against 30 fps, and whose CPU saving is real.
+3. Keep 30 fps (all frames). Revisit 20 fps only with a clean CPU measurement.
 4. Hunt the remaining flake with memory pressure and full logs before calling the suite stable.
 5. Start Phase 4 with step 1 of the design (interruption table), which changes no behaviour.
 
 ## 15. Commits (Phase 3.1, on `feat/phase-03-human-state`)
 
 ```
-COMMITS
+a87595f Sensor recorder logs same-tick transitions (sleep seen at wake); test sleep while locked
+4469ac8 Benchmarks record system memory and swap at start and end
+2235126 Frame-rate cap: token bucket instead of 'interval since last kept'
+177bbc0 Phase 3.1 report draft (Mac hands-on sections pending)
+acee90c Add a guided sensor and sleep-clock check for the Mac
+6389574 Shorter fatigue hold and longer camera-off presence dwell, from the Phase 3.1 study
+11cd4eb Tick profiler: record when late timer starts happen and the timer type
+9ad9a21 Add Phase 4 behaviour architecture design (design only)
+8d2578a Fix looking-down pitch sign in Phase 3 report; pin it with a test
+21cafe6 Add tick profiling, process_fps cap and frame-rate benchmarks
+d5c9f99 Separate presence from computer activity; persist preferences; Phase 3.1 evaluation tools
+6477391 Stop the camera without blocking the UI; make worker tests failure-isolated
 ```
+
+(The report commit itself follows these.)
 
 `main`: `303b9dc` Merge Phase 2 and 2.1 (`--no-ff`).
 
@@ -264,3 +367,4 @@ COMMITS
 1. Is a 90 s faster but still ~4.5 min median fatigue response acceptable, given the false-alert result? Or does Rimo want closures-only fatigue caught, accepting break offers while resting eyes?
 2. Is 120 s the right camera-off "still here" dwell, or should it follow the break-reminder logic instead?
 3. Should the character tell the policy when it could not show a break offer (Phase 4), so that the offer can come back later?
+4. Is "re-measure on a Mac that is not swapping" an acceptable condition for merging, or should the freeze be chased now with a memory-pressure reproduction?
