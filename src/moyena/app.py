@@ -49,6 +49,12 @@ log = logging.getLogger(__name__)
 # change and an app activation, sometimes well apart on a slow swipe).
 SWITCH_BURST = 1.0
 SWITCH_STARTUP_GRACE = 2.0  # seconds after start when switches are not the user's
+# During a Space swipe macOS briefly reports the window as not exposed, and a
+# hidden character does not animate. Retry this often, for this long, until
+# the window is drawn on the new Space again.
+ARRIVAL_RETRY_MS = 40
+ARRIVAL_RETRY_FOR = 1.5
+ARRIVAL_NOT_SEEN = "ambient is not running"
 
 _CAMERA_STATUS = {
     CameraState.DISABLED: "off",
@@ -353,12 +359,18 @@ class MoyenaApp:
         # At launch Moyena hands focus back to the app it was started from,
         # which macOS reports as an app switch; that is not the user's.
         self._switch_quiet_until = time.monotonic() + SWITCH_STARTUP_GRACE
+        self._arrival_retry = QTimer(self.qt)
+        self._arrival_retry.setSingleShot(True)
+        self._arrival_retry.setInterval(ARRIVAL_RETRY_MS)
+        self._arrival_retry.timeout.connect(self._try_arrival)
+        self._arrival_deadline = 0.0
         self.switches = SwitchWatcher(self._on_switched)
-        if QGuiApplication.platformName() == "cocoa":  # not under offscreen tests
-            self.switches.start()
+        if QGuiApplication.platformName() == "cocoa" and not self.switches.start():
+            log.warning("Not watching for app and desktop switches: no arrival jump")
         self.lifecycle.add_shutdown_hook("stop switch watcher", self._stop_switch_watcher)
 
     def _stop_switch_watcher(self) -> None:
+        self._arrival_retry.stop()
         self.switches.stop()
 
     def _on_switched(self) -> None:
@@ -368,13 +380,22 @@ class MoyenaApp:
         self._last_switch_note = now
         if burst or now < self._switch_quiet_until or not self.overlay.isVisible():
             return
-        self.overlay.sync()  # wakes the ambient director if the window was covered
+        self._arrival_deadline = now + ARRIVAL_RETRY_FOR
+        self._try_arrival()
+
+    def _try_arrival(self) -> None:
+        """Play the arrival as soon as the character is seen on the new screen."""
+        if not self.overlay.isVisible():
+            return
+        self.overlay.sync()  # wakes the ambient director once the window is exposed
         reason = self.model.arrive()
         if reason is None:
-            log.debug("Character: arrive (app or desktop switch)")
+            log.info("Arrival jump after an app or desktop switch")
             self.overlay.sync()
+        elif reason == ARRIVAL_NOT_SEEN and time.monotonic() < self._arrival_deadline:
+            self._arrival_retry.start()  # still mid-swipe: try again in a moment
         else:
-            log.debug("Character: no arrival: %s", reason)
+            log.info("No arrival jump after a switch: %s", reason)
 
     # -- event handlers --------------------------------------------------
 

@@ -310,7 +310,7 @@ class SwitchWatcher:
                     ns_name,
                     None,
                 )
-            log.debug("Watching for app and desktop switches")
+            log.info("Watching for app and desktop switches")
             return True
         except Exception:
             log.exception("Could not watch for app and desktop switches")

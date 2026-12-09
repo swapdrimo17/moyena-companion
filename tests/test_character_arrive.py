@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -288,5 +289,39 @@ def test_app_plays_the_arrival_after_a_switch(tmp_path: Path) -> None:
         app._on_switched()
         app._on_switched()  # the second notification of the same swipe
         assert len(played) == 1
+    finally:
+        app.lifecycle.stop()
+
+
+def test_arrival_waits_for_the_window_to_be_seen_after_a_swipe(tmp_path: Path) -> None:
+    """Mid-swipe macOS reports the window as not exposed, so the director is
+    suspended and the first try is refused; the app retries until it is seen."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QCoreApplication  # noqa: PLC0415
+
+    from moyena import app as app_module  # noqa: PLC0415
+    from moyena.app import MoyenaApp, create_qt_app  # noqa: PLC0415
+
+    app = MoyenaApp(create_qt_app([]), tmp_path / "config.toml")
+    try:
+        app.start()
+        answers = [app_module.ARRIVAL_NOT_SEEN, app_module.ARRIVAL_NOT_SEEN, None]
+        calls: list[str | None] = []
+
+        def fake_arrive() -> str | None:
+            calls.append(answers[len(calls)] if len(calls) < len(answers) else "cooldown")
+            return calls[-1]
+
+        app.model.arrive = fake_arrive  # type: ignore[method-assign]
+        app._switch_quiet_until = 0.0
+        app._on_switched()
+        assert calls == [app_module.ARRIVAL_NOT_SEEN]
+        assert app._arrival_retry.isActive()
+        deadline = time.monotonic() + 2.0
+        while len(calls) < 3 and time.monotonic() < deadline:
+            QCoreApplication.processEvents()
+            time.sleep(0.005)
+        assert calls == answers  # played on the third try
+        assert not app._arrival_retry.isActive()
     finally:
         app.lifecycle.stop()
