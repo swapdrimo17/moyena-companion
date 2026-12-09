@@ -163,8 +163,9 @@ The developer preview (developer mode only) plays any one catalogue behaviour on
 - Mac at `9c82b3b` (before the feedback changes): 546 passed twice (49.9 s and 47.5 s).
 - Mac at `f69ad86`: the suite crashed (segfault) part way. The new Spaces call sent an Objective-C message to `winId()` under Qt's offscreen platform, where it isn't an `NSView`. Fixed in `2992ec2`: the call runs only on the Cocoa platform, with a test.
 - Mac at `2992ec2`: 572 passed twice (54.0 s and 50.9 s). `scripts/check_overlay_macos.py` passes: collection behaviour 337, level 25, hidesOnDeactivate false, both right after show and 3 s later.
-- Linux at `f55afb0` (the arrival): 586 passed, 1 skipped (the macOS-only switch watcher test); Ruff and mypy (strict) clean.
-- Mac at `f55afb0`: pending.
+- Linux at `f55afb0` (the arrival): 586 passed, 1 skipped; Ruff and mypy (strict) clean.
+- Mac at `f55afb0`: 587 passed (50.7 s); `check_overlay_macos.py` passes. App rebuilt from it.
+- Linux after the review fixes: 592 passed, 2 skipped (two macOS-only tests, one of which posts a real Space-change notification end to end). Mac: pending.
 - `ea352ed` and `a2a271a` change only Markdown.
 
 The new tests cover the full transition table, every exit cause, selection with a fixed seed, history bounds, calm and quiet exclusions, the fallback, pose blending, the request lifecycle (including duplicates, out-of-order acks, TTL expiry, retry limits and dismissal), hidden and quiet interactions, the Character tab, a footprint test that fails if the character core starts importing `secrets` or `hashlib`, the arrival (never chosen by utility, refused above IDLE, in quiet and calm mode and with the screen locked, the cooldown, one jump with no crouch, Moyena's own activation ignored), and a privacy scan (section 16).
@@ -276,6 +277,8 @@ What changed, in order:
 
    A parallel version that polled the frontmost app's pid every 500 ms was built by agents and dropped. The notification version has no timer wake-ups and already worked on the Mac. The polling version's privacy test was kept: `tests/test_privacy.py` fails if the source names any API that reads an app's or window's identity or contents. The jump was not benchmarked. The demo video predates it and was not re-rendered.
 
+   An independent review of the arrival code found no crash risk in the Objective-C calls, and five real problems, fixed in the next commit. Switching every 10 s used to stop every other flourish, because each jump restarted the flourish gap; the jump now leaves the rhythm alone and only keeps the next flourish 3 s clear of it. A desktop swipe was dropped while Moyena itself was frontmost; the "is it Moyena?" check now applies only to app activations, which have their own Objective-C method. A slow swipe could post its two notifications more than 1 s apart and jump twice; notifications less than 1 s apart now count as one switch. Handing focus back at launch looked like a switch; the first 2 s after start are ignored. A failure half way through registration could leave an observer behind; everything is now looked up first and cleaned up on failure.
+
 Cost of the tuning (Linux, offscreen, one 120 s run per phase each side, `a2a271a` against `351f2ce`): idle CPU 1.90 → 1.95 %, animation 3.26 → 3.48 %, paused and hidden unchanged (0.18 and 0.16 %). Idle frame wake-ups rose about 2.6 % because hops draw at 60 fps. That's within the noise of single runs, and far below what the Mac's own run-to-run spread was.
 
 Not yet known: whether the tuned version still doesn't distract. It needs another hour of use. About 45 hops an hour (one every 80 s or so) may be too many; raising the hop cooldown from 50 s to 90–120 s is the first knob if it is.
@@ -297,7 +300,7 @@ Not yet known: whether the tuned version still doesn't distract. It needs anothe
 13. **The app bundle is out of date.** `dist/Moyena.app` predates the timer fix, the single-instance lock, the over-all-apps change, the tuning and the arrival. Rebuild before sharing it.
 14. **From Phase 3.1, still open:** the intermittent test failure seen twice and the 7.9 s freeze. Neither came back during Phase 4 testing; neither is explained.
 15. **The arrival has not been watched over a whole working session.** Rimo tried the first version and asked for the one-jump change; the one-jump version has had no real use yet. Its Mac test results are pending.
-16. **The arrival pushes other flourishes back.** It counts as a flourish, so it goes into the flourish history and the next random flourish waits a fresh gap (12–25 s at the default temperament) after it ends. Someone who switches often will see more jumps and fewer of the other flourishes.
+16. **Fixed: the arrival used to push other flourishes back.** It restarted the flourish gap, so frequent switching starved hops, stretches and the rest. It now leaves the rhythm alone (a test switches every 10 s for 10 minutes and still sees other flourishes).
 
 ## 15. Approaches considered and rejected
 

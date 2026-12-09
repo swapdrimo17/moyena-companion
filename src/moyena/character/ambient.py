@@ -30,6 +30,7 @@ FLOURISH_GAP = (12.0, 25.0)
 QUIET_GAP_SCALE = 1.5  # quiet mode spaces flourishes out further
 REENTRY_SETTLE = 8.0  # no flourish sooner than this after returning to Ambient
 MIN_BASE_CLIP = 0.25  # a breath shortened to meet a due flourish is at least this long
+EVENT_SETTLE = 3.0  # seconds after an event clip before a random flourish may start
 HISTORY = 32
 FLOURISH_HISTORY = 8
 
@@ -243,7 +244,8 @@ class AmbientDirector:
         self.last_selection = Selection(
             behaviour_id, (), False, False, self.seed, self._draws - 1, 0.0, source="event"
         )
-        self._start(behaviour, now, source="event")
+        self._cut(now, behaviour_id)
+        self._start(behaviour, now, source="event", scheduled=False)
         return None
 
     def _draw_gap(self) -> float:
@@ -273,7 +275,9 @@ class AmbientDirector:
         self.last_selection = selection
         return self._by_id[selection.chosen]
 
-    def _start(self, b: AmbientBehaviour, now: float, source: str | None = None) -> None:
+    def _start(
+        self, b: AmbientBehaviour, now: float, source: str | None = None, scheduled: bool = True
+    ) -> None:
         duration = self._rng.uniform(*b.duration)
         mirrored = self._rng.random() < 0.5
         due = self._next_flourish
@@ -286,9 +290,14 @@ class AmbientDirector:
         self._clip = Clip(b, now, now + duration, mirrored, source)
         self._recent.append(b.id)
         self._last_started[b.id] = now
-        if b.flourish:
+        if b.flourish and scheduled:
             self._recent_flourishes.append(b.id)
             self._next_flourish = now + duration + self._draw_gap()
+        elif b.flourish and self._next_flourish is not None:
+            # An event clip (the arrival) leaves the flourish rhythm alone:
+            # frequent app switching must not starve hops, stretches and the
+            # rest. It only keeps the next one from starting on its heels.
+            self._next_flourish = max(self._next_flourish, now + duration + EVENT_SETTLE)
 
     # -- diagnostics ---------------------------------------------------------
 

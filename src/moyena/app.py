@@ -6,6 +6,7 @@ import logging
 import signal
 import socket
 import sys
+import time
 from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
@@ -43,6 +44,11 @@ from moyena.ui.state_controller import StateController
 from moyena.ui.tray import ControlMenu, Tray, character_icon
 
 log = logging.getLogger(__name__)
+
+# Notifications closer together than this are one switch (a swipe posts a Space
+# change and an app activation, sometimes well apart on a slow swipe).
+SWITCH_BURST = 1.0
+SWITCH_STARTUP_GRACE = 2.0  # seconds after start when switches are not the user's
 
 _CAMERA_STATUS = {
     CameraState.DISABLED: "off",
@@ -342,7 +348,11 @@ class MoyenaApp:
     def _watch_switches(self) -> None:
         """macOS: a jump the moment the user switches app or desktop. A swipe
         sends a Space change and an app activation close together; the first
-        plays the jump at once and the clip's 1 s cooldown absorbs the second."""
+        plays the jump at once and later ones in the same burst are dropped."""
+        self._last_switch_note = float("-inf")
+        # At launch Moyena hands focus back to the app it was started from,
+        # which macOS reports as an app switch; that is not the user's.
+        self._switch_quiet_until = time.monotonic() + SWITCH_STARTUP_GRACE
         self.switches = SwitchWatcher(self._on_switched)
         if QGuiApplication.platformName() == "cocoa":  # not under offscreen tests
             self.switches.start()
@@ -353,7 +363,10 @@ class MoyenaApp:
 
     def _on_switched(self) -> None:
         """The user switched app or desktop: the character arrives with them."""
-        if not self.overlay.isVisible():
+        now = time.monotonic()
+        burst = now - self._last_switch_note < SWITCH_BURST
+        self._last_switch_note = now
+        if burst or now < self._switch_quiet_until or not self.overlay.isVisible():
             return
         self.overlay.sync()  # wakes the ambient director if the window was covered
         reason = self.model.arrive()

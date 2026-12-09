@@ -187,43 +187,70 @@ class LaunchFocusGuard:
 
 # Workspace notifications that mean "the user is now looking at another app or
 # desktop": a Space switch (swiping between desktops or full-screen apps) and
-# an app coming to the front (Cmd-Tab, a click, the Dock).
+# an app coming to the front (Cmd-Tab, a click, the Dock). Each gets its own
+# Objective-C method, so the two can be told apart without reading anything
+# from the notification itself.
+SPACE_CHANGED = "space"
+APP_ACTIVATED = "app"
 SWITCH_NOTIFICATIONS = (
-    b"NSWorkspaceActiveSpaceDidChangeNotification",
-    b"NSWorkspaceDidActivateApplicationNotification",
+    (b"NSWorkspaceActiveSpaceDidChangeNotification", b"moyenaSpaceChanged:", SPACE_CHANGED),
+    (b"NSWorkspaceDidActivateApplicationNotification", b"moyenaAppActivated:", APP_ACTIVATED),
 )
 _OBSERVER_CLASS = b"MoyenaSwitchObserver"
-_OBSERVER_SELECTOR = b"moyenaSwitched:"
 _IMP = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
-# Observer object address -> callback. The Objective-C method looks itself up
-# here; the method's function pointer must outlive every observer, so it is
-# kept at module level and created once.
-_switch_callbacks: dict[int, Callable[[], None]] = {}
-_switch_imp: Any = None
+# Observer object address -> callback(kind). The Objective-C methods look the
+# observer up here; their function pointers must outlive every observer, so
+# they are kept at module level and created once.
+_switch_callbacks: dict[int, Callable[[str], None]] = {}
 
 
-def _on_switch_notification(observer: int | None, _sel: int | None, _note: int | None) -> None:
+def _dispatch(observer: int | None, kind: str) -> None:
     callback = _switch_callbacks.get(observer or 0)
     if callback is None:
         return
     try:
-        callback()
+        callback(kind)
     except Exception:  # never let an exception unwind into Objective-C
         log.exception("Switch callback failed")
 
 
-def _register_observer_class(objc: _ObjC, imp: Any) -> int | None:
-    """Define the NSObject subclass whose one method receives the notifications."""
+def _on_space_changed(observer: int | None, _sel: int | None, _note: int | None) -> None:
+    _dispatch(observer, SPACE_CHANGED)
+
+
+def _on_app_activated(observer: int | None, _sel: int | None, _note: int | None) -> None:
+    _dispatch(observer, APP_ACTIVATED)
+
+
+_switch_imps: dict[str, Any] = {}
+
+
+def _imps() -> dict[str, Any]:
+    if not _switch_imps:
+        _switch_imps[SPACE_CHANGED] = _IMP(_on_space_changed)
+        _switch_imps[APP_ACTIVATED] = _IMP(_on_app_activated)
+    return _switch_imps
+
+
+def _register_observer_class(objc: _ObjC) -> int | None:
+    """Define the NSObject subclass whose methods receive the notifications."""
     lib, vp = objc.lib, ctypes.c_void_p
     lib.objc_allocateClassPair.restype = vp
     lib.objc_allocateClassPair.argtypes = [vp, ctypes.c_char_p, ctypes.c_size_t]
     lib.objc_registerClassPair.argtypes = [vp]
+    lib.objc_disposeClassPair.argtypes = [vp]
     lib.class_addMethod.restype = ctypes.c_bool
     lib.class_addMethod.argtypes = [vp, vp, vp, ctypes.c_char_p]
     cls: int | None = lib.objc_allocateClassPair(objc.cls(b"NSObject"), _OBSERVER_CLASS, 0)
     if not cls:
         return None
-    lib.class_addMethod(cls, objc.sel(_OBSERVER_SELECTOR), ctypes.cast(imp, vp), b"v@:@")
+    imps = _imps()
+    for _name, selector, kind in SWITCH_NOTIFICATIONS:
+        if not lib.class_addMethod(cls, objc.sel(selector), ctypes.cast(imps[kind], vp), b"v@:@"):
+            # Without the method, a notification would raise an Objective-C
+            # exception and take the app down. Give up instead.
+            lib.objc_disposeClassPair(cls)
+            return None
     lib.objc_registerClassPair(cls)
     return cls
 
@@ -248,58 +275,64 @@ class SwitchWatcher:
         return self._observer is not None
 
     def start(self) -> bool:
-        global _switch_imp  # noqa: PLW0603
         if not IS_MACOS or self._observer is not None:
             return False
+        observer: int | None = None
+        objc: _ObjC | None = None
         try:
             objc = _objc()
             if objc is None:
                 return False
             lib, vp = objc.lib, ctypes.c_void_p
-            if _switch_imp is None:
-                _switch_imp = _IMP(_on_switch_notification)
-            cls = objc.cls(_OBSERVER_CLASS) or _register_observer_class(objc, _switch_imp)
-            observer = cls and objc.send0(objc.send0(cls, objc.sel(b"alloc")), objc.sel(b"init"))
-            if not observer:
+            appkit = ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+            # Look everything up before registering anything, so a failure
+            # cannot leave a half-registered observer behind.
+            names = [vp.in_dll(appkit, name.decode()).value for name, _, _ in SWITCH_NOTIFICATIONS]
+            addr = ctypes.cast(lib.objc_msgSend, vp).value
+            cls = None
+            if addr is not None and all(names):
+                cls = objc.cls(_OBSERVER_CLASS) or _register_observer_class(objc)
+            if cls:
+                observer = objc.send0(objc.send0(cls, objc.sel(b"alloc")), objc.sel(b"init"))
+            if not observer or addr is None:
                 return False
             ws = objc.send0(objc.cls(b"NSWorkspace"), objc.sel(b"sharedWorkspace"))
             center = objc.send0(ws, objc.sel(b"notificationCenter"))
-            appkit = ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
-            addr = ctypes.cast(lib.objc_msgSend, vp).value
-            if addr is None:
-                return False
             add = ctypes.CFUNCTYPE(None, vp, vp, vp, vp, vp, vp)(addr)
             _switch_callbacks[observer] = self._notified
-            for name in SWITCH_NOTIFICATIONS:
-                ns_name = vp.in_dll(appkit, name.decode()).value
+            self._objc, self._observer, self._center = objc, observer, center
+            for ns_name, (_, selector, _kind) in zip(names, SWITCH_NOTIFICATIONS, strict=True):
                 add(
                     center,
                     objc.sel(b"addObserver:selector:name:object:"),
                     observer,
-                    objc.sel(_OBSERVER_SELECTOR),
+                    objc.sel(selector),
                     ns_name,
                     None,
                 )
-            self._objc, self._observer, self._center = objc, observer, center
             log.debug("Watching for app and desktop switches")
             return True
         except Exception:
             log.exception("Could not watch for app and desktop switches")
+            if observer and objc is not None:
+                self.stop()  # removes whatever was registered and releases it
             return False
 
-    def _notified(self) -> None:
+    def _notified(self, kind: str) -> None:
         objc = self._objc
-        if objc is not None:
+        if kind == APP_ACTIVATED and objc is not None:
             ws = objc.send0(objc.cls(b"NSWorkspace"), objc.sel(b"sharedWorkspace"))
             front = objc.send0(ws, objc.sel(b"frontmostApplication"))
             if front and objc.send_int(front, objc.sel(b"processIdentifier")) == os.getpid():
                 return  # Moyena itself came to the front (its menu or a click)
+        # A Space change always counts, even while Moyena is frontmost: its
+        # window is on every Space, so macOS may keep it active after a swipe.
         self._callback()
 
     def stop(self) -> None:
         objc, observer, center = self._objc, self._observer, self._center
         self._observer = None
-        if objc is None or observer is None:
+        if objc is None or observer is None or center is None:
             return
         _switch_callbacks.pop(observer, None)
         try:

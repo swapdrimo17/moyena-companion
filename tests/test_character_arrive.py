@@ -94,6 +94,42 @@ def test_arrival_starts_at_once_even_during_a_flourish(model: CharacterModel) ->
     assert model.preview("hop")
     assert model.arrive() is None
     assert playing(model) == "arrive"
+    snap = model.snapshot().ambient
+    assert snap is not None and snap.last_interruption.startswith("hop cut at")
+
+
+def test_switching_often_does_not_starve_the_other_flourishes(
+    model: CharacterModel, clock: FakeClock
+) -> None:
+    """A switch every 10 s for ten minutes: hops, looks and the rest go on."""
+    seen: set[str] = set()
+    end = clock.now + 600.0
+    next_switch = clock.now
+    while clock.now < end:
+        if clock.now >= next_switch:
+            model.arrive()
+            next_switch += 10.0
+        view = model.ambient
+        if view is not None:
+            seen.add(view.id)
+        deadline = model.next_deadline()
+        assert deadline is not None
+        clock.advance(max(min(deadline, next_switch) - clock.now, 0.0) + 0.001)
+        model.update()
+    assert "arrive" in seen
+    assert len(seen - {"arrive", "breathe", "blink"}) >= 3
+
+
+def test_arrival_never_overrides_a_greeting_or_break_offer(model: CharacterModel) -> None:
+    assert model.greet()
+    assert model.arrive() == "character is greeting"
+    model.click()  # interrupts the greeting with a reaction
+    assert model.arrive() == "character is reacting"
+
+
+def test_arrival_never_overrides_a_break_offer(model: CharacterModel) -> None:
+    assert model.suggest_break()
+    assert model.arrive() == "character is suggesting_break"
 
 
 def test_arrival_jumps_and_lands_at_rest() -> None:
@@ -142,13 +178,38 @@ class FrontApp:
         return self.pid
 
 
-@pytest.mark.parametrize(("pid", "expected"), [(os.getpid(), []), (1, [1])])
-def test_moyena_coming_to_the_front_is_not_a_switch(pid: int, expected: list[int]) -> None:
+@pytest.mark.parametrize(
+    ("kind", "pid", "expected"),
+    [
+        (macos.APP_ACTIVATED, os.getpid(), []),  # Moyena itself came to the front
+        (macos.APP_ACTIVATED, 1, [1]),
+        # A Space change counts even while Moyena is frontmost: its window is on
+        # every Space, so macOS can keep it active after a swipe.
+        (macos.SPACE_CHANGED, os.getpid(), [1]),
+        (macos.SPACE_CHANGED, 1, [1]),
+    ],
+)
+def test_only_an_app_activation_is_checked_for_moyena_itself(
+    kind: str, pid: int, expected: list[int]
+) -> None:
     calls: list[int] = []
     watcher = macos.SwitchWatcher(lambda: calls.append(1))
     watcher._objc = FrontApp(pid)  # type: ignore[assignment]
-    watcher._notified()
+    watcher._notified(kind)
     assert calls == expected
+
+
+def test_a_failing_callback_never_reaches_objective_c(caplog: pytest.LogCaptureFixture) -> None:
+    def boom(_kind: str) -> None:
+        raise RuntimeError("boom")
+
+    macos._switch_callbacks[12345] = boom
+    try:
+        macos._on_space_changed(12345, None, None)  # must not raise
+        macos._on_app_activated(99999, None, None)  # unknown observer: ignored
+    finally:
+        macos._switch_callbacks.pop(12345, None)
+    assert "Switch callback failed" in caplog.text
 
 
 @pytest.mark.skipif(not macos.IS_MACOS, reason="macOS only")
@@ -162,6 +223,33 @@ def test_switch_watcher_registers_and_unregisters_on_macos() -> None:
     again = macos.SwitchWatcher(lambda: None)
     assert again.start() is True
     again.stop()
+
+
+@pytest.mark.skipif(not macos.IS_MACOS, reason="macOS only")
+def test_a_posted_space_change_reaches_the_callback_on_macos() -> None:
+    """End to end through the runtime-made class: post the real notification."""
+    import ctypes  # noqa: PLC0415
+
+    calls: list[int] = []
+    watcher = macos.SwitchWatcher(lambda: calls.append(1))
+    assert watcher.start() is True
+    objc = macos._objc()
+    assert objc is not None
+    vp = ctypes.c_void_p
+    ws = objc.send0(objc.cls(b"NSWorkspace"), objc.sel(b"sharedWorkspace"))
+    center = objc.send0(ws, objc.sel(b"notificationCenter"))
+    appkit = ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+    name = vp.in_dll(appkit, "NSWorkspaceActiveSpaceDidChangeNotification").value
+    addr = ctypes.cast(objc.lib.objc_msgSend, vp).value
+    assert addr is not None
+    post = ctypes.CFUNCTYPE(None, vp, vp, vp, vp)(addr)
+    try:
+        post(center, objc.sel(b"postNotificationName:object:"), name, None)
+        assert calls == [1]  # delivered synchronously on this thread
+    finally:
+        watcher.stop()
+    post(center, objc.sel(b"postNotificationName:object:"), name, None)
+    assert calls == [1]  # nothing after stop()
 
 
 # -- app wiring -----------------------------------------------------------------------
@@ -184,11 +272,21 @@ def test_app_plays_the_arrival_after_a_switch(tmp_path: Path) -> None:
             return played[-1]
 
         app.model.arrive = counted  # type: ignore[method-assign]
+        app._on_switched()
+        assert played == []  # right after launch: focus handed back, not the user's switch
+
+        def new_burst() -> None:
+            app._switch_quiet_until = 0.0
+            app._last_switch_note = float("-inf")
+
+        new_burst()
         app.overlay.hide()
         app._on_switched()
         assert played == []  # nothing to show while hidden
+        new_burst()
         app.overlay.show()
         app._on_switched()
+        app._on_switched()  # the second notification of the same swipe
         assert len(played) == 1
     finally:
         app.lifecycle.stop()
