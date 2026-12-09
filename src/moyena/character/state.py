@@ -109,7 +109,7 @@ class CharacterModel:
         # Entry actions.
         self._state = target
         self._reaction_started = now if target in TIMED else None
-        self._bus.publish(CharacterStateChanged(old, target))
+        self._bus.publish(CharacterStateChanged(old, target, rule.cause))
 
     # -- public API ----------------------------------------------------------
 
