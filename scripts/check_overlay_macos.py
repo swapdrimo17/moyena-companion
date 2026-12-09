@@ -7,7 +7,13 @@ seconds, then reads back from the NSWindow, through the Objective-C runtime,
 the settings Moyena applies: collection behaviour, window level and
 hidesOnDeactivate. Prints them next to the expected values.
 
-Exit code 0 when they match, 1 otherwise (or when not run on macOS).
+It also checks that showing and animating the window never takes focus: the
+frontmost app (compared by process id only, never by name) is the same before
+and after, Moyena is not the active app, and its window is not the key
+window. And that the window sits inside one screen's available area (menu
+bar and Dock excluded), on every connected display.
+
+Exit code 0 when everything matches, 1 otherwise (or when not run on macOS).
 
 To check by eye as well, pass --seconds 30 and, while it runs, switch to a
 full-screen app or another desktop Space: the character should stay visible.
@@ -17,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import os
 import sys
 
 from PySide6.QtCore import QTimer
@@ -30,7 +37,7 @@ from moyena.ui.macos import (
     _objc,
     make_accessory_app,
 )
-from moyena.ui.overlay import OverlayWindow, primary_area
+from moyena.ui.overlay import OverlayWindow, available_areas, primary_area
 from moyena.ui.renderer import CharacterRenderer
 
 
@@ -53,6 +60,31 @@ def read_window(win_id: int) -> dict[str, int | bool] | None:
         "collectionBehavior": int(get_ulong(window, objc.sel(b"collectionBehavior"))),
         "level": int(get_long(window, objc.sel(b"level"))),
         "hidesOnDeactivate": bool(get_bool(window, objc.sel(b"hidesOnDeactivate"))),
+    }
+
+
+def frontmost_pid() -> int | None:
+    """Process id of the frontmost app. Only the pid: no name or bundle id."""
+    objc = _objc()
+    if objc is None:
+        return None
+    ws = objc.send0(objc.cls(b"NSWorkspace"), objc.sel(b"sharedWorkspace"))
+    front = objc.send0(ws, objc.sel(b"frontmostApplication"))
+    return int(objc.send_int(front, objc.sel(b"processIdentifier"))) if front else None
+
+
+def focus_state(win_id: int) -> dict[str, bool]:
+    """Whether Moyena is the active app and its window the key window."""
+    objc = _objc()
+    assert objc is not None
+    addr = ctypes.cast(objc.lib.objc_msgSend, ctypes.c_void_p).value
+    assert addr is not None
+    get_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(addr)
+    ns_app = objc.send0(objc.cls(b"NSApplication"), objc.sel(b"sharedApplication"))
+    window = objc.send0(win_id, objc.sel(b"window"))
+    return {
+        "app active": bool(get_bool(ns_app, objc.sel(b"isActive"))),
+        "key window": bool(get_bool(window, objc.sel(b"isKeyWindow"))) if window else False,
     }
 
 
@@ -86,6 +118,7 @@ def main() -> int:
         print("This check needs macOS.")
         return 1
 
+    before = frontmost_pid()
     qt = QApplication(sys.argv[:1])
     make_accessory_app()
     model = CharacterModel(EventBus(), ambient=False, seed=1)
@@ -103,12 +136,29 @@ def main() -> int:
 
     def check() -> None:
         result.append(report(f"After {args.seconds:g} s", read_window(int(window.winId())), want))
+        after = frontmost_pid()
+        focus = focus_state(int(window.winId()))
+        kept = before is not None and after == before and after != os.getpid()
+        print("Focus:")
+        print(f"  frontmost app unchanged {kept!s:<6} {'ok' if kept else 'MISMATCH'}")
+        for key, value in focus.items():
+            print(f"  {key:<23} {value!s:<6} {'ok' if not value else 'MISMATCH'}")
+        g = window.frameGeometry()
+        areas = available_areas()
+        inside = any(
+            a.x <= g.x() and a.y <= g.y() and g.right() < a.right and g.bottom() < a.bottom
+            for a in areas
+        )
+        print(f"Screens: {len(areas)} connected")
+        verdict = "ok" if inside else "MISMATCH"
+        print(f"  inside one screen's available area {inside!s:<6} {verdict}")
+        result.append(kept and not any(focus.values()) and inside)
         window.shutdown()
         qt.quit()
 
     QTimer.singleShot(round(args.seconds * 1000), check)
     qt.exec()
-    ok = bool(result) and result[0]
+    ok = bool(result) and all(result)
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

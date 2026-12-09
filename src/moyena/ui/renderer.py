@@ -104,6 +104,7 @@ def blend_poses(a: Pose, b: Pose, weight: float) -> Pose:
         b.eyes,
         a.look + (b.look - a.look) * w,
         a.stretch + (b.stretch - a.stretch) * w,
+        a.roll + (b.roll - a.roll) * w,
     )
 
 

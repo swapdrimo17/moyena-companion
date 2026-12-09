@@ -20,6 +20,7 @@ class Pose:
     eyes: str  # "open", "closed", "happy", "wide", "sleep"
     look: float = 0.0  # gaze, -1 (left) to 1 (right); moves the pupils only
     stretch: float = 1.0  # >1 taller without getting narrower (a stretch)
+    roll: float = 0.0  # body rotation in radians while rolling (Phase 5); the face stays upright
 
 
 def breath(t: float, period: float = BREATH_PERIOD, amplitude: float = BREATH_AMPLITUDE) -> float:
