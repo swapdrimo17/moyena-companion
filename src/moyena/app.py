@@ -121,7 +121,9 @@ class MoyenaApp:
         self.state.engine.policy.set_session_reminder(
             prefs.break_reminder, prefs.break_reminder_minutes
         )
-        self.state_reactions = StateReactions(self.bus, self.model, on_change=self._sync_overlay)
+        self.state_reactions = StateReactions(
+            self.bus, self.model, on_change=self._sync_overlay, policy=self.state.engine.policy
+        )
         self.state_reactions.attach()
         self._context_unsubscribe = self._attach_character_context()
         self.diagnostics_enabled = settings.diagnostics if diagnostics is None else diagnostics

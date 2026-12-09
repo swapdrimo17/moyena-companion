@@ -117,6 +117,8 @@ class HumanStateEngine:
             self.policy.set_paused(True)
         elif event.kind is SystemEventKind.APP_RESUMED:
             self.policy.set_paused(False)
+        elif event.kind in (SystemEventKind.APP_HIDDEN, SystemEventKind.APP_SHOWN):
+            self.policy.set_hidden(event.kind is SystemEventKind.APP_HIDDEN)
 
     def reset_baseline(self) -> None:
         self.baseline.reset()

@@ -18,6 +18,14 @@ class HumanStateUpdated(Event):
 
 @dataclass(frozen=True, slots=True)
 class BehaviourDecided(Event):
-    """Published when the policy asks the character to do something."""
+    """Published when the policy asks the character to do something.
+
+    The character must acknowledge ``decision.request_id`` (see
+    ``moyena.character.interactions``); until it reports DISPLAYED the policy
+    does not count the behaviour as delivered."""
 
     decision: BehaviourDecision
+
+    @property
+    def request_id(self) -> int | None:
+        return self.decision.request_id
