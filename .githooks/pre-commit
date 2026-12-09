@@ -1,0 +1,17 @@
+#!/bin/sh
+# Refuse commits that would publish personal or private files.
+# Enable once per clone:  git config core.hooksPath .githooks
+status=0
+for f in $(git diff --cached --name-only --diff-filter=ACMR); do
+  case "$f" in
+    PROGRESS_SUMMARY.md|*.local.md|*.trace.json|*.private.json|measurements/*|private/*|recordings/*|*.task)
+      echo "pre-commit: refusing to commit private file: $f" >&2; status=1 ;;
+  esac
+done
+# Absolute home-folder paths in added lines.
+if git diff --cached -U0 | grep -E '^\+[^+]' | grep -qE '/Users/[A-Za-z0-9._-]+|/home/[a-z][A-Za-z0-9._-]*/'; then
+  echo "pre-commit: an added line contains an absolute home-folder path" >&2
+  git diff --cached -U0 | grep -nE '^\+[^+].*(/Users/[A-Za-z0-9._-]+|/home/[a-z][A-Za-z0-9._-]*/)' | head -5 >&2
+  status=1
+fi
+exit $status
