@@ -15,7 +15,18 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from moyena.character.behaviours import DEFAULT_HOP_FREQUENCY, HOP_FREQUENCIES
+from moyena.character.behaviours import (
+    DEFAULT_EXPLORE_FREQUENCY,
+    DEFAULT_HOP_FREQUENCY,
+    EXPLORE_FREQUENCIES,
+    HOP_FREQUENCIES,
+)
+from moyena.character.locomotion import (
+    DEFAULT_MOVEMENT_MODE,
+    DEFAULT_RANGE,
+    MOVEMENT_MODES,
+    RANGE_LIMITS,
+)
 from moyena.character.movement import Point
 from moyena.character.personality import Personality
 
@@ -70,6 +81,20 @@ class CharacterSettings:
         return Personality(self.energy, self.curiosity, self.sleepiness, self.restraint)
 
 
+@dataclass(frozen=True, slots=True)
+class MovementSettings:
+    """Phase 5B: whether the character may move about on its own. Stationary
+    by default: nothing moves unless the user chooses "Explore a Little"."""
+
+    mode: str = DEFAULT_MOVEMENT_MODE  # "stationary" or "explore"
+    frequency: str = DEFAULT_EXPLORE_FREQUENCY  # "fewer", "normal" or "more"
+    range_fraction: float = DEFAULT_RANGE  # how far from its resting place, of the screen width
+
+    @property
+    def explores(self) -> bool:
+        return self.mode == "explore"
+
+
 # macOS window behaviour. "always_visible": on every desktop and above
 # full-screen apps, at the status-window level. "floating": on every desktop
 # too, but at the ordinary floating level, below menus, panels and alerts.
@@ -87,6 +112,7 @@ class Config:
     perception: PerceptionSettings = field(default_factory=PerceptionSettings)
     companion: CompanionSettings = field(default_factory=CompanionSettings)
     character: CharacterSettings = field(default_factory=CharacterSettings)
+    movement: MovementSettings = field(default_factory=MovementSettings)
 
     def with_position(self, position: Point | None) -> Config:
         return replace(self, position=position)
@@ -96,6 +122,9 @@ class Config:
 
     def with_character(self, **changes: Any) -> Config:
         return replace(self, character=replace(self.character, **changes))
+
+    def with_movement(self, **changes: Any) -> Config:
+        return replace(self, movement=replace(self.movement, **changes))
 
 
 _LIMITS: dict[str, tuple[float, float]] = {
@@ -113,6 +142,7 @@ _LIMITS: dict[str, tuple[float, float]] = {
     "curiosity": (0.0, 1.0),
     "sleepiness": (0.0, 1.0),
     "restraint": (0.0, 1.0),
+    "range": RANGE_LIMITS,
 }
 
 MODEL_FILENAME = "face_landmarker.task"
@@ -244,6 +274,15 @@ def _character(table: dict[str, Any]) -> CharacterSettings:
     )
 
 
+def _movement(table: dict[str, Any]) -> MovementSettings:
+    d = MovementSettings()
+    return MovementSettings(
+        mode=_choice(table, "mode", d.mode, MOVEMENT_MODES),
+        frequency=_choice(table, "frequency", d.frequency, tuple(EXPLORE_FREQUENCIES)),
+        range_fraction=_number(table, "range", d.range_fraction, float),
+    )
+
+
 def _table(data: dict[str, Any], key: str) -> dict[str, Any]:
     value = data.get(key, {})
     return value if isinstance(value, dict) else {}
@@ -268,6 +307,7 @@ def from_dict(data: dict[str, Any]) -> Config:
         perception=_perception(_table(data, "perception")),
         companion=_companion(_table(data, "companion")),
         character=_character(_table(data, "character")),
+        movement=_movement(_table(data, "movement")),
     )
 
 
@@ -319,6 +359,15 @@ def to_toml(config: Config) -> str:
         f"hop_frequency = {_toml_string(ch.hop_frequency)}",
         "# One jump when you switch app or desktop (macOS).",
         f"arrival_jump = {_toml_bool(ch.arrival_jump)}",
+        "",
+        "[movement]",
+        '# "stationary": stays where you put it. "explore": now and then rolls a short way',
+        "# along the screen edge and back; never while you type, never to another display.",
+        f"mode = {_toml_string(config.movement.mode)}",
+        "# How often it explores: fewer, normal or more.",
+        f"frequency = {_toml_string(config.movement.frequency)}",
+        "# How far from where you put it, as a share of the screen width (0.05 to 0.5).",
+        f"range = {config.movement.range_fraction!r}",
         "",
         "[companion]",
         "# Preferences only. Nothing measured about you is ever written here.",

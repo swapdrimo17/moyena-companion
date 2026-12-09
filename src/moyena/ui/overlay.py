@@ -169,6 +169,7 @@ class OverlayWindow(QWidget):
         )
         self._explore_enabled = False
         self._explore_key: int | None = None  # model revision of the last explore clip seen
+        self._wandered = False  # a trip has moved the window since the user placed it
         renderer.blender = MotionBlender(
             renderer.blender.duration, lambda: self.locomotion.pose_motion(time.monotonic())
         )
@@ -182,6 +183,7 @@ class OverlayWindow(QWidget):
         pos = restore_position(saved, self._size(), available_areas(), primary_area())
         self.move(pos.x, pos.y)
         self.locomotion.set_home(pos)  # Phase 5B: the resting place
+        self._wandered = False
 
     def reclamp(self) -> None:
         self._cancel_motion("display changed")  # Phase 5B
@@ -346,8 +348,12 @@ class OverlayWindow(QWidget):
 
     @property
     def resting_position(self) -> Point:
-        """Where the user last put the character (saved at quit)."""
-        return self.locomotion.home or Point(self.x(), self.y())
+        """Where the user last put the character (saved at quit). Until a trip
+        has moved the window, simply where the window is."""
+        home = self.locomotion.home
+        if self._wandered and home is not None:
+            return home
+        return Point(self.x(), self.y())
 
     def return_home(self) -> bool:
         """Roll back to the resting place, or, when it cannot be animated
@@ -428,6 +434,7 @@ class OverlayWindow(QWidget):
         p = s.position
         if (p.x, p.y) != (self.x(), self.y()):
             self.move(p.x, p.y)
+            self._wandered = True
         if not s.active:
             log.info("Movement: %s at (%d, %d)", self.locomotion.last_outcome, p.x, p.y)
             self.sync()  # back to the resting frame rate
@@ -506,6 +513,7 @@ class OverlayWindow(QWidget):
         self._dragging = False
         if was_dragging:
             self.locomotion.set_home(Point(self.x(), self.y()))  # Phase 5B: new resting place
+            self._wandered = False
             self._model.end_drag()
             self.sync()
             self.moved.emit(self.pos())

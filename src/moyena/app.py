@@ -102,14 +102,7 @@ class MoyenaApp:
         if self._focus_guard.remember():
             qt_app.applicationStateChanged.connect(self._on_app_state)
 
-        self.overlay = OverlayWindow(
-            self.model,
-            self.renderer,
-            height=self.config.height,
-            idle_fps=self.config.idle_fps,
-            active_fps=self.config.active_fps,
-            window_mode=self.config.window_mode,
-        )
+        self.overlay = self._create_overlay()
         # Perception: camera -> observations -> presence -> character reactions.
         settings = self.config.perception
         self.perception = PerceptionController(
@@ -180,6 +173,20 @@ class MoyenaApp:
         log.info("Character seed %d", model.seed)  # quote it in bug reports
         return model
 
+    def _create_overlay(self) -> OverlayWindow:
+        overlay = OverlayWindow(
+            self.model,
+            self.renderer,
+            height=self.config.height,
+            idle_fps=self.config.idle_fps,
+            active_fps=self.config.active_fps,
+            window_mode=self.config.window_mode,
+        )
+        mv = self.config.movement  # Phase 5B: stationary unless the user opted in
+        self.model.set_movement(mv.frequency if mv.explores else None)
+        overlay.set_movement(mv.explores, mv.range_fraction)
+        return overlay
+
     def _attach_character_context(self) -> Callable[[], None]:
         """The character's ambient behaviour follows the existing human-state
         output (which works with the camera off); it never asks for more sensing."""
@@ -203,6 +210,9 @@ class MoyenaApp:
             on_hop_frequency=self.set_hop_frequency,
             on_toggle_arrival=self.toggle_arrival,
             on_toggle_window_mode=self.toggle_window_mode if IS_MACOS else None,
+            on_movement_mode=self.set_movement_mode,
+            on_movement_frequency=self.set_movement_frequency,
+            on_return_home=self.return_to_resting_place,
         )
         menu.refresh_quiet(prefs.quiet_mode)
         menu.refresh_calm(self.config.character.calm_mode)
@@ -211,6 +221,9 @@ class MoyenaApp:
             arrival=self.config.character.arrival_jump,
         )
         menu.refresh_window_mode(self.config.window_mode)
+        menu.refresh_movement(
+            mode=self.config.movement.mode, frequency=self.config.movement.frequency
+        )
         menu.refresh_break_reminder(prefs.break_reminder, prefs.break_reminder_minutes)
         return menu
 
@@ -246,7 +259,9 @@ class MoyenaApp:
         self.overlay.shutdown()
 
     def _save_config(self) -> None:
-        pos = Point(self.overlay.x(), self.overlay.y())
+        # Phase 5B: the resting place (where the user put it), not wherever an
+        # exploration happens to have left it.
+        pos = self.overlay.resting_position
         self.config = self.config.with_position(pos)
         config_mod.save(self.config, self.config_path)
         log.info("Saved config to %s", self.config_path)
@@ -328,6 +343,31 @@ class MoyenaApp:
         self.model.set_preferences(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
         self.menu.refresh_animation(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
         log.info("Hops %s; arrival jump %s", ch.hop_frequency, "on" if ch.arrival_jump else "off")
+
+    # -- Phase 5B: autonomous movement ----------------------------------------
+
+    def set_movement_mode(self, mode: str) -> None:
+        """ "stationary" (the default) or "explore"."""
+        self.config = self.config.with_movement(mode=mode)
+        self._apply_movement()
+        self._save_config_now("movement")
+
+    def set_movement_frequency(self, level: str) -> None:
+        self.config = self.config.with_movement(frequency=level)
+        self._apply_movement()
+        self._save_config_now("movement frequency")
+
+    def return_to_resting_place(self) -> None:
+        self.overlay.return_home()
+
+    def _apply_movement(self) -> None:
+        mv = self.config.movement
+        self.model.set_movement(mv.frequency if mv.explores else None)
+        self.overlay.set_movement(mv.explores, mv.range_fraction)
+        self.menu.refresh_movement(mode=mv.mode, frequency=mv.frequency)
+        log.info("Movement %s (%s, range %.0f%%)", mv.mode, mv.frequency, mv.range_fraction * 100)
+
+    # -------------------------------------------------------------------------
 
     def toggle_window_mode(self) -> None:
         mode = "floating" if self.config.window_mode == "always_visible" else "always_visible"
