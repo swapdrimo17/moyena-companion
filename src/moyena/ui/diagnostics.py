@@ -2,8 +2,9 @@
 
 Off by default: the menu offers it only when ``[perception] diagnostics = true``
 or ``--diagnostics`` is given. The panel is created on first open. While it is
-closed it has no bus subscriptions and no timer, so it costs nothing. It shows
-numbers only, never camera images.
+closed it has no bus subscriptions and no timer, and while it is hidden no
+timer, so it costs nothing. Its timer refreshes only the tab that is showing.
+It shows numbers only, never camera images.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from collections.abc import Callable
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QFont, QShowEvent
+from PySide6.QtGui import QCloseEvent, QFont, QHideEvent, QShowEvent
 from PySide6.QtWidgets import (
     QFormLayout,
     QLabel,
@@ -144,6 +145,7 @@ class DiagnosticsPanel(QWidget):
         mono = QFont("Menlo")
         mono.setStyleHint(QFont.StyleHint.Monospace)
         self.labels: dict[str, QLabel] = {}
+        self.pages: dict[str, QWidget] = {}
         self.tabs = QTabWidget(self)
         outer = QVBoxLayout(self)
         outer.addWidget(self.tabs)
@@ -165,6 +167,8 @@ class DiagnosticsPanel(QWidget):
                 self.reset_button.clicked.connect(self._reset_baseline)
                 layout.addRow("", self.reset_button)
             self.tabs.addTab(page, name)
+            self.pages[name] = page
+        self.tabs.currentChanged.connect(lambda _index: self.refresh())
         # Wide enough for the longest values (camera description, three angles).
         self.setMinimumWidth(600)
 
@@ -185,9 +189,21 @@ class DiagnosticsPanel(QWidget):
         self.refresh()
         super().showEvent(event)
 
+    def hideEvent(self, event: QHideEvent) -> None:  # noqa: N802
+        self._timer.stop()  # nothing refreshes while nobody can see the panel
+        super().hideEvent(event)
+
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         self.detach()
         super().closeEvent(event)
+
+    @property
+    def refreshing(self) -> bool:
+        """True while the periodic refresh timer runs."""
+        return self._timer.isActive()
+
+    def _showing(self, name: str) -> bool:
+        return self.isVisible() and self.tabs.currentWidget() is self.pages.get(name)
 
     def detach(self) -> None:
         self._timer.stop()
@@ -226,10 +242,17 @@ class DiagnosticsPanel(QWidget):
         self.labels[key].setText(text)
 
     def refresh(self) -> None:
+        """Refresh the tab that is showing; nothing while the panel is hidden."""
         now = self._clock()
         for d in (self._all, self._valid):
             while d and now - d[0] > 1.0:
                 d.popleft()
+        if self._showing("Perception"):
+            self._refresh_perception(now)
+        elif self._showing("Human state"):
+            self._refresh_state()
+
+    def _refresh_perception(self, now: float) -> None:
         c = self._controller
         detail = f" ({c.camera_detail})" if c.camera_detail else ""
         self._set("camera", f"{c.camera_state.value}{detail}")
@@ -284,7 +307,6 @@ class DiagnosticsPanel(QWidget):
         self._set("presence", self._presence().value)
         m = self._model
         self._set("character", f"{m.state.value}, awareness {m.awareness.value}")
-        self._refresh_state()
 
     def _refresh_state(self) -> None:
         out, sc = self._last_state, self._state
