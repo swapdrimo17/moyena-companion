@@ -85,7 +85,7 @@ All runs at commit `a1cb06f`, 247 tests, pytest 9.2.0, no retry or rerun plugin.
 
 Ruff and strict mypy are clean on both machines (81 files).
 
-**The intermittent failure.** It has been seen twice in total: once on the Mac on 8 December, while it was swapping heavily, and once on Linux at commit `a87595f`. Neither time was the output kept with test names. That gap is closed now: every run keeps full logs. It did not occur in these 20 runs, nor in the 29 Linux runs since it last appeared. Two failures in about 70 full runs since Phase 3.1 began is consistent with a timing-sensitive test, and both failing runs were slower than usual. That is a hypothesis. No test was retried, skipped or loosened to get these results.
+**The intermittent failure.** It has been seen twice in total: once on the Mac on 8 December, while it was swapping heavily, and once on Linux at commit `a87595f`. Neither time was the output kept with test names. That gap is closed now: every run keeps full logs. It did not occur in these 20 runs, nor in the 15 earlier Linux runs after it last appeared. Two failures in about 70 full runs since Phase 3.1 began is consistent with a timing-sensitive test, and both failing runs were slower than usual. That is a hypothesis. No test was retried, skipped or loosened to get these results.
 
 ## 5. Privacy audit of the accidental commit
 
