@@ -34,10 +34,23 @@ class Awareness(Enum):
     UNAVAILABLE = "unavailable"  # camera enabled but not working
 
 
+class ExitCause(Enum):
+    """Why the character left a state. Phase 4 contract between the character
+    model (which knows) and interaction delivery tracking (which needs it)."""
+
+    NONE = "none"  # not applicable (entering from a resting state)
+    COMPLETED = "completed"  # ran to its natural end (deadline reached)
+    INTERRUPTED = "interrupted"  # cut off by a higher-priority mode (drag, pause, click)
+    DISMISSED = "dismissed"  # the user dismissed it (break offer)
+    CANCELLED = "cancelled"  # withdrawn without the user acting (e.g. nobody left to greet)
+
+
 @dataclass(frozen=True, slots=True)
 class CharacterStateChanged(Event):
     previous: CharacterState
     current: CharacterState
+    # How ``previous`` ended. Defaults keep the Phase 1-3 two-argument form valid.
+    cause: ExitCause = ExitCause.NONE
 
 
 @dataclass(frozen=True, slots=True)
