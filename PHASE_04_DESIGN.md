@@ -91,11 +91,11 @@ This table replaces the scattered `if self._state is not IDLE` checks. It lives 
 @dataclass(frozen=True)
 class AmbientBehaviour:
     name: str
-    duration: tuple[float, float]      # seconds, randomised within the range
+    duration: tuple[float, float]  # seconds, randomised within the range
     base_weight: float
-    cooldown: float                    # seconds before it may play again
-    requires: frozenset[str] = frozenset()   # e.g. {"user_idle"}, {"camera_off"}
-    blocks_after: int = 2              # not among the last N clips
+    cooldown: float  # seconds before it may play again
+    requires: frozenset[str] = frozenset()  # e.g. {"user_idle"}, {"camera_off"}
+    blocks_after: int = 2  # not among the last N clips
 ```
 
 Score = base weight × personality multiplier × context multiplier, zero if on cooldown, in the last N clips, or a requirement is unmet. Then draw by weight with a seeded RNG. Seeding makes every test deterministic and lets a bug report include the seed.
