@@ -115,6 +115,10 @@ class BehaviourDecision:
     # Seconds left on each cooldown that is currently running.
     cooldowns: dict[str, float] = field(default_factory=dict)
     trigger: GreetTrigger | None = None  # set on GREET
+    # Proactive decisions are delivery requests (Phase 4): the id the character
+    # acknowledges, and which attempt this is (> 1 when retried after "busy").
+    request_id: int | None = None
+    attempt: int = 0
 
     @property
     def proactive(self) -> bool:
