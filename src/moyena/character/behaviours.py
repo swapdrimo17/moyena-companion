@@ -76,7 +76,6 @@ class AmbientBehaviour:
     trait: str | None = None  # personality trait that scales the weight
     active_factor: float = 1.0  # context multiplier while the user is active
     idle_factor: float = 1.0  # context multiplier while the user is idle
-    quiet_factor: float = 1.0  # multiplier in quiet mode; 0 excludes it
     fast_frames: bool = False  # draw at the active frame rate (big, quick motion)
     on_demand: bool = False  # never chosen by utility; played only when the app asks
 
@@ -90,7 +89,7 @@ class AmbientBehaviour:
             raise ValueError(f"{self.id}: unknown requirement in {sorted(self.requires)}")
         if self.trait is not None and self.trait not in TRAITS:
             raise ValueError(f"{self.id}: unknown trait {self.trait!r}")
-        factors = (self.active_factor, self.idle_factor, self.quiet_factor)
+        factors = (self.active_factor, self.idle_factor)
         if min(factors) < 0:
             raise ValueError(f"{self.id}: negative context factor")
 
@@ -249,7 +248,6 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         interruption=Interruption.YIELD,
         trait="curiosity",
         active_factor=0.8,
-        quiet_factor=0.25,  # quiet mode: rare, but a glance is not much of a distraction
     ),
     AmbientBehaviour(
         "stretch",
@@ -264,7 +262,6 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         trait="energy",
         active_factor=0.7,
         idle_factor=1.2,
-        quiet_factor=0.0,
     ),
     AmbientBehaviour(
         "fidget",
@@ -277,7 +274,6 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         interruption=Interruption.FINISH,
         trait="energy",
         active_factor=0.6,
-        quiet_factor=0.0,
     ),
     AmbientBehaviour(
         "hop",
@@ -291,7 +287,6 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         trait="energy",
         active_factor=0.6,  # fewer while the user is busy
         idle_factor=1.2,
-        quiet_factor=0.0,
         fast_frames=True,  # 24 fps steps of ~4 % of the height look choppy
     ),
     AmbientBehaviour(
@@ -315,7 +310,6 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         curve=_arrive,
         requires=_SCREEN,
         interruption=Interruption.FINISH,  # stopping mid-air looks broken
-        quiet_factor=0.0,  # quiet and calm modes: no arrival
         fast_frames=True,
         on_demand=True,
     ),

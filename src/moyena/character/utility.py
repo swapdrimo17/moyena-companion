@@ -89,7 +89,9 @@ def suppression(b: AmbientBehaviour, context: Context) -> str | None:
     score candidates and to decide whether a running clip must yield."""
     if b.flourish and context.calm:
         return "calm mode: breathing and blinking only"
-    if context.quiet and b.quiet_factor == 0:
+    if b.flourish and context.quiet:
+        # Quiet mode: breathing and blinking only, the arrival jump included.
+        # Direct interaction (click, drag) is not ambient and is unaffected.
         return "quiet mode"
     if SCREEN_AVAILABLE in b.requires and context.computer in (
         ComputerState.LOCKED,
@@ -107,8 +109,6 @@ def context_multiplier(b: AmbientBehaviour, context: Context) -> float:
         m *= b.active_factor
     elif context.activity is ActivityState.IDLE:
         m *= b.idle_factor
-    if context.quiet:
-        m *= b.quiet_factor
     return m
 
 

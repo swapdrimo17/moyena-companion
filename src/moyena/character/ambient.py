@@ -27,7 +27,6 @@ from moyena.character.utility import Context, Inputs, Selection, select, suppres
 # Seconds between flourishes at the default personality. Was 20-40 s; the first
 # hour of real use (Phase 4) found it not distracting, but too still.
 FLOURISH_GAP = (12.0, 25.0)
-QUIET_GAP_SCALE = 1.5  # quiet mode spaces flourishes out further
 REENTRY_SETTLE = 8.0  # no flourish sooner than this after returning to Ambient
 MIN_BASE_CLIP = 0.25  # a breath shortened to meet a due flourish is at least this long
 EVENT_SETTLE = 3.0  # seconds after an event clip before a random flourish may start
@@ -193,7 +192,8 @@ class AmbientDirector:
         new context suppresses ends early. True if the clip changed."""
         old, self.context = self.context, context
         if context.quiet != old.quiet and self._next_flourish is not None:
-            # Respace the pending flourish so quiet mode takes effect at once.
+            # Respace the pending flourish: leaving quiet mode does not burst
+            # straight into a flourish.
             self._next_flourish = max(self._next_flourish, now + self._draw_gap())
         clip = self._clip
         if not self.running or clip is None:
@@ -250,10 +250,7 @@ class AmbientDirector:
 
     def _draw_gap(self) -> float:
         lo, hi = self._gap
-        scale = self.personality.gap_scale()
-        if self.context.quiet:
-            scale *= QUIET_GAP_SCALE
-        return self._rng.uniform(lo, hi) * scale
+        return self._rng.uniform(lo, hi) * self.personality.gap_scale()
 
     def _choose(self, now: float) -> AmbientBehaviour:
         due_at = self._next_flourish if self._next_flourish is not None else now

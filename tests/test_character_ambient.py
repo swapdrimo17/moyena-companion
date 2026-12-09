@@ -150,7 +150,8 @@ def test_catalogue_has_the_calm_fallback_and_unique_ids() -> None:
         {"cooldown": -1.0},
         {"requires": frozenset({"camera_on"})},
         {"trait": "mood"},
-        {"quiet_factor": -1.0},
+        {"active_factor": -1.0},
+        {"idle_factor": -1.0},
     ],
 )
 def test_behaviour_records_are_validated(bad: dict[str, object]) -> None:
@@ -320,12 +321,14 @@ def test_calm_mode_allows_only_breathing_and_blinking() -> None:
     assert s["doze"][1] == "calm mode: breathing and blinking only"
 
 
-def test_quiet_mode_suppresses_distracting_flourishes() -> None:
-    loud, quiet = scores(inputs()), scores(inputs(context=Context(quiet=True)))
-    assert quiet["stretch"] == (0.0, "quiet mode")
-    assert quiet["fidget"] == (0.0, "quiet mode")
-    assert quiet["hop"] == (0.0, "quiet mode")
-    assert quiet["look_around"][0] == pytest.approx(loud["look_around"][0] * 0.25)
+def test_quiet_mode_allows_only_breathing_and_blinking() -> None:
+    """Phase 4 final: quiet mode is minimal. Every flourish is out, look_around
+    and doze included, and the arrival jump is refused (see test_character_arrive)."""
+    quiet = scores(inputs(context=Context(quiet=True)))
+    assert {k for k, (v, _) in quiet.items() if v > 0} == {"breathe", "blink"}
+    for fid in FLOURISHES:
+        assert quiet[fid] == (0.0, "quiet mode")
+    assert suppression(BY_ID["arrive"], Context(quiet=True)) == "quiet mode"
 
 
 def test_cooldown_history_settling_and_due_exclusions() -> None:
@@ -434,13 +437,13 @@ def test_calm_director_only_breathes_and_blinks() -> None:
     assert {bid for _, bid in run(d, 3600.0)} == {"breathe", "blink"}
 
 
-def test_quiet_director_has_no_stretch_fidget_or_hop() -> None:
+def test_quiet_director_only_breathes_and_blinks() -> None:
     d = AmbientDirector(seed=4)
     d.set_context(Context(quiet=True), 0.0)
     d.enter(0.0)
     seen = Counter(bid for _, bid in run(d, 3 * 3600.0))
-    assert seen["stretch"] == seen["fidget"] == seen["hop"] == 0
-    assert seen["look_around"] + seen["doze"] > 0
+    assert set(seen) == {"breathe", "blink"}
+    assert d.play("arrive", 3 * 3600.0 + 1) == "quiet mode"
 
 
 def _play(d: AmbientDirector, behaviour_id: str, now: float) -> None:

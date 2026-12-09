@@ -68,3 +68,17 @@ def test_click_on_the_offer_is_still_a_dismissal(app: MoyenaApp) -> None:
     assert app.model.state is CharacterState.IDLE
     assert status(app, rid) is InteractionOutcome.DISMISSED
     assert "dismissed" in app.state.engine.policy.cooldowns(time.monotonic())
+
+
+def test_quiet_mode_keeps_direct_interaction_and_drops_the_arrival(app: MoyenaApp) -> None:
+    """Phase 4 final: quiet mode is breathing and blinking only, but the user
+    can still click and drag the character."""
+    app.toggle_quiet()
+    assert app.state.quiet
+    assert app.model.arrive() == "quiet mode"
+    app._on_click()
+    assert app.model.state is CharacterState.REACTING
+    app.model.begin_drag()
+    assert app.model.state is CharacterState.DRAGGING
+    app.model.end_drag()
+    assert app.model.state is CharacterState.IDLE
