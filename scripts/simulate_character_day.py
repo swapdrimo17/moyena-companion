@@ -608,7 +608,7 @@ def _short(d: dict[str, int], names: dict[str, str]) -> str:
 
 
 def print_report(rep: DayReport, out: Callable[[str], None] = print) -> None:
-    fl = {"look_around": "L", "stretch": "S", "fidget": "F", "doze": "D"}
+    fl = {"look_around": "L", "stretch": "S", "fidget": "F", "hop": "H", "doze": "D"}
     oc = {
         "requested": "req",
         "accepted": "acc",

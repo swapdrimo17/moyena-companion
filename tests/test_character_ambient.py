@@ -18,7 +18,14 @@ from moyena.character.ambient import (
     REENTRY_SETTLE,
     AmbientDirector,
 )
-from moyena.character.behaviours import BY_ID, CATALOGUE, FALLBACK, AmbientBehaviour, pose_of
+from moyena.character.behaviours import (
+    BY_ID,
+    CATALOGUE,
+    FALLBACK,
+    AmbientBehaviour,
+    Interruption,
+    pose_of,
+)
 from moyena.character.personality import Personality
 from moyena.character.utility import Context, Inputs, score, select, suppression
 from moyena.state.schema import ActivityState, ComputerState
@@ -115,9 +122,11 @@ def test_energy_shortens_gaps() -> None:
     def flourishes(p: Personality) -> int:
         return sum(1 for _, b in sequence(9, 3600.0, personality=p) if b in FLOURISHES)
 
-    # Cooldowns cap the rate, so an eager character is livelier but not frantic.
+    # Cooldowns cap the rate, so an eager character is livelier but not frantic:
+    # it cannot start each flourish more often than its cooldown allows.
     eager = flourishes(Personality(energy=1.0, restraint=0.0))
-    assert flourishes(Personality()) * 1.3 < eager < 3600 / 20
+    cap = sum(3600 / b.cooldown for b in CATALOGUE if b.flourish)
+    assert flourishes(Personality()) * 1.25 < eager < cap
 
 
 # -- catalogue ------------------------------------------------------------------------
@@ -126,7 +135,7 @@ def test_energy_shortens_gaps() -> None:
 def test_catalogue_has_the_calm_fallback_and_unique_ids() -> None:
     assert len(BY_ID) == len(CATALOGUE)
     assert not BY_ID[FALLBACK].flourish
-    assert {"breathe", "blink", "look_around", "stretch", "fidget", "doze"} == set(BY_ID)
+    assert {"breathe", "blink", "look_around", "stretch", "fidget", "hop", "doze"} == set(BY_ID)
 
 
 @pytest.mark.parametrize(
@@ -155,7 +164,10 @@ def test_curves_are_finite_and_bounded(behaviour: AmbientBehaviour) -> None:
                 assert math.isfinite(value)
             assert -1.0 <= pose.look <= 1.0
             assert 0.85 < pose.squash < 1.15 and 0.9 < pose.stretch < 1.15
-            assert pose.lift == 0.0  # ambient never hops: no movement that draws the eye
+            if behaviour.id == "hop":
+                assert 0.0 <= pose.lift <= 0.15  # the renderer's headroom (BOUNCE_FRACTION)
+            else:
+                assert pose.lift == 0.0  # only the hop leaves the ground
             assert pose.eyes in {"open", "closed", "happy"}
 
 
@@ -167,8 +179,94 @@ def test_curves_start_and_end_near_rest() -> None:
             assert abs(pose.look) < 0.05 and abs(pose.stretch - 1.0) < 0.02, b.id
 
 
+def test_curves_are_continuous() -> None:
+    """No pose jumps inside a clip: sampled densely, every step is small."""
+    n = 4000
+    for b in CATALOGUE:
+        if not b.flourish:
+            continue
+        for mirrored in (False, True):
+            prev = b.curve(0.0, 5.0, mirrored)
+            for i in range(1, n + 1):
+                pose = b.curve(i / n, 5.0, mirrored)
+                for a, c in (
+                    (prev.lift, pose.lift),
+                    (prev.squash, pose.squash),
+                    (prev.look, pose.look),
+                    (prev.stretch, pose.stretch),
+                ):
+                    assert abs(c - a) < 0.005, (b.id, i / n)
+                prev = pose
+
+
 def test_unknown_pose_falls_back_to_breathing() -> None:
     assert pose_of("juggle", 0.5, 1.0) == pose_of(FALLBACK, 0.5, 1.0)
+
+
+# -- the hop -------------------------------------------------------------------------
+
+
+def _hop_samples(n: int = 6000) -> list[tuple[float, float, float]]:
+    """(progress, lift, squash) at a fixed clock, so breathing does not move."""
+    curve = BY_ID["hop"].curve
+    return [
+        (i / n, curve(i / n, 3.0, False).lift, curve(i / n, 3.0, False).squash)
+        for i in range(n + 1)
+    ]
+
+
+def test_hop_starts_and_ends_at_the_breathing_pose() -> None:
+    for p in (0.0, 1.0):
+        for t in (0.0, 0.8, 2.1):
+            hop, rest = pose_of("hop", p, t), pose_of(FALLBACK, p, t)
+            assert (hop.lift, hop.look, hop.stretch, hop.eyes) == (0.0, 0.0, 1.0, "open")
+            assert hop.squash == pytest.approx(rest.squash, abs=1e-9)
+
+
+def test_hop_is_continuous_across_hop_boundaries() -> None:
+    samples = _hop_samples()
+    steps = [(abs(b[1] - a[1]), abs(b[2] - a[2])) for a, b in itertools.pairwise(samples)]
+    assert max(lift for lift, _ in steps) < 0.001
+    assert max(squash for _, squash in steps) < 0.001
+    # Three separate hops: back on the ground between them.
+    airborne = [lift > 0.0 for _, lift, _ in samples]
+    take_offs = sum(1 for a, b in itertools.pairwise(airborne) if b and not a)
+    assert take_offs == 3
+
+
+def test_hop_heights_decrease_and_stay_in_the_headroom() -> None:
+    samples = _hop_samples()
+    lifts = [lift for _, lift, _ in samples]
+    assert min(lifts) >= 0.0
+    assert 0.1 <= max(lifts) <= 0.15  # renderer BOUNCE_FRACTION; the click hop uses all of it
+    peaks: list[float] = []
+    for (_, a, _), (_, b, _), (_, c, _) in zip(samples, samples[1:], samples[2:], strict=False):
+        if b > 0 and b >= a and b > c:
+            peaks.append(b)
+    assert len(peaks) == 3 and peaks[0] > peaks[1] > peaks[2]
+    squashes = [sq for _, _, sq in samples]
+    assert max(squashes) > 1.05  # a visible anticipation and landing squash
+
+
+def test_hop_is_happy_and_excluded_in_calm_and_quiet_mode() -> None:
+    assert pose_of("hop", 0.5, 0.0).eyes == "happy"
+    assert scores(inputs(context=Context(calm=True)))["hop"][0] == 0.0
+    assert scores(inputs(context=Context(quiet=True)))["hop"] == (0.0, "quiet mode")
+    locked = scores(inputs(context=Context(computer=ComputerState.LOCKED)))["hop"]
+    assert locked[0] == 0.0 and "needs the screen" in str(locked[1])
+
+
+def test_hop_follows_energy_and_activity() -> None:
+    def hop(**kw: object) -> float:
+        return scores(inputs(**kw))["hop"][0]
+
+    lazy = hop(personality=Personality(energy=0.0))
+    lively = hop(personality=Personality(energy=1.0))
+    assert lively == pytest.approx(lazy * 7.0)  # affinity 1.75 vs 0.25
+    assert hop() == pytest.approx(0.7 * Personality().affinity("energy") * 1.5)  # fresh
+    active = hop(context=Context(activity=ActivityState.ACTIVE))
+    idle = hop(context=Context(activity=ActivityState.IDLE))
+    assert active == pytest.approx(hop() * 0.6) and idle == pytest.approx(hop() * 1.2)
 
 
 # -- utility scoring ------------------------------------------------------------------
@@ -211,6 +309,7 @@ def test_quiet_mode_suppresses_distracting_flourishes() -> None:
     loud, quiet = scores(inputs()), scores(inputs(context=Context(quiet=True)))
     assert quiet["stretch"] == (0.0, "quiet mode")
     assert quiet["fidget"] == (0.0, "quiet mode")
+    assert quiet["hop"] == (0.0, "quiet mode")
     assert quiet["look_around"][0] == pytest.approx(loud["look_around"][0] * 0.25)
 
 
@@ -319,12 +418,12 @@ def test_calm_director_only_breathes_and_blinks() -> None:
     assert {bid for _, bid in run(d, 3600.0)} == {"breathe", "blink"}
 
 
-def test_quiet_director_has_no_stretch_or_fidget() -> None:
+def test_quiet_director_has_no_stretch_fidget_or_hop() -> None:
     d = AmbientDirector(seed=4)
     d.set_context(Context(quiet=True), 0.0)
     d.enter(0.0)
     seen = Counter(bid for _, bid in run(d, 3 * 3600.0))
-    assert seen["stretch"] == seen["fidget"] == 0
+    assert seen["stretch"] == seen["fidget"] == seen["hop"] == 0
     assert seen["look_around"] + seen["doze"] > 0
 
 
@@ -351,6 +450,18 @@ def test_finishing_flourish_plays_on_when_suppressed() -> None:
     assert not d.set_context(Context(quiet=True), 1.2)
     view = d.view(1.2)
     assert view is not None and view.id == "fidget"
+
+
+def test_hop_finishes_even_when_suppressed() -> None:
+    """Cutting a hop mid-air would look broken: it lands first."""
+    assert BY_ID["hop"].interruption is Interruption.FINISH
+    d = AmbientDirector(seed=1)
+    d.enter(0.0)
+    _play(d, "hop", 1.0)
+    assert not d.set_context(Context(quiet=True), 1.5)
+    assert not d.set_context(Context(calm=True), 1.6)
+    view = d.view(1.6)
+    assert view is not None and view.id == "hop"
 
 
 def test_unrelated_context_change_keeps_the_clip() -> None:

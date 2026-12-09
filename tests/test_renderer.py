@@ -24,6 +24,7 @@ from moyena.core.events import CharacterState as S
 from moyena.ui.overlay import OverlayWindow
 from moyena.ui.renderer import (
     BLEND_SECONDS,
+    BOUNCE_FRACTION,
     CharacterRenderer,
     Pose,
     PoseBlender,
@@ -157,6 +158,32 @@ def test_gaze_and_stretch_change_the_drawing(qt: None) -> None:
     plain = render(renderer)
     assert render(renderer, ambient=AmbientView("look_around", 0.25, False)) != plain
     assert render(renderer, ambient=AmbientView("stretch", 0.5, False)) != plain
+
+
+def test_ambient_lift_stays_inside_the_hop_headroom() -> None:
+    """Only the hop leaves the ground, and never higher than the click hop:
+    the window keeps BOUNCE_FRACTION of headroom for exactly that."""
+    for b in CATALOGUE:
+        lifts = [
+            pose_for(S.IDLE, 1.0, 0.0, AmbientView(b.id, i / 500, False)).lift for i in range(501)
+        ]
+        assert min(lifts) >= 0.0 and max(lifts) <= BOUNCE_FRACTION, b.id
+        assert (max(lifts) > 0.0) == (b.id == "hop"), b.id
+
+
+def test_a_hop_lifts_the_body_in_the_drawing(qt: None) -> None:
+    renderer = CharacterRenderer()
+    rest = render(renderer, ambient=AmbientView("hop", 0.0, False))
+    top = max(
+        range(120),
+        key=lambda y: pose_for(S.IDLE, 1.0, 0.0, AmbientView("hop", y / 119, False)).lift,
+    )
+    peak = render(renderer, ambient=AmbientView("hop", top / 119, False))
+
+    def highest_body_row(image: QImage) -> int:
+        return next(y for y in range(120) if image.pixelColor(51, y).alpha() == 255)
+
+    assert highest_body_row(peak) < highest_body_row(rest) - 8  # about 0.11 of 120 px
 
 
 def test_icons_do_not_disturb_the_overlay_blend(qt: None) -> None:

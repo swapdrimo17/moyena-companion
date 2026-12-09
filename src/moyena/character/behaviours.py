@@ -11,8 +11,8 @@ Two kinds of behaviour:
 * base clips (breathe, blink) run continuously between flourishes. Breathe is
   the calm fallback: it is always eligible, so the character can never get
   stuck without something to do.
-* flourishes (look_around, stretch, fidget, doze) are optional and spaced out
-  by the director (roughly 20-40 s apart at the default personality).
+* flourishes (look_around, stretch, fidget, hop, doze) are optional and spaced
+  out by the director (roughly 20-40 s apart at the default personality).
 
 Dozing is the character's own little behaviour. It is not a statement about
 the user, who is never assumed to be away.
@@ -129,6 +129,52 @@ def _fidget(p: float, t: float, mirrored: bool) -> Pose:
     return Pose(0.0, 1.0 + 0.035 * wiggle + breath(t), "open", look=look)
 
 
+# The hop: (kind, length, value) segments in relative time. "ground" squashes by
+# ``value`` and recovers (anticipation, and landing flowing into the next
+# take-off); "air" lifts by ``value`` of the window height. Air time grows with
+# the square root of the height, as a real hop's does, so the last, lower hop
+# is also quicker. The highest hop stays inside the renderer's headroom
+# (BOUNCE_FRACTION = 0.15, which the click hop uses in full).
+_HOP_HEIGHTS = (0.11, 0.09, 0.05)
+_HOP_SEGMENTS: tuple[tuple[str, float, float], ...] = (
+    ("ground", 0.5, 0.07),  # anticipation
+    ("air", 1.0, _HOP_HEIGHTS[0]),
+    ("ground", 0.45, 0.07),  # land, and crouch for the next hop
+    ("air", math.sqrt(_HOP_HEIGHTS[1] / _HOP_HEIGHTS[0]), _HOP_HEIGHTS[1]),
+    ("ground", 0.45, 0.06),
+    ("air", math.sqrt(_HOP_HEIGHTS[2] / _HOP_HEIGHTS[0]), _HOP_HEIGHTS[2]),
+    ("ground", 0.8, 0.045),  # last landing, settling back to breathing
+)
+_HOP_TOTAL = sum(length for _, length, _ in _HOP_SEGMENTS)
+_HOP_FADE = 0.08  # breathing fades out and back in over this much progress
+
+
+def _hop(p: float, t: float, _m: bool) -> Pose:
+    """Three excited little hops in place, with happy eyes.
+
+    Each hop squashes first (anticipation), springs up, and lands with a
+    squash that flows into the next take-off; the hops get lower, so the clip
+    settles rather than stops. Lift is zero on the ground and a half sine in
+    the air (fast at take-off and landing, slow at the top), so every
+    segment meets the next at the same pose. The window does not move.
+    """
+    x = min(max(p, 0.0), 1.0) * _HOP_TOTAL
+    lift, dev = 0.0, 0.0
+    for kind, length, value in _HOP_SEGMENTS:
+        if x <= length:
+            u = x / length
+            if kind == "air":
+                arc = math.sin(math.pi * u)
+                lift, dev = value * arc, -0.04 * arc  # a little taller in the air
+            else:
+                dev = value * bump(u, 0.0, 1.0)
+            break
+        x -= length
+    settle = smoothstep(p / _HOP_FADE) * smoothstep((1.0 - p) / _HOP_FADE)
+    eyes = "happy" if 0.04 < p < 0.96 else "open"
+    return Pose(lift, 1.0 + dev + breath(t) * (1.0 - settle), eyes)
+
+
 def _doze(p: float, t: float, _m: bool) -> Pose:
     """Eyes drift shut, breathing slows and deepens, then a slow wake-up."""
     env = _hold(p, rise=0.12)
@@ -200,6 +246,20 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         interruption=Interruption.FINISH,
         trait="energy",
         active_factor=0.6,
+        quiet_factor=0.0,
+    ),
+    AmbientBehaviour(
+        "hop",
+        duration=(1.6, 2.2),
+        base_weight=0.7,
+        cooldown=50.0,
+        curve=_hop,
+        requires=_SCREEN,
+        not_in_last=1,
+        interruption=Interruption.FINISH,  # stopping mid-air looks broken
+        trait="energy",
+        active_factor=0.6,  # fewer while the user is busy
+        idle_factor=1.2,
         quiet_factor=0.0,
     ),
     AmbientBehaviour(
