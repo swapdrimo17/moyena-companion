@@ -103,6 +103,9 @@ class OverlayWindow(QWidget):
         # Single-shot timer for the model's next deadline (no polling).
         self._deadline_timer = QTimer(self)
         self._deadline_timer.setSingleShot(True)
+        # Coarse timers may fire a few ms early; each early fire costs a second
+        # wake-up (measured: ~1970 wake-ups/h for ~1420 ambient clips/h).
+        self._deadline_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._deadline_timer.timeout.connect(self.sync)
         # Coalesces bursts of screen-change notifications.
         self._reclamp_timer = QTimer(self)

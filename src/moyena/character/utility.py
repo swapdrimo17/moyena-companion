@@ -124,7 +124,8 @@ def score(b: AmbientBehaviour, inputs: Inputs) -> Candidate:
         reason = f"settling ({inputs.settled_for:.0f} of {b.min_settled:.0f} s)"
     since = inputs.now - inputs.last_started[b.id] if b.id in inputs.last_started else None
     if reason is None and since is not None and since < b.cooldown:
-        reason = f"cooldown ({b.cooldown - since:.0f} s left)"
+        left = b.cooldown - since
+        reason = f"cooldown ({left:.1f} s left)" if left < 10 else f"cooldown ({left:.0f} s left)"
     history = inputs.recent_flourishes if b.flourish else inputs.recent
     if reason is None and _in_recent(history, b.id, b.not_in_last):
         reason = f"among the last {b.not_in_last}"

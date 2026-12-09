@@ -233,3 +233,10 @@ def test_preview_and_clicks_keep_the_window_in_place(overlay: OverlayWindow) -> 
     overlay.sync()
     spin(50)
     assert overlay.pos() == pos
+
+
+def test_deadline_timer_is_precise(overlay: OverlayWindow) -> None:
+    """A coarse timer can fire early and wake the overlay twice per clip."""
+    from PySide6.QtCore import Qt  # noqa: PLC0415
+
+    assert overlay._deadline_timer.timerType() is Qt.TimerType.PreciseTimer
