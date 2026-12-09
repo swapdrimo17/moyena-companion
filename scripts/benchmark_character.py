@@ -19,13 +19,16 @@ timer fires; it costs a little CPU itself, so --no-lag-probe gives the
 cleaner CPU figure), overlay frame timing (intervals between frame-timer callbacks,
 their lateness against the interval the timer was set to, and the renderer's
 paint time), whether the frame timer ran, and character
-state transitions (counted from ``CharacterStateChanged``, also per hour).
+state transitions (counted from ``CharacterStateChanged``, also per hour),
+and timer wake-ups per hour: the overlay's single-shot deadline timer (the
+model's next deadline: end of a reaction, or of an ambient clip in Phase 4),
+its frame timer and, if present, its settle timer.
 System memory totals come from scripts/sysmem.py (macOS; empty elsewhere).
 
 Phase 4 additions are read only if present (getattr-guarded), so the same
 script gives the Phase 3 baseline: ``model.snapshot()``, ``model.ambient`` and
-its stats or snapshot, and the time spent in its selection method if one of
-the known names exists. Saves measurements/<prefix>-character-benchmark-*.json.
+its stats or snapshot, and the ambient selection latency and clip count from
+``model.snapshot().ambient`` (per phase). Saves measurements/<prefix>-character-benchmark-*.json.
 Nothing about the user is recorded.
 """
 
@@ -106,10 +109,24 @@ class Instruments:
         self.transitions: list[tuple[float, str, str, str]] = []
         self.frame_wrapped = False
         self.selection_method: str | None = None
+        self.wakeups: Counter[str] = Counter()  # timeouts per overlay timer
         app.bus.subscribe(CharacterStateChanged, self._on_transition)
         self._wrap_frames()
         self._wrap_paint()
         self._wrap_selection()
+        self._count_timers()
+
+    def _count_timers(self) -> None:
+        """Count timeouts of the overlay's timers (an extra slot; the
+        overlay's own slots are untouched)."""
+        overlay = self.app.overlay
+        for name in ("_deadline_timer", "_frame_timer", "_settle_timer"):
+            timer = getattr(overlay, name, None)
+            if timer is None:
+                continue
+            key = name.strip("_").removesuffix("_timer")
+            self.wakeups[key] = 0
+            timer.timeout.connect(lambda key=key: self.wakeups.update((key,)))
 
     def _on_transition(self, e: CharacterStateChanged) -> None:
         cause = getattr(e, "cause", None)
@@ -217,6 +234,16 @@ def optional_character_stats(app: MoyenaApp) -> dict[str, Any]:
     return out
 
 
+def ambient_counters(app: MoyenaApp) -> tuple[int, float, float] | None:
+    """(selections, total us, max us) from the Phase 4 ambient director."""
+    snapshot = getattr(app.model, "snapshot", None)
+    ambient = getattr(snapshot(), "ambient", None) if callable(snapshot) else None
+    latency = getattr(ambient, "latency", None)
+    if latency is None:
+        return None
+    return latency.count, latency.total_us, latency.max_us
+
+
 def phase(
     app: MoyenaApp,
     inst: Instruments,
@@ -232,6 +259,8 @@ def phase(
     probe = LagProbe() if lag_probe else None
     f0, p0, t0, s0 = inst.mark()
     ticks0 = app.overlay.frame_ticks
+    wake0 = Counter(inst.wakeups)
+    amb0 = ambient_counters(app)
     timer_samples: list[bool] = []
     rss: list[float] = []
     loop = QEventLoop()
@@ -299,6 +328,18 @@ def phase(
         "selection": ms_stats(inst.selection_seconds[s0:]),
         "character_state_at_end": app.model.state.value,
     }
+    woke = {k: inst.wakeups[k] - wake0.get(k, 0) for k in inst.wakeups}
+    out["timer_wakeups"] = woke
+    out["timer_wakeups_per_hour"] = {k: round(v / wall * 3600.0) for k, v in woke.items()}
+    amb1 = ambient_counters(app)
+    if amb0 is not None and amb1 is not None:
+        n = amb1[0] - amb0[0]
+        out["ambient"] = {
+            "clips": n,
+            "clips_per_hour": round(n / wall * 3600.0, 1),
+            "selection_mean_us": round((amb1[1] - amb0[1]) / n, 1) if n else None,
+            "selection_max_us_so_far": round(amb1[2], 1),
+        }
     return out
 
 
