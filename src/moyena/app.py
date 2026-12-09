@@ -44,8 +44,6 @@ from moyena.ui.tray import ControlMenu, Tray, character_icon
 
 log = logging.getLogger(__name__)
 
-SWITCH_SETTLE_MS = 180
-
 _CAMERA_STATUS = {
     CameraState.DISABLED: "off",
     CameraState.AWAITING_PERMISSION: "waiting for permission",
@@ -342,20 +340,15 @@ class MoyenaApp:
         self.overlay.sync()
 
     def _watch_switches(self) -> None:
-        """macOS: a little arrival when the user switches app or desktop. A
-        swipe sends a Space change and an app activation close together; the
-        short delay folds them into one and lets the new Space settle."""
-        self._switch_timer = QTimer(self.qt)
-        self._switch_timer.setSingleShot(True)
-        self._switch_timer.setInterval(SWITCH_SETTLE_MS)
-        self._switch_timer.timeout.connect(self._on_switched)
-        self.switches = SwitchWatcher(self._switch_timer.start)
+        """macOS: a jump the moment the user switches app or desktop. A swipe
+        sends a Space change and an app activation close together; the first
+        plays the jump at once and the clip's 1 s cooldown absorbs the second."""
+        self.switches = SwitchWatcher(self._on_switched)
         if QGuiApplication.platformName() == "cocoa":  # not under offscreen tests
             self.switches.start()
         self.lifecycle.add_shutdown_hook("stop switch watcher", self._stop_switch_watcher)
 
     def _stop_switch_watcher(self) -> None:
-        self._switch_timer.stop()
         self.switches.stop()
 
     def _on_switched(self) -> None:

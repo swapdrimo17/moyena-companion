@@ -224,8 +224,9 @@ class AmbientDirector:
         switch) now. Returns None if it started, else why it was refused.
 
         Unlike ``preview`` this respects the context (quiet, calm, locked
-        screen) and the behaviour's cooldown, and it never cuts a running
-        flourish: the character is already moving, so it is not needed.
+        screen) and the behaviour's cooldown. It cuts whatever ambient clip is
+        running (the renderer blends out of it), because the arrival must start
+        the moment the user lands on the new screen.
         """
         behaviour = self._by_id.get(behaviour_id)
         if behaviour is None or not behaviour.on_demand:
@@ -238,9 +239,6 @@ class AmbientDirector:
         started = self._last_started.get(behaviour_id)
         if started is not None and now - started < behaviour.cooldown:
             return "cooldown"
-        clip = self._clip
-        if clip is not None and clip.behaviour.flourish and now < clip.end:
-            return f"busy with {clip.behaviour.id}"
         self._draws += 1
         self.last_selection = Selection(
             behaviour_id, (), False, False, self.seed, self._draws - 1, 0.0, source="event"

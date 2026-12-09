@@ -1,7 +1,8 @@
-"""The arrival: a little jump and glance when the user switches app or desktop."""
+"""The arrival: one jump, at once, when the user switches app or desktop."""
 
 from __future__ import annotations
 
+import itertools
 import os
 from pathlib import Path
 
@@ -89,20 +90,24 @@ def test_a_burst_of_switches_plays_it_once(model: CharacterModel, clock: FakeClo
     assert model.arrive() is None
 
 
-def test_arrival_does_not_cut_a_running_flourish(model: CharacterModel) -> None:
+def test_arrival_starts_at_once_even_during_a_flourish(model: CharacterModel) -> None:
     assert model.preview("hop")
-    assert model.arrive() == "busy with hop"
-    assert playing(model) == "hop"
+    assert model.arrive() is None
+    assert playing(model) == "arrive"
 
 
 def test_arrival_jumps_and_lands_at_rest() -> None:
     poses = [ARRIVE.curve(i / 400, 0.0, False) for i in range(401)]
     assert 0.1 < max(p.lift for p in poses) <= 0.15  # inside BOUNCE_FRACTION
     assert poses[0].lift == 0.0 and poses[-1].lift == 0.0
-    assert abs(poses[-1].squash - 1.0) < 0.01 and abs(poses[-1].look) < 0.01
-    assert any(p.look > 0.5 for p in poses) and any(p.look < -0.5 for p in poses)
-    mirrored = [ARRIVE.curve(i / 400, 0.0, True).look for i in range(401)]
-    assert mirrored[300] == pytest.approx(-poses[300].look)
+    assert abs(poses[-1].squash - 1.0) < 0.01 and all(p.look == 0.0 for p in poses)
+    # One jump, starting at once: no crouch before take-off, a single air phase.
+    assert poses[4].lift > 0.0
+    pairs = list(itertools.pairwise(poses))
+    assert sum(1 for a, b in pairs if a.lift == 0 < b.lift) == 1
+    assert max(p.squash for p in poses) > 1.05  # landing squash
+    assert max(abs(b.lift - a.lift) + abs(b.squash - a.squash) for a, b in pairs) < 0.01
+    assert 0.5 <= ARRIVE.duration[0] <= ARRIVE.duration[1] <= 0.7
 
 
 # -- the macOS switch watcher -----------------------------------------------------
@@ -173,7 +178,12 @@ def test_app_plays_the_arrival_after_a_switch(tmp_path: Path) -> None:
         assert not app.switches.running  # offscreen: the watcher is not started
         played: list[str | None] = []
         real = app.model.arrive
-        app.model.arrive = lambda: played.append(real()) or played[-1]  # type: ignore[method-assign]
+
+        def counted() -> str | None:
+            played.append(real())
+            return played[-1]
+
+        app.model.arrive = counted  # type: ignore[method-assign]
         app.overlay.hide()
         app._on_switched()
         assert played == []  # nothing to show while hidden

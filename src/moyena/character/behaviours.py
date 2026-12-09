@@ -186,36 +186,24 @@ def _hop(p: float, t: float, _m: bool) -> Pose:
     return Pose(lift, 1.0 + dev + breath(t) * (1.0 - settle), eyes)
 
 
-# The arrival, played when the user switches app or desktop and the character
-# is seen on the new screen: a deep crouch, one big spring with a stretch, a
-# landing squash, a small rebound, then a quick glance to one side and the
-# other ("where are we now?"). The highest point stays inside BOUNCE_FRACTION.
-_ARRIVE_HEIGHTS = (0.13, 0.045)
+# The arrival, played the moment the user switches app or desktop: one jump
+# straight away (no crouch first, so there is no visible delay), a landing
+# squash, and back to rest. Rimo asked for "one jump immediately". The highest
+# point stays inside BOUNCE_FRACTION.
+_ARRIVE_HEIGHT = 0.13
 _ARRIVE_SEGMENTS: tuple[tuple[str, float, float], ...] = (
-    ("ground", 0.55, 0.1),  # crouch
-    ("air", 1.0, _ARRIVE_HEIGHTS[0]),
-    ("ground", 0.5, 0.1),  # landing squash
-    ("air", math.sqrt(_ARRIVE_HEIGHTS[1] / _ARRIVE_HEIGHTS[0]), _ARRIVE_HEIGHTS[1]),
-    ("ground", 0.4, 0.04),
+    ("air", 1.0, _ARRIVE_HEIGHT),
+    ("ground", 0.45, 0.09),  # landing squash, easing back to rest
 )
-_ARRIVE_JUMP_END = 0.62  # progress at which the hops are done and the glance starts
 
 
-def _arrive(p: float, t: float, mirrored: bool) -> Pose:
+def _arrive(p: float, t: float, _m: bool) -> Pose:
     p = min(max(p, 0.0), 1.0)
-    if p < _ARRIVE_JUMP_END:
-        q = p / _ARRIVE_JUMP_END
-        lift, dev = _hops(q, _ARRIVE_SEGMENTS)
-        air = lift / _ARRIVE_HEIGHTS[0]
-        fade = smoothstep(q / 0.1)
-        eyes = "wide" if q < 0.12 else "happy"
-        stretch = 1.0 + 0.06 * air
-        return Pose(lift, 1.0 + dev + breath(t) * (1.0 - fade), eyes, stretch=stretch)
-    q = (p - _ARRIVE_JUMP_END) / (1.0 - _ARRIVE_JUMP_END)
-    side = -1.0 if mirrored else 1.0
-    look = side * (0.8 * bump(q, 0.0, 0.5) - 0.8 * bump(q, 0.45, 0.95))
-    back = smoothstep(q / 0.3)  # breathing eases back in
-    return Pose(0.0, 1.0 + breath(t) * back, "open", look=look)
+    lift, dev = _hops(p, _ARRIVE_SEGMENTS)
+    stretch = 1.0 + 0.06 * (lift / _ARRIVE_HEIGHT)  # a little taller in the air
+    settle = smoothstep(p / 0.06) * smoothstep((1.0 - p) / 0.15)
+    eyes = "happy" if 0.02 < p < 0.96 else "open"
+    return Pose(lift, 1.0 + dev + breath(t) * (1.0 - settle), eyes, stretch=stretch)
 
 
 def _doze(p: float, t: float, _m: bool) -> Pose:
@@ -321,9 +309,9 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
     ),
     AmbientBehaviour(
         "arrive",
-        duration=(1.3, 1.5),
+        duration=(0.55, 0.65),
         base_weight=1.0,
-        cooldown=4.0,  # a burst of switches plays it once, not once per swipe
+        cooldown=1.0,  # one swipe sends two notifications; this plays it once
         curve=_arrive,
         requires=_SCREEN,
         interruption=Interruption.FINISH,  # stopping mid-air looks broken
