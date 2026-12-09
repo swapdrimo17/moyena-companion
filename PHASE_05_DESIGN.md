@@ -10,7 +10,8 @@ Status: proposal, updated for the architect's Phase 5 brief.
 |---|---|---|
 | 5A | Appearance and expressions (sections 5.2, 5.3) | being built per the brief |
 | 5B | Movement (section 5.5) | being built per the brief |
-| 5C | Conversation: [CONVERSATION_ARCHITECTURE.md](CONVERSATION_ARCHITECTURE.md); voice as a separate proposal: [PUSH_TO_TALK_PROPOSAL.md](PUSH_TO_TALK_PROPOSAL.md) | design only, awaiting architect review |
+| 5C | Conversation: [CONVERSATION_ARCHITECTURE.md](CONVERSATION_ARCHITECTURE.md) | design only, awaiting architect review |
+| 5D | Voice (push-to-talk, spoken replies): [PUSH_TO_TALK_PROPOSAL.md](PUSH_TO_TALK_PROPOSAL.md) | proposal only, separate approval |
 
 ## 1. Where Phase 4 leaves us
 
@@ -82,9 +83,9 @@ The architect's brief added conversation to Phase 5 as a design. The full design
 - **Text chat.** A small focusable chat window, opened by the user. Replies appear in a plain-text speech bubble beside the character and stream in as they are generated. The user can stop a reply at any time. Drag, pause, hide or a new message cancels it.
 - **Structured replies as untrusted proposals.** Every reply is JSON with these fields:
   - `expression`: one of the 12;
-  - `action`: from a small allowlist;
-  - `confidence`: a label;
-  - `text`: 240 characters at most.
+  - `text`: 240 characters at most;
+  - `animation`: from a small allowlist, or none;
+  - `suggestion`: a closed list of app actions that do nothing until the user confirms, or none.
 
   A validator, the transition table and the expression and behaviour rules each check the proposal. The model has no tools and can't touch the camera, privacy settings, modes, window position or anything outside the character.
 - **One new state, no new machine.** `CONVERSING` sits in the INTERACTING mode (priority 80), with rows in `transitions.TABLE`. Each turn is an `InteractionKind.REPLY` request in the existing ledger. Proactive greetings and break offers wait while a conversation is open.
@@ -92,8 +93,8 @@ The architect's brief added conversation to Phase 5 as a design. The full design
   - canned local phrases;
   - a local model in a child process;
   - Apple's on-device Foundation Models;
-  - an opt-in cloud provider. It is off by default, needs per-provider consent, keeps its key in the Keychain, shows a visible indicator, and never takes over silently when local inference fails.
-- **Context.** Coarse, allowlisted words only: time of day, session length bucket, activity, and the character's own state. Camera-based presence and fatigue words are included only with a separate opt-in and never go to the cloud. Never included: frames, landmarks, measurements, screen contents, app names, window titles or keystrokes.
+  - an opt-in OpenAI-compatible endpoint. It is off by default, needs per-endpoint consent, keeps its key in the Keychain, shows a visible indicator, and never takes over silently when local inference fails.
+- **Context.** Coarse, allowlisted words only: time of day, session length bucket, activity, the character's own state and a few user preferences. Nothing derived from the camera, no human-state estimates, no frames, landmarks, measurements, screen contents, app names, window titles or keystrokes.
 - **Local models on 8 GB, ranked:**
   1. Apple Foundation Models, if available and within budget;
   2. Qwen3.5-2B Q4_K_M (1.28 GB) on llama.cpp with the camera off, and Qwen3.5-0.8B (528 MB) with the camera on;
@@ -101,14 +102,15 @@ The architect's brief added conversation to Phase 5 as a design. The full design
 
   Budgets: model ceiling 1.6 GB with the camera off (2.0 GB hard), 0.8 GB with it on (1.0 GB hard). First token 1.0 s or less (p50, warm). At least 15 tok/s. A memory-pressure gate refuses to load and falls back to canned replies. The camera is never switched off to make room.
 - **Logging.** No conversation text in logs at any level. History is in memory only: 6 turns, cleared on quit.
-- **Rollout.** Starts with a measurement spike on Rimo's Mac (5C.0), then UI and canned replies (5C.1), then the on-device provider (5C.2). Cloud (5C.3) and push-to-talk (5C.4) need separate approval.
+- **Rollout.** Starts with a measurement spike on Rimo's Mac (5C.0), then UI and labelled predefined replies (5C.1), then the on-device provider (5C.2). The OpenAI-compatible endpoint (5C.3) and voice (Phase 5D) need separate approval.
 
-**Voice** is a separate proposal, [PUSH_TO_TALK_PROPOSAL.md](PUSH_TO_TALK_PROPOSAL.md):
+**Voice** is the separate Phase 5D proposal, [PUSH_TO_TALK_PROPOSAL.md](PUSH_TO_TALK_PROPOSAL.md):
 
 - push-to-talk only, never always listening;
 - on-device speech-to-text, preferably Apple's `SpeechTranscriber`;
+- optional spoken replies with the system voice, mouth synced to speech, stopped by any user action;
 - no audio stored;
-- no microphone code until its approvals are given.
+- no microphone or speech code until its approvals are given.
 
 ## 3. Architecture changes
 
@@ -137,5 +139,5 @@ Building LLM integration, voice or microphone access, screen understanding, emot
 2. Whether the opt-in local behaviour log is acceptable.
 3. How often the character may roll across the screen, and whether it should be on by default (Rimo wants it; the Phase 4 hour said the current, still character does not distract).
 4. How long the real-use tuning period should be before tuning starts.
-5. Conversation (5C): the open questions in [CONVERSATION_ARCHITECTURE.md](CONVERSATION_ARCHITECTURE.md), section 19. The first ones to settle are provider order, camera-on behaviour and whether camera-based context may be used at all.
-6. Push-to-talk: whether it is wanted, and the approvals in [PUSH_TO_TALK_PROPOSAL.md](PUSH_TO_TALK_PROPOSAL.md), section 9.
+5. Conversation (5C): the open questions in [CONVERSATION_ARCHITECTURE.md](CONVERSATION_ARCHITECTURE.md), section 23. The first ones to settle are provider order, camera-on behaviour and the suggestion list.
+6. Voice (5D): whether it is wanted, and the approvals in [PUSH_TO_TALK_PROPOSAL.md](PUSH_TO_TALK_PROPOSAL.md), section 12.
