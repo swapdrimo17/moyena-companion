@@ -278,6 +278,13 @@ class CharacterModel:
         if self._director is not None:
             self._director.set_preferences(hop_frequency=hop_frequency, arrival=arrival)
 
+    def set_movement(self, frequency: str | None) -> None:
+        """Phase 5B: None keeps the character stationary; a frequency level lets
+        the ambient selector choose short explorations (see
+        AmbientDirector.set_movement)."""
+        if self._director is not None:
+            self._director.set_movement(frequency)
+
     def set_ambient_suspended(self, suspended: bool) -> bool:
         """Stop choosing ambient clips while the character cannot be seen
         (hidden, covered, locked screen). True if the deadline changed."""

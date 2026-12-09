@@ -27,7 +27,8 @@ from moyena.state.schema import ActivityState, ComputerState
 from tests.conftest import FakeClock, Recorder
 
 S = CharacterState
-FLOURISHES = {b.id for b in CATALOGUE if b.flourish and not b.on_demand}
+# Explore (Phase 5B) is opt-in: a default director never chooses it.
+FLOURISHES = {b.id for b in CATALOGUE if b.flourish and not b.on_demand and b.id != "explore"}
 
 
 def make(clock: FakeClock, bus: EventBus | None = None, seed: int = 1) -> CharacterModel:
