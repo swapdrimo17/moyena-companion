@@ -170,9 +170,6 @@ class OverlayWindow(QWidget):
         self._explore_enabled = False
         self._explore_key: int | None = None  # model revision of the last explore clip seen
         self._wandered = False  # a trip has moved the window since the user placed it
-        renderer.blender = MotionBlender(
-            renderer.blender.duration, lambda: self.locomotion.pose_motion(time.monotonic())
-        )
 
     # -- geometry --------------------------------------------------------
 
@@ -343,8 +340,19 @@ class OverlayWindow(QWidget):
         off while exploring lets the trip settle where it is."""
         self._explore_enabled = enabled
         self.locomotion.range_fraction = range_fraction
+        if enabled:
+            self._ensure_motion_layer()
         if self.locomotion.moving:
             self.sync()
+
+    def _ensure_motion_layer(self) -> None:
+        """Put the motion on the pose from now on. Not done until movement is
+        first used, so a stationary character paints exactly as before."""
+        if not isinstance(self._renderer.blender, MotionBlender):
+            self._renderer.blender = MotionBlender(
+                self._renderer.blender.duration,
+                lambda: self.locomotion.pose_motion(time.monotonic()),
+            )
 
     @property
     def resting_position(self) -> Point:
@@ -372,6 +380,8 @@ class OverlayWindow(QWidget):
             and self._model.state is CharacterState.IDLE
             and self._press_global is None
         )
+        if can_roll:
+            self._ensure_motion_layer()
         if can_roll and self.locomotion.go_home(now, pos, areas) is not None:
             log.info("Movement: rolling back to the resting place")
             self.sync()

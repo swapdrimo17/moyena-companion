@@ -33,7 +33,7 @@ from moyena.core.event_bus import EventBus
 from moyena.core.events import CharacterState
 from moyena.state.schema import ActivityState
 from moyena.ui.overlay import MotionBlender, OverlayWindow
-from moyena.ui.renderer import CharacterRenderer
+from moyena.ui.renderer import CharacterRenderer, PoseBlender
 from tests.conftest import FakeClock
 
 S = CharacterState
@@ -144,15 +144,20 @@ def test_stationary_by_default_even_when_explore_plays(rig: Rig) -> None:
     assert rig.overlay.locomotion.pose_motion(rig.clock.now) is None  # the pose is untouched
 
 
-def test_the_renderer_blender_layers_motion() -> None:
+def test_the_motion_layer_is_installed_only_once_movement_is_used() -> None:
     create_qt_app([])
     model = CharacterModel(EventBus(), ambient=True, seed=1)
     renderer = CharacterRenderer()
     window = OverlayWindow(model, renderer, height=120, idle_fps=24, active_fps=60)
     try:
+        # Stationary: the renderer's own blender, so it paints exactly as before.
+        assert type(renderer.blender) is PoseBlender
+        window.set_movement(True)
         assert isinstance(renderer.blender, MotionBlender)
         pose = renderer.blender.pose(1, Pose(0.0, 1.0, "open"), 0.0)
-        assert pose == Pose(0.0, 1.0, "open")
+        assert pose == Pose(0.0, 1.0, "open")  # nothing to add before the first roll
+        window.set_movement(False)
+        assert isinstance(renderer.blender, MotionBlender)  # keeps the body's angle
     finally:
         window.shutdown()
 
