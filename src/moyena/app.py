@@ -269,7 +269,9 @@ class MoyenaApp:
     def toggle_quiet(self) -> None:
         self.state.set_quiet(not self.state.quiet)
         self.menu.refresh_quiet(self.state.quiet)
-        if self.state.quiet and self.model.dismiss_suggestion():
+        # Quiet mode withdraws an offer on screen; that is not the user's "not
+        # now", so it ends CANCELLED and no dismissal snooze is applied.
+        if self.state.quiet and self.model.withdraw_suggestion():
             self.overlay.sync()
         if self.model.set_context(quiet=self.state.quiet):
             self.overlay.sync()
