@@ -22,7 +22,7 @@ from moyena.character.movement import Point, Rect, Size, constrain, restore_posi
 from moyena.character.state import CharacterModel
 from moyena.core.events import CharacterState
 from moyena.ui.macos import IS_MACOS, float_above_all_spaces
-from moyena.ui.renderer import BLEND_SECONDS, CharacterRenderer
+from moyena.ui.renderer import SETTLE_SECONDS, CharacterRenderer
 
 log = logging.getLogger(__name__)
 
@@ -198,7 +198,8 @@ class OverlayWindow(QWidget):
             # Nothing would be drawn: covered, on a locked screen, hidden or paused.
             self._frame_timer.stop()
             if self.isVisible() and self.is_exposed():
-                self._settle_until = time.monotonic() + BLEND_SECONDS
+                # Long enough for the pose and the expression blends to finish.
+                self._settle_until = time.monotonic() + SETTLE_SECONDS
                 self._settle_timer.start(self._active_interval)
             else:
                 self._settle_timer.stop()

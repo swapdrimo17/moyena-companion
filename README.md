@@ -67,6 +67,12 @@ Camera and turn the camera on again.
 - Its temperament is in the `[character]` table of the config file: `energy`,
   `curiosity`, `sleepiness` and `restraint`, each from 0 to 1. The default is
   calm, a little curious and very restrained.
+- Its face changes with what it is doing (excited when it hops, curious when
+  it looks around, sleepy when it dozes, playful when clicked). These are the
+  character's own expressions, never a reading of yours.
+- **Appearance** (menu), or `skin` in `[character]`: `classic` (the default),
+  or one of three prototype looks, `jelly_mochi`, `fluffy_puff` and
+  `cosmic_bubble`, whose artwork is not final yet.
 - With `--diagnostics`, the diagnostics window has a **Character** tab that
   shows why it chose what it is doing, plus a developer preview that plays a
   single animation.
