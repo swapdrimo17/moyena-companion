@@ -250,6 +250,13 @@ SCENARIO: list[Scene] = [
         requires="model.preview",
         stills=((1.3, "03-stretching"),),
     ),
+    Scene(
+        "Excited little hops, in place (developer preview)",
+        3.0,
+        preview("hop"),
+        requires="model.preview",
+        stills=((0.4, "03b-hopping"),),
+    ),
     Scene("A click: a short reaction", 2.5, call("model.click"), stills=((0.35, "04-click"),)),
     Scene(
         "Dragged: held while it moves, then put down",
