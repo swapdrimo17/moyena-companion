@@ -19,6 +19,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
 
 from moyena import config as config_mod
+from moyena.appearance.skins import skin_named
 from moyena.character.movement import Point
 from moyena.character.perception_reactions import PerceptionReactions
 from moyena.character.state import CharacterModel
@@ -91,7 +92,7 @@ class MoyenaApp:
         self.bus = EventBus()
         self.lifecycle = Lifecycle(self.bus)
         self.model = self._create_model()
-        self.renderer = CharacterRenderer()
+        self.renderer = CharacterRenderer(skin_named(self.config.character.skin))  # Phase 5A
 
         qt_app.setQuitOnLastWindowClosed(False)
         qt_app.setApplicationName("Moyena")
@@ -203,6 +204,7 @@ class MoyenaApp:
             on_hop_frequency=self.set_hop_frequency,
             on_toggle_arrival=self.toggle_arrival,
             on_toggle_window_mode=self.toggle_window_mode if IS_MACOS else None,
+            on_skin=self.set_skin,  # Phase 5A
         )
         menu.refresh_quiet(prefs.quiet_mode)
         menu.refresh_calm(self.config.character.calm_mode)
@@ -211,6 +213,7 @@ class MoyenaApp:
             arrival=self.config.character.arrival_jump,
         )
         menu.refresh_window_mode(self.config.window_mode)
+        menu.refresh_skin(self.renderer.skin.id)  # Phase 5A
         menu.refresh_break_reminder(prefs.break_reminder, prefs.break_reminder_minutes)
         return menu
 
@@ -328,6 +331,22 @@ class MoyenaApp:
         self.model.set_preferences(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
         self.menu.refresh_animation(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
         log.info("Hops %s; arrival jump %s", ch.hop_frequency, "on" if ch.arrival_jump else "off")
+
+    # -- Phase 5A: appearance --------------------------------------------
+
+    def set_skin(self, skin_id: str) -> None:
+        """Switch the character's appearance preset and save it. Behaviour,
+        expression and blinking carry on unchanged."""
+        skin = skin_named(skin_id)
+        self.renderer.set_skin(skin)
+        self.config = self.config.with_character(skin=skin.id)
+        self.menu.refresh_skin(skin.id)
+        self.tray.set_icon(character_icon(self.renderer))
+        self.overlay.update()
+        self._save_config_now("skin")
+        log.info("Skin %s", skin.id)
+
+    # --------------------------------------------------------------------
 
     def toggle_window_mode(self) -> None:
         mode = "floating" if self.config.window_mode == "always_visible" else "always_visible"

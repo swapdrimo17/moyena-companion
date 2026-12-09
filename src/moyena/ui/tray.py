@@ -9,6 +9,7 @@ from PySide6.QtCore import QObject, QPoint, Qt
 from PySide6.QtGui import QAction, QActionGroup, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
+from moyena.appearance.skins import SKINS
 from moyena.character.behaviours import HOP_FREQUENCIES
 from moyena.core.events import CharacterState
 from moyena.ui.renderer import CharacterRenderer
@@ -49,6 +50,7 @@ class ControlMenu(QObject):
         on_hop_frequency: Callable[[str], None] | None = None,
         on_toggle_arrival: Callable[[], None] | None = None,
         on_toggle_window_mode: Callable[[], None] | None = None,
+        on_skin: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__()
         self.menu = QMenu()
@@ -80,6 +82,7 @@ class ControlMenu(QObject):
             self.calm_action = self._checkable("Calm Mode", on_toggle_calm)
             self.calm_action.setToolTip("Only breathing and blinking; no other idle animation")
         self._add_animation_items(on_hop_frequency, on_toggle_arrival, on_toggle_window_mode)
+        self.skin_actions = {} if on_skin is None else self._add_skin_items(on_skin)
         if on_reset_baseline is not None:
             self.reset_baseline_action = QAction("Forget What Moyena Learned", self.menu)
             self.reset_baseline_action.setToolTip(
@@ -131,6 +134,30 @@ class ControlMenu(QObject):
                 "On: above every app, full-screen ones included. "
                 "Off: a gentler level, below menus, dialogs and alerts"
             )
+
+    # -- Phase 5A: appearance ------------------------------------------------
+
+    def _add_skin_items(self, on_skin: Callable[[str], None]) -> dict[str, QAction]:
+        """An Appearance submenu; prototypes are marked as such."""
+        actions: dict[str, QAction] = {}
+        appearance = self.menu.addMenu("Appearance")
+        group = QActionGroup(appearance)
+        for skin_id, skin in SKINS.items():
+            label = skin.name if skin.approved else f"{skin.name} (prototype)"
+            action = QAction(label, appearance)
+            action.setCheckable(True)
+            action.setToolTip(skin.description)
+            action.triggered.connect(lambda _c=False, sid=skin_id: on_skin(sid))
+            group.addAction(action)
+            appearance.addAction(action)
+            actions[skin_id] = action
+        return actions
+
+    def refresh_skin(self, skin_id: str) -> None:
+        if skin_id in self.skin_actions:
+            self.skin_actions[skin_id].setChecked(True)
+
+    # -------------------------------------------------------------------------
 
     def _checkable(self, text: str, on_toggle: Callable[[], None]) -> QAction:
         action = QAction(text, self.menu)
@@ -193,6 +220,11 @@ class Tray:
         self._icon.setToolTip("Moyena")
         self._icon.setContextMenu(menu.menu)
         self._icon.show()
+
+    def set_icon(self, icon: QIcon) -> None:
+        """Phase 5A: the icon follows the chosen skin."""
+        if self._icon is not None:
+            self._icon.setIcon(icon)
 
     def close(self) -> None:
         if self._icon is not None:
