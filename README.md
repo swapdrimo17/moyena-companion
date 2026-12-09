@@ -56,6 +56,17 @@ Camera and turn the camera on again.
 - Paused: the character sleeps and does no animation work.
 - Hidden: the window is gone and no timers run. Show it again from the menu bar icon.
 - `Ctrl+C` in the terminal or `kill <pid>` (SIGTERM) shuts down cleanly.
+- Left alone, it breathes and blinks, and every half minute or so it looks
+  around, stretches, fidgets or dozes off. These are the character's own
+  behaviours. They say nothing about you.
+- **Calm Mode** (menu) keeps it to breathing and blinking. **Quiet Mode** also
+  turns off the livelier movements and any break or welcome-back offers.
+- Its temperament is in the `[character]` table of the config file: `energy`,
+  `curiosity`, `sleepiness` and `restraint`, each from 0 to 1. The default is
+  calm, a little curious and very restrained.
+- With `--diagnostics`, the diagnostics window has a **Character** tab that
+  shows why it chose what it is doing, plus a developer preview that plays a
+  single animation.
 
 ## Files it writes
 
