@@ -2,6 +2,7 @@
 
 Usage:  QT_QPA_PLATFORM=offscreen uv run python scripts/record_demo.py OUT.mp4
             [--fps 30] [--height 340] [--size 960x540] [--stills DIR] [--h264] [--list]
+            [--skin ID]
 
 Renders ONLY the character overlay widgets (``QWidget.grab()``, which paints
 the widget itself; never the screen, never the camera) frame by frame onto a
@@ -42,6 +43,7 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
 import moyena.ui.overlay as overlay_module
+from moyena.appearance.skins import skin_named
 from moyena.character.personality import Personality
 from moyena.character.state import CharacterModel
 from moyena.core.event_bus import EventBus
@@ -68,6 +70,9 @@ class VirtualClock:
 
     def monotonic(self) -> float:  # lets it stand in for the ``time`` module
         return self.now
+
+
+SKIN_ID: str | None = None  # set by --skin
 
 
 @dataclass
@@ -106,9 +111,10 @@ class Demo:
         model = CharacterModel(
             self.bus, clock=self.clock, ambient=True, personality=personality, seed=seed
         )
-        overlay = OverlayWindow(
-            model, CharacterRenderer(), height=self.height, idle_fps=24, active_fps=60
-        )
+        renderer = CharacterRenderer()
+        if SKIN_ID is not None:
+            renderer.set_skin(skin_named(SKIN_ID))
+        overlay = OverlayWindow(model, renderer, height=self.height, idle_fps=24, active_fps=60)
         return Character(model, overlay, label)
 
     def update(self) -> None:
@@ -466,7 +472,10 @@ def main() -> int:
     ap.add_argument("--stills", type=Path, help="also save PNG stills here")
     ap.add_argument("--h264", action="store_true", help="re-encode with ffmpeg (H.264)")
     ap.add_argument("--list", action="store_true", help="list the scenario and exit")
+    ap.add_argument("--skin", help="skin id (default: the renderer's default, classic)")
     args = ap.parse_args()
+    global SKIN_ID  # noqa: PLW0603 - a script-level option read by Demo.character
+    SKIN_ID = args.skin
     if args.list or args.out is None:
         for s in SCENARIO:
             extra = f"  (needs {s.requires})" if s.requires else ""
