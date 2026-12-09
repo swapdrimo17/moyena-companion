@@ -1,13 +1,16 @@
-"""Placeholder character drawing.
-
-The character is an original, temporary vector design (a rounded "pebble"
-with eyes). It is drawn in logical pixels with antialiasing, so Qt renders it
-sharply at any device pixel ratio, including Retina.
+"""Character drawing: pose + expression + blink, drawn in a skin.
 
 Poses come from pure functions: ``pose_for`` for each state (ambient
 behaviours supply their own curves) and ``blend_poses`` for the short blend
 from the pose actually on screen to the next one, so a switch, including an
 interruption half-way through a movement, never jumps.
+
+Appearance is separate from behaviour (``moyena.appearance``): the skin is the
+artwork, the expression comes from the character's own state and behaviour
+and blends on its own clock, and blinking is a third, independent layer on
+top. ``skin_painter`` is the QPainter backend that draws them. Everything is
+vector-drawn in logical pixels with antialiasing, so Qt renders it sharply at
+any device pixel ratio, including Retina.
 """
 
 from __future__ import annotations
@@ -16,16 +19,31 @@ import math
 from collections.abc import Hashable
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QRadialGradient
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 
+from moyena.appearance.expressions import (
+    EXPRESSION_BLEND_SECONDS,
+    FACES,
+    Blinker,
+    Expression,
+    ExpressionBlender,
+    apply_pose_eyes,
+    blink_closure,
+    expression_for,
+)
+from moyena.appearance.schema import Face, Skin
+from moyena.appearance.skins import DEFAULT_SKIN, SKINS
 from moyena.character.ambient import AmbientView
 from moyena.character.behaviours import pose_of
 from moyena.character.pose import BREATH_PERIOD, Pose, breath, smoothstep
 from moyena.core.events import Awareness, CharacterState
+from moyena.ui.skin_painter import LOOK_TRAVEL, SkinArt, draw_face
 
 __all__ = [
     "BLEND_SECONDS",
     "BREATH_PERIOD",
+    "LOOK_TRAVEL",
+    "SETTLE_SECONDS",
     "CharacterRenderer",
     "Pose",
     "PoseBlender",
@@ -33,12 +51,7 @@ __all__ = [
     "pose_for",
 ]
 
-BODY = QColor(126, 200, 180)
-BODY_DARK = QColor(70, 140, 128)
-OUTLINE = QColor(40, 70, 66)
-EYE = QColor(30, 40, 45)
-CHEEK = QColor(240, 140, 150, 150)
-SHADOW = QColor(0, 0, 0, 60)
+OUTLINE = QColor(40, 70, 66)  # speech bubble
 CAMERA_ON = QColor(52, 199, 89)  # green: the camera is in use
 CAMERA_PROBLEM = QColor(255, 159, 10)  # amber: camera enabled but not working
 
@@ -46,7 +59,10 @@ BLINK_PERIOD = 4.2
 BLINK_LENGTH = 0.14
 BOUNCE_FRACTION = 0.15
 BLEND_SECONDS = 0.15  # pose blend on every behaviour or state switch (120-200 ms)
-LOOK_TRAVEL = 1.1  # how far the pupils move at full gaze, in eye radii
+# After the frame timer stops (pause), the overlay keeps painting this long so
+# both the pose and the expression blends finish.
+SETTLE_SECONDS = max(BLEND_SECONDS, EXPRESSION_BLEND_SECONDS)
+LID_SECONDS = 0.09  # eyes closed by a behaviour (doze, sleep) shut or open over this
 
 
 def pose_for(
@@ -144,13 +160,37 @@ class PoseBlender:
 
 
 class CharacterRenderer:
-    def __init__(self) -> None:
+    """Draws the character: pose (from the state or ambient behaviour, blended),
+    expression (from the character's own state, blended), blink (independent)
+    and skin. ``skin`` defaults to the classic pebble; ``seed`` seeds the
+    blink timing."""
+
+    def __init__(self, skin: Skin | None = None, *, seed: int | None = None) -> None:
         self.blender = PoseBlender()
+        self.expressions = ExpressionBlender()
+        self.blinker = Blinker(seed)
+        self._art = SkinArt(skin if skin is not None else SKINS[DEFAULT_SKIN])
+        self._lid = 0.0  # eyelid closure asked for by the pose, eased
+        self._lid_t: float | None = None
+        self._state: CharacterState | None = None
+        self._state_since = 0.0
+        self.expression = Expression.NEUTRAL  # last expression drawn by the overlay
+        self.closure = 0.0  # last eyelid closure drawn by the overlay (blink layer)
+
+    @property
+    def skin(self) -> Skin:
+        return self._art.skin
+
+    def set_skin(self, skin: Skin) -> None:
+        """Switch artwork. Pose, expression and blink carry on unchanged."""
+        if skin is not self._art.skin:
+            self._art = SkinArt(skin)
 
     def body_rect(self, width: float, height: float) -> QRectF:
         """Body bounds at rest, used for drawing and hit testing."""
-        bw = width * 0.80
-        bh = height * 0.66
+        shape = self._art.skin.shape
+        bw = width * shape.width
+        bh = height * shape.height
         return QRectF((width - bw) / 2.0, height - bh - height * 0.06, bw, bh)
 
     def hit_test(self, x: float, y: float, width: float, height: float) -> bool:
@@ -171,55 +211,85 @@ class CharacterRenderer:
         key: Hashable | None = None,
     ) -> None:
         """Draw one frame. With ``key`` (the overlay passes the model's
-        revision) poses blend across switches; without it (icons) they do not."""
+        revision) poses and expressions blend across switches and the eyes
+        blink; without it (icons) they do not."""
+        live = key is not None
         pose = pose_for(state, t, reaction_progress, ambient)
-        if key is not None:
+        if live:
             pose = self.blender.pose(key, pose, t)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        rest = self.body_rect(width, height)
+            if state is not self._state:
+                self._state, self._state_since = state, t
+        since = t - self._state_since if live else 0.0
+        behaviour = ambient.id if ambient is not None else None
+        expression = expression_for(state, behaviour, reaction_progress, since)
+        if live:
+            face = self.expressions.face(expression, t)
+            self.expression = expression
+        else:
+            face = FACES[expression]
+        face = apply_pose_eyes(face, pose.eyes, expression)
+        closure = self._closure(pose, ambient, t, live)
+        if live:
+            self.closure = closure
+        self.draw(painter, width, height, pose, face, closure=closure)
+        if state is CharacterState.SUGGESTING_BREAK:
+            self._bubble(painter, self._body(width, height, pose), height, "break?")
+        self._badge(painter, width, height, awareness)
 
+    def _closure(self, pose: Pose, ambient: AmbientView | None, t: float, live: bool) -> float:
+        """Eyelid closure on top of the expression: the pose's closed eyes
+        (an ambient blink, a doze, sleep) and the independent blinker."""
+        clip_blink = ambient is not None and ambient.id == "blink" and pose.eyes == "closed"
+        if clip_blink:
+            assert ambient is not None
+            target = blink_closure(ambient.progress)
+        else:
+            target = 1.0 if pose.eyes in ("closed", "sleep") else 0.0
+        if not live:
+            return target
+        if clip_blink or self._lid_t is None:
+            self._lid = target
+        else:
+            step = min(max(t - self._lid_t, 0.0), 0.1) / LID_SECONDS
+            self._lid += max(-step, min(step, target - self._lid))
+        self._lid_t = t
+        if target > 0.0 or self._lid > 0.0:
+            self.blinker.hold(t)  # eyes already closed: no extra blink just now
+        return max(self._lid, self.blinker.closure(t))
+
+    def _body(self, width: float, height: float, pose: Pose) -> QRectF:
+        """Body rectangle for a pose, after the skin's deformation."""
+        rest = self.body_rect(width, height)
+        d = self._art.skin.deformation
+        squash = 1.0 + (pose.squash - 1.0) * d.squash_gain
+        stretch = 1.0 + (pose.stretch - 1.0) * d.stretch_gain + pose.lift * d.lift_stretch
+        bw = rest.width() * squash
+        bh = rest.height() / squash * stretch
+        return QRectF((width - bw) / 2.0, rest.bottom() - bh - pose.lift * height, bw, bh)
+
+    def draw(
+        self,
+        painter: QPainter,
+        width: float,
+        height: float,
+        pose: Pose,
+        face: Face,
+        *,
+        closure: float = 0.0,
+    ) -> None:
+        """Draw the body in ``pose`` with ``face`` on it. No state, no
+        blending: the preview sheet and tests call this directly."""
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        art = self._art
+        rest = self.body_rect(width, height)
         # Ground shadow shrinks as the character lifts.
         sw = rest.width() * (0.85 - pose.lift * 1.2)
-        shadow = QRectF((width - sw) / 2.0, height - height * 0.085, sw, height * 0.06)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(SHADOW)
-        painter.drawEllipse(shadow)
-
-        bw = rest.width() * pose.squash
-        bh = rest.height() / pose.squash * pose.stretch
-        bx = (width - bw) / 2.0
-        by = rest.bottom() - bh - pose.lift * height
-        body = QRectF(bx, by, bw, bh)
-
-        path = QPainterPath()
-        path.addRoundedRect(body, bw * 0.46, bh * 0.50)
-        grad = QRadialGradient(body.center().x() - bw * 0.2, by + bh * 0.25, bw * 0.9)
-        grad.setColorAt(0.0, BODY.lighter(118))
-        grad.setColorAt(0.7, BODY)
-        grad.setColorAt(1.0, BODY_DARK)
-        painter.setBrush(grad)
-        painter.setPen(QPen(OUTLINE, max(1.5, height / 60.0)))
-        painter.drawPath(path)
-
-        self._eyes(painter, body, pose.eyes, height, pose.look)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(CHEEK)
-        cr = bw * 0.07
-        cy = by + bh * 0.58
-        painter.drawEllipse(QPointF(bx + bw * 0.22, cy), cr * 1.3, cr * 0.8)
-        painter.drawEllipse(QPointF(bx + bw * 0.78, cy), cr * 1.3, cr * 0.8)
-
-        if pose.eyes == "sleep":
-            font = QFont()
-            font.setPixelSize(max(8, int(height * 0.14)))
-            font.setBold(True)
-            painter.setFont(font)
-            painter.setPen(OUTLINE)
-            painter.drawText(QPointF(body.right() - bw * 0.12, by + bh * 0.05), "z")
-
-        if state is CharacterState.SUGGESTING_BREAK:
-            self._bubble(painter, body, height, "break?")
-        self._badge(painter, width, height, awareness)
+        art.draw_shadow(
+            painter, QRectF((width - sw) / 2.0, height - height * 0.085, sw, height * 0.06)
+        )
+        body = self._body(width, height, pose)
+        art.draw_body(painter, body, pose.roll, height)
+        draw_face(painter, art, body, face, look=pose.look, closure=closure, height=height)
 
     def _bubble(self, painter: QPainter, body: QRectF, height: float, text: str) -> None:
         """A small speech bubble above the character's head."""
@@ -255,35 +325,3 @@ class CharacterRenderer:
             painter.setPen(QColor(255, 255, 255))
             box = QRectF(centre.x() - r, centre.y() - r, 2 * r, 2 * r)
             painter.drawText(box, Qt.AlignmentFlag.AlignCenter, "!")
-
-    def _eyes(
-        self, painter: QPainter, body: QRectF, kind: str, height: float, look: float = 0.0
-    ) -> None:
-        bw, bh = body.width(), body.height()
-        ey = body.top() + bh * 0.42
-        r = bw * 0.075
-        shift = max(-1.0, min(1.0, look)) * r * LOOK_TRAVEL
-        lx = body.left() + bw * 0.34 + shift
-        rx = body.left() + bw * 0.66 + shift
-        pen = QPen(EYE, max(1.8, height / 45.0))
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        if kind in ("open", "wide"):
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(EYE)
-            scale = 1.25 if kind == "wide" else 1.0
-            for x in (lx, rx):
-                painter.drawEllipse(QPointF(x, ey), r * 0.8 * scale, r * 1.1 * scale)
-            painter.setBrush(QColor(255, 255, 255, 220))
-            for x in (lx, rx):
-                painter.drawEllipse(QPointF(x - r * 0.25, ey - r * 0.4), r * 0.28, r * 0.28)
-            return
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        for x in (lx, rx):
-            arc = QRectF(x - r, ey - r * 0.6, r * 2, r * 1.4)
-            if kind == "happy":
-                painter.drawArc(arc, 0, 180 * 16)  # upward arc: ^ ^
-            elif kind == "sleep":
-                painter.drawArc(arc, 180 * 16, 180 * 16)  # downward arc
-            else:
-                painter.drawLine(QPointF(x - r, ey), QPointF(x + r, ey))
