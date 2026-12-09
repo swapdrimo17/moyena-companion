@@ -18,7 +18,7 @@ Under that sit two pieces that are easier to judge from the code than from the d
 
 Numbers:
 
-- Tests: 247 on `main`, 571 on the branch. All pass on Linux at `351f2ce`; the Mac passed 546 twice at `9c82b3b` (see section 10 for the re-run). Ruff and strict mypy are clean.
+- Tests: 247 on `main`, 572 on the branch. All pass on Linux and twice on the Mac at `2992ec2`. Ruff and strict mypy are clean.
 - CPU: no measurable change on Linux (idle 2.27 → 2.33 %, within run-to-run spread). On the Mac, idle 5.215 → 5.207 % under memory pressure (section 11 has the caveats).
 - Memory: +0.6 MB resident on Linux after one fix. +6.3 MB peak on the Mac, not explained yet.
 - Simulated 8-hour days: 4 seeds, all checks pass. After tuning, about 154–169 flourishes per hour of ambient time (was 100–108), gaps 12–25 s with a median of 19 s, except in quiet mode where gaps run to 350–630 s.
@@ -157,10 +157,11 @@ The developer preview (developer mode only) plays any one catalogue behaviour on
 
 ## 10. Tests and simulated days
 
-- 247 tests on `main`, 571 on the branch. None were removed or skipped.
-- Linux at `351f2ce`: 571 passed; Ruff and mypy (strict) clean.
+- 247 tests on `main`, 572 on the branch. None were removed or skipped.
+- Linux at `2992ec2`: 572 passed; Ruff and mypy (strict) clean.
 - Mac at `9c82b3b` (before the feedback changes): 546 passed twice (49.9 s and 47.5 s).
-- Mac at `351f2ce`: not run yet (a copy of Moyena was running for the feedback hour).
+- Mac at `f69ad86`: the suite crashed (segfault) part way. The new Spaces call sent an Objective-C message to `winId()` under Qt's offscreen platform, where it isn't an `NSView`. Fixed in `2992ec2`: the call runs only on the Cocoa platform, with a test.
+- Mac at `2992ec2`: 572 passed twice (54.0 s and 50.9 s). `scripts/check_overlay_macos.py` passes: collection behaviour 337, level 25, hidesOnDeactivate false, both right after show and 3 s later.
 - `ea352ed` and `a2a271a` change only Markdown.
 
 The new tests cover the full transition table, every exit cause, selection with a fixed seed, history bounds, calm and quiet exclusions, the fallback, pose blending, the request lifecycle (including duplicates, out-of-order acks, TTL expiry, retry limits and dismissal), hidden and quiet interactions, the Character tab, and a footprint test that fails if the character core starts importing `secrets` or `hashlib`.
@@ -284,7 +285,7 @@ Not yet known: whether the tuned version still doesn't distract. It needs anothe
 9. **`_suggested_episodes` in the policy grows without bound.** It holds one entry per break episode, so it's tiny in practice, but it's the one unbounded structure left and should be capped.
 10. **PyInstaller build warnings** (missing optional modules) were not cleaned up. The app runs.
 11. **The 12–25 s gap leans on the hop.** Without it, cooldowns on the other flourishes push about a fifth of gaps past 25 s. Making the hop rarer later will lengthen gaps unless other cooldowns shrink.
-12. **The over-all-apps settings are only partly proven.** Tests use a fake Objective-C runtime; `scripts/check_overlay_macos.py` confirms the values on the Mac (section 10), but whether it looks right over every full-screen app is Rimo's eyes.
+12. **The over-all-apps settings are proven on the window, not by eye.** `scripts/check_overlay_macos.py` reads the right values back on the Mac (section 10); whether it looks right over every full-screen app Rimo uses is still to be seen. Getting there cost one crash: the first version messaged a non-Cocoa `winId()` in the test suite (fixed in `2992ec2`).
 13. **The app bundle is out of date.** `dist/Moyena.app` predates the timer fix, the single-instance lock, the over-all-apps change and the tuning. Rebuild before sharing it.
 14. **From Phase 3.1, still open:** the intermittent test failure seen twice and the 7.9 s freeze. Neither came back during Phase 4 testing; neither is explained.
 
@@ -323,6 +324,8 @@ Top-level commits on the branch since `main`, oldest first:
 | `aa1f260` | Merge: keep the character over all apps and on every Space (macOS) |
 | `03d3712`, `b40916f`, `a4f773c`, `467732d` | Hop flourish; 12–25 s gaps; livelier glance and fidget; hop demo scene |
 | `351f2ce` | Hop drawn at the active frame rate |
+| `f69ad86` | Docs: real-use feedback and changes |
+| `2992ec2` | Spaces call only on the Cocoa platform (fixes the Mac test crash) |
 
 The merges are local merges of parallel work branches into the Phase 4 branch; the branches were deleted after merging. Nothing was force-pushed and no public history was rewritten.
 
