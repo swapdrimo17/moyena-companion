@@ -12,7 +12,7 @@ Two kinds of behaviour:
   the calm fallback: it is always eligible, so the character can never get
   stuck without something to do.
 * flourishes (look_around, stretch, fidget, hop, doze) are optional and spaced
-  out by the director (roughly 20-40 s apart at the default personality).
+  out by the director (roughly 12-25 s apart at the default personality).
 
 Dozing is the character's own little behaviour. It is not a statement about
 the user, who is never assumed to be away.

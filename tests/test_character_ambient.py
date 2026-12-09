@@ -13,6 +13,7 @@ from dataclasses import replace
 import pytest
 
 from moyena.character.ambient import (
+    FLOURISH_GAP,
     FLOURISH_HISTORY,
     HISTORY,
     REENTRY_SETTLE,
@@ -373,8 +374,9 @@ def test_flourish_gaps_and_no_identical_consecutive_flourish() -> None:
             assert d.deadline is not None
             starts.append((at, bid, d.deadline))
     gaps = [nxt[0] - prev[2] for prev, nxt in itertools.pairwise(starts)]
-    assert min(gaps) >= 20.0 - 1e-9
-    assert sum(g <= 40.5 for g in gaps) / len(gaps) > 0.95
+    lo, hi = FLOURISH_GAP
+    assert min(gaps) >= lo - 1e-9
+    assert sum(g <= hi + 0.5 for g in gaps) / len(gaps) > 0.95
     ids = [bid for _, bid, _ in starts]
     assert all(x != y for x, y in itertools.pairwise(ids))
     counts = Counter(ids)
@@ -398,7 +400,7 @@ def test_blinks_vary_and_never_double() -> None:
 
 def test_first_flourish_waits_for_a_gap() -> None:
     first = next(at for at, bid in sequence(2, 600.0) if bid in FLOURISHES)
-    assert 20.0 <= first <= 40.0
+    assert FLOURISH_GAP[0] <= first <= FLOURISH_GAP[1]
 
 
 def test_history_is_bounded() -> None:

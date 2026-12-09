@@ -10,7 +10,7 @@ from collections import Counter
 
 import pytest
 
-from moyena.character.ambient import HISTORY, REENTRY_SETTLE
+from moyena.character.ambient import FLOURISH_GAP, HISTORY, REENTRY_SETTLE
 from moyena.character.behaviours import CATALOGUE
 from moyena.character.personality import Personality
 from moyena.character.state import CharacterModel
@@ -281,16 +281,17 @@ def test_long_session_has_no_deadlock_accumulation_or_excess_repetition() -> Non
     assert set(counts) == FLOURISHES
     assert max(counts.values()) / len(ids) < 0.5  # no flourish dominates
     assert all(a != b for a, b in itertools.pairwise(ids))  # never the same one twice in a row
-    assert min(sim.gaps) >= 20.0 - 1e-6  # never closer than the shortest gap
+    assert min(sim.gaps) >= FLOURISH_GAP[0] - 1e-6  # never closer than the shortest gap
     assert snap.latency.count > 0 and snap.latency.mean_us < 1000.0
 
 
-def test_undisturbed_session_keeps_flourishes_20_to_40_s_apart() -> None:
+def test_undisturbed_session_keeps_flourishes_within_the_gap() -> None:
     sim = Session(7)
     sim.next_event = float("inf")  # nobody touches it
     while sim.clock.now < 2 * 3600.0:
         sim.step()
     assert len(sim.gaps) > 100
-    assert min(sim.gaps) >= 20.0 - 1e-6
-    within = sum(g <= 40.5 for g in sim.gaps) / len(sim.gaps)
+    lo, hi = FLOURISH_GAP
+    assert min(sim.gaps) >= lo - 1e-6
+    within = sum(g <= hi + 0.5 for g in sim.gaps) / len(sim.gaps)
     assert within > 0.95  # the rest wait for a flourish to come off cooldown

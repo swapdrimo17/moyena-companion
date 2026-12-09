@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import simulate_character_day as day
 
+from moyena.character.ambient import FLOURISH_GAP
 from moyena.state.policy import PolicyConfig
 from moyena.state.simulation import Kind, Phase
 
@@ -41,11 +42,12 @@ def test_an_hour_with_a_random_user_stays_healthy() -> None:
     assert len(rep.per_hour) == 1
     t = rep.totals
     # Varied ambient behaviour, never the same flourish twice in a row,
-    # flourishes 20-40 s apart (default personality; quiet mode only adds).
+    # flourishes at least FLOURISH_GAP apart (default personality; quiet mode
+    # only adds).
     assert len(t["flourishes"]) >= 3
     assert t["longest_flourish_run"] == 1
     assert t["longest_clip_run"] <= 8
-    assert t["gap_min"] >= 19.9
+    assert t["gap_min"] >= FLOURISH_GAP[0] - 0.1
     # About 1450 wake-ups per visible hour; never a busy loop.
     assert 0 < t["wakeups"] < 2500
     # Every request is accounted for.
