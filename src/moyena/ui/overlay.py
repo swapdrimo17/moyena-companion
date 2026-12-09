@@ -20,6 +20,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 from moyena.character.movement import Point, Rect, Size, constrain, restore_position
 from moyena.character.state import CharacterModel
 from moyena.core.events import CharacterState
+from moyena.ui.macos import IS_MACOS, float_above_all_spaces
 from moyena.ui.renderer import BLEND_SECONDS, CharacterRenderer
 
 log = logging.getLogger(__name__)
@@ -73,6 +74,7 @@ class OverlayWindow(QWidget):
         self._press_window: QPoint | None = None
         self._dragging = False
         self._watching_expose = False
+        self._spaces_logged = False
 
         self.setWindowTitle("Moyena")
         self.setWindowFlags(
@@ -198,6 +200,19 @@ class OverlayWindow(QWidget):
             handle.installEventFilter(self)
             self._watching_expose = True
         super().showEvent(event)
+        if IS_MACOS:
+            # Qt can recreate the NSWindow or reset its level when flags change
+            # or the window is shown, so apply now (the native window exists)
+            # and once more after Qt has finished showing it.
+            self._float_above_all_spaces()
+            QTimer.singleShot(0, self, self._float_above_all_spaces)
+
+    def _float_above_all_spaces(self) -> None:
+        """macOS: stay on every Space and over full-screen apps. Never activates."""
+        ok = float_above_all_spaces(int(self.winId()))
+        if not self._spaces_logged:
+            self._spaces_logged = True
+            log.debug("Overlay set to show on all Spaces: %s", ok)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
         if event.type() == QEvent.Type.Expose and watched == self.windowHandle():

@@ -267,3 +267,51 @@ def test_deadline_timer_is_precise(overlay: OverlayWindow) -> None:
     from PySide6.QtCore import Qt  # noqa: PLC0415
 
     assert overlay._deadline_timer.timerType() is Qt.TimerType.PreciseTimer
+
+
+def test_shown_overlay_floats_above_all_spaces_on_macos(
+    qt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from moyena.ui import overlay as overlay_module  # noqa: PLC0415
+
+    calls: list[int] = []
+
+    def record(win_id: int) -> bool:
+        calls.append(win_id)
+        return True
+
+    monkeypatch.setattr(overlay_module, "IS_MACOS", True)
+    monkeypatch.setattr(overlay_module, "float_above_all_spaces", record)
+    model = CharacterModel(EventBus(), ambient=False, seed=3)
+    window = OverlayWindow(model, CharacterRenderer(), height=120, idle_fps=24, active_fps=60)
+    try:
+        assert calls == []
+        window.show()
+        assert calls == [int(window.winId())]  # at once: the native window exists
+        for _ in range(5):
+            QCoreApplication.processEvents()
+        assert calls == [int(window.winId())] * 2  # again after Qt finished showing it
+        window.hide()
+        window.show()
+        for _ in range(5):
+            QCoreApplication.processEvents()
+        assert calls == [int(window.winId())] * 4  # every show
+    finally:
+        window.shutdown()
+
+
+def test_overlay_skips_the_spaces_call_off_macos(qt: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    from moyena.ui import overlay as overlay_module  # noqa: PLC0415
+
+    calls: list[int] = []
+    monkeypatch.setattr(overlay_module, "IS_MACOS", False)
+    monkeypatch.setattr(overlay_module, "float_above_all_spaces", calls.append)
+    model = CharacterModel(EventBus(), ambient=False, seed=3)
+    window = OverlayWindow(model, CharacterRenderer(), height=120, idle_fps=24, active_fps=60)
+    try:
+        window.show()
+        for _ in range(5):
+            QCoreApplication.processEvents()
+        assert calls == []
+    finally:
+        window.shutdown()

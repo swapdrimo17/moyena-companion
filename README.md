@@ -111,6 +111,7 @@ uv run mypy              # strict type check
 uv run python scripts/measure.py   # startup, CPU, memory, shutdown measurements
 uv run python scripts/benchmark_perception.py   # real-camera performance and cleanup
 uv run python scripts/manual_check.py           # guided manual camera scenarios
+uv run python scripts/check_overlay_macos.py    # macOS: character stays over all apps and Spaces
 ```
 
 See [docs/architecture.md](docs/architecture.md) for how the code is organised.
