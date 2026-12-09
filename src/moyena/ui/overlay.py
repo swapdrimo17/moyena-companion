@@ -17,6 +17,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication, QWidget
 
+from moyena.character.behaviours import BY_ID
 from moyena.character.movement import Point, Rect, Size, constrain, restore_position
 from moyena.character.state import CharacterModel
 from moyena.core.events import CharacterState
@@ -184,6 +185,9 @@ class OverlayWindow(QWidget):
                 CharacterState.DRAGGING,
                 CharacterState.GREETING,
             )  # SUGGESTING_BREAK sways slowly: the idle frame rate is enough
+            ambient = self._model.ambient
+            if ambient is not None and BY_ID[ambient.id].fast_frames:
+                fast = True  # a hop moves as much as a click reaction
             interval = self._active_interval if fast else self._idle_interval
             if not self._frame_timer.isActive() or self._frame_timer.interval() != interval:
                 self._frame_timer.start(interval)

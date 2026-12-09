@@ -75,6 +75,7 @@ class AmbientBehaviour:
     active_factor: float = 1.0  # context multiplier while the user is active
     idle_factor: float = 1.0  # context multiplier while the user is idle
     quiet_factor: float = 1.0  # multiplier in quiet mode; 0 excludes it
+    fast_frames: bool = False  # draw at the active frame rate (big, quick motion)
 
     def __post_init__(self) -> None:
         lo, hi = self.duration
@@ -263,6 +264,7 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         active_factor=0.6,  # fewer while the user is busy
         idle_factor=1.2,
         quiet_factor=0.0,
+        fast_frames=True,  # 24 fps steps of ~4 % of the height look choppy
     ),
     AmbientBehaviour(
         "doze",

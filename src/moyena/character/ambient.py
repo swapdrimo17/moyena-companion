@@ -24,8 +24,8 @@ from moyena.character.behaviours import CATALOGUE, FALLBACK, AmbientBehaviour, I
 from moyena.character.personality import Personality
 from moyena.character.utility import Context, Inputs, Selection, select, suppression
 
-# Seconds between flourishes at the default personality. Was 20-40 s; Rimo's
-# first hour of real use (Phase 4): not distracting, but too still.
+# Seconds between flourishes at the default personality. Was 20-40 s; the first
+# hour of real use (Phase 4) found it not distracting, but too still.
 FLOURISH_GAP = (12.0, 25.0)
 QUIET_GAP_SCALE = 1.5  # quiet mode spaces flourishes out further
 REENTRY_SETTLE = 8.0  # no flourish sooner than this after returning to Ambient

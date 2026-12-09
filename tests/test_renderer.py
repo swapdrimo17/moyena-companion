@@ -262,6 +262,18 @@ def test_preview_and_clicks_keep_the_window_in_place(overlay: OverlayWindow) -> 
     assert overlay.pos() == pos
 
 
+def test_hop_draws_at_the_active_frame_rate(overlay: OverlayWindow) -> None:
+    """A hop moves as much as a click reaction; 24 fps would look choppy."""
+    model = overlay._model
+    assert model.preview("breathe")
+    overlay.sync()
+    assert overlay._frame_timer.interval() == overlay._idle_interval
+    assert model.preview("hop")
+    overlay.sync()
+    assert overlay._frame_timer.interval() == overlay._active_interval
+    assert [b.id for b in CATALOGUE if b.fast_frames] == ["hop"]
+
+
 def test_deadline_timer_is_precise(overlay: OverlayWindow) -> None:
     """A coarse timer can fire early and wake the overlay twice per clip."""
     from PySide6.QtCore import Qt  # noqa: PLC0415
