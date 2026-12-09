@@ -11,7 +11,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
-from PySide6.QtCore import QCoreApplication, QElapsedTimer
+from PySide6.QtCore import QCoreApplication, QElapsedTimer, Qt
 from PySide6.QtGui import QGuiApplication, QImage, QPainter
 
 from moyena.app import create_qt_app
@@ -309,6 +309,44 @@ def test_shown_overlay_floats_above_all_spaces_on_macos(
         for _ in range(5):
             QCoreApplication.processEvents()
         assert calls == [int(window.winId())] * 4  # every show
+    finally:
+        window.shutdown()
+
+
+def test_window_level_is_applied_again_after_the_app_state_changes(
+    qt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Qt resets a tool window's level when the app is activated or
+    deactivated (found on the Mac: floating mode fell to level 0)."""
+    import time as _time  # noqa: PLC0415
+
+    from moyena.ui import overlay as overlay_module  # noqa: PLC0415
+
+    modes: list[str] = []
+
+    def record(_win_id: int, mode: str = "always_visible") -> bool:
+        modes.append(mode)
+        return True
+
+    monkeypatch.setattr(overlay_module, "_native_macos_window", lambda: True)
+    monkeypatch.setattr(overlay_module, "float_above_all_spaces", record)
+    model = CharacterModel(EventBus(), ambient=False, seed=3)
+    window = OverlayWindow(
+        model, CharacterRenderer(), height=120, idle_fps=24, active_fps=60, window_mode="floating"
+    )
+    try:
+        window.show()
+        for _ in range(5):
+            QCoreApplication.processEvents()
+        shown = len(modes)
+        app = QGuiApplication.instance()
+        assert isinstance(app, QGuiApplication)
+        app.applicationStateChanged.emit(Qt.ApplicationState.ApplicationInactive)
+        end = _time.monotonic() + 1.0
+        while _time.monotonic() < end and len(modes) < shown + 2:
+            QCoreApplication.processEvents()
+            _time.sleep(0.01)
+        assert modes[shown:] == ["floating", "floating"]  # at once, and 250 ms later
     finally:
         window.shutdown()
 

@@ -144,6 +144,7 @@ class OverlayWindow(QWidget):
         app.screenAdded.connect(self._on_screen_added)
         app.screenRemoved.connect(lambda _s: self._reclamp_timer.start())
         app.primaryScreenChanged.connect(lambda _s: self._reclamp_timer.start())
+        app.applicationStateChanged.connect(self._on_app_state)
         for screen in QGuiApplication.screens():
             self._watch_screen(screen)
 
@@ -251,6 +252,16 @@ class OverlayWindow(QWidget):
                 self.show()
         elif _native_macos_window() and self.isVisible():
             self._float_above_all_spaces()
+
+    def _on_app_state(self, _state: Qt.ApplicationState) -> None:
+        """macOS: Qt resets a tool window's level when the app becomes active
+        or inactive (the Mac check found the floating window at level 0 once
+        launch focus was handed back). Apply ours again once Qt is done:
+        straight after the event and, in case Qt's own change comes later,
+        a quarter of a second after. Window properties only; never activates."""
+        if _native_macos_window() and self.isVisible():
+            QTimer.singleShot(0, self, self._float_above_all_spaces)
+            QTimer.singleShot(250, self, self._float_above_all_spaces)
 
     def _float_above_all_spaces(self) -> None:
         """macOS: stay on every Space and over full-screen apps. Never activates."""
