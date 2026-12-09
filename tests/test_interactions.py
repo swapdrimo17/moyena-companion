@@ -608,6 +608,40 @@ def test_with_the_real_character_model() -> None:
     assert DecisionKind.SUGGEST_BREAK not in kinds
 
 
+@pytest.mark.parametrize(
+    ("withdraw", "outcome", "snoozed"),
+    [(True, OC.CANCELLED, False), (False, OC.DISMISSED, True)],
+)
+def test_withdrawing_an_offer_is_not_a_dismissal(
+    withdraw: bool, outcome: InteractionOutcome, snoozed: bool
+) -> None:
+    """Quiet mode withdraws the offer (CANCELLED, no snooze); a click on it is
+    the user's "not now" (DISMISSED, snooze)."""
+    bus, clock = EventBus(), FakeClock(T0)
+    model = CharacterModel(bus, clock=clock)
+    pol = BehaviourPolicy()
+    StateReactions(bus, model, policy=pol, clock=clock).attach()
+    d = break_request(pol)
+    clock.now = T0 + 100
+    bus.publish(BehaviourDecided(d))
+    assert model.state is CharacterState.SUGGESTING_BREAK
+    clock.advance(2.0)
+    ended = model.withdraw_suggestion() if withdraw else model.dismiss_suggestion()
+    assert ended and model.state is CharacterState.IDLE
+    assert status(pol, rid(d)) is outcome
+    assert ("dismissed" in pol.cooldowns(clock.now)) is snoozed
+    assert not model.withdraw_suggestion()  # nothing left to withdraw
+
+
+def test_withdraw_follows_the_dismiss_guard() -> None:
+    bus, clock = EventBus(), FakeClock(T0)
+    model = CharacterModel(bus, clock=clock)
+    assert not model.withdraw_suggestion()  # idle: nothing showing
+    model.begin_drag()
+    assert not model.withdraw_suggestion()
+    assert model.state is CharacterState.DRAGGING
+
+
 # -- long randomized session ------------------------------------------------------
 
 

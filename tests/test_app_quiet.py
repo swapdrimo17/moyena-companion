@@ -1,0 +1,70 @@
+"""App: turning quiet mode on withdraws a break offer on screen.
+
+Withdrawal is not the user saying "not now": the request ends CANCELLED and
+the dismissal snooze is not applied. A click on the offer still dismisses it.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6.QtWidgets")
+
+from moyena.app import MoyenaApp, create_qt_app
+from moyena.character.interactions import InteractionKind, InteractionOutcome
+from moyena.core.events import CharacterState
+from moyena.state.events import BehaviourDecided
+from moyena.state.schema import BehaviourDecision, DecisionKind
+
+
+@pytest.fixture
+def app(tmp_path: Path) -> Iterator[MoyenaApp]:
+    a = MoyenaApp(create_qt_app([]), tmp_path / "config.toml")
+    yield a
+    a.lifecycle.stop()
+
+
+def show_offer(app: MoyenaApp) -> int:
+    """Issue a break request through the real policy and let the character show it."""
+    policy = app.state.engine.policy
+    now = time.monotonic()
+    req = policy.interactions.issue(
+        InteractionKind.SUGGEST_BREAK, "test", ("session", now), now, 600.0
+    )
+    decision = BehaviourDecision(
+        DecisionKind.SUGGEST_BREAK, "test", now, request_id=req.id, attempt=req.attempts
+    )
+    app.bus.publish(BehaviourDecided(decision))
+    assert app.model.state is CharacterState.SUGGESTING_BREAK
+    shown = policy.interactions.get(req.id)
+    assert shown is not None and shown.status is InteractionOutcome.DISPLAYED
+    return req.id
+
+
+def status(app: MoyenaApp, request_id: int) -> InteractionOutcome:
+    req = app.state.engine.policy.interactions.get(request_id)
+    assert req is not None
+    return req.status
+
+
+def test_quiet_on_withdraws_the_offer_without_a_dismiss_snooze(app: MoyenaApp) -> None:
+    rid = show_offer(app)
+    app.toggle_quiet()
+    assert app.state.quiet
+    assert app.model.state is CharacterState.IDLE
+    assert status(app, rid) is InteractionOutcome.CANCELLED
+    assert "dismissed" not in app.state.engine.policy.cooldowns(time.monotonic())
+
+
+def test_click_on_the_offer_is_still_a_dismissal(app: MoyenaApp) -> None:
+    rid = show_offer(app)
+    app._on_click()
+    assert app.model.state is CharacterState.IDLE
+    assert status(app, rid) is InteractionOutcome.DISMISSED
+    assert "dismissed" in app.state.engine.policy.cooldowns(time.monotonic())

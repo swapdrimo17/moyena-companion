@@ -13,8 +13,8 @@ Same seed + same calls at the same clock times = the same clips.
 
 from __future__ import annotations
 
+import os
 import random
-import secrets
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -101,7 +101,9 @@ class AmbientDirector:
         if FALLBACK not in {b.id for b in catalogue}:
             raise ValueError(f"the catalogue needs the calm fallback {FALLBACK!r}")
         self.personality = personality or Personality()
-        self.seed = secrets.randbits(32) if seed is None else seed
+        # os.urandom, not the secrets module: secrets pulls in hashlib and with
+        # it OpenSSL, about 4 MB of resident memory for one random number.
+        self.seed = int.from_bytes(os.urandom(4), "big") if seed is None else seed
         self._rng = random.Random(self.seed)
         self._catalogue = catalogue
         self._by_id = {b.id: b for b in catalogue}

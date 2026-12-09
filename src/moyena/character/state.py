@@ -118,9 +118,12 @@ class CharacterModel:
 
     # -- transitions ---------------------------------------------------------
 
-    def _fire(self, trigger: Trigger) -> bool:
-        """Apply the table row for ``trigger``. True if a state was entered."""
+    def _fire(self, trigger: Trigger, cause: ExitCause | None = None) -> bool:
+        """Apply the table row for ``trigger``. True if a state was entered.
+        ``cause`` overrides the row's exit cause (the guard still applies)."""
         rule = TABLE[(self._state, trigger)]
+        if cause is not None and not rule.refused:
+            rule = replace(rule, cause=cause)
         target = resolve_target(rule, paused=self._paused)
         if target is None or (target is self._state and not rule.restart):
             return False
@@ -180,6 +183,12 @@ class CharacterModel:
     def dismiss_suggestion(self) -> bool:
         """The user dismissed the break offer. Returns True if one was showing."""
         return self._fire(Trigger.DISMISS)
+
+    def withdraw_suggestion(self) -> bool:
+        """The app withdraws the break offer (e.g. quiet mode turned on). Same
+        guard as a dismissal, but the offer ends CANCELLED: the user did not
+        say "not now", so no dismissal snooze follows. True if one was showing."""
+        return self._fire(Trigger.DISMISS, ExitCause.CANCELLED)
 
     def begin_drag(self) -> None:
         self._fire(Trigger.DRAG_START)

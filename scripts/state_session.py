@@ -24,12 +24,25 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from moyena.character.interactions import InteractionOutcome
 from moyena.core.event_bus import EventBus
 from moyena.interpretation.presence import PresenceChanged, PresenceTracker
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
 from moyena.perception.schema import CameraState
 from moyena.state.activity import SleepDetector, create_activity_source
 from moyena.state.engine import HumanStateEngine
+from moyena.state.schema import BehaviourDecision
+
+
+def deliver_at_once(engine: HumanStateEngine, decision: BehaviourDecision) -> None:
+    """There is no character here: act as one that is always free. A proactive
+    decision is displayed at once, so cooldowns start at the decision, exactly
+    as in Phase 3 (Phase 4 starts them only when the character reports
+    DISPLAYED)."""
+    rid = decision.request_id
+    if decision.proactive and rid is not None:
+        for outcome in (InteractionOutcome.ACCEPTED, InteractionOutcome.DISPLAYED):
+            engine.policy.acknowledge(rid, outcome, decision.timestamp, "offline session")
 
 
 class Sink:
@@ -103,6 +116,7 @@ def main() -> int:  # noqa: PLR0915 (one linear script)
             engine.on_activity(source.sample())
             out = engine.tick(time.monotonic())
             tick_ms.append((time.perf_counter() - c0) * 1000)
+            deliver_at_once(engine, out.decision)
             st = out.state
             for dim, est in (
                 ("presence", st.presence),
