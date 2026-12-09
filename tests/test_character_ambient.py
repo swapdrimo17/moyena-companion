@@ -31,7 +31,8 @@ from moyena.character.personality import Personality
 from moyena.character.utility import Context, Inputs, score, select, suppression
 from moyena.state.schema import ActivityState, ComputerState
 
-FLOURISHES = [b.id for b in CATALOGUE if b.flourish and not b.on_demand]
+# Explore (Phase 5B) is opt-in: a default director never chooses it.
+FLOURISHES = [b.id for b in CATALOGUE if b.flourish and not b.on_demand and b.id != "explore"]
 
 
 def run(
@@ -136,9 +137,17 @@ def test_energy_shortens_gaps() -> None:
 def test_catalogue_has_the_calm_fallback_and_unique_ids() -> None:
     assert len(BY_ID) == len(CATALOGUE)
     assert not BY_ID[FALLBACK].flourish
-    assert {"breathe", "blink", "look_around", "stretch", "fidget", "hop", "doze", "arrive"} == set(
-        BY_ID
-    )
+    assert {
+        "breathe",
+        "blink",
+        "look_around",
+        "stretch",
+        "fidget",
+        "hop",
+        "doze",
+        "arrive",
+        "explore",  # Phase 5B: off unless the user turns movement on
+    } == set(BY_ID)
 
 
 @pytest.mark.parametrize(

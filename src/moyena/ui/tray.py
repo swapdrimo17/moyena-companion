@@ -9,11 +9,16 @@ from PySide6.QtCore import QObject, QPoint, Qt
 from PySide6.QtGui import QAction, QActionGroup, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
-from moyena.character.behaviours import HOP_FREQUENCIES
+from moyena.appearance.skins import SKINS
+from moyena.character.behaviours import EXPLORE_FREQUENCIES, HOP_FREQUENCIES
 from moyena.core.events import CharacterState
 from moyena.ui.renderer import CharacterRenderer
 
 log = logging.getLogger(__name__)
+
+# Phase 5B: the Movement submenu's wording.
+MOVEMENT_LABELS = {"stationary": "Stay Put", "explore": "Explore a Little"}
+FREQUENCY_LABELS = {"fewer": "Now and Then", "normal": "Sometimes", "more": "Often"}
 
 
 def character_icon(renderer: CharacterRenderer, size: int = 22) -> QIcon:
@@ -34,7 +39,7 @@ def character_icon(renderer: CharacterRenderer, size: int = 22) -> QIcon:
 class ControlMenu(QObject):
     """One menu used by both the overlay's right-click and the tray icon."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0915 (one flat list of menu items)
         self,
         *,
         on_toggle_visible: Callable[[], None],
@@ -49,6 +54,10 @@ class ControlMenu(QObject):
         on_hop_frequency: Callable[[str], None] | None = None,
         on_toggle_arrival: Callable[[], None] | None = None,
         on_toggle_window_mode: Callable[[], None] | None = None,
+        on_skin: Callable[[str], None] | None = None,
+        on_movement_mode: Callable[[str], None] | None = None,
+        on_movement_frequency: Callable[[str], None] | None = None,
+        on_return_home: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self.menu = QMenu()
@@ -80,6 +89,8 @@ class ControlMenu(QObject):
             self.calm_action = self._checkable("Calm Mode", on_toggle_calm)
             self.calm_action.setToolTip("Only breathing and blinking; no other idle animation")
         self._add_animation_items(on_hop_frequency, on_toggle_arrival, on_toggle_window_mode)
+        self.skin_actions = {} if on_skin is None else self._add_skin_items(on_skin)
+        self._add_movement_items(on_movement_mode, on_movement_frequency, on_return_home)
         if on_reset_baseline is not None:
             self.reset_baseline_action = QAction("Forget What Moyena Learned", self.menu)
             self.reset_baseline_action.setToolTip(
@@ -131,6 +142,81 @@ class ControlMenu(QObject):
                 "On: above every app, full-screen ones included. "
                 "Off: a gentler level, below menus, dialogs and alerts"
             )
+
+    # -- Phase 5A: appearance ------------------------------------------------
+
+    def _add_skin_items(self, on_skin: Callable[[str], None]) -> dict[str, QAction]:
+        """An Appearance submenu; prototypes are marked as such."""
+        actions: dict[str, QAction] = {}
+        appearance = self.menu.addMenu("Appearance")
+        group = QActionGroup(appearance)
+        for skin_id, skin in SKINS.items():
+            label = skin.name if skin.approved else f"{skin.name} (prototype)"
+            action = QAction(label, appearance)
+            action.setCheckable(True)
+            action.setToolTip(skin.description)
+            action.triggered.connect(lambda _c=False, sid=skin_id: on_skin(sid))
+            group.addAction(action)
+            appearance.addAction(action)
+            actions[skin_id] = action
+        return actions
+
+    def refresh_skin(self, skin_id: str) -> None:
+        if skin_id in self.skin_actions:
+            self.skin_actions[skin_id].setChecked(True)
+
+    # -- Phase 5B: autonomous movement ----------------------------------------
+
+    def _add_movement_items(
+        self,
+        on_mode: Callable[[str], None] | None,
+        on_frequency: Callable[[str], None] | None,
+        on_return_home: Callable[[], None] | None,
+    ) -> None:
+        self.movement_actions: dict[str, QAction] = {}
+        self.movement_frequency_actions: dict[str, QAction] = {}
+        self.return_home_action: QAction | None = None
+        if on_mode is None and on_return_home is None:
+            return
+        movement = self.menu.addMenu("Movement")
+        if on_mode is not None:
+            modes = QActionGroup(movement)
+            for mode, text in MOVEMENT_LABELS.items():
+                action = QAction(text, movement)
+                action.setCheckable(True)
+                action.triggered.connect(lambda _c=False, m=mode: on_mode(m))
+                modes.addAction(action)
+                movement.addAction(action)
+                self.movement_actions[mode] = action
+            self.movement_actions["explore"].setToolTip(
+                "Now and then rolls a short way along the screen and back. "
+                "Never while you type; a click or drag stops it at once"
+            )
+        if on_frequency is not None:
+            movement.addSeparator()
+            levels = QActionGroup(movement)
+            for level in EXPLORE_FREQUENCIES:
+                action = QAction(FREQUENCY_LABELS.get(level, level), movement)
+                action.setCheckable(True)
+                action.triggered.connect(lambda _c=False, lv=level: on_frequency(lv))
+                levels.addAction(action)
+                movement.addAction(action)
+                self.movement_frequency_actions[level] = action
+        if on_return_home is not None:
+            movement.addSeparator()
+            self.return_home_action = QAction("Return to Resting Place", movement)
+            self.return_home_action.setToolTip("Back to where you last put Moyena")
+            self.return_home_action.triggered.connect(on_return_home)
+            movement.addAction(self.return_home_action)
+
+    def refresh_movement(self, *, mode: str, frequency: str) -> None:
+        if mode in self.movement_actions:
+            self.movement_actions[mode].setChecked(True)
+        for level, action in self.movement_frequency_actions.items():
+            action.setChecked(level == frequency)
+            action.setEnabled(mode == "explore")  # how often only matters when it moves
+
+    # -------------------------------------------------------------------------
 
     def _checkable(self, text: str, on_toggle: Callable[[], None]) -> QAction:
         action = QAction(text, self.menu)
@@ -193,6 +279,11 @@ class Tray:
         self._icon.setToolTip("Moyena")
         self._icon.setContextMenu(menu.menu)
         self._icon.show()
+
+    def set_icon(self, icon: QIcon) -> None:
+        """Phase 5A: the icon follows the chosen skin."""
+        if self._icon is not None:
+            self._icon.setIcon(icon)
 
     def close(self) -> None:
         if self._icon is not None:

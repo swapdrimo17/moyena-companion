@@ -15,7 +15,19 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from moyena.character.behaviours import DEFAULT_HOP_FREQUENCY, HOP_FREQUENCIES
+from moyena.appearance.skins import PREFERRED_SKIN, SKINS
+from moyena.character.behaviours import (
+    DEFAULT_EXPLORE_FREQUENCY,
+    DEFAULT_HOP_FREQUENCY,
+    EXPLORE_FREQUENCIES,
+    HOP_FREQUENCIES,
+)
+from moyena.character.locomotion import (
+    DEFAULT_MOVEMENT_MODE,
+    DEFAULT_RANGE,
+    MOVEMENT_MODES,
+    RANGE_LIMITS,
+)
 from moyena.character.movement import Point
 from moyena.character.personality import Personality
 
@@ -64,10 +76,26 @@ class CharacterSettings:
     calm_mode: bool = False  # breathing and blinking only
     hop_frequency: str = DEFAULT_HOP_FREQUENCY  # off, fewer, normal or more
     arrival_jump: bool = True  # jump once on an app or desktop switch (macOS)
+    # Phase 5A: appearance preset. "classic" until Rimo approves other artwork.
+    skin: str = PREFERRED_SKIN
 
     @property
     def personality(self) -> Personality:
         return Personality(self.energy, self.curiosity, self.sleepiness, self.restraint)
+
+
+@dataclass(frozen=True, slots=True)
+class MovementSettings:
+    """Phase 5B: whether the character may move about on its own. Stationary
+    by default: nothing moves unless the user chooses "Explore a Little"."""
+
+    mode: str = DEFAULT_MOVEMENT_MODE  # "stationary" or "explore"
+    frequency: str = DEFAULT_EXPLORE_FREQUENCY  # "fewer", "normal" or "more"
+    range_fraction: float = DEFAULT_RANGE  # how far from its resting place, of the screen width
+
+    @property
+    def explores(self) -> bool:
+        return self.mode == "explore"
 
 
 # macOS window behaviour. "always_visible": on every desktop and above
@@ -87,6 +115,7 @@ class Config:
     perception: PerceptionSettings = field(default_factory=PerceptionSettings)
     companion: CompanionSettings = field(default_factory=CompanionSettings)
     character: CharacterSettings = field(default_factory=CharacterSettings)
+    movement: MovementSettings = field(default_factory=MovementSettings)
 
     def with_position(self, position: Point | None) -> Config:
         return replace(self, position=position)
@@ -96,6 +125,9 @@ class Config:
 
     def with_character(self, **changes: Any) -> Config:
         return replace(self, character=replace(self.character, **changes))
+
+    def with_movement(self, **changes: Any) -> Config:
+        return replace(self, movement=replace(self.movement, **changes))
 
 
 _LIMITS: dict[str, tuple[float, float]] = {
@@ -113,6 +145,7 @@ _LIMITS: dict[str, tuple[float, float]] = {
     "curiosity": (0.0, 1.0),
     "sleepiness": (0.0, 1.0),
     "restraint": (0.0, 1.0),
+    "range": RANGE_LIMITS,
 }
 
 MODEL_FILENAME = "face_landmarker.task"
@@ -241,6 +274,17 @@ def _character(table: dict[str, Any]) -> CharacterSettings:
         calm_mode=_bool(table, "calm_mode", d.calm_mode),
         hop_frequency=_choice(table, "hop_frequency", d.hop_frequency, tuple(HOP_FREQUENCIES)),
         arrival_jump=_bool(table, "arrival_jump", d.arrival_jump),
+        # Phase 5A: an unknown skin falls back to the preferred skin with a warning.
+        skin=_choice(table, "skin", d.skin, tuple(SKINS)),
+    )
+
+
+def _movement(table: dict[str, Any]) -> MovementSettings:
+    d = MovementSettings()
+    return MovementSettings(
+        mode=_choice(table, "mode", d.mode, MOVEMENT_MODES),
+        frequency=_choice(table, "frequency", d.frequency, tuple(EXPLORE_FREQUENCIES)),
+        range_fraction=_number(table, "range", d.range_fraction, float),
     )
 
 
@@ -268,6 +312,7 @@ def from_dict(data: dict[str, Any]) -> Config:
         perception=_perception(_table(data, "perception")),
         companion=_companion(_table(data, "companion")),
         character=_character(_table(data, "character")),
+        movement=_movement(_table(data, "movement")),
     )
 
 
@@ -319,6 +364,17 @@ def to_toml(config: Config) -> str:
         f"hop_frequency = {_toml_string(ch.hop_frequency)}",
         "# One jump when you switch app or desktop (macOS).",
         f"arrival_jump = {_toml_bool(ch.arrival_jump)}",
+        "# Appearance: jelly_mochi (default), classic, or a prototype: fluffy_puff, cosmic_bubble.",
+        f"skin = {_toml_string(ch.skin)}",
+        "",
+        "[movement]",
+        '# "stationary": stays where you put it. "explore": now and then rolls a short way',
+        "# along the screen edge and back; never while you type, never to another display.",
+        f"mode = {_toml_string(config.movement.mode)}",
+        "# How often it explores: fewer, normal or more.",
+        f"frequency = {_toml_string(config.movement.frequency)}",
+        "# How far from where you put it, as a share of the screen width (0.05 to 0.5).",
+        f"range = {config.movement.range_fraction!r}",
         "",
         "[companion]",
         "# Preferences only. Nothing measured about you is ever written here.",
