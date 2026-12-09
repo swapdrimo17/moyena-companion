@@ -1,22 +1,27 @@
 """Phase 5A: the QPainter backend draws every skin and expression, blinks on
 top of any expression, follows the roll, and switches skins at run time.
+Also the skin setting in the config and menu, with the camera off.
 """
 
 from __future__ import annotations
 
 import itertools
+import logging
 import math
 import os
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
+from PySide6.QtCore import QCoreApplication
 from PySide6.QtGui import QColor, QImage, QPainter
 
-from moyena.app import create_qt_app
+from moyena import config as cfg
+from moyena.app import MoyenaApp, create_qt_app
 from moyena.appearance.expressions import FACES, Blinker, Expression
 from moyena.appearance.schema import Face
 from moyena.appearance.skins import SKINS
@@ -185,3 +190,73 @@ def test_icons_do_not_touch_the_live_layers(qt: None) -> None:
     finally:
         painter.end()
     assert renderer.expressions.shown is None and renderer.expression is E.NEUTRAL
+
+
+# -- config and menu ------------------------------------------------------------------
+
+
+def test_skin_config_defaults_round_trips_and_falls_back(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "config.toml"
+    assert cfg.load(path).character.skin == "classic"
+    cfg.save(cfg.Config().with_character(skin="cosmic_bubble"), path)
+    assert 'skin = "cosmic_bubble"' in path.read_text()
+    assert cfg.load(path).character.skin == "cosmic_bubble"
+    with caplog.at_level(logging.WARNING):
+        for bad in ('"sparkly_unicorn"', "3", "true", '""'):
+            path.write_text(f"[character]\nskin = {bad}\n")
+            assert cfg.load(path).character.skin == "classic", bad
+    assert caplog.text.count("skin=") == 4
+
+
+@pytest.fixture
+def app(tmp_path: Path) -> Iterator[MoyenaApp]:
+    a = MoyenaApp(create_qt_app([]), tmp_path / "config.toml")
+    yield a
+    a.lifecycle.stop()
+
+
+def test_menu_switches_and_saves_the_skin_with_the_camera_off(app: MoyenaApp) -> None:
+    menu = app.menu
+    assert list(menu.skin_actions) == list(SKINS)
+    assert menu.skin_actions["classic"].isChecked()
+    assert app.renderer.skin.id == "classic"
+    assert "prototype" in menu.skin_actions["jelly_mochi"].text()
+    assert "prototype" not in menu.skin_actions["classic"].text()
+    menu.skin_actions["jelly_mochi"].trigger()
+    assert app.renderer.skin.id == "jelly_mochi"
+    assert menu.skin_actions["jelly_mochi"].isChecked()
+    assert not menu.skin_actions["classic"].isChecked()
+    assert cfg.load(app.config_path).character.skin == "jelly_mochi"
+    assert not app.perception.enabled  # the camera was never involved
+
+
+def test_expressions_follow_the_character_with_the_camera_off(app: MoyenaApp) -> None:
+    """Everything works with the camera off (the default): a click shows the
+    surprised-then-playful reaction, drawn by the real overlay."""
+    app.start()
+    for _ in range(5):
+        QCoreApplication.processEvents()
+    assert not app.perception.enabled
+    app.overlay.grab()
+    assert app.renderer.expression in (E.NEUTRAL, E.CURIOUS, E.HAPPY, E.PLAYFUL, E.EXCITED)
+    assert app.model.click()
+    app.overlay.sync()
+    app.overlay.grab()
+    assert app.renderer.expression in (E.SURPRISED, E.PLAYFUL)
+    app.set_skin("cosmic_bubble")
+    app.overlay.grab()
+    assert app.renderer.skin.id == "cosmic_bubble"
+    assert not app.perception.enabled
+
+
+def test_skin_from_config_reaches_the_renderer(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    cfg.save(cfg.Config().with_character(skin="fluffy_puff"), path)
+    a = MoyenaApp(create_qt_app([]), path)
+    try:
+        assert a.renderer.skin.id == "fluffy_puff"
+        assert a.menu.skin_actions["fluffy_puff"].isChecked()
+    finally:
+        a.lifecycle.stop()
