@@ -59,8 +59,9 @@ Camera and turn the camera on again.
 - Left alone, it breathes and blinks, and every 12 to 25 seconds it looks
   around, does a few excited hops in place, stretches, fidgets or dozes off.
   It stays where you put it, above other apps, on every desktop and over
-  full-screen apps, and only one copy runs at a time. These are the character's own
-  behaviours. They say nothing about you.
+  full-screen apps, and only one copy runs at a time. On macOS it jumps once
+  when you switch app or desktop, except in Calm and Quiet Mode. These are the
+  character's own behaviours. They say nothing about you.
 - **Calm Mode** (menu) keeps it to breathing and blinking. **Quiet Mode** also
   turns off the livelier movements (hops, stretches, fidgets) and any break or welcome-back offers.
 - Its temperament is in the `[character]` table of the config file: `energy`,

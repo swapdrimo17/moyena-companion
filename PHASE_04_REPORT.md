@@ -5,7 +5,7 @@ Base: `main` at `964dbfa` (Phase 3 and 3.1 merged with `--no-ff`).
 Design: [PHASE_04_DESIGN.md](PHASE_04_DESIGN.md), section 8 lists where the build differs from it.
 Next phase (design only): [PHASE_05_DESIGN.md](PHASE_05_DESIGN.md).
 
-Status: built, tested, benchmarked, and tuned once after Rimo's first real use (section 13). Ready for review.
+Status: built, tested, benchmarked, tuned once after Rimo's first real use, then given a jump on app and desktop switches at Rimo's request (section 13). Ready for review.
 
 ## 1. Summary
 
@@ -18,11 +18,11 @@ Under that sit two pieces that are easier to judge from the code than from the d
 
 Numbers:
 
-- Tests: 247 on `main`, 572 on the branch. All pass on Linux and twice on the Mac at `2992ec2`. Ruff and strict mypy are clean.
+- Tests: 247 on `main`, 586 on the branch plus 1 skipped (macOS only) on Linux at `f55afb0`. 572 passed twice on the Mac at `2992ec2`; Mac results at `f55afb0` are pending. Ruff and strict mypy are clean.
 - CPU: no measurable change on Linux (idle 2.27 → 2.33 %, within run-to-run spread). On the Mac, idle 5.215 → 5.207 % under memory pressure (section 11 has the caveats).
 - Memory: +0.6 MB resident on Linux after one fix. +6.3 MB peak on the Mac, not explained yet.
 - Simulated 8-hour days: 4 seeds, all checks pass. After tuning, about 154–169 flourishes per hour of ambient time (was 100–108), gaps 12–25 s with a median of 19 s, except in quiet mode where gaps run to 350–630 s.
-- Real use: one hour by Rimo. Not distracting, too still, liked the blinking, nothing broken. That led to a hop, livelier glances and fidgets, shorter gaps, and keeping the window above every app (section 13).
+- Real use: one hour by Rimo. Not distracting, too still, liked the blinking, nothing broken. That led to a hop, livelier glances and fidgets, shorter gaps, and keeping the window above every app. Rimo then asked for an animation when switching apps; on macOS the character now jumps once the moment you switch app or desktop (section 13).
 
 What I can't claim: that the character feels natural. One hour of use said "not distracting but too still". The tuned version hasn't had its hour yet.
 
@@ -94,10 +94,11 @@ Examples of how the table reads:
 | fidget | 1.0–1.8 | 0.7 | 60 | energy trait; off in quiet mode |
 | hop | 1.6–2.2 | 0.7 | 50 | three hops in place, happy eyes; energy trait; ×0.6 while active, ×1.2 idle; off in quiet and calm mode; drawn at 60 fps |
 | doze | 10–20 | 0.5 | 300 | no recent input; settled for 120 s; sleepiness trait; ×1.6 when idle |
+| arrive | 0.55–0.65 | – | 1 | played only on an app or desktop switch (macOS), never chosen by utility; one jump in place; off in quiet and calm mode; drawn at 60 fps |
 
 Score = base weight × personality affinity × context factor × freshness. Affinity is `0.25 + 1.5 × trait`, so a trait of 0 still leaves a quarter weight and a trait of 1 gives 1.75×. Freshness falls for anything used recently, using a bounded history.
 
-Flourishes (look_around, stretch, fidget, hop, doze) are spaced 12–25 s apart (20–40 s before the real-use feedback). Restraint lengthens that gap and energy shortens it; quiet mode stretches it another 1.5×. Between flourishes only breathe and blink run.
+Flourishes (look_around, stretch, fidget, hop, doze) are spaced 12–25 s apart (20–40 s before the real-use feedback). Restraint lengthens that gap and energy shortens it; quiet mode stretches it another 1.5×. Between flourishes only breathe and blink run. `arrive` is a flourish too, but the selector never picks it: it scores 0 with the reason "plays only when the app asks for it". The app plays it when the user switches app or desktop (section 13, item 6).
 
 The selector runs only when the current clip ends, never per frame. Each pick stores its rationale: every candidate's score, and why each excluded one was excluded (cooldown with seconds left, "not in the last 2", "quiet mode", "calm mode", and so on). If every candidate is excluded, breathe wins. Missing context (no camera, no activity data yet) gives neutral factors of 1.0, not guesses.
 
@@ -157,14 +158,16 @@ The developer preview (developer mode only) plays any one catalogue behaviour on
 
 ## 10. Tests and simulated days
 
-- 247 tests on `main`, 572 on the branch. None were removed or skipped.
+- 247 tests on `main`, 586 on the branch plus one that runs only on macOS. None were removed.
 - Linux at `2992ec2`: 572 passed; Ruff and mypy (strict) clean.
 - Mac at `9c82b3b` (before the feedback changes): 546 passed twice (49.9 s and 47.5 s).
 - Mac at `f69ad86`: the suite crashed (segfault) part way. The new Spaces call sent an Objective-C message to `winId()` under Qt's offscreen platform, where it isn't an `NSView`. Fixed in `2992ec2`: the call runs only on the Cocoa platform, with a test.
 - Mac at `2992ec2`: 572 passed twice (54.0 s and 50.9 s). `scripts/check_overlay_macos.py` passes: collection behaviour 337, level 25, hidesOnDeactivate false, both right after show and 3 s later.
+- Linux at `f55afb0` (the arrival): 586 passed, 1 skipped (the macOS-only switch watcher test); Ruff and mypy (strict) clean.
+- Mac at `f55afb0`: pending.
 - `ea352ed` and `a2a271a` change only Markdown.
 
-The new tests cover the full transition table, every exit cause, selection with a fixed seed, history bounds, calm and quiet exclusions, the fallback, pose blending, the request lifecycle (including duplicates, out-of-order acks, TTL expiry, retry limits and dismissal), hidden and quiet interactions, the Character tab, and a footprint test that fails if the character core starts importing `secrets` or `hashlib`.
+The new tests cover the full transition table, every exit cause, selection with a fixed seed, history bounds, calm and quiet exclusions, the fallback, pose blending, the request lifecycle (including duplicates, out-of-order acks, TTL expiry, retry limits and dismissal), hidden and quiet interactions, the Character tab, a footprint test that fails if the character core starts importing `secrets` or `hashlib`, the arrival (never chosen by utility, refused above IDLE, in quiet and calm mode and with the screen locked, the cooldown, one jump with no crouch, Moyena's own activation ignored), and a privacy scan (section 16).
 
 `scripts/simulate_character_day.py` runs the whole stack (policy, app glue, character, ledger) on a fake clock with a scripted day of work, reading, lock, away, clicks, drags, pauses, hides and quiet toggles. Results after tuning, at `351f2ce`:
 
@@ -239,7 +242,7 @@ Idle and animation CPU are the same within noise. Paused is up 0.14 points, from
 12. Paused: asleep, animation timers stopped
 13. Resumed
 
-The video was rendered before the real-use tuning, so it shows the 20–40 s spacing and has no hop. `record_demo.py` now has a hop scene; the video hasn't been re-rendered.
+The video was rendered before the real-use tuning, so it shows the 20–40 s spacing and has no hop. `record_demo.py` now has a hop scene; the video hasn't been re-rendered. It also predates the arrival jump, and has no scene for it.
 
 The demo, stills and these reports are in the project files, not the repository.
 
@@ -267,6 +270,11 @@ What changed, in order:
    - **fidget** wiggles about 40 % more.
 4. **Rolling across the screen is not in Phase 4.** The brief says the character never moves its screen position, and rolling is the change most likely to distract. Rimo chose to put it in Phase 5.
 5. **Speech and facial expression are not in Phase 4** either (voice and emotion features are excluded by the brief). The character's only text is the "break?" bubble and the "z" while paused. This is the biggest gap between what Rimo expected and what Phase 4 is; `PHASE_05_DESIGN.md` covers expressions as data and art options.
+6. **A jump when switching app or desktop** (`3121c82`, `f55afb0`). After the tuning, Rimo asked: "give an animation to the ball while changing applications when Moyena is appearing". The first version was built on Rimo's Mac. It listens to two NSWorkspace notifications, active Space changed and app activated. They arrive through an NSObject subclass created at run time with ctypes. There is no pyobjc, no polling and no permission. The app waited 180 ms for the switch to settle, then played a 1.3–1.5 s clip: a crouch, a jump, a small rebound and a glance to each side. It had a 4 s cooldown and was refused while another flourish ran.
+
+   Rimo tried it and asked: "when I change screens change the animation to one jump immediately without delay". In `f55afb0` the clip is one jump straight away, with no crouch and no glance. It lasts 0.55–0.65 s, lifts up to 0.13 of the window height and lands with a squash. The settle delay is gone. The cooldown is 1 s, because one swipe posts two notifications. The jump cuts any ambient clip that is running. It is still refused while the character is dragged, paused, reacting to a click, greeting or offering a break; in quiet or calm mode; with the screen locked; and while the window is hidden. Moyena itself coming to the front is ignored.
+
+   A parallel version that polled the frontmost app's pid every 500 ms was built by agents and dropped. The notification version has no timer wake-ups and already worked on the Mac. The polling version's privacy test was kept: `tests/test_privacy.py` fails if the source names any API that reads an app's or window's identity or contents. The jump was not benchmarked. The demo video predates it and was not re-rendered.
 
 Cost of the tuning (Linux, offscreen, one 120 s run per phase each side, `a2a271a` against `351f2ce`): idle CPU 1.90 → 1.95 %, animation 3.26 → 3.48 %, paused and hidden unchanged (0.18 and 0.16 %). Idle frame wake-ups rose about 2.6 % because hops draw at 60 fps. That's within the noise of single runs, and far below what the Mac's own run-to-run spread was.
 
@@ -286,8 +294,10 @@ Not yet known: whether the tuned version still doesn't distract. It needs anothe
 10. **PyInstaller build warnings** (missing optional modules) were not cleaned up. The app runs.
 11. **The 12–25 s gap leans on the hop.** Without it, cooldowns on the other flourishes push about a fifth of gaps past 25 s. Making the hop rarer later will lengthen gaps unless other cooldowns shrink.
 12. **The over-all-apps settings are proven on the window, not by eye.** `scripts/check_overlay_macos.py` reads the right values back on the Mac (section 10); whether it looks right over every full-screen app Rimo uses is still to be seen. Getting there cost one crash: the first version messaged a non-Cocoa `winId()` in the test suite (fixed in `2992ec2`).
-13. **The app bundle is out of date.** `dist/Moyena.app` predates the timer fix, the single-instance lock, the over-all-apps change and the tuning. Rebuild before sharing it.
+13. **The app bundle is out of date.** `dist/Moyena.app` predates the timer fix, the single-instance lock, the over-all-apps change, the tuning and the arrival. Rebuild before sharing it.
 14. **From Phase 3.1, still open:** the intermittent test failure seen twice and the 7.9 s freeze. Neither came back during Phase 4 testing; neither is explained.
+15. **The arrival has not been watched over a whole working session.** Rimo tried the first version and asked for the one-jump change; the one-jump version has had no real use yet. Its Mac test results are pending.
+16. **The arrival pushes other flourishes back.** It counts as a flourish, so it goes into the flourish history and the next random flourish waits a fresh gap (12–25 s at the default temperament) after it ends. Someone who switches often will see more jumps and fewer of the other flourishes.
 
 ## 15. Approaches considered and rejected
 
@@ -300,10 +310,12 @@ Not yet known: whether the tuned version still doesn't distract. It needs anothe
 - **Treating quiet-mode withdrawal as a dismissal.** The user didn't say "not now" to the offer; they turned quiet on. Cancelled doesn't start the snooze.
 - **`secrets` for the seed.** 4 MB for one number.
 - **Time of day and session length as selector inputs.** They'd need a decision on what a late-night character should do. Left for tuning.
+- **Polling the frontmost app's pid every 500 ms** to notice switches. A parallel version did this. It was replaced by the system's switch notifications, which need no timer wake-ups and already worked on the Mac.
+- **A 180 ms settle delay before the arrival.** The first version waited for the new Space to settle. Rimo wanted the jump without delay, so it plays on the first notification and the 1 s cooldown absorbs the second.
 
 ## 16. Privacy and scope
 
-Nothing in Phase 4 reads keystroke content, screen contents, documents, browser history or application contents. No new permissions are requested. No biometric value is stored; the character keeps only its own clip history in memory. The camera is never started by the character or the policy. Excluded features (LLMs, voice, screen understanding, long-term memory, cloud, and the rest of the brief's list) were not touched. `PROGRESS_SUMMARY.md` stays outside the repository; the ignore rule and pre-commit hook from Phase 3.1 are in place.
+Nothing in Phase 4 reads keystroke content, screen contents, documents, browser history or application contents. No new permissions are requested. Noticing an app or desktop switch reads nothing about the app: only that macOS posted a switch notification, and whether the frontmost process is Moyena itself (its pid against Moyena's own). `tests/test_privacy.py` fails if the source ever names an API that reads an app's or window's identity or contents. No biometric value is stored; the character keeps only its own clip history in memory. The camera is never started by the character or the policy. Excluded features (LLMs, voice, screen understanding, long-term memory, cloud, and the rest of the brief's list) were not touched. `PROGRESS_SUMMARY.md` stays outside the repository; the ignore rule and pre-commit hook from Phase 3.1 are in place.
 
 ## 17. Commits
 
@@ -326,6 +338,8 @@ Top-level commits on the branch since `main`, oldest first:
 | `351f2ce` | Hop drawn at the active frame rate |
 | `f69ad86` | Docs: real-use feedback and changes |
 | `2992ec2` | Spaces call only on the Cocoa platform (fixes the Mac test crash) |
+| `3121c82` | Arrival on an app or desktop switch (macOS): notifications, 180 ms settle, 1.3–1.5 s clip |
+| `f55afb0` | Arrival as one jump at once, 1 s cooldown; privacy scan of the source |
 
 The merges are local merges of parallel work branches into the Phase 4 branch; the branches were deleted after merging. Nothing was force-pushed and no public history was rewritten.
 
