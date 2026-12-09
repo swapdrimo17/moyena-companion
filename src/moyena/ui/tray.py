@@ -44,6 +44,7 @@ class ControlMenu(QObject):
         on_toggle_quiet: Callable[[], None] | None = None,
         on_toggle_break_reminder: Callable[[], None] | None = None,
         on_reset_baseline: Callable[[], None] | None = None,
+        on_toggle_calm: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self.menu = QMenu()
@@ -52,6 +53,7 @@ class ControlMenu(QObject):
         self.diagnostics_action: QAction | None = None
         self.quiet_action: QAction | None = None
         self.break_reminder_action: QAction | None = None
+        self.calm_action: QAction | None = None
         self.reset_baseline_action: QAction | None = None
         if on_toggle_camera is not None:
             self.camera_status_action = QAction("Camera: off", self.menu)
@@ -62,15 +64,14 @@ class ControlMenu(QObject):
             self.menu.addAction(self.camera_action)
             self.menu.addSeparator()
         if on_toggle_quiet is not None:
-            self.quiet_action = QAction("Quiet Mode", self.menu)
-            self.quiet_action.setCheckable(True)
-            self.quiet_action.triggered.connect(on_toggle_quiet)
-            self.menu.addAction(self.quiet_action)
+            self.quiet_action = self._checkable("Quiet Mode", on_toggle_quiet)
         if on_toggle_break_reminder is not None:
-            self.break_reminder_action = QAction("Break Reminders", self.menu)
-            self.break_reminder_action.setCheckable(True)
-            self.break_reminder_action.triggered.connect(on_toggle_break_reminder)
-            self.menu.addAction(self.break_reminder_action)
+            self.break_reminder_action = self._checkable(
+                "Break Reminders", on_toggle_break_reminder
+            )
+        if on_toggle_calm is not None:
+            self.calm_action = self._checkable("Calm Mode", on_toggle_calm)
+            self.calm_action.setToolTip("Only breathing and blinking; no other idle animation")
         if on_reset_baseline is not None:
             self.reset_baseline_action = QAction("Forget What Moyena Learned", self.menu)
             self.reset_baseline_action.setToolTip(
@@ -95,6 +96,13 @@ class ControlMenu(QObject):
         self.menu.addSeparator()
         self.menu.addAction(self.quit_action)
 
+    def _checkable(self, text: str, on_toggle: Callable[[], None]) -> QAction:
+        action = QAction(text, self.menu)
+        action.setCheckable(True)
+        action.triggered.connect(on_toggle)
+        self.menu.addAction(action)
+        return action
+
     def refresh(self, *, visible: bool, paused: bool, can_hide: bool) -> None:
         self.visibility_action.setText("Hide Moyena" if visible else "Show Moyena")
         self.visibility_action.setEnabled(can_hide or not visible)
@@ -109,6 +117,10 @@ class ControlMenu(QObject):
     def refresh_quiet(self, quiet: bool) -> None:
         if self.quiet_action is not None:
             self.quiet_action.setChecked(quiet)
+
+    def refresh_calm(self, calm: bool) -> None:
+        if self.calm_action is not None:
+            self.calm_action.setChecked(calm)
 
     def refresh_break_reminder(self, enabled: bool, minutes: int) -> None:
         if self.break_reminder_action is not None:

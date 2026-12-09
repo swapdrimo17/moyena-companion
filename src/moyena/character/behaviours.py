@@ -1,0 +1,226 @@
+"""Ambient behaviour catalogue: what the character may do when nothing else is
+going on. No Qt.
+
+Each behaviour is a record, not code paths: duration range, base utility
+weight, cooldown, context requirements, how far back it must not repeat, what
+happens when it is interrupted, and an animation curve (a pose as a function of
+progress). Adding a behaviour means adding one record here.
+
+Two kinds of behaviour:
+
+* base clips (breathe, blink) run continuously between flourishes. Breathe is
+  the calm fallback: it is always eligible, so the character can never get
+  stuck without something to do.
+* flourishes (look_around, stretch, fidget, doze) are optional and spaced out
+  by the director (roughly 20-40 s apart at the default personality).
+
+Dozing is the character's own little behaviour. It is not a statement about
+the user, who is never assumed to be away.
+
+No behaviour moves the window: every curve changes only the drawing inside it.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import Enum
+
+from moyena.character.personality import TRAITS
+from moyena.character.pose import Pose, breath, bump, smoothstep
+
+# Pose as a function of (progress in [0, 1], seconds since start of the
+# overlay's clock, mirrored). ``t`` keeps breathing continuous across clips;
+# ``mirrored`` flips left/right so a glance is not always to the same side.
+Curve = Callable[[float, float, bool], Pose]
+
+FALLBACK = "breathe"
+
+
+class Interruption(Enum):
+    """What happens to a running clip when it stops being appropriate.
+
+    A higher-priority mode (click, drag, pause, greeting, break offer) always
+    cuts any ambient clip at once; the renderer blends out of it. This policy
+    covers the softer case where the context changes under a running clip
+    (quiet or calm mode switched on, the user starts typing during a doze).
+    """
+
+    BLEND_OUT = "blend_out"  # base clips: simply replaced by whatever comes next
+    FINISH = "finish"  # short flourish: plays to its end even if now suppressed
+    YIELD = "yield"  # ends early, with a blend, as soon as it is suppressed
+
+
+# Context requirements. Missing context (UNKNOWN) never fails a requirement:
+# the character does not assume anything it has not been told.
+SCREEN_AVAILABLE = "screen_available"  # the computer is not known to be locked or asleep
+NO_RECENT_INPUT = "no_recent_input"  # the user is not known to be typing or moving the mouse
+REQUIREMENTS = frozenset({SCREEN_AVAILABLE, NO_RECENT_INPUT})
+
+
+@dataclass(frozen=True, slots=True)
+class AmbientBehaviour:
+    id: str
+    duration: tuple[float, float]  # seconds, drawn uniformly
+    base_weight: float
+    cooldown: float  # seconds after it starts before it may start again
+    curve: Curve
+    flourish: bool = True  # False for the base clips that run between flourishes
+    requires: frozenset[str] = frozenset()
+    min_settled: float = 0.0  # seconds of uninterrupted Ambient before it is eligible
+    not_in_last: int = 0  # not among the last N flourishes (base clips: last N clips)
+    interruption: Interruption = Interruption.YIELD
+    trait: str | None = None  # personality trait that scales the weight
+    active_factor: float = 1.0  # context multiplier while the user is active
+    idle_factor: float = 1.0  # context multiplier while the user is idle
+    quiet_factor: float = 1.0  # multiplier in quiet mode; 0 excludes it
+
+    def __post_init__(self) -> None:
+        lo, hi = self.duration
+        if not 0 < lo <= hi:
+            raise ValueError(f"{self.id}: bad duration range {self.duration}")
+        if self.base_weight <= 0 or self.cooldown < 0 or self.not_in_last < 0:
+            raise ValueError(f"{self.id}: weight must be positive, cooldown and history >= 0")
+        if not self.requires <= REQUIREMENTS:
+            raise ValueError(f"{self.id}: unknown requirement in {sorted(self.requires)}")
+        if self.trait is not None and self.trait not in TRAITS:
+            raise ValueError(f"{self.id}: unknown trait {self.trait!r}")
+        factors = (self.active_factor, self.idle_factor, self.quiet_factor)
+        if min(factors) < 0:
+            raise ValueError(f"{self.id}: negative context factor")
+
+
+# -- animation curves ---------------------------------------------------------------
+
+
+def _breathe(_p: float, t: float, _m: bool) -> Pose:
+    return Pose(0.0, 1.0 + breath(t), "open")
+
+
+def _blink(_p: float, t: float, _m: bool) -> Pose:
+    return Pose(0.0, 1.0 + breath(t), "closed")
+
+
+def _look_around(p: float, t: float, mirrored: bool) -> Pose:
+    """Glance to one side, then briefly to the other, then back."""
+    side = -1.0 if mirrored else 1.0
+    look = side * (0.9 * bump(p, 0.04, 0.5) - 0.6 * bump(p, 0.55, 0.92))
+    return Pose(0.0, 1.0 + breath(t), "open", look=look)
+
+
+def _hold(p: float, rise: float = 0.35) -> float:
+    """Envelope that eases up, holds, and eases back down."""
+    return smoothstep(min(p, 1.0 - p) / rise)
+
+
+def _stretch(p: float, t: float, _m: bool) -> Pose:
+    env = _hold(p)
+    eyes = "happy" if env > 0.6 else "open"
+    return Pose(0.0, 1.0 - 0.04 * env + breath(t) * (1.0 - env), eyes, stretch=1.0 + 0.1 * env)
+
+
+def _fidget(p: float, t: float, mirrored: bool) -> Pose:
+    """A small side-to-side wiggle that dies away."""
+    side = -1.0 if mirrored else 1.0
+    fade = (1.0 - p) * smoothstep(p / 0.1)
+    wiggle = math.sin(p * math.pi * 6.0) * fade
+    look = side * 0.3 * math.sin(p * math.pi * 4.0) * fade
+    return Pose(0.0, 1.0 + 0.035 * wiggle + breath(t), "open", look=look)
+
+
+def _doze(p: float, t: float, _m: bool) -> Pose:
+    """Eyes drift shut, breathing slows and deepens, then a slow wake-up."""
+    env = _hold(p, rise=0.12)
+    b = breath(t, period=5.0, amplitude=0.03) * env + breath(t) * (1.0 - env)
+    eyes = "closed" if 0.08 < p < 0.94 else "open"
+    return Pose(0.0, 1.0 + 0.02 * env + b, eyes, stretch=1.0 - 0.03 * env)
+
+
+# -- the catalogue ------------------------------------------------------------------
+
+_SCREEN = frozenset({SCREEN_AVAILABLE})
+
+CATALOGUE: tuple[AmbientBehaviour, ...] = (
+    AmbientBehaviour(
+        "breathe",
+        duration=(2.5, 6.0),
+        base_weight=1.0,
+        cooldown=0.0,
+        curve=_breathe,
+        flourish=False,
+        interruption=Interruption.BLEND_OUT,
+    ),
+    AmbientBehaviour(
+        "blink",
+        duration=(0.12, 0.22),
+        base_weight=2.5,
+        cooldown=1.5,
+        curve=_blink,
+        flourish=False,
+        not_in_last=1,  # never two blinks back to back
+        interruption=Interruption.BLEND_OUT,
+    ),
+    AmbientBehaviour(
+        "look_around",
+        duration=(2.5, 4.5),
+        base_weight=1.0,
+        cooldown=45.0,
+        curve=_look_around,
+        requires=_SCREEN,
+        not_in_last=1,
+        interruption=Interruption.YIELD,
+        trait="curiosity",
+        active_factor=0.8,
+        quiet_factor=0.25,  # quiet mode: rare, but a glance is not much of a distraction
+    ),
+    AmbientBehaviour(
+        "stretch",
+        duration=(2.5, 4.0),
+        base_weight=0.6,
+        cooldown=180.0,
+        curve=_stretch,
+        requires=_SCREEN,
+        min_settled=60.0,
+        not_in_last=2,
+        interruption=Interruption.YIELD,
+        trait="energy",
+        active_factor=0.7,
+        idle_factor=1.2,
+        quiet_factor=0.0,
+    ),
+    AmbientBehaviour(
+        "fidget",
+        duration=(1.0, 1.8),
+        base_weight=0.7,
+        cooldown=60.0,
+        curve=_fidget,
+        requires=_SCREEN,
+        not_in_last=1,
+        interruption=Interruption.FINISH,
+        trait="energy",
+        active_factor=0.6,
+        quiet_factor=0.0,
+    ),
+    AmbientBehaviour(
+        "doze",
+        duration=(10.0, 20.0),
+        base_weight=0.5,
+        cooldown=300.0,
+        curve=_doze,
+        requires=frozenset({SCREEN_AVAILABLE, NO_RECENT_INPUT}),
+        min_settled=120.0,
+        not_in_last=2,
+        interruption=Interruption.YIELD,
+        trait="sleepiness",
+        idle_factor=1.6,  # nothing is happening on screen: the character gets drowsy
+    ),
+)
+
+BY_ID: dict[str, AmbientBehaviour] = {b.id: b for b in CATALOGUE}
+
+
+def pose_of(behaviour_id: str, progress: float, t: float, mirrored: bool = False) -> Pose:
+    """Pose of an ambient behaviour; unknown ids fall back to breathing."""
+    behaviour = BY_ID.get(behaviour_id) or BY_ID[FALLBACK]
+    return behaviour.curve(progress, t, mirrored)
