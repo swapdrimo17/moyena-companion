@@ -256,7 +256,8 @@ No answers yet. The current numbers (a flourish every 20–40 s, about 100 an ho
 8. **Quit via AppleScript returns -128** although the app exits.
 9. **`_suggested_episodes` in the policy grows without bound.** It holds one entry per break episode, so it's tiny in practice, but it's the one unbounded structure left and should be capped.
 10. **PyInstaller build warnings** (missing optional modules) were not cleaned up. The app runs.
-11. **From Phase 3.1, still open:** the intermittent test failure seen twice and the 7.9 s freeze. Neither came back during Phase 4 testing; neither is explained.
+11. **Fixed after hand-off: two copies could run at once.** Rimo found two Moyena instances. Nothing stopped `uv run moyena` and `Moyena.app` from both running, which means two characters, one config file written by both, and a fight over the camera if it's on. `0b01110` adds a lock next to the config: a second copy logs "already running" and exits with code 3 before opening a window, and a lock left by a crashed copy is taken over. Five tests; 551 pass on Linux. Not yet re-run on the Mac, and the app bundle needs rebuilding to include it.
+12. **From Phase 3.1, still open:** the intermittent test failure seen twice and the 7.9 s freeze. Neither came back during Phase 4 testing; neither is explained.
 
 ## 15. Approaches considered and rejected
 
