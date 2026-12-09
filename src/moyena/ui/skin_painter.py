@@ -17,6 +17,7 @@ import math
 import random
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
@@ -184,7 +185,6 @@ class SkinArt:
             self.rim = QBrush(ring)
 
         self.texture, self.texture_brush, self.texture2, self.texture2_brush = self._texture()
-        self.texture_image = self._fluff_image() if tex.kind == "fluff" else None
 
         self.gloss: QPainterPath | None = None
         self.gloss_brush: QBrush | None = None
@@ -196,6 +196,10 @@ class SkinArt:
             gloss.addEllipse(QPointF(0.05, -0.38), s * 0.1, s * 0.1)
             self.gloss = gloss
             self.gloss_brush = QBrush(qcolour(pal.highlight, light.specular))
+
+        self.turning = bool(self.sheen or self.texture or self.gloss) or tex.kind == "fluff"
+        self.static = self.core is not None or self.rim is not None
+        self._images: dict[int, tuple[QImage | None, QImage | None]] = {}
 
     def _texture(
         self,
@@ -210,7 +214,7 @@ class SkinArt:
             for x, y, k in _scatter(rng, tex.density, _TEXTURE_RADIUS):
                 main.addEllipse(QPointF(x, y), size * k, size * k)
             return main, QBrush(qcolour(pal.highlight, tex.opacity)), None, None
-        if tex.kind == "fluff":  # drawn into an image: see _fluff_image
+        if tex.kind == "fluff":  # drawn into an image: see _paint_fluff
             return None, None, None, None
         # stars: a few four-point stars and pin-prick dots inside the bubble
         for x, y, k in _scatter(rng, tex.density, _TEXTURE_RADIUS):
@@ -220,11 +224,31 @@ class SkinArt:
         brush = QBrush(qcolour(pal.highlight, tex.opacity))
         return main, brush, extra, QBrush(qcolour(pal.highlight, tex.opacity * 0.7))
 
-    def _fluff_image(self, size: int = 160) -> QImage:
-        """Soft, out-of-focus light tufts and a few soft shaded dips, rendered once
-        into an image that covers the unit body square."""
+    def _paint_fluff(self, painter: QPainter) -> None:
+        """Soft, out-of-focus light tufts and a few soft shaded dips."""
         tex, pal = self.skin.texture, self.skin.palette
         rng = random.Random(tex.seed)
+        radius = tex.mark_size * 0.5
+        for x, y, k in _scatter(rng, tex.density, _TEXTURE_RADIUS):
+            r = radius * k * 1.5
+            tuft = QRadialGradient(x, y, r)
+            tuft.setColorAt(0.0, qcolour(pal.body_light, tex.opacity))
+            tuft.setColorAt(0.55, qcolour(pal.body_light, tex.opacity * 0.6))
+            tuft.setColorAt(1.0, qcolour(pal.body_light, 0.0))
+            painter.setBrush(QBrush(tuft))
+            painter.drawEllipse(QPointF(x, y), r, r)
+        for x, y, k in _scatter(rng, tex.density // 3, _TEXTURE_RADIUS - 0.04):
+            r = radius * k * 1.1
+            dent = QRadialGradient(x, y, r)
+            dent.setColorAt(0.0, qcolour(pal.body_dark, tex.opacity * 0.35))
+            dent.setColorAt(1.0, qcolour(pal.body_dark, 0.0))
+            painter.setBrush(QBrush(dent))
+            painter.drawEllipse(QPointF(x, y), r, r)
+
+    def _layer_image(self, size: int, turning: bool) -> QImage:
+        """Render the turning layers (sheen, texture, gloss) or the static ones
+        (core shadow, rim light) once, in unit body space, masked by the
+        silhouette. Frames then draw one image instead of many fills."""
         image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
         image.fill(Qt.GlobalColor.transparent)
         painter = QPainter(image)
@@ -233,64 +257,49 @@ class SkinArt:
             painter.scale(size, size)
             painter.translate(0.5, 0.5)
             painter.setPen(Qt.PenStyle.NoPen)
-            radius = tex.mark_size * 0.5
-            for x, y, k in _scatter(rng, tex.density, _TEXTURE_RADIUS):
-                r = radius * k * 1.5
-                tuft = QRadialGradient(x, y, r)
-                tuft.setColorAt(0.0, qcolour(pal.body_light, tex.opacity))
-                tuft.setColorAt(0.55, qcolour(pal.body_light, tex.opacity * 0.6))
-                tuft.setColorAt(1.0, qcolour(pal.body_light, 0.0))
-                painter.setBrush(QBrush(tuft))
-                painter.drawEllipse(QPointF(x, y), r, r)
-            for x, y, k in _scatter(rng, tex.density // 3, _TEXTURE_RADIUS - 0.04):
-                r = radius * k * 1.1
-                dent = QRadialGradient(x, y, r)
-                dent.setColorAt(0.0, qcolour(pal.body_dark, tex.opacity * 0.35))
-                dent.setColorAt(1.0, qcolour(pal.body_dark, 0.0))
-                painter.setBrush(QBrush(dent))
-                painter.drawEllipse(QPointF(x, y), r, r)
+            if turning:
+                painter.setOpacity(self.skin.texture.sheen_opacity)
+                for blob in self.sheen:
+                    painter.setBrush(blob)
+                    painter.drawPath(self.path)
+                painter.setOpacity(1.0)
+                if self.skin.texture.kind == "fluff":
+                    self._paint_fluff(painter)
+                for shape, brush in (
+                    (self.texture, self.texture_brush),
+                    (self.texture2, self.texture2_brush),
+                    (self.gloss, self.gloss_brush),
+                ):
+                    if shape is not None and brush is not None:
+                        painter.setBrush(brush)
+                        painter.drawPath(shape)
+            else:
+                for layer in (self.core, self.rim):
+                    if layer is not None:
+                        painter.setBrush(layer)
+                        painter.drawPath(self.path)
+            # Keep only what is inside the silhouette.
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+            painter.setBrush(QColor(0, 0, 0, 255))
+            painter.drawPath(self.path)
         finally:
             painter.end()
         return image
 
+    def layer_images(self, pixels: float) -> tuple[QImage | None, QImage | None]:
+        """(turning, static) layer images for a body about ``pixels`` device
+        pixels wide, cached per 32 px size bucket."""
+        bucket = max(64, math.ceil(pixels * 1.25 / 32.0) * 32)
+        images = self._images.get(bucket)
+        if images is None:
+            images = (
+                self._layer_image(bucket, True) if self.turning else None,
+                self._layer_image(bucket, False) if self.static else None,
+            )
+            self._images[bucket] = images
+        return images
+
     # -- drawing --------------------------------------------------------------------
-
-    def _fill_layers(self, painter: QPainter, path: QPainterPath, degrees: float) -> None:
-        """Base gradient, pearlescent sheen, core shadow and rim light, in unit
-        body space. Only the sheen (and the classic shading) turns."""
-        base = self.base
-        if degrees and self.skin.lighting.shading_follows_roll:
-            base = QBrush(base)
-            base.setTransform(QTransform().rotate(degrees))
-        painter.setBrush(base)
-        painter.drawPath(path)
-        if self.sheen:
-            painter.setOpacity(self.skin.texture.sheen_opacity)
-            turn = QTransform().rotate(degrees)
-            for blob in self.sheen:
-                brush = QBrush(blob)
-                brush.setTransform(turn)
-                painter.setBrush(brush)
-                painter.drawPath(path)
-            painter.setOpacity(1.0)
-        for layer in (self.core, self.rim):
-            if layer is not None:
-                painter.setBrush(layer)
-                painter.drawPath(path)
-
-    def _turning_layers(self, painter: QPainter) -> None:
-        """Texture and gloss; the painter is already turned by the roll."""
-        if self.texture_image is not None:
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            painter.drawImage(QRectF(-0.5, -0.5, 1.0, 1.0), self.texture_image)
-        for shape, brush in (
-            (self.texture, self.texture_brush),
-            (self.texture2, self.texture2_brush),
-            (self.gloss, self.gloss_brush),
-        ):
-            if shape is not None and brush is not None:
-                painter.setBrush(brush)
-                painter.drawPath(shape)
 
     def draw_shadow(self, painter: QPainter, rect: QRectF) -> None:
         painter.setPen(Qt.PenStyle.NoPen)
@@ -299,49 +308,69 @@ class SkinArt:
 
     def draw_body(self, painter: QPainter, body: QRectF, roll: float, height: float) -> None:
         """Fill and outline the body in ``body`` (window coordinates), with the
-        texture and gloss turned by ``roll`` radians."""
+        texture, sheen and gloss turned by ``roll`` radians.
+
+        A skin without extra layers (classic) is one drawPath, as before Phase
+        5A; the others add one or two cached images."""
         light = self.skin.lighting
         degrees = math.degrees(roll)
         centre = body.center()
+        to_body = QTransform().translate(centre.x(), centre.y()).scale(body.width(), body.height())
         path = self.path
         if roll and self.skin.shape.kind == "puff":
             # A round puff shows its roll in its scalloped edge as well; other
             # silhouettes (a flat-bottomed mochi) stay upright.
             path = QTransform().rotate(degrees).map(self.path)
-        painter.save()
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.translate(centre)
-        painter.scale(body.width(), body.height())
-        self._fill_layers(painter, path, degrees)
-        if roll:
-            painter.rotate(degrees)
-        self._turning_layers(painter)
-        painter.restore()
+        outline = to_body.map(path)
+        base = QBrush(self.base)
+        if roll and light.shading_follows_roll:
+            base.setTransform(QTransform().rotate(degrees) * to_body)
+        else:
+            base.setTransform(to_body)
+        pen: QPen | None = None
         if light.outline_width > 0:
-            outline = (
-                QTransform().translate(centre.x(), centre.y()).scale(body.width(), body.height())
-            )
             pen = QPen(self.colours["outline"], max(1.5, height / 60.0) * light.outline_width)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        layered = self.turning or self.static
+        painter.setPen(pen if pen is not None and not layered else Qt.PenStyle.NoPen)
+        painter.setBrush(base)
+        painter.drawPath(outline)
+        if not layered:
+            return
+        dpr = painter.device().devicePixelRatioF() if painter.device() is not None else 1.0
+        turning, static = self.layer_images(body.width() * dpr)
+        unit = QRectF(-0.5, -0.5, 1.0, 1.0)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.setTransform(to_body, True)
+        if static is not None:
+            painter.drawImage(unit, static)
+        if turning is not None:
+            painter.rotate(degrees)
+            painter.drawImage(unit, turning)
+        painter.restore()
+        if pen is not None:
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(pen)
-            painter.drawPath(outline.map(path))
+            painter.drawPath(outline)
 
 
 # -- the face -------------------------------------------------------------------------
 
 
+@lru_cache(maxsize=256)
 def _eye_path(
-    face: Face, side: int, *, rx: float, ry: float, open_: float, curve: float
-) -> QPainterPath:
-    """Eye outline around (0, 0). Upper and lower boundaries are sampled, then
-    shaped by the lids: tilt (cross or worried), the lower lid of a smile
-    (^ at 1) and closure towards ``curve`` (an arch, a line or a bowl)."""
-    smile = face.eye_smile
-    tilt = face.lid_tilt
+    side: int, rx: float, ry: float, *, open_: float, curve: float, smile: float, tilt: float
+) -> tuple[QPainterPath, float]:
+    """Eye outline around (0, 0) and its thickness across the middle half.
+    Upper and lower boundaries are sampled, then shaped by the lids: tilt
+    (cross or worried), the lower lid of a smile (^ at 1) and closure towards
+    ``curve`` (an arch, a line or a bowl). Cached: callers pass sizes in eye
+    radii, rounded, so a settled face reuses its paths every frame."""
     inner = -side  # the inner corner is towards the middle of the face
     tops: list[QPointF] = []
     bots: list[QPointF] = []
+    thinnest = 2.0 * ry
     for i in range(_EYE_SAMPLES + 1):
         u = -math.cos(math.pi * i / _EYE_SAMPLES)
         h = math.sqrt(max(0.0, 1.0 - u * u))
@@ -355,6 +384,8 @@ def _eye_path(
         top = c + (top - c) * open_
         bot = c + (bot - c) * open_
         bot = max(bot, top)
+        if abs(u) <= 0.5:
+            thinnest = min(thinnest, bot - top)
         tops.append(QPointF(u * rx, top))
         bots.append(QPointF(u * rx, bot))
     path = QPainterPath(tops[0])
@@ -363,7 +394,7 @@ def _eye_path(
     for p in reversed(bots):
         path.lineTo(p)
     path.closeSubpath()
-    return path
+    return path, thinnest
 
 
 def _eye(
@@ -389,16 +420,33 @@ def _eye(
     smile = face.eye_smile
     rx = r * sx * scale * (1.0 + 0.25 * smile + 0.22 * (1.0 - open_))
     ry = r * sy * scale * (1.0 - 0.3 * smile)
-    half = pen_w / 2.0
-    path = _eye_path(
-        face, side, rx=max(rx - half, 0.5), ry=max(ry - half, 0.5), open_=open_, curve=curve
-    )
-    pen = QPen(art.colours["eye"], pen_w)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    painter.setPen(pen)
     painter.setBrush(art.colours["eye"])
-    painter.drawPath(path.translated(centre))
+    if open_ >= 0.999 and smile <= 0.001 and not face.lid_tilt:
+        # A plainly open eye is an ellipse: the cheapest shape to fill.
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(centre, rx, ry)
+    else:
+        # Geometry in eye radii (r = 1), rounded for the cache, then placed.
+        shape = {
+            "open_": _q(open_),
+            "curve": _q(curve),
+            "smile": _q(smile),
+            "tilt": _q(face.lid_tilt),
+        }
+        path, thinnest = _eye_path(side, _q(rx / r), _q(ry / r), **shape)
+        if thinnest * r > pen_w:  # thick enough to fill without a stroke
+            painter.setPen(Qt.PenStyle.NoPen)
+        else:
+            # Thin (closing, ^, a line): shrink by half a pen and stroke with
+            # round caps, so it never vanishes and keeps the same size.
+            half = pen_w / 2.0
+            rx_n, ry_n = _q(max(rx - half, 0.5) / r), _q(max(ry - half, 0.5) / r)
+            path, _ = _eye_path(side, rx_n, ry_n, **shape)
+            pen = QPen(art.colours["eye"], pen_w)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+        painter.drawPath(QTransform().translate(centre.x(), centre.y()).scale(r, r).map(path))
 
     shine = art.skin.face.shine * _clamp((open_ - 0.45) / 0.35, 0.0, 1.0)
     shine *= _clamp(1.0 - smile * 1.6, 0.0, 1.0)
@@ -462,6 +510,41 @@ def qcolour_alpha(c: QColor, scale: float) -> QColor:
     return out
 
 
+@lru_cache(maxsize=128)
+def _mouth_shape(
+    curve: float, open_: float, wave: float, tilt: float
+) -> tuple[QPainterPath, QPointF]:
+    """Mouth outline for a width of 1 centred at (0, 0) (closed for an open
+    mouth, a polyline otherwise) and the point on the lower lip where a
+    tongue goes. Cached: a settled face reuses it every frame."""
+    k = 0.42
+    roundness = open_ * (1.0 - abs(curve))  # an open, uncurved mouth is an O
+    uppers: list[QPointF] = []
+    lowers: list[QPointF] = []
+    n = _MOUTH_SAMPLES * 2 if wave > 0.05 else _MOUTH_SAMPLES
+    for i in range(n + 1):
+        u = -math.cos(math.pi * i / n) if wave <= 0.05 else -1.0 + 2.0 * i / n
+        h = math.sqrt(max(0.0, 1.0 - u * u))
+        y = curve * k * (1.0 - u * u) * (1.0 - 0.7 * open_)
+        y -= tilt * k * 0.6 * u
+        y += wave * 0.09 * math.sin(3.0 * math.pi * u)
+        uppers.append(QPointF(u / 2.0, y - roundness * 0.38 * h))
+        lowers.append(QPointF(u / 2.0, y + open_ * (0.42 + 0.22 * max(curve, 0.0)) * h))
+    path = QPainterPath(uppers[0])
+    for p in uppers[1:]:
+        path.lineTo(p)
+    if open_ > 0.04:
+        for p in reversed(lowers):
+            path.lineTo(p)
+        path.closeSubpath()
+    return path, lowers[n * 2 // 3]
+
+
+def _q(x: float) -> float:
+    """Round a shape parameter for the geometry caches (invisible at any size)."""
+    return round(x, 3)
+
+
 def _mouth(
     painter: QPainter, art: SkinArt, centre: QPointF, *, bw: float, face: Face, pen_w: float
 ) -> None:
@@ -470,44 +553,23 @@ def _mouth(
     if vis <= 0.02:
         return
     w = bw * face.mouth_width * (0.55 + 0.45 * vis)
-    curve, open_ = face.mouth_curve, face.mouth_open
-    k = w * 0.42
-    roundness = open_ * (1.0 - abs(curve))  # an open, uncurved mouth is an O
-    uppers: list[QPointF] = []
-    lowers: list[QPointF] = []
-    n = _MOUTH_SAMPLES * 2 if face.mouth_wave > 0.05 else _MOUTH_SAMPLES
-    for i in range(n + 1):
-        u = -math.cos(math.pi * i / n) if face.mouth_wave <= 0.05 else -1.0 + 2.0 * i / n
-        h = math.sqrt(max(0.0, 1.0 - u * u))
-        y = curve * k * (1.0 - u * u) * (1.0 - 0.7 * open_)
-        y -= face.mouth_tilt * k * 0.6 * u
-        y += face.mouth_wave * w * 0.09 * math.sin(3.0 * math.pi * u)
-        top = y - roundness * w * 0.38 * h
-        bottom = y + open_ * w * (0.42 + 0.22 * max(curve, 0.0)) * h
-        uppers.append(QPointF(centre.x() + u * w / 2.0, centre.y() + top))
-        lowers.append(QPointF(centre.x() + u * w / 2.0, centre.y() + bottom))
+    open_ = _q(face.mouth_open)
+    unit, lip = _mouth_shape(_q(face.mouth_curve), open_, _q(face.mouth_wave), _q(face.mouth_tilt))
+    place = QTransform().translate(centre.x(), centre.y()).scale(w, w)
     painter.setOpacity(min(1.0, vis * 2.0))
     pen = QPen(art.colours["eye"], pen_w * 0.7)
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    path = QPainterPath(uppers[0])
-    for p in uppers[1:]:
-        path.lineTo(p)
+    painter.setPen(pen)
     if open_ > 0.04:
-        for p in reversed(lowers):
-            path.lineTo(p)
-        path.closeSubpath()
-        painter.setPen(pen)
         painter.setBrush(art.colours["mouth"])
-        painter.drawPath(path)
     else:
-        painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(path)
+    painter.drawPath(place.map(unit))
     if face.tongue > 0.02:
-        lip = lowers[n * 2 // 3]
+        tip = place.map(lip)
         tw, th = w * 0.4, w * 0.48 * face.tongue
-        tongue = QRectF(lip.x() - tw / 2.0, lip.y() - th * 0.45, tw, th)
+        tongue = QRectF(tip.x() - tw / 2.0, tip.y() - th * 0.45, tw, th)
         painter.setBrush(art.colours["tongue"])
         painter.setPen(QPen(art.colours["eye"], pen_w * 0.5))
         painter.drawRoundedRect(tongue, tw * 0.5, th * 0.5)
