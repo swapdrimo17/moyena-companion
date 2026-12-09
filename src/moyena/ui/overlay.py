@@ -42,6 +42,13 @@ def primary_area() -> Rect:
     return _rect(screen.availableGeometry()) if screen else Rect(0, 0, 1280, 800)
 
 
+def _native_macos_window() -> bool:
+    """True only on macOS with Qt's Cocoa platform. Under the offscreen platform
+    (tests, benchmarks) ``winId()`` is not an ``NSView``, and sending it an
+    Objective-C message crashes the process."""
+    return IS_MACOS and QGuiApplication.platformName() == "cocoa"
+
+
 class OverlayWindow(QWidget):
     """Draws the character and turns mouse input into high-level signals.
 
@@ -204,7 +211,7 @@ class OverlayWindow(QWidget):
             handle.installEventFilter(self)
             self._watching_expose = True
         super().showEvent(event)
-        if IS_MACOS:
+        if _native_macos_window():
             # Qt can recreate the NSWindow or reset its level when flags change
             # or the window is shown, so apply now (the native window exists)
             # and once more after Qt has finished showing it.

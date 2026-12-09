@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
 from PySide6.QtCore import QCoreApplication, QElapsedTimer
-from PySide6.QtGui import QImage, QPainter
+from PySide6.QtGui import QGuiApplication, QImage, QPainter
 
 from moyena.app import create_qt_app
 from moyena.character.ambient import AmbientView
@@ -292,7 +292,7 @@ def test_shown_overlay_floats_above_all_spaces_on_macos(
         calls.append(win_id)
         return True
 
-    monkeypatch.setattr(overlay_module, "IS_MACOS", True)
+    monkeypatch.setattr(overlay_module, "_native_macos_window", lambda: True)
     monkeypatch.setattr(overlay_module, "float_above_all_spaces", record)
     model = CharacterModel(EventBus(), ambient=False, seed=3)
     window = OverlayWindow(model, CharacterRenderer(), height=120, idle_fps=24, active_fps=60)
@@ -310,6 +310,18 @@ def test_shown_overlay_floats_above_all_spaces_on_macos(
         assert calls == [int(window.winId())] * 4  # every show
     finally:
         window.shutdown()
+
+
+def test_native_window_check_rejects_the_offscreen_platform(
+    qt: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a Mac, tests run on the offscreen platform: winId() is not an NSView
+    there, and messaging it crashed the test run."""
+    from moyena.ui import overlay as overlay_module  # noqa: PLC0415
+
+    monkeypatch.setattr(overlay_module, "IS_MACOS", True)
+    assert QGuiApplication.platformName() != "cocoa"
+    assert not overlay_module._native_macos_window()
 
 
 def test_overlay_skips_the_spaces_call_off_macos(qt: None, monkeypatch: pytest.MonkeyPatch) -> None:
