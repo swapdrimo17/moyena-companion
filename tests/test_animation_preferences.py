@@ -175,7 +175,8 @@ def test_preferences_from_config_reach_the_character(tmp_path: Path) -> None:
     a = MoyenaApp(create_qt_app([]), path)
     try:
         director: Any = a.model._director
-        assert director.disabled == frozenset({"hop", "arrive"})
+        # Explore is off too: movement is stationary unless the user opts in.
+        assert director.disabled == frozenset({"hop", "arrive", "explore"})
         assert a.menu.hop_actions["off"].isChecked()
     finally:
         a.lifecycle.stop()

@@ -12,6 +12,16 @@ in a temporary directory, then measures, phase by phase:
   paused     app paused: the overlay frame timer must be stopped
   hidden     app hidden: the overlay frame timer must be stopped
 
+With ``--movement`` (Phase 5B) two more phases follow, after the four above,
+so those stay comparable with earlier runs (movement is off in them, as it is
+by default):
+
+  explore_on movement switched to "Explore a Little" and left alone: the
+             ambient selector may or may not choose a trip in the window
+  moving     an exploration is started (developer preview) whenever none is
+             running, so the window is moving nearly all the time: the cost
+             of moving, per second of movement
+
 Each phase runs the real Qt event loop (no busy polling). Per phase: CPU
 (process CPU time / wall time, percent of one core), RSS, UI
 responsiveness (``LagProbe`` from benchmark_perception: how late a 10 ms
@@ -343,12 +353,52 @@ def phase(
     return out
 
 
+def movement_phases(
+    app: MoyenaApp, inst: Instruments, seconds: float, active_ms: float, probe: bool
+) -> dict[str, Any]:
+    """Phase 5B: movement on but left alone, then moving nearly all the time."""
+    out: dict[str, Any] = {}
+    overlay = app.overlay
+    loco = overlay.locomotion
+    print(f"explore_on: {seconds:g} s with movement on, left alone", flush=True)
+    app.set_movement_mode("explore")
+    trips0 = loco.trips
+    out["explore_on"] = phase(app, inst, seconds, expected_frame_ms=active_ms, lag_probe=probe)
+    out["explore_on"]["trips"] = loco.trips - trips0
+
+    print(f"moving: {seconds:g} s of back-to-back explorations", flush=True)
+    moving_samples: list[bool] = []
+    trips0 = loco.trips
+
+    def keep_moving(_elapsed: float) -> None:
+        moving_samples.append(loco.moving)
+        if not loco.moving and app.model.state is CharacterState.IDLE:
+            app.model.preview("explore")
+            overlay.sync()
+
+    out["moving"] = phase(
+        app, inst, seconds, expected_frame_ms=active_ms, action=keep_moving, lag_probe=probe
+    )
+    out["moving"]["trips"] = loco.trips - trips0
+    out["moving"]["moving_share"] = round(
+        sum(moving_samples) / len(moving_samples) if moving_samples else 0.0, 3
+    )
+    app.set_movement_mode("stationary")
+    pump(2.0)
+    return out
+
+
 def main() -> int:  # noqa: PLR0915 (one linear measurement script)
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=float, default=25.0, help="length of each phase")
     ap.add_argument("--warmup", type=float, default=3.0)
     ap.add_argument("--out", type=Path, default=Path("measurements"))
     ap.add_argument("--prefix", default="phase4")
+    ap.add_argument(
+        "--movement",
+        action="store_true",
+        help="Phase 5B: add the explore_on and moving phases",
+    )
     ap.add_argument(
         "--no-lag-probe",
         action="store_true",
@@ -430,6 +480,9 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
         )
         app.lifecycle.set_visible(True)
         pump(1.0)
+
+        if args.movement:
+            report |= movement_phases(app, inst, args.seconds, active_ms, probe)
 
         report["camera"] = {
             "enabled": app.perception.enabled,

@@ -22,11 +22,15 @@ from typing import NamedTuple
 
 from moyena.character.behaviours import (
     CATALOGUE,
+    DEFAULT_EXPLORE_FREQUENCY,
     DEFAULT_HOP_FREQUENCY,
+    EXPLORE,
+    EXPLORE_FREQUENCIES,
     FALLBACK,
     HOP_FREQUENCIES,
     AmbientBehaviour,
     Interruption,
+    explore_for,
     hop_for,
 )
 from moyena.character.personality import Personality
@@ -119,6 +123,10 @@ class AmbientDirector:
         self._by_id = {b.id: b for b in catalogue}
         self._disabled: frozenset[str] = frozenset()  # user preferences
         self.hop_frequency = DEFAULT_HOP_FREQUENCY
+        # Phase 5B: movement is off (stationary) until set_movement turns it on.
+        self._animation_disabled: frozenset[str] = frozenset()
+        self.explore_frequency: str | None = None
+        self._refresh_disabled()
         self._gap = gap
         self.context = Context()
         self._in_mode = False  # the HSM is in Ambient
@@ -232,7 +240,29 @@ class AmbientDirector:
             disabled.add("hop")
         if not arrival:
             disabled.add("arrive")
-        self._disabled = frozenset(disabled)
+        self._animation_disabled = frozenset(disabled)
+        self._refresh_disabled()
+
+    # -- Phase 5B: autonomous movement ----------------------------------------
+
+    def set_movement(self, frequency: str | None) -> None:
+        """Movement preference: None keeps the character stationary (explore is
+        never chosen); "fewer", "normal" or "more" lets it explore that often.
+        A clip already running finishes as it is."""
+        if frequency is not None and frequency not in EXPLORE_FREQUENCIES:
+            raise ValueError(f"unknown movement frequency {frequency!r}")
+        self.explore_frequency = frequency
+        if EXPLORE in self._by_id:
+            record = explore_for(frequency or DEFAULT_EXPLORE_FREQUENCY)
+            self._catalogue = tuple(record if b.id == EXPLORE else b for b in self._catalogue)
+            self._by_id[EXPLORE] = record
+        self._refresh_disabled()
+
+    def _refresh_disabled(self) -> None:
+        movement_off = frozenset({EXPLORE}) if self.explore_frequency is None else frozenset()
+        self._disabled = self._animation_disabled | movement_off
+
+    # -------------------------------------------------------------------------
 
     @property
     def disabled(self) -> frozenset[str]:

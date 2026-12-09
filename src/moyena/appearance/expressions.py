@@ -230,6 +230,7 @@ BEHAVIOUR_EXPRESSIONS: dict[str, Expression] = {
     "hop": E.EXCITED,
     "doze": E.SLEEPY,
     "arrive": E.HAPPY,  # the app-switch jump: "there you are"
+    "explore": E.CURIOUS,  # Phase 5B: a short roll out and a look round
 }
 
 # Character states other than IDLE (IDLE uses the ambient behaviour).
