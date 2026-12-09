@@ -46,7 +46,7 @@ BLINK_PERIOD = 4.2
 BLINK_LENGTH = 0.14
 BOUNCE_FRACTION = 0.15
 BLEND_SECONDS = 0.15  # pose blend on every behaviour or state switch (120-200 ms)
-LOOK_TRAVEL = 0.7  # how far the pupils move at full gaze, in eye radii
+LOOK_TRAVEL = 1.1  # how far the pupils move at full gaze, in eye radii
 
 
 def pose_for(
