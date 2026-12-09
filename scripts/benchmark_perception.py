@@ -43,6 +43,7 @@ from typing import Any
 
 import numpy as np
 from PySide6.QtCore import QCoreApplication, QTimer
+from sysmem import snapshot as memory_snapshot
 
 from moyena.app import MoyenaApp, create_qt_app
 from moyena.perception.events import PerceptionObservation
@@ -142,6 +143,7 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
 
     cfg_dir = Path(tempfile.mkdtemp(prefix="moyena-bench-"))
     app = MoyenaApp(create_qt_app([]), cfg_dir / "config.toml", diagnostics=True)
+    memory_at_start = memory_snapshot()
     report: dict[str, Any] = {
         "machine": {
             "platform": platform.platform(),
@@ -301,6 +303,7 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
     }
     report["peak_rss_mb"] = round(peak_rss_mb(), 1)
     path = args.out / f"{args.prefix}-benchmark-{stamp}.json"
+    report["system_memory"] = {"start": memory_at_start, "end": memory_snapshot()}
     path.write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
     print(f"saved {path}")

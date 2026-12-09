@@ -36,6 +36,7 @@ from typing import Any
 
 from benchmark_perception import LagProbe, pump, pump_until, rss_mb, stats
 from PySide6.QtCore import QCoreApplication
+from sysmem import snapshot as memory_snapshot
 
 from moyena.app import MoyenaApp, create_qt_app
 from moyena.perception.engine import EngineConfig
@@ -61,6 +62,7 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
         p = app.perception
         return p.camera_state is CameraState.DISABLED and p.release_confirmed
 
+    memory_at_start = memory_snapshot()
     report: dict[str, Any] = {
         "machine": platform.platform(),
         "python": platform.python_version(),
@@ -131,6 +133,7 @@ def main() -> int:  # noqa: PLR0915 (one linear measurement script)
     app.lifecycle.stop()
     args.out.mkdir(parents=True, exist_ok=True)
     path = args.out / f"phase31-fps-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    report["system_memory"] = {"start": memory_at_start, "end": memory_snapshot()}
     path.write_text(json.dumps(report, indent=2))
     print(f"saved {path}")
     return 0
