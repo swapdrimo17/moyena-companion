@@ -8,7 +8,10 @@ It shows numbers only, never camera images.
 
 The Character tab shows why the character does what it does (mode, ambient
 behaviour, utility candidates and exclusions, personality, cooldowns, the
-random seed) and how the policy's interaction requests were delivered.
+random seed) and how the policy's interaction requests were delivered. Its
+developer preview plays one ambient animation on demand; it simulates no
+human-state event and never touches the behaviour policy, the human state or
+the camera.
 """
 
 from __future__ import annotations
@@ -21,7 +24,10 @@ import numpy as np
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QFont, QHideEvent, QShowEvent
 from PySide6.QtWidgets import (
+    QComboBox,
     QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
     QLabel,
     QPushButton,
     QScrollArea,
@@ -31,11 +37,13 @@ from PySide6.QtWidgets import (
 )
 
 from moyena.character.ambient import AmbientSnapshot
+from moyena.character.behaviours import CATALOGUE
 from moyena.character.interactions import InteractionLedger, LedgerSnapshot
 from moyena.character.personality import TRAITS
 from moyena.character.state import CharacterModel, CharacterSnapshot
 from moyena.character.utility import Selection
 from moyena.core.event_bus import EventBus
+from moyena.core.events import CharacterState
 from moyena.interpretation.presence import Presence
 from moyena.perception.events import PerceptionObservation
 from moyena.state.engine import EngineOutput
@@ -145,6 +153,11 @@ LEDGER_ROWS = (
     "ch_finished",
     "ch_outcomes",
     "ch_totals",
+)
+PREVIEW_NOTE = (
+    "Developer preview: plays one ambient animation now, only while the character "
+    "is in Ambient. It simulates no human-state event and never touches the "
+    "behaviour policy, the human state or the camera."
 )
 HISTORY_SHOWN = 12
 NO_AMBIENT = "ambient behaviour off"
@@ -314,6 +327,9 @@ class DiagnosticsPanel(QWidget):
         behaviour policy's (``state.engine.policy.interactions``)."""
         super().__init__(None)
         self._ledger = ledger
+        # Runs after a developer preview started a clip, so the overlay can
+        # re-sync its deadline timer to the new clip.
+        self.on_preview: Callable[[], None] | None = None
         self._state = state
         self._state_unsubscribe: Callable[[], None] | None = None
         self._last_state: EngineOutput | None = None
@@ -343,7 +359,7 @@ class DiagnosticsPanel(QWidget):
             self.reset_button = QPushButton("Forget personal baseline")
             self.reset_button.clicked.connect(self._reset_baseline)
             layout.addRow("", self.reset_button)
-        self._add_page("Character", CHARACTER_ROWS, scroll=True)
+        self._add_page("Character", CHARACTER_ROWS, scroll=True, top=self._preview_box())
         self.tabs.currentChanged.connect(lambda _index: self.refresh())
         # Wide enough for the longest values (camera description, three angles).
         self.setMinimumWidth(600)
@@ -353,7 +369,12 @@ class DiagnosticsPanel(QWidget):
         self._timer.timeout.connect(self.refresh)
 
     def _add_page(
-        self, name: str, rows: tuple[tuple[str, str], ...], *, scroll: bool = False
+        self,
+        name: str,
+        rows: tuple[tuple[str, str], ...],
+        *,
+        scroll: bool = False,
+        top: QWidget | None = None,
     ) -> QFormLayout:
         mono = QFont("Menlo")
         mono.setStyleHint(QFont.StyleHint.Monospace)
@@ -372,9 +393,63 @@ class DiagnosticsPanel(QWidget):
             area.setWidgetResizable(True)
             area.setWidget(page)
             tab = area
+        if top is not None:  # fixed above the (scrolling) rows
+            box = QWidget()
+            column = QVBoxLayout(box)
+            column.setContentsMargins(0, 0, 0, 0)
+            column.addWidget(top)
+            column.addWidget(tab)
+            tab = box
         self.tabs.addTab(tab, name)
         self.pages[name] = tab
         return layout
+
+    def _preview_box(self) -> QGroupBox:
+        box = QGroupBox("Developer preview")
+        column = QVBoxLayout(box)
+        note = QLabel(PREVIEW_NOTE)
+        note.setWordWrap(True)
+        column.addWidget(note)
+        row = QHBoxLayout()
+        self.preview_choice = QComboBox()
+        self.preview_choice.addItems([b.id for b in CATALOGUE])
+        self.preview_button = QPushButton("Play")
+        self.preview_button.clicked.connect(self._play_selected)
+        self.preview_result = QLabel("nothing played yet")
+        self.preview_result.setWordWrap(True)
+        row.addWidget(self.preview_choice)
+        row.addWidget(self.preview_button)
+        row.addWidget(self.preview_result, 1)
+        column.addLayout(row)
+        return box
+
+    def _play_selected(self) -> None:
+        self.play_preview()
+
+    def play_preview(self, behaviour_id: str | None = None) -> bool:
+        """DEVELOPER ONLY. Ask the model to play ``behaviour_id`` (default: the
+        one chosen in the box) and show whether it was accepted, and if not, why.
+        Only the character model is touched."""
+        bid = self.preview_choice.currentText() if behaviour_id is None else behaviour_id
+        accepted = self._model.preview(bid)
+        if accepted:
+            self.preview_result.setText(f"accepted: playing {bid}")
+            if self.on_preview is not None:
+                self.on_preview()
+        else:
+            self.preview_result.setText(f"refused: {self._refusal(bid)}")
+        self.refresh()
+        return accepted
+
+    def _refusal(self, behaviour_id: str) -> str:
+        m = self._model
+        if behaviour_id not in {b.id for b in CATALOGUE}:
+            return f"unknown behaviour id {behaviour_id!r}"
+        if m.personality is None:
+            return "ambient behaviour is off"
+        if m.state is not CharacterState.IDLE:
+            return f"not in Ambient (character is {m.state.value}, mode {m.mode.value})"
+        return "ambient is suspended (character hidden or covered)"
 
     @property
     def subscribed(self) -> bool:

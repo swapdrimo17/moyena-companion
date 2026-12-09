@@ -323,6 +323,7 @@ class MoyenaApp:
             self.diagnostics = DiagnosticsPanel(
                 self.bus, self.perception, self.model, lambda: self.presence.state, self.state
             )
+            self.diagnostics.on_preview = self._sync_overlay  # re-time the overlay after a preview
         self.diagnostics.show()
         self.diagnostics.raise_()
 
