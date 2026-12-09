@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable, Hashable
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -17,12 +18,21 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication, QWidget
 
-from moyena.character.behaviours import BY_ID
+from moyena.character.behaviours import BY_ID, EXPLORE
+from moyena.character.locomotion import (
+    DEFAULT_RANGE,
+    TRIP_EXPLORE,
+    TRIP_SETTLE,
+    Locomotion,
+    MotionSample,
+    apply_motion,
+)
 from moyena.character.movement import Point, Rect, Size, constrain, restore_position
+from moyena.character.pose import Pose
 from moyena.character.state import CharacterModel
 from moyena.core.events import CharacterState
 from moyena.ui.macos import IS_MACOS, float_above_all_spaces
-from moyena.ui.renderer import SETTLE_SECONDS, CharacterRenderer
+from moyena.ui.renderer import SETTLE_SECONDS, CharacterRenderer, PoseBlender
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +50,23 @@ def available_areas() -> list[Rect]:
 def primary_area() -> Rect:
     screen = QGuiApplication.primaryScreen()
     return _rect(screen.availableGeometry()) if screen else Rect(0, 0, 1280, 800)
+
+
+class MotionBlender(PoseBlender):
+    """Phase 5B: the renderer's pose blender, with the movement controller's
+    roll, hop and gaze layered on the blended pose. Installed by the overlay
+    in place of the renderer's own blender, so the renderer is unchanged.
+    ``shown`` stays the animation system's pose, so blends between clips are
+    not disturbed by the movement."""
+
+    def __init__(self, duration: float, motion: Callable[[], MotionSample | None]) -> None:
+        super().__init__(duration)
+        self._motion = motion
+
+    def pose(self, key: Hashable, target: Pose, t: float) -> Pose:
+        shown = super().pose(key, target, t)
+        motion = self._motion()
+        return shown if motion is None else apply_motion(shown, motion)
 
 
 def _native_macos_window() -> bool:
@@ -133,6 +160,17 @@ class OverlayWindow(QWidget):
         for screen in QGuiApplication.screens():
             self._watch_screen(screen)
 
+        # -- Phase 5B: autonomous movement --------------------------------
+        # Off (stationary) until set_movement(True, ...). No timer of its own:
+        # while a trip runs, the frame timer moves the window.
+        body = renderer.body_rect(self.width(), self.height())
+        self.locomotion = Locomotion(
+            self._size(), radius=max(body.width() / 2.0, 1.0), seed=(model.seed or 0) ^ 0x10C0
+        )
+        self._explore_enabled = False
+        self._explore_key: int | None = None  # model revision of the last explore clip seen
+        self._wandered = False  # a trip has moved the window since the user placed it
+
     # -- geometry --------------------------------------------------------
 
     def _size(self) -> Size:
@@ -141,8 +179,11 @@ class OverlayWindow(QWidget):
     def place(self, saved: Point | None) -> None:
         pos = restore_position(saved, self._size(), available_areas(), primary_area())
         self.move(pos.x, pos.y)
+        self.locomotion.set_home(pos)  # Phase 5B: the resting place
+        self._wandered = False
 
     def reclamp(self) -> None:
+        self._cancel_motion("display changed")  # Phase 5B
         areas = available_areas()
         if not areas:
             return
@@ -150,6 +191,9 @@ class OverlayWindow(QWidget):
         if (p.x, p.y) != (self.x(), self.y()):
             log.info("Repositioning to (%d, %d) after screen change", p.x, p.y)
             self.move(p.x, p.y)
+        home = self.locomotion.home  # Phase 5B: keep the resting place reachable
+        if home is not None:
+            self.locomotion.set_home(constrain(home, self._size(), areas))
 
     def _watch_screen(self, screen: QScreen) -> None:
         screen.availableGeometryChanged.connect(lambda _r: self._reclamp_timer.start())
@@ -172,6 +216,8 @@ class OverlayWindow(QWidget):
         # or covered character has no ambient deadline and no timer at all.
         self._model.set_ambient_suspended(not (self._animating and self.is_exposed()))
         state = self._model.update()
+        self._update_motion(state)  # Phase 5B: start, settle or cancel a trip
+        moving = self.locomotion.moving
         deadline = self._model.next_deadline()
         if deadline is not None:
             ms = max(0, int((deadline - time.monotonic()) * 1000) + 1)
@@ -179,8 +225,10 @@ class OverlayWindow(QWidget):
         else:
             self._deadline_timer.stop()
 
-        if not self._animating or state is CharacterState.SLEEPING or not self.is_exposed():
+        asleep = not self._animating or state is CharacterState.SLEEPING
+        if (asleep or not self.is_exposed()) and not moving:
             # Nothing would be drawn: covered, on a locked screen, hidden or paused.
+            # (A trip settling after a pause keeps the frames until it stops.)
             self._frame_timer.stop()
             if self.isVisible() and self.is_exposed():
                 # Long enough for the pose and the expression blends to finish.
@@ -198,6 +246,8 @@ class OverlayWindow(QWidget):
             ambient = self._model.ambient
             if ambient is not None and BY_ID[ambient.id].fast_frames:
                 fast = True  # a hop moves as much as a click reaction
+            if moving:
+                fast = True  # Phase 5B: the window itself moves each frame
             interval = self._active_interval if fast else self._idle_interval
             if not self._frame_timer.isActive() or self._frame_timer.interval() != interval:
                 self._frame_timer.start(interval)
@@ -245,6 +295,8 @@ class OverlayWindow(QWidget):
 
     def _on_frame(self) -> None:
         self.frame_ticks += 1
+        if self.locomotion.moving:
+            self._step_motion()  # Phase 5B
         self.update()
 
     def _settle_frame(self) -> None:
@@ -272,6 +324,141 @@ class OverlayWindow(QWidget):
     @property
     def deadline_timer_active(self) -> bool:
         return self._deadline_timer.isActive()
+
+    # -- autonomous movement (Phase 5B) -----------------------------------
+    #
+    # The pure controller (moyena.character.locomotion) plans and samples
+    # trips; this block only feeds it the screens and the character's state,
+    # and moves the window with ``move()``. Nothing here activates the app or
+    # the window, takes focus, reads the screen or sends input events.
+
+    @property
+    def movement_enabled(self) -> bool:
+        return self._explore_enabled
+
+    def set_movement(self, enabled: bool, range_fraction: float = DEFAULT_RANGE) -> None:
+        """Explore a little (True) or stay put (False, the default). Turning it
+        off while exploring lets the trip settle where it is."""
+        self._explore_enabled = enabled
+        self.locomotion.range_fraction = range_fraction
+        if enabled:
+            self._ensure_motion_layer()
+        if self.locomotion.moving:
+            self.sync()
+
+    def _ensure_motion_layer(self) -> None:
+        """Put the motion on the pose from now on. Not done until movement is
+        first used, so a stationary character paints exactly as before."""
+        if not isinstance(self._renderer.blender, MotionBlender):
+            self._renderer.blender = MotionBlender(
+                self._renderer.blender.duration,
+                lambda: self.locomotion.pose_motion(time.monotonic()),
+            )
+
+    @property
+    def resting_position(self) -> Point:
+        """Where the user last put the character (saved at quit). Until a trip
+        has moved the window, simply where the window is."""
+        home = self.locomotion.home
+        if self._wandered and home is not None:
+            return home
+        return Point(self.x(), self.y())
+
+    def return_home(self) -> bool:
+        """Roll back to the resting place, or, when it cannot be animated
+        (paused, hidden, held, another display or row), go straight there.
+        False if there is nowhere to go."""
+        home = self.locomotion.home
+        areas = available_areas()
+        if home is None or not areas:
+            return False
+        now = time.monotonic()
+        pos = Point(self.x(), self.y())
+        can_roll = (
+            self._animating
+            and self.isVisible()
+            and self.is_exposed()
+            and self._model.state is CharacterState.IDLE
+            and self._press_global is None
+        )
+        if can_roll:
+            self._ensure_motion_layer()
+        if can_roll and self.locomotion.go_home(now, pos, areas) is not None:
+            log.info("Movement: rolling back to the resting place")
+            self.sync()
+            return True
+        self._cancel_motion("return to the resting place")
+        target = constrain(home, self._size(), areas)
+        if target != pos:
+            self.move(target.x, target.y)
+        self.sync()
+        return True
+
+    def _may_keep_moving(self, state: CharacterState) -> bool:
+        """A trip continues only while nothing else is going on: no click
+        reaction, greeting, break offer, drag or pause, and for an exploration,
+        only while its explore clip plays (quiet, calm, typing and a locked
+        screen end the clip, see the behaviour's requirements)."""
+        if state is not CharacterState.IDLE or not self._animating:
+            return False
+        if self.locomotion.purpose != TRIP_EXPLORE:
+            return True
+        ambient = self._model.ambient
+        return (
+            self._explore_enabled
+            and ambient is not None
+            and ambient.id == EXPLORE
+            and self._model.revision == self._explore_key
+        )
+
+    def _update_motion(self, state: CharacterState) -> None:
+        loco = self.locomotion
+        now = time.monotonic()
+        seen = self.isVisible() and self.is_exposed()
+        if loco.moving:
+            if not seen:
+                self._cancel_motion("hidden or covered")
+            elif loco.purpose != TRIP_SETTLE and not self._may_keep_moving(state):
+                loco.settle(now)
+                log.info("Movement: %s", loco.last_outcome)
+            return
+        if not (self._explore_enabled and self._animating and seen):
+            return
+        if state is not CharacterState.IDLE or self._press_global is not None:
+            return
+        ambient = self._model.ambient
+        if ambient is None or ambient.id != EXPLORE or self._model.revision == self._explore_key:
+            return
+        self._explore_key = self._model.revision  # one trip per explore clip
+        deadline = self._model.next_deadline()
+        budget = 0.0 if deadline is None else deadline - now
+        trip = loco.explore(now, Point(self.x(), self.y()), available_areas(), budget=budget)
+        if trip is None:
+            log.info("Movement: no room to explore here")
+        else:
+            log.info("Movement: exploring %.0f px over %.1f s", trip.distance, trip.end - now)
+
+    def _step_motion(self) -> None:
+        s = self.locomotion.frame(time.monotonic(), available_areas())
+        if s is None:
+            return
+        p = s.position
+        if (p.x, p.y) != (self.x(), self.y()):
+            self.move(p.x, p.y)
+            self._wandered = True
+        if not s.active:
+            log.info("Movement: %s at (%d, %d)", self.locomotion.last_outcome, p.x, p.y)
+            self.sync()  # back to the resting frame rate
+
+    def _cancel_motion(self, why: str) -> None:
+        stopped = self.locomotion.cancel(time.monotonic())
+        if stopped is None:
+            return
+        areas = available_areas()
+        p = constrain(stopped.position, self._size(), areas) if areas else stopped.position
+        if (p.x, p.y) != (self.x(), self.y()):
+            self.move(p.x, p.y)
+        log.info("Movement: stopped (%s)", why)
 
     # -- painting --------------------------------------------------------
 
@@ -303,6 +490,7 @@ class OverlayWindow(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() is Qt.MouseButton.LeftButton and self._on_character(event):
+            self._cancel_motion("pressed")  # Phase 5B: the user's hand wins at once
             self._press_global = event.globalPosition().toPoint()
             self._press_window = self.pos()
             self._dragging = False
@@ -335,6 +523,8 @@ class OverlayWindow(QWidget):
         self._press_window = None
         self._dragging = False
         if was_dragging:
+            self.locomotion.set_home(Point(self.x(), self.y()))  # Phase 5B: new resting place
+            self._wandered = False
             self._model.end_drag()
             self.sync()
             self.moved.emit(self.pos())

@@ -15,11 +15,16 @@ Two kinds of behaviour:
   out by the director (roughly 12-25 s apart at the default personality).
 * on-demand clips (arrive) are never chosen by the selector; the app asks for
   them when something happens, here when the user switches app or desktop.
+* explore (Phase 5B) is a flourish like the others, but it is the one clip
+  that lets the window move: while it plays, the overlay runs a short trip
+  planned by ``moyena.character.locomotion``. It is turned off (stationary)
+  unless the user chooses "Explore a Little".
 
 Dozing is the character's own little behaviour. It is not a statement about
 the user, who is never assumed to be away.
 
-No behaviour moves the window: every curve changes only the drawing inside it.
+No curve moves the window: every curve changes only the drawing inside it.
+Explore's movement comes from the locomotion controller, not from its curve.
 """
 
 from __future__ import annotations
@@ -205,6 +210,12 @@ def _arrive(p: float, t: float, _m: bool) -> Pose:
     return Pose(lift, 1.0 + dev + breath(t) * (1.0 - settle), eyes, stretch=stretch)
 
 
+def _explore(_p: float, t: float, _m: bool) -> Pose:
+    """Plain breathing: the roll, gaze and hop of an exploration are layered on
+    by the locomotion controller, which knows where the window is going."""
+    return Pose(0.0, 1.0 + breath(t), "open")
+
+
 def _doze(p: float, t: float, _m: bool) -> Pose:
     """Eyes drift shut, breathing slows and deepens, then a slow wake-up."""
     env = _hold(p, rise=0.12)
@@ -313,6 +324,21 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         fast_frames=True,
         on_demand=True,
     ),
+    # -- Phase 5B: autonomous movement (off unless the user opts in) ----------
+    AmbientBehaviour(
+        "explore",
+        duration=(7.0, 10.0),  # the trip is planned to fit inside the clip
+        base_weight=0.5,
+        cooldown=360.0,  # "normal" in EXPLORE_FREQUENCIES
+        curve=_explore,
+        # Never while the user types or moves the mouse (PHASE_05_DESIGN 5.5),
+        # never on a locked screen.
+        requires=frozenset({SCREEN_AVAILABLE, NO_RECENT_INPUT}),
+        min_settled=30.0,  # not straight after a drag, a click or a pause
+        not_in_last=2,
+        interruption=Interruption.YIELD,  # quiet or calm mode: it settles at once
+        trait="curiosity",
+    ),
 )
 
 BY_ID: dict[str, AmbientBehaviour] = {b.id: b for b in CATALOGUE}
@@ -327,6 +353,24 @@ HOP_FREQUENCIES: dict[str, tuple[float, float] | None] = {
     "more": (1.0, 30.0),
 }
 DEFAULT_HOP_FREQUENCY = "normal"
+
+
+# -- Phase 5B: how often the character explores, when movement is on ------------
+# (base weight, cooldown in seconds) per level. Movement itself is on or off
+# ("stationary", the default, takes explore out of selection).
+EXPLORE = "explore"
+EXPLORE_FREQUENCIES: dict[str, tuple[float, float]] = {
+    "fewer": (0.3, 900.0),  # at most 4 an hour
+    "normal": (0.5, 360.0),  # at most 10 an hour, fewer while the user is busy
+    "more": (0.8, 180.0),
+}
+DEFAULT_EXPLORE_FREQUENCY = "normal"
+
+
+def explore_for(level: str) -> AmbientBehaviour:
+    """The explore record for a frequency level."""
+    weight, cooldown = EXPLORE_FREQUENCIES[level]
+    return replace(BY_ID[EXPLORE], base_weight=weight, cooldown=cooldown)
 
 
 def hop_for(level: str) -> AmbientBehaviour:

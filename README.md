@@ -62,6 +62,12 @@ Camera and turn the camera on again.
   full-screen apps, and only one copy runs at a time. On macOS it jumps once
   when you switch app or desktop, except in Calm and Quiet Mode. These are the
   character's own behaviours. They say nothing about you.
+- **Movement** (menu): **Stay Put** is the default. With **Explore a Little**
+  it now and then rolls a short way along its row and stops, looks round,
+  maybe hops, and often rolls back; never further than its range from where
+  you put it, never onto another display, never while you type, and not in
+  Calm or Quiet Mode, while paused or hidden. Pressing or dragging it stops it
+  at once. **Return to Resting Place** rolls it back to where you last put it.
 - **Calm Mode** (menu) keeps it to breathing and blinking. **Quiet Mode** also
   turns off the livelier movements (hops, stretches, fidgets) and any break or welcome-back offers.
 - Its temperament is in the `[character]` table of the config file: `energy`,
@@ -99,6 +105,11 @@ idle_fps = 24       # gentle breathing and blinking
 active_fps = 60     # during a reaction or drag
 reaction_seconds = 1.2
 
+[movement]
+mode = "stationary"  # or "explore": short rolls now and then
+frequency = "normal" # fewer, normal or more (at most 4, 10 or 20 trips an hour)
+range = 0.2          # how far from its resting place, as a share of the screen width (0.05-0.5)
+
 [perception]
 camera_index = 0    # which camera, if you have more than one
 capture_width = 640
@@ -121,6 +132,8 @@ uv run python scripts/measure.py   # startup, CPU, memory, shutdown measurements
 uv run python scripts/benchmark_perception.py   # real-camera performance and cleanup
 uv run python scripts/manual_check.py           # guided manual camera scenarios
 uv run python scripts/check_overlay_macos.py    # macOS: character stays over all apps and Spaces
+uv run python scripts/benchmark_movement.py     # what autonomous movement costs (off, on, moving)
+uv run python scripts/record_movement_demo.py OUT.mp4   # offscreen movement demo
 ```
 
 See [docs/architecture.md](docs/architecture.md) for how the code is organised.
