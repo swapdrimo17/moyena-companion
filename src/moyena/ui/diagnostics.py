@@ -114,8 +114,8 @@ CHARACTER_ROWS = (
     ("ch_history", "Recent behaviours (newest first)"),
     ("ch_flourishes", "Recent flourishes (newest first)"),
     ("ch_selection", "Last selection"),
-    ("ch_eligible", "Eligible: utility score (share)"),
-    ("ch_excluded", "Excluded"),
+    ("ch_eligible", "Last selection: eligible, score (share)"),
+    ("ch_excluded", "Last selection: excluded, why"),
     ("ch_timing", "Next flourish in / settled for"),
     ("ch_context", "Context"),
     ("ch_personality", "Personality"),
@@ -155,9 +155,9 @@ LEDGER_ROWS = (
     "ch_totals",
 )
 PREVIEW_NOTE = (
-    "Developer preview: plays one ambient animation now, only while the character "
-    "is in Ambient. It simulates no human-state event and never touches the "
-    "behaviour policy, the human state or the camera."
+    "Plays one ambient animation now, only while the character is in Ambient. "
+    "It simulates no human-state event and never touches the behaviour policy, "
+    "the human state or the camera."
 )
 HISTORY_SHOWN = 12
 NO_AMBIENT = "ambient behaviour off"
@@ -405,7 +405,7 @@ class DiagnosticsPanel(QWidget):
         return layout
 
     def _preview_box(self) -> QGroupBox:
-        box = QGroupBox("Developer preview")
+        box = QGroupBox("Developer preview (developer mode only)")
         column = QVBoxLayout(box)
         note = QLabel(PREVIEW_NOTE)
         note.setWordWrap(True)

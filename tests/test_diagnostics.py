@@ -12,6 +12,8 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
+from PySide6.QtWidgets import QGroupBox, QLabel
+
 from moyena.app import MoyenaApp, create_qt_app
 from moyena.character.behaviours import CATALOGUE
 from moyena.character.state import CharacterModel
@@ -266,6 +268,10 @@ def test_preview_plays_a_behaviour_in_ambient(rig: Rig) -> None:
     synced: list[int] = []
     rig.panel.on_preview = lambda: synced.append(1)
     rig.show("Character")
+    (box,) = rig.panel.findChildren(QGroupBox)
+    assert box.title().startswith("Developer preview")
+    notes = " ".join(label.text() for label in box.findChildren(QLabel))
+    assert "simulates no human-state event" in notes
     assert rig.panel.preview_choice.count() == len(CATALOGUE)
     assert [rig.panel.preview_choice.itemText(i) for i in range(len(CATALOGUE))] == [
         b.id for b in CATALOGUE
