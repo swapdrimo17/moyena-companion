@@ -1,6 +1,6 @@
 # Phase 4 design: character behaviour architecture
 
-Status: design only, for review. Nothing here is implemented. No assets, animation libraries or new dependencies are proposed for download until Rimo approves.
+Status: approved and implemented in Phase 4 (branch `feat/phase-04-character-intelligence`). Section 8 lists where the build differs from this design. No assets, animation libraries or new dependencies were added.
 
 ## 1. What exists today
 
@@ -128,7 +128,7 @@ Context the selector may read is limited to what already exists in `HumanState` 
 - **Break offer not shown.** Feeding "not shown" back to the policy changes Phase 3 semantics slightly (an episode can be retried). It needs a test that it cannot loop.
 - **CPU.** Selection runs once per clip, not per frame, so the cost is negligible. Rendering cost is unchanged while animating. I would still measure idle CPU before and after on the Mac.
 
-## 7. Proposed Phase 4 steps (not started)
+## 7. Proposed Phase 4 steps (done)
 
 1. Move interruption rules into a data table; keep the current six states; prove behaviour is unchanged with the existing tests.
 2. Add the Ambient parent and the utility selector with three clips (Breathe, Blink with jitter, LookAround). Seeded RNG, cooldowns, no-repeat window.
@@ -138,3 +138,14 @@ Context the selector may read is limited to what already exists in `HumanState` 
 6. Mac session with Rimo: one working day with the character on, then decide on gaps and clip set.
 
 Each step is small enough to review on its own.
+
+## 8. As built: differences from this design
+
+1. **Pose blending** is a `PoseBlender` in the renderer keyed by `model.revision`, not an extra argument to `pose_for`. Eye style switches at once instead of blending, because a 150 ms blend would swallow a 150 ms blink.
+2. **Interrupted break offers are not reported as "not shown".** The brief settled this: an interruption after the offer was displayed counts as delivered. The character reports how each timed state ended (`ExitCause`), and the policy's request ledger decides. A request the character *refused* (busy) is retried within a budget.
+3. **A redundant resume no longer ends a reaction or greeting.** RESUME only wakes SLEEPING.
+4. **Quiet mode** turns stretch and fidget off and cuts look-around to a quarter; doze stays, because it is calm. In practice that leaves long quiet periods with almost no flourishes while the user types. That may be right; Rimo's real-use feedback decides.
+5. **Quiet mode withdraws a break offer as CANCELLED**, not DISMISSED, so turning quiet on is not treated as "not now" and does not start the dismissal snooze.
+6. **Session length and time of day are not selector inputs.** History, cooldowns and "settled" time already give enough variety; time of day would need a decision about what a late-night character should do, which belongs with tuning.
+7. **The ambient seed comes from `os.urandom`**, not `secrets`: importing `secrets` loaded OpenSSL and cost 4 MB.
+8. **Hidden blocks proactive requests**, like pause. Before, a hidden companion "delivered" greetings to an invisible window.
