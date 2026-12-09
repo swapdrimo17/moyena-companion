@@ -440,12 +440,12 @@ class DaySimulation:
             m.end_drag()
         elif action == "pause" and not self.paused:
             self._set_paused(True)
-            self._at(self.rng.uniform(2, 20) * 60, "unpause")
+            self._at(self.rng.uniform(2, 20) * 60 if seconds is None else seconds, "unpause")
         elif action == "unpause" and self.paused:
             self._set_paused(False)
         elif action == "hide" and not self.hidden:
             self._set_hidden(True)
-            self._at(self.rng.uniform(1, 10) * 60, "show")
+            self._at(self.rng.uniform(1, 10) * 60 if seconds is None else seconds, "show")
         elif action == "show" and self.hidden:
             self._set_hidden(False)
         elif action == "quiet" and not self.policy.quiet:

@@ -87,10 +87,8 @@ def test_a_fatigue_offer_inside_a_long_session_does_not_reopen_the_session() -> 
     kinds: list[tuple[float, DecisionKind, str]] = []
     for i in range(0, 4000, 10):
         now = float(i)
-        if 1200 <= now < 1800:  # fatigue raised in the middle of the session
-            s = _human(now, fatigue="elevated", fsince=1200.0)
-        else:
-            s = _human(now)
+        fatigued = 1200 <= now < 1800  # fatigue raised in the middle of the session
+        s = _human(now, fatigue="elevated", fsince=1200.0) if fatigued else _human(now)
         d = pol.decide(s)
         if d.kind is DecisionKind.SUGGEST_BREAK:
             kinds.append((now, d.kind, d.reason))
