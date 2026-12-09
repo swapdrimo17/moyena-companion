@@ -168,7 +168,7 @@ def test_ambient_lift_stays_inside_the_hop_headroom() -> None:
             pose_for(S.IDLE, 1.0, 0.0, AmbientView(b.id, i / 500, False)).lift for i in range(501)
         ]
         assert min(lifts) >= 0.0 and max(lifts) <= BOUNCE_FRACTION, b.id
-        assert (max(lifts) > 0.0) == (b.id == "hop"), b.id
+        assert (max(lifts) > 0.0) == (b.id in ("hop", "arrive")), b.id
 
 
 def test_a_hop_lifts_the_body_in_the_drawing(qt: None) -> None:
@@ -271,7 +271,7 @@ def test_hop_draws_at_the_active_frame_rate(overlay: OverlayWindow) -> None:
     assert model.preview("hop")
     overlay.sync()
     assert overlay._frame_timer.interval() == overlay._active_interval
-    assert [b.id for b in CATALOGUE if b.fast_frames] == ["hop"]
+    assert [b.id for b in CATALOGUE if b.fast_frames] == ["hop", "arrive"]
 
 
 def test_deadline_timer_is_precise(overlay: OverlayWindow) -> None:

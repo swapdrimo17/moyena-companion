@@ -48,7 +48,7 @@ class Clip:
     start: float
     end: float
     mirrored: bool
-    source: str  # "utility", "fallback" or "preview"
+    source: str  # "utility", "fallback", "preview" or "event"
 
     def progress(self, now: float) -> float:
         span = self.end - self.start
@@ -218,6 +218,35 @@ class AmbientDirector:
         )
         self._start(behaviour, now, source="preview")
         return True
+
+    def play(self, behaviour_id: str, now: float) -> str | None:
+        """Play an on-demand behaviour (the arrival after an app or desktop
+        switch) now. Returns None if it started, else why it was refused.
+
+        Unlike ``preview`` this respects the context (quiet, calm, locked
+        screen) and the behaviour's cooldown, and it never cuts a running
+        flourish: the character is already moving, so it is not needed.
+        """
+        behaviour = self._by_id.get(behaviour_id)
+        if behaviour is None or not behaviour.on_demand:
+            return f"{behaviour_id!r} is not an on-demand behaviour"
+        if not self.running:
+            return "ambient is not running"
+        reason = suppression(behaviour, self.context)
+        if reason is not None:
+            return reason
+        started = self._last_started.get(behaviour_id)
+        if started is not None and now - started < behaviour.cooldown:
+            return "cooldown"
+        clip = self._clip
+        if clip is not None and clip.behaviour.flourish and now < clip.end:
+            return f"busy with {clip.behaviour.id}"
+        self._draws += 1
+        self.last_selection = Selection(
+            behaviour_id, (), False, False, self.seed, self._draws - 1, 0.0, source="event"
+        )
+        self._start(behaviour, now, source="event")
+        return None
 
     def _draw_gap(self) -> float:
         lo, hi = self._gap

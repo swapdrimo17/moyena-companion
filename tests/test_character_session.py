@@ -27,7 +27,7 @@ from moyena.state.schema import ActivityState, ComputerState
 from tests.conftest import FakeClock, Recorder
 
 S = CharacterState
-FLOURISHES = {b.id for b in CATALOGUE if b.flourish}
+FLOURISHES = {b.id for b in CATALOGUE if b.flourish and not b.on_demand}
 
 
 def make(clock: FakeClock, bus: EventBus | None = None, seed: int = 1) -> CharacterModel:

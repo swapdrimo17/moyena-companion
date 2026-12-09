@@ -13,6 +13,8 @@ Two kinds of behaviour:
   stuck without something to do.
 * flourishes (look_around, stretch, fidget, hop, doze) are optional and spaced
   out by the director (roughly 12-25 s apart at the default personality).
+* on-demand clips (arrive) are never chosen by the selector; the app asks for
+  them when something happens, here when the user switches app or desktop.
 
 Dozing is the character's own little behaviour. It is not a statement about
 the user, who is never assumed to be away.
@@ -76,6 +78,7 @@ class AmbientBehaviour:
     idle_factor: float = 1.0  # context multiplier while the user is idle
     quiet_factor: float = 1.0  # multiplier in quiet mode; 0 excludes it
     fast_frames: bool = False  # draw at the active frame rate (big, quick motion)
+    on_demand: bool = False  # never chosen by utility; played only when the app asks
 
     def __post_init__(self) -> None:
         lo, hi = self.duration
@@ -148,8 +151,26 @@ _HOP_SEGMENTS: tuple[tuple[str, float, float], ...] = (
     ("air", math.sqrt(_HOP_HEIGHTS[2] / _HOP_HEIGHTS[0]), _HOP_HEIGHTS[2]),
     ("ground", 0.8, 0.045),  # last landing, settling back to breathing
 )
-_HOP_TOTAL = sum(length for _, length, _ in _HOP_SEGMENTS)
 _HOP_FADE = 0.08  # breathing fades out and back in over this much progress
+
+
+def _hops(p: float, segments: tuple[tuple[str, float, float], ...]) -> tuple[float, float]:
+    """(lift, squash deviation) at progress ``p`` through hop ``segments``.
+
+    Lift is zero on the ground and a half sine in the air (fast at take-off
+    and landing, slow at the top), so every segment meets the next at the
+    same pose.
+    """
+    x = min(max(p, 0.0), 1.0) * sum(length for _, length, _ in segments)
+    for kind, length, value in segments:
+        if x <= length:
+            u = x / length
+            if kind == "air":
+                arc = math.sin(math.pi * u)
+                return value * arc, -0.04 * arc  # a little taller in the air
+            return 0.0, value * bump(u, 0.0, 1.0)
+        x -= length
+    return 0.0, 0.0
 
 
 def _hop(p: float, t: float, _m: bool) -> Pose:
@@ -157,25 +178,44 @@ def _hop(p: float, t: float, _m: bool) -> Pose:
 
     Each hop squashes first (anticipation), springs up, and lands with a
     squash that flows into the next take-off; the hops get lower, so the clip
-    settles rather than stops. Lift is zero on the ground and a half sine in
-    the air (fast at take-off and landing, slow at the top), so every
-    segment meets the next at the same pose. The window does not move.
+    settles rather than stops. The window does not move.
     """
-    x = min(max(p, 0.0), 1.0) * _HOP_TOTAL
-    lift, dev = 0.0, 0.0
-    for kind, length, value in _HOP_SEGMENTS:
-        if x <= length:
-            u = x / length
-            if kind == "air":
-                arc = math.sin(math.pi * u)
-                lift, dev = value * arc, -0.04 * arc  # a little taller in the air
-            else:
-                dev = value * bump(u, 0.0, 1.0)
-            break
-        x -= length
+    lift, dev = _hops(p, _HOP_SEGMENTS)
     settle = smoothstep(p / _HOP_FADE) * smoothstep((1.0 - p) / _HOP_FADE)
     eyes = "happy" if 0.04 < p < 0.96 else "open"
     return Pose(lift, 1.0 + dev + breath(t) * (1.0 - settle), eyes)
+
+
+# The arrival, played when the user switches app or desktop and the character
+# is seen on the new screen: a deep crouch, one big spring with a stretch, a
+# landing squash, a small rebound, then a quick glance to one side and the
+# other ("where are we now?"). The highest point stays inside BOUNCE_FRACTION.
+_ARRIVE_HEIGHTS = (0.13, 0.045)
+_ARRIVE_SEGMENTS: tuple[tuple[str, float, float], ...] = (
+    ("ground", 0.55, 0.1),  # crouch
+    ("air", 1.0, _ARRIVE_HEIGHTS[0]),
+    ("ground", 0.5, 0.1),  # landing squash
+    ("air", math.sqrt(_ARRIVE_HEIGHTS[1] / _ARRIVE_HEIGHTS[0]), _ARRIVE_HEIGHTS[1]),
+    ("ground", 0.4, 0.04),
+)
+_ARRIVE_JUMP_END = 0.62  # progress at which the hops are done and the glance starts
+
+
+def _arrive(p: float, t: float, mirrored: bool) -> Pose:
+    p = min(max(p, 0.0), 1.0)
+    if p < _ARRIVE_JUMP_END:
+        q = p / _ARRIVE_JUMP_END
+        lift, dev = _hops(q, _ARRIVE_SEGMENTS)
+        air = lift / _ARRIVE_HEIGHTS[0]
+        fade = smoothstep(q / 0.1)
+        eyes = "wide" if q < 0.12 else "happy"
+        stretch = 1.0 + 0.06 * air
+        return Pose(lift, 1.0 + dev + breath(t) * (1.0 - fade), eyes, stretch=stretch)
+    q = (p - _ARRIVE_JUMP_END) / (1.0 - _ARRIVE_JUMP_END)
+    side = -1.0 if mirrored else 1.0
+    look = side * (0.8 * bump(q, 0.0, 0.5) - 0.8 * bump(q, 0.45, 0.95))
+    back = smoothstep(q / 0.3)  # breathing eases back in
+    return Pose(0.0, 1.0 + breath(t) * back, "open", look=look)
 
 
 def _doze(p: float, t: float, _m: bool) -> Pose:
@@ -278,6 +318,18 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         interruption=Interruption.YIELD,
         trait="sleepiness",
         idle_factor=1.6,  # nothing is happening on screen: the character gets drowsy
+    ),
+    AmbientBehaviour(
+        "arrive",
+        duration=(1.3, 1.5),
+        base_weight=1.0,
+        cooldown=4.0,  # a burst of switches plays it once, not once per swipe
+        curve=_arrive,
+        requires=_SCREEN,
+        interruption=Interruption.FINISH,  # stopping mid-air looks broken
+        quiet_factor=0.0,  # quiet and calm modes: no arrival
+        fast_frames=True,
+        on_demand=True,
     ),
 )
 

@@ -81,7 +81,7 @@ class Selection:
     seed: int
     draw: int  # index of this draw for the seed (0 = first selection)
     roll: float  # the random number that picked the winner, in [0, 1)
-    source: str = "utility"  # "utility" or "preview"
+    source: str = "utility"  # "utility", "preview" or "event"
 
 
 def suppression(b: AmbientBehaviour, context: Context) -> str | None:
@@ -117,6 +117,8 @@ def _in_recent(history: Sequence[str], behaviour_id: str, window: int) -> bool:
 
 
 def score(b: AmbientBehaviour, inputs: Inputs) -> Candidate:
+    if b.on_demand:
+        return Candidate(b.id, 0.0, "plays only when the app asks for it")
     reason = suppression(b, inputs.context)
     if reason is None and b.flourish and not inputs.flourish_due:
         reason = f"not due (next flourish in {max(inputs.flourish_in, 0.0):.0f} s)"

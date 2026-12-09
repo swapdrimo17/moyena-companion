@@ -31,7 +31,7 @@ from moyena.character.personality import Personality
 from moyena.character.utility import Context, Inputs, score, select, suppression
 from moyena.state.schema import ActivityState, ComputerState
 
-FLOURISHES = [b.id for b in CATALOGUE if b.flourish]
+FLOURISHES = [b.id for b in CATALOGUE if b.flourish and not b.on_demand]
 
 
 def run(
@@ -126,7 +126,7 @@ def test_energy_shortens_gaps() -> None:
     # Cooldowns cap the rate, so an eager character is livelier but not frantic:
     # it cannot start each flourish more often than its cooldown allows.
     eager = flourishes(Personality(energy=1.0, restraint=0.0))
-    cap = sum(3600 / b.cooldown for b in CATALOGUE if b.flourish)
+    cap = sum(3600 / b.cooldown for b in CATALOGUE if b.flourish and not b.on_demand)
     assert flourishes(Personality()) * 1.25 < eager < cap
 
 
@@ -136,7 +136,9 @@ def test_energy_shortens_gaps() -> None:
 def test_catalogue_has_the_calm_fallback_and_unique_ids() -> None:
     assert len(BY_ID) == len(CATALOGUE)
     assert not BY_ID[FALLBACK].flourish
-    assert {"breathe", "blink", "look_around", "stretch", "fidget", "hop", "doze"} == set(BY_ID)
+    assert {"breathe", "blink", "look_around", "stretch", "fidget", "hop", "doze", "arrive"} == set(
+        BY_ID
+    )
 
 
 @pytest.mark.parametrize(
@@ -165,11 +167,11 @@ def test_curves_are_finite_and_bounded(behaviour: AmbientBehaviour) -> None:
                 assert math.isfinite(value)
             assert -1.0 <= pose.look <= 1.0
             assert 0.85 < pose.squash < 1.15 and 0.9 < pose.stretch < 1.15
-            if behaviour.id == "hop":
+            if behaviour.id in ("hop", "arrive"):
                 assert 0.0 <= pose.lift <= 0.15  # the renderer's headroom (BOUNCE_FRACTION)
             else:
-                assert pose.lift == 0.0  # only the hop leaves the ground
-            assert pose.eyes in {"open", "closed", "happy"}
+                assert pose.lift == 0.0  # only the hops leave the ground
+            assert pose.eyes in {"open", "closed", "happy", "wide"}
 
 
 def test_curves_start_and_end_near_rest() -> None:
@@ -297,7 +299,9 @@ def test_missing_context_is_neutral() -> None:
     assert not Context().available
     assert Context(computer=ComputerState.AVAILABLE).available
     neutral = scores(inputs())
-    assert all(reason is None for _, reason in neutral.values())  # nothing assumed
+    assert all(  # nothing assumed
+        reason is None for bid, (_, reason) in neutral.items() if not BY_ID[bid].on_demand
+    )
     for b in CATALOGUE:
         assert suppression(b, Context()) is None
 

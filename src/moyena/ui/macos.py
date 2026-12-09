@@ -4,7 +4,8 @@ Makes Moyena an "accessory" app: no Dock icon and no app menu. Also hands
 keyboard focus back after launch: when started from a terminal (or any app
 that is frontmost), Qt activates Moyena in that app's place, which would take
 focus away from the user. Keeps the character window over every app, on every
-desktop Space, including full-screen apps. Elsewhere these are no-ops.
+desktop Space, including full-screen apps, and tells the app when the user
+switches app or desktop. Elsewhere these are no-ops.
 """
 
 from __future__ import annotations
@@ -182,3 +183,132 @@ class LaunchFocusGuard:
         except Exception:
             log.exception("Could not return focus to the launching app")
             return False
+
+
+# Workspace notifications that mean "the user is now looking at another app or
+# desktop": a Space switch (swiping between desktops or full-screen apps) and
+# an app coming to the front (Cmd-Tab, a click, the Dock).
+SWITCH_NOTIFICATIONS = (
+    b"NSWorkspaceActiveSpaceDidChangeNotification",
+    b"NSWorkspaceDidActivateApplicationNotification",
+)
+_OBSERVER_CLASS = b"MoyenaSwitchObserver"
+_OBSERVER_SELECTOR = b"moyenaSwitched:"
+_IMP = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+# Observer object address -> callback. The Objective-C method looks itself up
+# here; the method's function pointer must outlive every observer, so it is
+# kept at module level and created once.
+_switch_callbacks: dict[int, Callable[[], None]] = {}
+_switch_imp: Any = None
+
+
+def _on_switch_notification(observer: int | None, _sel: int | None, _note: int | None) -> None:
+    callback = _switch_callbacks.get(observer or 0)
+    if callback is None:
+        return
+    try:
+        callback()
+    except Exception:  # never let an exception unwind into Objective-C
+        log.exception("Switch callback failed")
+
+
+def _register_observer_class(objc: _ObjC, imp: Any) -> int | None:
+    """Define the NSObject subclass whose one method receives the notifications."""
+    lib, vp = objc.lib, ctypes.c_void_p
+    lib.objc_allocateClassPair.restype = vp
+    lib.objc_allocateClassPair.argtypes = [vp, ctypes.c_char_p, ctypes.c_size_t]
+    lib.objc_registerClassPair.argtypes = [vp]
+    lib.class_addMethod.restype = ctypes.c_bool
+    lib.class_addMethod.argtypes = [vp, vp, vp, ctypes.c_char_p]
+    cls: int | None = lib.objc_allocateClassPair(objc.cls(b"NSObject"), _OBSERVER_CLASS, 0)
+    if not cls:
+        return None
+    lib.class_addMethod(cls, objc.sel(_OBSERVER_SELECTOR), ctypes.cast(imp, vp), b"v@:@")
+    lib.objc_registerClassPair(cls)
+    return cls
+
+
+class SwitchWatcher:
+    """macOS: calls ``callback`` on the main thread when the user switches
+    desktop Space or brings another app to the front. Moyena itself coming
+    to the front is ignored. It only listens to notifications the system
+    already sends (no polling, no permission) and reads nothing about the apps.
+
+    ``start()`` returns False (and logs) off macOS or if the runtime refuses.
+    """
+
+    def __init__(self, callback: Callable[[], None]) -> None:
+        self._callback = callback
+        self._objc: _ObjC | None = None
+        self._observer: int | None = None
+        self._center: int | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._observer is not None
+
+    def start(self) -> bool:
+        global _switch_imp  # noqa: PLW0603
+        if not IS_MACOS or self._observer is not None:
+            return False
+        try:
+            objc = _objc()
+            if objc is None:
+                return False
+            lib, vp = objc.lib, ctypes.c_void_p
+            if _switch_imp is None:
+                _switch_imp = _IMP(_on_switch_notification)
+            cls = objc.cls(_OBSERVER_CLASS) or _register_observer_class(objc, _switch_imp)
+            observer = cls and objc.send0(objc.send0(cls, objc.sel(b"alloc")), objc.sel(b"init"))
+            if not observer:
+                return False
+            ws = objc.send0(objc.cls(b"NSWorkspace"), objc.sel(b"sharedWorkspace"))
+            center = objc.send0(ws, objc.sel(b"notificationCenter"))
+            appkit = ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+            addr = ctypes.cast(lib.objc_msgSend, vp).value
+            if addr is None:
+                return False
+            add = ctypes.CFUNCTYPE(None, vp, vp, vp, vp, vp, vp)(addr)
+            _switch_callbacks[observer] = self._notified
+            for name in SWITCH_NOTIFICATIONS:
+                ns_name = vp.in_dll(appkit, name.decode()).value
+                add(
+                    center,
+                    objc.sel(b"addObserver:selector:name:object:"),
+                    observer,
+                    objc.sel(_OBSERVER_SELECTOR),
+                    ns_name,
+                    None,
+                )
+            self._objc, self._observer, self._center = objc, observer, center
+            log.debug("Watching for app and desktop switches")
+            return True
+        except Exception:
+            log.exception("Could not watch for app and desktop switches")
+            return False
+
+    def _notified(self) -> None:
+        objc = self._objc
+        if objc is not None:
+            ws = objc.send0(objc.cls(b"NSWorkspace"), objc.sel(b"sharedWorkspace"))
+            front = objc.send0(ws, objc.sel(b"frontmostApplication"))
+            if front and objc.send_int(front, objc.sel(b"processIdentifier")) == os.getpid():
+                return  # Moyena itself came to the front (its menu or a click)
+        self._callback()
+
+    def stop(self) -> None:
+        objc, observer, center = self._objc, self._observer, self._center
+        self._observer = None
+        if objc is None or observer is None:
+            return
+        _switch_callbacks.pop(observer, None)
+        try:
+            addr = ctypes.cast(objc.lib.objc_msgSend, ctypes.c_void_p).value
+            if addr is None:
+                return
+            vp = ctypes.c_void_p
+            remove = ctypes.CFUNCTYPE(None, vp, vp, vp)(addr)
+            remove(center, objc.sel(b"removeObserver:"), observer)
+            objc.send0(observer, objc.sel(b"release"))
+        except Exception:
+            log.exception("Could not stop watching for switches")

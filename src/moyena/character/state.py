@@ -283,6 +283,20 @@ class CharacterModel:
             self._revision += 1
         return changed
 
+    def arrive(self) -> str | None:
+        """The user switched app or desktop and the character is now seen on
+        the new screen: play the arrival. Only in plain IDLE, so it never
+        overrides a click, drag, pause, greeting or break offer. Returns None
+        if it started, else why not (for the log)."""
+        if self._director is None:
+            return "ambient behaviour is off"
+        if self._state is not CharacterState.IDLE:
+            return f"character is {self._state.value}"
+        reason = self._director.play("arrive", self._clock())
+        if reason is None:
+            self._revision += 1
+        return reason
+
     def preview(self, behaviour_id: str) -> bool:
         """DEVELOPER ONLY. Play one ambient behaviour now, regardless of utility,
         cooldowns, calm or quiet mode. Refused (False) unless the character is

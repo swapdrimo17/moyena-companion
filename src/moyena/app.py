@@ -13,6 +13,7 @@ from types import FrameType
 from typing import TypeVar
 
 from PySide6.QtCore import QPoint, QSocketNotifier, Qt, QTimer
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
 
 from moyena import config as config_mod
@@ -30,7 +31,7 @@ from moyena.state.events import HumanStateUpdated
 from moyena.state.policy import PolicyConfig
 from moyena.state.schema import ActivityState, ComputerState
 from moyena.ui.diagnostics import DiagnosticsPanel
-from moyena.ui.macos import LaunchFocusGuard, make_accessory_app
+from moyena.ui.macos import LaunchFocusGuard, SwitchWatcher, make_accessory_app
 from moyena.ui.overlay import OverlayWindow
 from moyena.ui.perception_controller import (
     CameraFactory,
@@ -42,6 +43,8 @@ from moyena.ui.state_controller import StateController
 from moyena.ui.tray import ControlMenu, Tray, character_icon
 
 log = logging.getLogger(__name__)
+
+SWITCH_SETTLE_MS = 180
 
 _CAMERA_STATUS = {
     CameraState.DISABLED: "off",
@@ -198,6 +201,7 @@ class MoyenaApp:
         self.overlay.show()
         self.overlay.set_animating(self.lifecycle.is_active)
         self._refresh_menu()
+        self._watch_switches()
         log.info("Moyena started at (%d, %d)", self.overlay.x(), self.overlay.y())
 
     def run(self, on_started: Callable[[], None] | None = None) -> int:
@@ -336,6 +340,35 @@ class MoyenaApp:
 
     def _sync_overlay(self) -> None:
         self.overlay.sync()
+
+    def _watch_switches(self) -> None:
+        """macOS: a little arrival when the user switches app or desktop. A
+        swipe sends a Space change and an app activation close together; the
+        short delay folds them into one and lets the new Space settle."""
+        self._switch_timer = QTimer(self.qt)
+        self._switch_timer.setSingleShot(True)
+        self._switch_timer.setInterval(SWITCH_SETTLE_MS)
+        self._switch_timer.timeout.connect(self._on_switched)
+        self.switches = SwitchWatcher(self._switch_timer.start)
+        if QGuiApplication.platformName() == "cocoa":  # not under offscreen tests
+            self.switches.start()
+        self.lifecycle.add_shutdown_hook("stop switch watcher", self._stop_switch_watcher)
+
+    def _stop_switch_watcher(self) -> None:
+        self._switch_timer.stop()
+        self.switches.stop()
+
+    def _on_switched(self) -> None:
+        """The user switched app or desktop: the character arrives with them."""
+        if not self.overlay.isVisible():
+            return
+        self.overlay.sync()  # wakes the ambient director if the window was covered
+        reason = self.model.arrive()
+        if reason is None:
+            log.debug("Character: arrive (app or desktop switch)")
+            self.overlay.sync()
+        else:
+            log.debug("Character: no arrival: %s", reason)
 
     # -- event handlers --------------------------------------------------
 
