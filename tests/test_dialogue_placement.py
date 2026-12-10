@@ -155,6 +155,38 @@ def test_above_or_below_goes_back_beside_once_there_is_room() -> None:
     assert pl.side is Side.RIGHT
 
 
+def test_room_past_the_tip_keeps_the_tip_where_it_was() -> None:
+    # ``reach`` is room for the glow past the tail's tip: the window grows
+    # towards the character, the tip still ends GAP from its body.
+    reach = 12
+    narrow = Rect(0, 24, 470, 820)
+    cases = (
+        (body_at(1000, 600), AREA, Side.LEFT),
+        (body_at(300, 600), AREA, Side.RIGHT),
+        (body_at(200, 600), narrow, Side.ABOVE),
+        (body_at(200, 40), narrow, Side.BELOW),
+    )
+    for anchor, area, side in cases:
+        plain = place_bubble(anchor, BUBBLE, [area], tail=TAIL)
+        pl = place_bubble(anchor, BUBBLE, [area], tail=TAIL + reach, reach=reach)
+        assert plain.side is pl.side is side
+        assert pl.size == window_size(BUBBLE, side, TAIL + reach)
+        if side is Side.LEFT:
+            assert pl.tip.x == anchor.x - GAP == plain.tip.x
+            assert pl.position.x + pl.size.width == pl.tip.x + reach
+        elif side is Side.RIGHT:
+            assert pl.tip.x == anchor.right + GAP == plain.tip.x
+            assert pl.position.x == pl.tip.x - reach
+        elif side is Side.ABOVE:
+            assert pl.tip.y == anchor.y - GAP == plain.tip.y
+            assert pl.position.y + pl.size.height == pl.tip.y + reach
+        else:
+            assert pl.tip.y == anchor.bottom + GAP == plain.tip.y
+            assert pl.position.y == pl.tip.y - reach
+        assert points_at_the_body(pl, anchor)
+        assert inside(pl, area)
+
+
 def test_on_a_second_screen_it_uses_that_screen() -> None:
     second = Rect(1440, 0, 1920, 1080)
     near_left = body_at(1450, 500)  # the second screen's left edge
@@ -175,8 +207,10 @@ def test_anywhere_on_any_screen_it_stays_inside_and_points_at_the_body() -> None
         body = Size(rng.randint(120, 460), rng.randint(60, 170))
         anchor = body_at(x, y)
         current = rng.choice([None, *Side])
-        pl = place_bubble(anchor, body, [AREA, second], tail=TAIL, current=current)
-        assert pl.size == window_size(body, pl.side, TAIL)
+        reach = rng.choice([0, 12])
+        tail = TAIL + reach
+        pl = place_bubble(anchor, body, [AREA, second], tail=tail, reach=reach, current=current)
+        assert pl.size == window_size(body, pl.side, tail)
         assert inside(pl, area), (x, y, body, pl)
         assert 0 <= pl.tail_x <= pl.size.width and 0 <= pl.tail_y <= pl.size.height
         if pl.side.beside:

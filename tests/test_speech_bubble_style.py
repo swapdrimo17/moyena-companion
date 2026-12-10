@@ -55,6 +55,7 @@ from moyena.ui.speech_bubble import (
     FONT_FILE,
     PILL_SHINE,
     TAIL_OUT,
+    TAIL_REACH,
     BubbleTone,
     SpeechBubble,
     bundled_family,
@@ -466,6 +467,45 @@ def test_the_tail_points_sideways_at_the_character(qt: QApplication) -> None:
     bubble.close()
 
 
+def test_the_glow_fades_out_past_the_tail_tip_not_at_the_window_edge(qt: QApplication) -> None:
+    bubble = SpeechBubble(animate=False)
+    narrow = Rect(0, 24, 470, 720)
+    cases = (
+        (Rect(900, 500, 80, 70), AREA),
+        (Rect(200, 500, 80, 70), AREA),
+        (Rect(200, 500, 80, 70), narrow),
+        (Rect(200, 40, 80, 70), narrow),
+    )
+    for dark in (False, True):
+        bubble.set_dark(dark)
+        for anchor, area in cases:
+            bubble.present(LINE, anchor=anchor, areas=[area])
+            p = bubble.placement
+            assert p is not None
+            img = bubble.grab().toImage()
+            w, h = img.width(), img.height()
+            edge = {
+                Side.RIGHT: [(0, y) for y in range(h)],
+                Side.LEFT: [(w - 1, y) for y in range(h)],
+                Side.ABOVE: [(x, h - 1) for x in range(w)],
+                Side.BELOW: [(x, 0) for x in range(w)],
+            }[p.side]
+            # Only the faintest edge of the drop shadow below a tail
+            # pointing down may reach the window's edge (it was over 120).
+            assert max(img.pixelColor(x, y).alpha() for x, y in edge) <= 16, p.side
+            # The glow is there just past the tip.
+            tip = bubble.tail_tip()
+            out = {
+                Side.RIGHT: QPointF(-3, 0),
+                Side.LEFT: QPointF(3, 0),
+                Side.ABOVE: QPointF(0, 3),
+                Side.BELOW: QPointF(0, -3),
+            }[p.side]
+            at = (tip + out).toPoint()
+            assert img.pixelColor(at.x(), at.y()).alpha() > 0, p.side
+    bubble.close()
+
+
 def test_the_tail_base_is_always_inside_the_cloud(qt: QApplication) -> None:
     # Wherever placement may put the tail, on a small round cloud and a wide
     # one, both corners of its base are inside the cloud: no notch between
@@ -482,7 +522,7 @@ def test_the_tail_base_is_always_inside_the_cloud(qt: QApplication) -> None:
                 lo = min(END_INSET, size.width // 2)
                 hi = max(lo, size.width - END_INSET)
             for tail in range(lo, hi + 1, 2):
-                bubble.placement = Placement(Point(0, 0), side, size, tail)
+                bubble.placement = Placement(Point(0, 0), side, size, tail, TAIL_REACH)
                 bubble._resize()
                 body = bubble._body_rect()
                 cloud = bubble_art.cloud_body(body.width(), body.height())
@@ -517,8 +557,9 @@ def test_every_catalogue_line_fits_its_cloud_in_at_most_two_lines(qt: QApplicati
             assert bubble.display_text.replace("\n", " ") == bubble.text
             # The illustration's middle is well inside the cloud too.
             assert outline.contains(bubble._deco + body.topLeft()), text
-            # Never wider than a long line beside three pills needs.
-            assert bubble.width() <= 420, text
+            # Never wider than a long line beside three pills needs (the
+            # window, less the transparent room past the tail's tip).
+            assert bubble.width() - TAIL_REACH <= 420, text
     bubble.close()
 
 

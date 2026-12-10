@@ -119,8 +119,8 @@ log = logging.getLogger(__name__)
 
 # Geometry, in logical pixels at 1x.
 GLOW = 12  # room for the glow and the drop shadow around the body, on every side
-TAIL_OUT = 8  # extra room for the tail on its side (placement adds it)
-TIP_INSET = 1.0  # the tail's tip, from the window's edge
+TAIL_REACH = GLOW  # room past the tail's tip for its glow and drop shadow, as around the body
+TAIL_OUT = 7 + TAIL_REACH  # extra room for the tail on its side (placement adds it)
 TAIL_INTO = 11.0  # the tail's base reaches at least this far into the cloud's box
 TAIL_DEEPER = 40.0  # and at most this much further, to sit inside the cloud
 PAD_X = 20.0  # the cloud's lobes and round ends need room around the content
@@ -652,7 +652,9 @@ class SpeechBubble(QWidget):
         if self._exiting:
             return
         current = self.placement.side if self.placement is not None and self.isVisible() else None
-        placement = place_bubble(anchor, self.body_size(), areas, tail=TAIL_OUT, current=current)
+        placement = place_bubble(
+            anchor, self.body_size(), areas, tail=TAIL_OUT, reach=TAIL_REACH, current=current
+        )
         changed = self.placement is None or (placement.side, placement.tail) != (
             self.placement.side,
             self.placement.tail,
@@ -672,18 +674,12 @@ class SpeechBubble(QWidget):
         return self._body.translated(dx, dy)
 
     def tail_tip(self) -> QPointF:
-        """Where the tail points, in window coordinates."""
+        """Where the tail points, in window coordinates: ``TAIL_REACH`` in
+        from the window's edge, so its glow has room around it."""
         p = self.placement
-        w, h = float(self.width()), float(self.height())
         if p is None:
-            return QPointF(TIP_INSET, h * 0.58)
-        if p.side is Side.RIGHT:
-            return QPointF(TIP_INSET, p.tail)
-        if p.side is Side.LEFT:
-            return QPointF(w - TIP_INSET, p.tail)
-        if p.side is Side.ABOVE:
-            return QPointF(p.tail, h - TIP_INSET)
-        return QPointF(p.tail, TIP_INSET)
+            return QPointF(TAIL_REACH, self.height() * 0.58)
+        return QPointF(p.tail_x, p.tail_y)
 
     def _tail_geometry(self, cloud: QPainterPath) -> tuple[QPointF, QPointF, float]:
         """The tail's tip, direction and depth: from inside the body out to

@@ -25,8 +25,11 @@ tail can stay on the bubble's round end and level with the body.
 
 The size given is the bubble's body with its glow; the tail adds ``tail``
 pixels on the side it comes out of, so the window's size depends on the
-side (``Placement.size``). All values are Qt logical pixels, as in
-``moyena.character.movement``.
+side (``Placement.size``). The last ``reach`` pixels of those are room past
+the tail's tip for its glow, so the glow is not cut off in a straight line
+at the window's edge; the window reaches that much further towards the
+character, and the tip itself still ends ``GAP`` from the character's body.
+All values are Qt logical pixels, as in ``moyena.character.movement``.
 """
 
 from __future__ import annotations
@@ -37,7 +40,7 @@ from enum import Enum
 
 from moyena.character.movement import Point, Rect, Size, area_for, clamp_to_area
 
-GAP = 2  # between the bubble's window (the tail's tip) and the character
+GAP = 2  # between the tail's tip and the character
 MARGIN = 4  # between the bubble and the edge of the available area
 TAIL = 6  # default: extra room the tail takes beyond the body's glow
 # Where the tail may leave a side: a band of the bubble's height, so it
@@ -70,23 +73,26 @@ class Placement:
     # Where the tail's tip sits along the edge it comes out of, in window
     # coordinates: y for LEFT and RIGHT, x for ABOVE and BELOW.
     tail: int
+    reach: int = 0  # room past the tip, to the window's edge (for the glow)
 
     @property
     def tail_x(self) -> int:
-        """The tail's x in window coordinates (its edge for LEFT/RIGHT)."""
+        """The tail tip's x in window coordinates (``reach`` in from its
+        edge for LEFT/RIGHT)."""
         if self.side is Side.RIGHT:
-            return 0
+            return self.reach
         if self.side is Side.LEFT:
-            return self.size.width
+            return self.size.width - self.reach
         return self.tail
 
     @property
     def tail_y(self) -> int:
-        """The tail's y in window coordinates (its edge for ABOVE/BELOW)."""
+        """The tail tip's y in window coordinates (``reach`` in from its
+        edge for ABOVE/BELOW)."""
         if self.side is Side.ABOVE:
-            return self.size.height
+            return self.size.height - self.reach
         if self.side is Side.BELOW:
-            return 0
+            return self.reach
         return self.tail
 
     @property
@@ -118,15 +124,17 @@ def _inner(area: Rect) -> Rect:
     )
 
 
-def _beside(anchor: Rect, body: Size, inner: Rect, side: Side, tail: int) -> Placement | None:
+def _beside(
+    anchor: Rect, body: Size, inner: Rect, side: Side, *, tail: int, reach: int
+) -> Placement | None:
     """The bubble left or right of the character, or None without room."""
     size = window_size(body, side, tail)
     if side is Side.RIGHT:
-        x = anchor.right + GAP
+        x = anchor.right + GAP - reach
         if x + size.width > inner.right:
             return None
     else:
-        x = anchor.x - GAP - size.width
+        x = anchor.x - GAP - size.width + reach
         if x < inner.x:
             return None
     if size.height > inner.height:
@@ -140,19 +148,26 @@ def _beside(anchor: Rect, body: Size, inner: Rect, side: Side, tail: int) -> Pla
     # Pushed inside the screen, the tail must still point at the body.
     if not anchor.y <= y + tail_y <= anchor.bottom:
         return None
-    return Placement(Point(x, y), side, size, tail_y)
+    return Placement(Point(x, y), side, size, tail_y, reach)
 
 
-def _vertical_fits(anchor: Rect, size: Size, inner: Rect, side: Side) -> bool:
+def _vertical_y(anchor: Rect, size: Size, side: Side, reach: int) -> int:
     if side is Side.ABOVE:
-        return anchor.y - GAP - size.height >= inner.y
-    return anchor.bottom + GAP + size.height <= inner.bottom
+        return anchor.y - GAP - size.height + reach
+    return anchor.bottom + GAP - reach
 
 
-def _vertical(anchor: Rect, body: Size, inner: Rect, side: Side, tail: int) -> Placement:
+def _vertical_fits(anchor: Rect, size: Size, inner: Rect, side: Side, reach: int) -> bool:
+    y = _vertical_y(anchor, size, side, reach)
+    return inner.y <= y and y + size.height <= inner.bottom
+
+
+def _vertical(
+    anchor: Rect, body: Size, inner: Rect, side: Side, *, tail: int, reach: int
+) -> Placement:
     """The bubble above or below the character, pushed inside the screen."""
     size = window_size(body, side, tail)
-    y = anchor.y - GAP - size.height if side is Side.ABOVE else anchor.bottom + GAP
+    y = _vertical_y(anchor, size, side, reach)
     cx = anchor.x + anchor.width // 2
     # It grows towards the middle of the screen.
     share = 0.72 if cx > inner.x + inner.width // 2 else 0.28
@@ -160,7 +175,7 @@ def _vertical(anchor: Rect, body: Size, inner: Rect, side: Side, tail: int) -> P
     pos = clamp_to_area(Point(x, y), size, inner)
     lo = min(END_INSET, size.width // 2)
     hi = max(lo, size.width - END_INSET)
-    return Placement(pos, side, size, min(max(cx - pos.x, lo), hi))
+    return Placement(pos, side, size, min(max(cx - pos.x, lo), hi), reach)
 
 
 def place_bubble(
@@ -169,6 +184,7 @@ def place_bubble(
     areas: Sequence[Rect],
     *,
     tail: int = TAIL,
+    reach: int = 0,
     current: Side | None = None,
 ) -> Placement:
     """Place a bubble whose body (glow included) is ``body`` for a character
@@ -176,7 +192,8 @@ def place_bubble(
     available areas; the one the character is on is used. ``current`` is the
     side the bubble is on now: left or right is kept while it still works;
     above or below is not, so the bubble goes back beside the character once
-    there is room."""
+    there is room. ``reach`` (part of ``tail``) is the room past the tail's
+    tip for its glow."""
     if not areas:
         areas = [Rect(anchor.x - 1000, anchor.y - 1000, 2000 + anchor.width, 2000)]
     area = area_for(Point(anchor.x, anchor.y), Size(anchor.width, anchor.height), areas)
@@ -190,13 +207,12 @@ def place_bubble(
         order.insert(0, current)
     for side in order:
         if side.beside:
-            found = _beside(anchor, body, inner, side, tail)
+            found = _beside(anchor, body, inner, side, tail=tail, reach=reach)
             if found is not None:
                 return found
-        elif _vertical_fits(anchor, window_size(body, side, tail), inner, side):
-            return _vertical(anchor, body, inner, side, tail)
+        elif _vertical_fits(anchor, window_size(body, side, tail), inner, side, reach):
+            return _vertical(anchor, body, inner, side, tail=tail, reach=reach)
     room_above = anchor.y - inner.y
     room_below = inner.bottom - anchor.bottom
-    return _vertical(
-        anchor, body, inner, Side.ABOVE if room_above >= room_below else Side.BELOW, tail
-    )
+    side = Side.ABOVE if room_above >= room_below else Side.BELOW
+    return _vertical(anchor, body, inner, side, tail=tail, reach=reach)
