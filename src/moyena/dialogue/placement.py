@@ -9,10 +9,12 @@ body (Phase 5C.1 review, "Mochi Cloud" v2):
   edge), one on the left half gets it on its right (tail on the left edge).
 * Without room there it takes the other side, then above the character
   (tail on the bottom edge), then below (tail on the top edge). If nothing
-  fits, it goes above or below, wherever there is more room, and is pushed
-  inside the screen. (The side facing the middle always has at least as
-  much room as the other, so the other side is mostly the way out for a
-  bubble that kept its side, see ``current``, and reached a screen edge.)
+  fits, it goes beside the character with its tail as near to level with
+  the body as it gets, else above or below, wherever there is more room,
+  pushed inside the screen sideways. (The side facing the middle always
+  has at least as much room as the other, so the other side is mostly the
+  way out for a bubble that kept its side, see ``current``, and reached a
+  screen edge.)
 * A bubble that is already beside the character keeps its side while that
   still works (``current``), so a character rolling past the middle of the
   screen does not make it jump across. Above and below are only a way out:
@@ -23,12 +25,18 @@ It always stays inside the available area of the screen the character is on
 the tail still points at the character's body: a side is only taken if the
 tail can stay on the bubble's round end and level with the body.
 
+The bubble's window never covers the character's body (``anchor``): the
+character is a window of its own, and a click on a pixel of the body under
+the bubble's transparent margin might go to the bubble instead. The
+window's edge on the tail's side stays ``GAP`` from the body on every side,
+and when nothing fits on the screen the bubble rather reaches past the
+screen's edge than over the character.
+
 The size given is the bubble's body with its glow; the tail adds ``tail``
 pixels on the side it comes out of, so the window's size depends on the
 side (``Placement.size``). The last ``reach`` pixels of those are room past
-the tail's tip for its glow, so the glow is not cut off in a straight line
-at the window's edge; the window reaches that much further towards the
-character, and the tip itself still ends ``GAP`` from the character's body.
+the tail's tip, for the glow around it to fade out in, so the tip ends
+``GAP + reach`` from the character's body.
 All values are Qt logical pixels, as in ``moyena.character.movement``.
 """
 
@@ -40,7 +48,7 @@ from enum import Enum
 
 from moyena.character.movement import Point, Rect, Size, area_for, clamp_to_area
 
-GAP = 2  # between the tail's tip and the character
+GAP = 2  # between the bubble's window (on the tail's side) and the character
 MARGIN = 4  # between the bubble and the edge of the available area
 TAIL = 6  # default: extra room the tail takes beyond the body's glow
 # Where the tail may leave a side: a band of the bubble's height, so it
@@ -125,16 +133,25 @@ def _inner(area: Rect) -> Rect:
 
 
 def _beside(
-    anchor: Rect, body: Size, inner: Rect, side: Side, *, tail: int, reach: int
+    anchor: Rect,
+    body: Size,
+    inner: Rect,
+    side: Side,
+    *,
+    tail: int,
+    reach: int,
+    level: bool = True,
 ) -> Placement | None:
-    """The bubble left or right of the character, or None without room."""
+    """The bubble left or right of the character, or None without room.
+    With ``level`` it is also None when, pushed inside the screen, the tail
+    can no longer point at the body."""
     size = window_size(body, side, tail)
     if side is Side.RIGHT:
-        x = anchor.right + GAP - reach
+        x = anchor.right + GAP
         if x + size.width > inner.right:
             return None
     else:
-        x = anchor.x - GAP - size.width + reach
+        x = anchor.x - GAP - size.width
         if x < inner.x:
             return None
     if size.height > inner.height:
@@ -146,33 +163,35 @@ def _beside(
     hi = round(size.height * SIDE_BAND[1])
     tail_y = min(max(target - y, lo), hi)
     # Pushed inside the screen, the tail must still point at the body.
-    if not anchor.y <= y + tail_y <= anchor.bottom:
+    if level and not anchor.y <= y + tail_y <= anchor.bottom:
         return None
     return Placement(Point(x, y), side, size, tail_y, reach)
 
 
-def _vertical_y(anchor: Rect, size: Size, side: Side, reach: int) -> int:
+def _vertical_y(anchor: Rect, size: Size, side: Side) -> int:
     if side is Side.ABOVE:
-        return anchor.y - GAP - size.height + reach
-    return anchor.bottom + GAP - reach
+        return anchor.y - GAP - size.height
+    return anchor.bottom + GAP
 
 
-def _vertical_fits(anchor: Rect, size: Size, inner: Rect, side: Side, reach: int) -> bool:
-    y = _vertical_y(anchor, size, side, reach)
+def _vertical_fits(anchor: Rect, size: Size, inner: Rect, side: Side) -> bool:
+    y = _vertical_y(anchor, size, side)
     return inner.y <= y and y + size.height <= inner.bottom
 
 
 def _vertical(
     anchor: Rect, body: Size, inner: Rect, side: Side, *, tail: int, reach: int
 ) -> Placement:
-    """The bubble above or below the character, pushed inside the screen."""
+    """The bubble above or below the character, pushed inside the screen
+    sideways. Where it does not fit above (below), it reaches past the
+    screen's top (bottom) edge rather than over the character."""
     size = window_size(body, side, tail)
-    y = _vertical_y(anchor, size, side, reach)
+    y = _vertical_y(anchor, size, side)
     cx = anchor.x + anchor.width // 2
     # It grows towards the middle of the screen.
     share = 0.72 if cx > inner.x + inner.width // 2 else 0.28
     x = round(cx - size.width * share)
-    pos = clamp_to_area(Point(x, y), size, inner)
+    pos = Point(clamp_to_area(Point(x, y), size, inner).x, y)
     lo = min(END_INSET, size.width // 2)
     hi = max(lo, size.width - END_INSET)
     return Placement(pos, side, size, min(max(cx - pos.x, lo), hi), reach)
@@ -192,8 +211,9 @@ def place_bubble(
     available areas; the one the character is on is used. ``current`` is the
     side the bubble is on now: left or right is kept while it still works;
     above or below is not, so the bubble goes back beside the character once
-    there is room. ``reach`` (part of ``tail``) is the room past the tail's
-    tip for its glow."""
+    there is room.
+    ``reach`` (part of ``tail``) is the room past the tail's tip for its
+    glow. The window never covers ``anchor``."""
     if not areas:
         areas = [Rect(anchor.x - 1000, anchor.y - 1000, 2000 + anchor.width, 2000)]
     area = area_for(Point(anchor.x, anchor.y), Size(anchor.width, anchor.height), areas)
@@ -201,17 +221,31 @@ def place_bubble(
     cx = anchor.x + anchor.width // 2
     facing = Side.LEFT if cx > area.x + area.width // 2 else Side.RIGHT
     other = Side.RIGHT if facing is Side.LEFT else Side.LEFT
-    order = [facing, other, Side.ABOVE, Side.BELOW]
+    besides = [facing, other]
     if current is not None and current.beside:
-        order.remove(current)
-        order.insert(0, current)
-    for side in order:
-        if side.beside:
-            found = _beside(anchor, body, inner, side, tail=tail, reach=reach)
+        besides.remove(current)
+        besides.insert(0, current)
+
+    def beside(level: bool = True) -> Placement | None:
+        for side in besides:
+            found = _beside(anchor, body, inner, side, tail=tail, reach=reach, level=level)
             if found is not None:
                 return found
-        elif _vertical_fits(anchor, window_size(body, side, tail), inner, side, reach):
+        return None
+
+    found = beside()
+    if found is not None:
+        return found
+    for side in (Side.ABOVE, Side.BELOW):
+        if _vertical_fits(anchor, window_size(body, side, tail), inner, side):
             return _vertical(anchor, body, inner, side, tail=tail, reach=reach)
+    # Nothing fits as it should: beside with the tail not quite level with
+    # the body (still clear of the character and inside the screen), then
+    # above or below, wherever there is more room, reaching past the
+    # screen's edge.
+    found = beside(level=False)
+    if found is not None:
+        return found
     room_above = anchor.y - inner.y
     room_below = inner.bottom - anchor.bottom
     side = Side.ABOVE if room_above >= room_below else Side.BELOW

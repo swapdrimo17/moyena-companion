@@ -44,7 +44,7 @@ from moyena.dialogue.catalogue import (
     render,
 )
 from moyena.dialogue.feedback import Reply
-from moyena.dialogue.placement import END_INSET, SIDE_BAND, Placement, Side, window_size
+from moyena.dialogue.placement import END_INSET, GAP, SIDE_BAND, Placement, Side, window_size
 from moyena.state.schema import Topic
 from moyena.ui import bubble_art, overlay
 from moyena.ui.speech import Showing, tone_for
@@ -497,14 +497,15 @@ def test_the_tail_points_sideways_at_the_character(qt: QApplication) -> None:
             assert p is not None and p.side is side, (anchor, p)
             assert (bubble.width(), bubble.height()) == (p.size.width, p.size.height)
             tip = bubble.tail_tip()
-            # On the window's edge facing the character, where placement chose.
+            # TAIL_REACH in from the window's edge facing the character,
+            # where placement chose.
             assert abs(tip.x() - p.tail_x) <= 1 and abs(tip.y() - p.tail_y) <= 1
             outline = bubble.outline()
             glob = bubble.pos() + tip.toPoint()
             if side.beside:
                 assert anchor.y <= glob.y() <= anchor.bottom  # level with the body
                 gap = anchor.x - glob.x() if side is Side.LEFT else glob.x() - anchor.right
-                assert 0 <= gap <= 4
+                assert abs(gap - (GAP + TAIL_REACH)) <= 1
             else:
                 assert anchor.x <= glob.x() <= anchor.right
             # The tail is part of the outline, right up to its tip.
@@ -524,6 +525,10 @@ def test_the_tail_points_sideways_at_the_character(qt: QApplication) -> None:
 
 
 def test_the_glow_fades_out_past_the_tail_tip_not_at_the_window_edge(qt: QApplication) -> None:
+    # The window stops GAP short of the character's body, TAIL_REACH past
+    # the tail's tip: the glow around the tip fades out before the window's
+    # edge there, so it is neither cut off in a straight line nor over the
+    # character (whose clicks the window must not take).
     bubble = SpeechBubble(animate=False)
     narrow = Rect(0, 24, 470, 720)
     cases = (
@@ -535,9 +540,12 @@ def test_the_glow_fades_out_past_the_tail_tip_not_at_the_window_edge(qt: QApplic
     for dark in (False, True):
         bubble.set_dark(dark)
         for anchor, area in cases:
-            bubble.present(LINE, anchor=anchor, areas=[area])
+            bubble.present(LINE, CHECK_IN, anchor=anchor, areas=[area])
             p = bubble.placement
             assert p is not None
+            window = QRect(bubble.x(), bubble.y(), bubble.width(), bubble.height())
+            body = QRect(anchor.x, anchor.y, anchor.width, anchor.height)
+            assert not window.intersects(body), (anchor, window)
             img = bubble.grab().toImage()
             w, h = img.width(), img.height()
             edge = {
@@ -546,9 +554,9 @@ def test_the_glow_fades_out_past_the_tail_tip_not_at_the_window_edge(qt: QApplic
                 Side.ABOVE: [(x, h - 1) for x in range(w)],
                 Side.BELOW: [(x, 0) for x in range(w)],
             }[p.side]
-            # Only the faintest edge of the drop shadow below a tail
-            # pointing down may reach the window's edge (it was over 120).
-            assert max(img.pixelColor(x, y).alpha() for x, y in edge) <= 16, p.side
+            # At most the faintest trace of the glow and the drop shadow
+            # reaches the window's edge (cut off there, it was over 100).
+            assert max(img.pixelColor(x, y).alpha() for x, y in edge) <= 10, p.side
             # The glow is there just past the tip.
             tip = bubble.tail_tip()
             out = {

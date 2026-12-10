@@ -30,6 +30,7 @@ from moyena.character.movement import Rect
 from moyena.core.events import CharacterState
 from moyena.dialogue.catalogue import ACKNOWLEDGEMENTS, CATALOGUE, Durations, render
 from moyena.dialogue.feedback import Reply
+from moyena.dialogue.placement import GAP
 from moyena.state.events import BehaviourDecided
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
 from moyena.ui import macos, renderer
@@ -226,25 +227,26 @@ def test_it_sits_beside_the_character_stays_on_screen_and_follows(qt: QApplicati
     bubble.present("Hi there!", anchor=Rect(1190, 640, 80, 70), areas=[AREA])
     assert bubble.placement is not None and bubble.placement.extends_left
     assert bubble.placement.side.value == "left"  # facing the middle of the screen
-    # Only the transparent room for the tail tip's glow (TAIL_REACH) reaches
-    # past the tip towards the character; the tip itself stays clear of it.
-    assert bubble.placement.tip.x < 1190 and bubble.y() >= AREA.y
-    assert bubble.x() + bubble.width() <= 1190 + TAIL_REACH
+    # The window stops GAP short of the character's body (a separate window,
+    # whose clicks it must not take); the tail's tip ends TAIL_REACH further
+    # in, so the glow around it has room to fade out.
+    assert bubble.x() + bubble.width() == 1190 - GAP and bubble.y() >= AREA.y
+    assert bubble.placement.tip.x == 1190 - GAP - TAIL_REACH
     assert bubble.y() + bubble.height() <= AREA.bottom
     bubble.follow(Rect(10, 30, 80, 70), [AREA])  # dragged to the top-left corner
     assert bubble.placement is not None
     assert bubble.placement.side.value == "right" and not bubble.placement.extends_left
-    assert bubble.placement.tip.x > 10 + 80 and bubble.y() >= AREA.y
-    assert bubble.x() >= 10 + 80 - TAIL_REACH
+    assert bubble.x() == 10 + 80 + GAP and bubble.y() >= AREA.y
+    assert bubble.placement.tip.x == 10 + 80 + GAP + TAIL_REACH
     narrow = Rect(0, 24, 400, 720)  # no room beside it: above, then below
     bubble.follow(Rect(150, 500, 80, 70), [narrow])
     assert bubble.placement is not None and bubble.placement.side.value == "above"
-    assert bubble.placement.tip.y < 500
-    assert bubble.y() + bubble.height() <= 500 + TAIL_REACH
+    assert bubble.y() + bubble.height() == 500 - GAP
+    assert bubble.placement.tip.y == 500 - GAP - TAIL_REACH
     bubble.follow(Rect(150, 40, 80, 70), [narrow])
     assert bubble.placement is not None and bubble.placement.side.value == "below"
-    assert bubble.placement.tip.y > 40 + 70
-    assert bubble.y() >= 40 + 70 - TAIL_REACH
+    assert bubble.y() == 40 + 70 + GAP
+    assert bubble.placement.tip.y == 40 + 70 + GAP + TAIL_REACH
     bubble.close()
 
 

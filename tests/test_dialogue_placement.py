@@ -40,6 +40,16 @@ def inside(pl: Placement, area: Rect) -> bool:
     )
 
 
+def overlaps(pl: Placement, anchor: Rect) -> bool:
+    p, size = pl.position, pl.size
+    return (
+        p.x < anchor.right
+        and anchor.x < p.x + size.width
+        and p.y < anchor.bottom
+        and anchor.y < p.y + size.height
+    )
+
+
 def points_at_the_body(pl: Placement, anchor: Rect) -> bool:
     tip = pl.tip
     if pl.side.beside:
@@ -98,13 +108,34 @@ def test_without_room_either_side_it_goes_above_then_below() -> None:
     assert pl.tail_y == 0 and points_at_the_body(pl, top)
 
 
-def test_when_nothing_fits_it_is_pushed_inside_where_there_is_more_room() -> None:
-    area = Rect(0, 0, 420, 220)  # a tiny screen
+def test_when_nothing_fits_it_keeps_clear_of_the_character() -> None:
+    # A tiny screen: no room beside, above or below. It goes where there is
+    # more room, inside the screen sideways, and would rather reach a little
+    # past the screen's edge than over the character.
+    area = Rect(0, 0, 420, 220)
     for y, side in ((140, Side.ABOVE), (10, Side.BELOW)):
         anchor = body_at(170, y)
         pl = place_bubble(anchor, BUBBLE, [area], tail=TAIL)
         assert pl.side is side
-        assert inside(pl, area)
+        assert area.x + MARGIN <= pl.position.x
+        assert pl.position.x + pl.size.width <= area.right - MARGIN
+        assert not overlaps(pl, anchor)
+        if side is Side.ABOVE:
+            assert pl.position.y + pl.size.height == anchor.y - GAP
+        else:
+            assert pl.position.y == anchor.bottom + GAP
+        assert points_at_the_body(pl, anchor)
+
+
+def test_when_nothing_fits_beside_with_the_tail_off_level_beats_covering_it() -> None:
+    # Room beside, but the screen is so low the tail cannot be level with
+    # the body: it still goes beside (clear of the character, inside the
+    # screen), not above or below over the character.
+    area = Rect(0, 0, 1000, 150)
+    anchor = Rect(100, 0, 80, 40)
+    pl = place_bubble(anchor, BUBBLE, [area], tail=TAIL)
+    assert pl.side is Side.RIGHT
+    assert inside(pl, area) and not overlaps(pl, anchor)
 
 
 def test_near_the_top_or_bottom_it_slides_but_the_tail_still_points_at_the_body() -> None:
@@ -155,10 +186,12 @@ def test_above_or_below_goes_back_beside_once_there_is_room() -> None:
     assert pl.side is Side.RIGHT
 
 
-def test_room_past_the_tip_keeps_the_tip_where_it_was() -> None:
-    # ``reach`` is room for the glow past the tail's tip: the window grows
-    # towards the character, the tip still ends GAP from its body.
-    reach = 12
+def test_room_past_the_tip_keeps_the_window_off_the_character() -> None:
+    # ``reach`` is room for the glow past the tail's tip, inside the window:
+    # the window still stops GAP short of the character's body (a window of
+    # its own, whose clicks it must not take), the tip ends ``reach``
+    # further from it.
+    reach = 5
     narrow = Rect(0, 24, 470, 820)
     cases = (
         (body_at(1000, 600), AREA, Side.LEFT),
@@ -172,19 +205,48 @@ def test_room_past_the_tip_keeps_the_tip_where_it_was() -> None:
         assert plain.side is pl.side is side
         assert pl.size == window_size(BUBBLE, side, TAIL + reach)
         if side is Side.LEFT:
-            assert pl.tip.x == anchor.x - GAP == plain.tip.x
-            assert pl.position.x + pl.size.width == pl.tip.x + reach
+            assert pl.position.x + pl.size.width == anchor.x - GAP
+            assert pl.tip.x == anchor.x - GAP - reach
         elif side is Side.RIGHT:
-            assert pl.tip.x == anchor.right + GAP == plain.tip.x
-            assert pl.position.x == pl.tip.x - reach
+            assert pl.position.x == anchor.right + GAP
+            assert pl.tip.x == anchor.right + GAP + reach
         elif side is Side.ABOVE:
-            assert pl.tip.y == anchor.y - GAP == plain.tip.y
-            assert pl.position.y + pl.size.height == pl.tip.y + reach
+            assert pl.position.y + pl.size.height == anchor.y - GAP
+            assert pl.tip.y == anchor.y - GAP - reach
         else:
-            assert pl.tip.y == anchor.bottom + GAP == plain.tip.y
-            assert pl.position.y == pl.tip.y - reach
+            assert pl.position.y == anchor.bottom + GAP
+            assert pl.tip.y == anchor.bottom + GAP + reach
+        assert not overlaps(pl, anchor)
         assert points_at_the_body(pl, anchor)
         assert inside(pl, area)
+
+
+def test_the_window_never_covers_the_characters_body() -> None:
+    # Many characters, screens and bubbles, from every side the bubble may
+    # be on now: the bubble's window and the character's body never share a
+    # pixel, after being pushed inside the screen too.
+    rng = random.Random(11)
+    screens = (
+        Rect(0, 24, 1440, 820),
+        Rect(0, 25, 1280, 775),
+        Rect(0, 0, 800, 600),
+        Rect(0, 24, 470, 820),
+        Rect(0, 0, 420, 220),
+        Rect(0, 0, 1000, 150),
+        Rect(-1920, -200, 1920, 1080),
+    )
+    for _ in range(6000):
+        area = rng.choice(screens)
+        body = Size(rng.randint(120, 460), rng.randint(60, 200))
+        size = Size(rng.randint(30, 140), rng.randint(30, 140))
+        x = rng.randint(area.x - size.width // 2, area.right - size.width // 2)
+        y = rng.randint(area.y - size.height // 2, area.bottom - size.height // 2)
+        anchor = Rect(x, y, size.width, size.height)
+        reach = rng.choice([0, 3, 5, 12])
+        current = rng.choice([None, *Side])
+        pl = place_bubble(anchor, body, [area], tail=TAIL + reach, reach=reach, current=current)
+        assert not overlaps(pl, anchor), (area, anchor, body, current, pl)
+        assert pl.size == window_size(body, pl.side, TAIL + reach)
 
 
 def test_on_a_second_screen_it_uses_that_screen() -> None:

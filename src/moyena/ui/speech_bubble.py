@@ -125,8 +125,12 @@ log = logging.getLogger(__name__)
 
 # Geometry, in logical pixels at 1x.
 GLOW = 12  # room for the glow and the drop shadow around the body, on every side
-TAIL_REACH = GLOW  # room past the tail's tip for its glow and drop shadow, as around the body
+# Room past the tail's tip, to the window's edge. The window stops short of
+# the character (``moyena.dialogue.placement``), so this is all the room the
+# glow has there: it fades out towards that edge (``GLOW_FADE``).
+TAIL_REACH = 5
 TAIL_OUT = 7 + TAIL_REACH  # extra room for the tail on its side (placement adds it)
+GLOW_FADE = 11.0  # the glow fades in over this far from the window's edge on the tail's side
 TAIL_INTO = 11.0  # the tail's base reaches at least this far into the cloud's box
 TAIL_DEEPER = 40.0  # and at most this much further, to sit inside the cloud
 TAIL_PATCH = 24  # how far the tail changes the backdrop around it (glow, rim)
@@ -698,7 +702,8 @@ class SpeechBubble(QWidget):
 
     def tail_tip(self) -> QPointF:
         """Where the tail points, in window coordinates: ``TAIL_REACH`` in
-        from the window's edge, so its glow has room around it."""
+        from the window's edge, so its glow has room to fade out before the
+        edge (``GLOW_FADE``)."""
         p = self.placement
         if p is None:
             return QPointF(TAIL_REACH, self.height() * 0.58)
@@ -924,7 +929,7 @@ class SpeechBubble(QWidget):
         ``area`` (window coordinates)."""
         pal = self.palette_now()
         body = self._body_rect()
-        self._paint_glow(p, path, pal, area)
+        self._paint_glow(p, path, pal, area, self._glow_fade())
         # The body: brightest a little above the middle, creamier and warmer
         # towards its edges (an ellipse of light the cloud's own shape).
         centre = QPointF(body.center().x(), body.top() + body.height() * 0.42)
@@ -951,11 +956,32 @@ class SpeechBubble(QWidget):
         p.drawPath(path)
         paint_decoration(p, DECORATIONS[self.tone], self._deco + body.topLeft(), self.dark)
 
+    def _glow_fade(self) -> QLinearGradient:
+        """How much of the glow is left, from nothing at the window's edge on
+        the tail's side to all of it ``GLOW_FADE`` in. The window stops
+        short of the character, a few pixels past the tail's tip, so the
+        glow around the tip fades out before that edge instead of being cut
+        off along it in a straight line."""
+        w, h = float(self.width()), float(self.height())
+        edge, full = {
+            Side.RIGHT: (QPointF(0, 0), QPointF(GLOW_FADE, 0)),
+            Side.LEFT: (QPointF(w, 0), QPointF(w - GLOW_FADE, 0)),
+            Side.ABOVE: (QPointF(0, h), QPointF(0, h - GLOW_FADE)),
+            Side.BELOW: (QPointF(0, 0), QPointF(0, GLOW_FADE)),
+        }[self._side()]
+        fade = QLinearGradient(edge, full)
+        fade.setColorAt(0.0, QColor(0, 0, 0, 0))
+        fade.setColorAt(1.0, QColor(0, 0, 0, 255))
+        return fade
+
     @staticmethod
-    def _paint_glow(p: QPainter, path: QPainterPath, pal: BubblePalette, area: QRectF) -> None:
+    def _paint_glow(
+        p: QPainter, path: QPainterPath, pal: BubblePalette, area: QRectF, fade: QLinearGradient
+    ) -> None:
         """A soft drop shadow below and a warm glow all around: stacked
         translucent strokes outside the outline, wider ones fainter by
-        overlap. Never blurred per paint: drawn once into the backdrop.
+        overlap, faded out towards the window's edge on the tail's side
+        (``fade``). Never blurred per paint: drawn once into the backdrop.
         Being soft, it is drawn at ``GLOW_RES`` of the pixel ratio (about
         half the work) and smoothed up, then cut along the outline at full
         resolution. It covers ``area`` and a little beyond, so where only a
@@ -981,6 +1007,8 @@ class SpeechBubble(QWidget):
                     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
                     q.setPen(pen)
                     q.drawPath(moved)
+            q.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+            q.fillRect(soft, fade)
         finally:
             q.end()
         outside = QPainterPath()
