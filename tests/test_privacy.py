@@ -33,3 +33,39 @@ def test_source_never_reads_app_or_window_identity() -> None:
             continue
         hits += [f"{path.relative_to(SOURCE)}: {word}" for word in FORBIDDEN if word in text]
     assert hits == []
+
+
+# Phase 5C.1: proactive dialogue is predefined text only. It opens no network
+# connection, uses no microphone or speech, stores nothing (feedback goes to a
+# sink that keeps nothing until Phase 6A), and runs no language model.
+DIALOGUE_SOURCES = (
+    *sorted((SOURCE / "dialogue").glob("*.py")),
+    SOURCE / "ui" / "speech.py",
+    SOURCE / "ui" / "speech_bubble.py",
+)
+DIALOGUE_FORBIDDEN = (
+    "import socket",
+    "urllib",
+    "http.client",
+    "import requests",
+    "QtNetwork",
+    "QtMultimedia",
+    "QtTextToSpeech",
+    "sqlite3",
+    "open(",
+    "write_text",
+    "write_bytes",
+    "pickle",
+    "shelve",
+    "setOpenExternalLinks",
+    "RichText",
+)
+
+
+def test_dialogue_uses_no_network_microphone_storage_or_rich_text() -> None:
+    assert len(DIALOGUE_SOURCES) >= 6  # the scan reaches the dialogue package
+    hits = []
+    for path in DIALOGUE_SOURCES:
+        text = path.read_text(encoding="utf-8")
+        hits += [f"{path.relative_to(SOURCE)}: {w}" for w in DIALOGUE_FORBIDDEN if w in text]
+    assert hits == []

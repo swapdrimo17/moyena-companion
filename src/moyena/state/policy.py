@@ -228,6 +228,23 @@ class BehaviourPolicy:
         """Phase 5C.1: the check-in threshold, in minutes of continuous activity."""
         self.config = replace(self.config, check_in_after=minutes * 60.0)
 
+    def set_dialogue_preferences(
+        self,
+        *,
+        frequency: str,
+        check_in_minutes: float,
+        do_not_disturb_minutes: float,
+        remind_later_minutes: float,
+    ) -> None:
+        """Phase 5C.1: apply the user's check-in preferences (from the config)."""
+        self.set_frequency(frequency)
+        self.config = replace(
+            self.config,
+            check_in_after=check_in_minutes * 60.0,
+            do_not_disturb=do_not_disturb_minutes * 60.0,
+            remind_later=remind_later_minutes * 60.0,
+        )
+
     def do_not_disturb_left(self, now: float) -> float:
         """Seconds of "don't disturb" left (0 when off)."""
         if self._dnd_until is None:

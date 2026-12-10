@@ -12,7 +12,7 @@ top. ``skin_painter`` is the QPainter backend that draws them. Everything is
 vector-drawn in logical pixels with antialiasing, so Qt renders it sharply at
 any device pixel ratio, including Retina.
 
-Phase 5C.1: words are no longer drawn here. The break offer's "break?" label
+Phase 5C.1: words are no longer drawn here. The break offer's drawn label
 became a separate speech-bubble window (``moyena.ui.speech_bubble``); while a
 bubble speaks, ``speech_expression`` overrides the state's expression with
 the one the line asks for (from the same 12; never during a drag or sleep).

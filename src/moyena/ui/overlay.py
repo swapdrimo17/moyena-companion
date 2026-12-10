@@ -11,6 +11,7 @@ from PySide6.QtGui import (
     QContextMenuEvent,
     QGuiApplication,
     QMouseEvent,
+    QMoveEvent,
     QPainter,
     QPaintEvent,
     QScreen,
@@ -104,11 +105,14 @@ class OverlayWindow(QWidget):
         clicked: the character was clicked (not dragged)
         moved(QPoint): a drag finished at a new top-left position
         menu_requested(QPoint): a context menu was requested at a global point
+        position_changed(): the window moved for any reason (drag, roll,
+            reclamp); Phase 5C.1's speech bubble follows it
     """
 
     clicked = Signal()
     moved = Signal(QPoint)
     menu_requested = Signal(QPoint)
+    position_changed = Signal()
 
     def __init__(
         self,
@@ -272,6 +276,10 @@ class OverlayWindow(QWidget):
     def is_exposed(self) -> bool:
         handle = self.windowHandle()
         return handle is not None and handle.isExposed()
+
+    def moveEvent(self, event: QMoveEvent) -> None:  # noqa: N802
+        super().moveEvent(event)
+        self.position_changed.emit()
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
         handle = self.windowHandle()

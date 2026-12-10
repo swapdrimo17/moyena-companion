@@ -19,6 +19,8 @@ log = logging.getLogger(__name__)
 # Phase 5B: the Movement submenu's wording.
 MOVEMENT_LABELS = {"stationary": "Stay Put", "explore": "Explore a Little"}
 FREQUENCY_LABELS = {"fewer": "Now and Then", "normal": "Sometimes", "more": "Often"}
+# Phase 5C.1: the Check-ins submenu's wording.
+CHECK_IN_LABELS = {"off": "Off", "fewer": "Fewer", "normal": "Normal"}
 
 
 def character_icon(renderer: CharacterRenderer, size: int = 22) -> QIcon:
@@ -58,6 +60,8 @@ class ControlMenu(QObject):
         on_movement_mode: Callable[[str], None] | None = None,
         on_movement_frequency: Callable[[str], None] | None = None,
         on_return_home: Callable[[], None] | None = None,
+        on_check_ins: Callable[[str], None] | None = None,
+        on_end_do_not_disturb: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self.menu = QMenu()
@@ -88,6 +92,7 @@ class ControlMenu(QObject):
         if on_toggle_calm is not None:
             self.calm_action = self._checkable("Calm Mode", on_toggle_calm)
             self.calm_action.setToolTip("Only breathing and blinking; no other idle animation")
+        self._add_check_in_items(on_check_ins, on_end_do_not_disturb)
         self._add_animation_items(on_hop_frequency, on_toggle_arrival, on_toggle_window_mode)
         self.skin_actions = {} if on_skin is None else self._add_skin_items(on_skin)
         self._add_movement_items(on_movement_mode, on_movement_frequency, on_return_home)
@@ -114,6 +119,53 @@ class ControlMenu(QObject):
         self.menu.addAction(self.pause_action)
         self.menu.addSeparator()
         self.menu.addAction(self.quit_action)
+
+    # -- Phase 5C.1: check-ins --------------------------------------------------
+
+    def _add_check_in_items(
+        self,
+        on_level: Callable[[str], None] | None,
+        on_end_do_not_disturb: Callable[[], None] | None,
+    ) -> None:
+        """A Check-ins submenu: what Moyena is doing about them now (a label),
+        how often (Off, Fewer, Normal), and ending "Don't disturb" early."""
+        self.check_in_actions: dict[str, QAction] = {}
+        self.check_in_status_action: QAction | None = None
+        self.end_dnd_action: QAction | None = None
+        if on_level is None:
+            return
+        menu = self.menu.addMenu("Check-ins")
+        menu.setToolTipsVisible(True)
+        self.check_in_menu = menu
+        self.check_in_status_action = QAction("Check-ins: normal", menu)
+        self.check_in_status_action.setEnabled(False)  # a label, not a command
+        menu.addAction(self.check_in_status_action)
+        menu.addSeparator()
+        group = QActionGroup(menu)
+        for level, text in CHECK_IN_LABELS.items():
+            action = QAction(text, menu)
+            action.setCheckable(True)
+            action.triggered.connect(lambda _c=False, lv=level: on_level(lv))
+            group.addAction(action)
+            menu.addAction(action)
+            self.check_in_actions[level] = action
+        self.check_in_actions["off"].setToolTip(
+            "No activity check-ins. Greetings and break reminders have their own switches"
+        )
+        self.check_in_actions["fewer"].setToolTip("Twice as long between proactive messages")
+        if on_end_do_not_disturb is not None:
+            menu.addSeparator()
+            self.end_dnd_action = QAction("End Don't Disturb", menu)
+            self.end_dnd_action.triggered.connect(on_end_do_not_disturb)
+            menu.addAction(self.end_dnd_action)
+
+    def refresh_check_ins(self, level: str, status: str, *, do_not_disturb: bool) -> None:
+        if level in self.check_in_actions:
+            self.check_in_actions[level].setChecked(True)
+        if self.check_in_status_action is not None:
+            self.check_in_status_action.setText(status)
+        if self.end_dnd_action is not None:
+            self.end_dnd_action.setEnabled(do_not_disturb)
 
     def _add_animation_items(
         self,

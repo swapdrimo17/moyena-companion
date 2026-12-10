@@ -74,6 +74,9 @@ class _ObjC:
     set_ulong: Callable[..., Any]
     set_long: Callable[..., Any]
     set_bool: Callable[..., Any]
+    # Phase 5C.1: an NSUInteger getter and a BOOL message with one object argument.
+    get_ulong: Callable[..., Any] | None = None
+    send_bool_ptr: Callable[..., Any] | None = None
 
     def cls(self, name: bytes) -> int | None:
         result: int | None = self.lib.objc_getClass(name)
@@ -105,6 +108,8 @@ def _objc() -> _ObjC | None:
         set_ulong=ctypes.CFUNCTYPE(None, vp, sel, ctypes.c_ulong)(addr),
         set_long=ctypes.CFUNCTYPE(None, vp, sel, ctypes.c_long)(addr),
         set_bool=ctypes.CFUNCTYPE(None, vp, sel, ctypes.c_bool)(addr),
+        get_ulong=ctypes.CFUNCTYPE(ctypes.c_ulong, vp, sel)(addr),
+        send_bool_ptr=ctypes.CFUNCTYPE(ctypes.c_bool, vp, sel, vp)(addr),
     )
 
 
@@ -158,6 +163,46 @@ def float_above_all_spaces(win_id: int, mode: str = "always_visible") -> bool:
         return True
     except Exception:
         log.exception("Could not keep the window above all Spaces")
+        return False
+
+
+# NSWindowStyleMaskNonactivatingPanel: a click on the panel does not make
+# the app active (it only applies to NSPanel, which Qt uses for tool windows).
+NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL = 1 << 7
+
+
+def make_non_activating(win_id: int) -> bool:
+    """Phase 5C.1: make the speech bubble's NSPanel non-activating, so that a
+    click on one of its buttons does not activate Moyena or take the keyboard
+    from the user's app. Qt's ``WindowDoesNotAcceptFocus`` already keeps the
+    window from becoming key; this also keeps the app from becoming active.
+
+    Window properties only, as ``float_above_all_spaces``: the window is not
+    ordered front or made key. Returns False off macOS, when the window is not
+    an NSPanel, and on failure. Whether AppKit honours a style mask changed
+    after the panel was created is unverified until checked on a Mac
+    (``scripts/check_bubble_macos.py``)."""
+    if not IS_MACOS or not win_id:
+        return False
+    try:
+        objc = _objc()
+        if objc is None or objc.get_ulong is None or objc.send_bool_ptr is None:
+            return False
+        window = objc.send0(win_id, objc.sel(b"window"))
+        if not window:
+            return False
+        panel = objc.cls(b"NSPanel")
+        if not panel or not objc.send_bool_ptr(window, objc.sel(b"isKindOfClass:"), panel):
+            log.debug("Bubble window is not an NSPanel; style mask left alone")
+            return False
+        mask = int(objc.get_ulong(window, objc.sel(b"styleMask")))
+        flag = NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+        if not mask & flag:
+            objc.set_ulong(window, objc.sel(b"setStyleMask:"), mask | flag)
+        objc.set_bool(window, objc.sel(b"setBecomesKeyOnlyIfNeeded:"), True)
+        return True
+    except Exception:
+        log.exception("Could not make the bubble a non-activating panel")
         return False
 
 

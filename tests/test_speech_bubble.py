@@ -1,0 +1,369 @@
+"""Phase 5C.1: the speech bubble window and the app's proactive dialogue.
+
+Offscreen Qt. What only a Mac can confirm (that a click on the bubble leaves
+the frontmost app active and its keyboard focus alone) is checked here only
+as far as Qt goes: the flags and attributes, that showing never makes a
+window active, and that the macOS helper sets only window properties.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6.QtWidgets")
+
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtWidgets import QApplication, QWidget
+
+from moyena.app import MoyenaApp, create_qt_app
+from moyena.appearance.expressions import Expression
+from moyena.character.interactions import InteractionKind, InteractionOutcome
+from moyena.character.movement import Rect
+from moyena.core.events import CharacterState
+from moyena.dialogue.feedback import Reply
+from moyena.state.events import BehaviourDecided
+from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
+from moyena.ui import macos, renderer
+from moyena.ui.speech import ACK_SECONDS, Showing
+from moyena.ui.speech_bubble import SpeechBubble
+
+OC = InteractionOutcome
+AREA = Rect(0, 24, 1280, 720)
+
+
+@pytest.fixture
+def qt() -> QApplication:
+    return create_qt_app([])
+
+
+@pytest.fixture
+def app(tmp_path: Path) -> Iterator[MoyenaApp]:
+    a = MoyenaApp(create_qt_app([]), tmp_path / "config.toml")
+    a.lifecycle.start()  # pause and hide need a running lifecycle
+    a.overlay.place(None)
+    a.overlay.show()
+    yield a
+    a.lifecycle.stop()
+
+
+def click(widget: QWidget, at: QPointF) -> None:
+    for kind in (QMouseEvent.Type.MouseButtonPress, QMouseEvent.Type.MouseButtonRelease):
+        held = Qt.MouseButton.LeftButton
+        buttons = held if kind is QMouseEvent.Type.MouseButtonPress else Qt.MouseButton.NoButton
+        event = QMouseEvent(
+            kind,
+            at,
+            QPointF(widget.mapToGlobal(at.toPoint())),
+            held,
+            buttons,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(widget, event)
+
+
+# -- the window itself ----------------------------------------------------------------
+
+
+def test_the_bubble_never_takes_focus(qt: QApplication) -> None:
+    bubble = SpeechBubble()
+    flags = bubble.windowFlags()
+    for flag in (
+        Qt.WindowType.WindowDoesNotAcceptFocus,
+        Qt.WindowType.Tool,
+        Qt.WindowType.FramelessWindowHint,
+    ):
+        assert flags & flag, flag
+    assert bubble.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    assert bubble.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    assert bubble.focusPolicy() is Qt.FocusPolicy.NoFocus
+    # The offscreen platform activates every window it shows, whatever its
+    # flags (the overlay too), so activation itself is a Mac check. Here:
+    # nothing in Moyena ever asks for it, on show, move, click or timeout.
+    asked: list[str] = []
+    for name in ("activateWindow", "raise_", "setFocus", "grabKeyboard", "grabMouse"):
+        setattr(bubble, name, lambda *_a, n=name: asked.append(n))
+    bubble.present("Hi!", [(Reply.SKIP, "Skip")], anchor=Rect(400, 500, 80, 70), areas=[AREA])
+    qt.processEvents()
+    assert bubble.isVisible()
+    click(bubble, QPointF(5, 5))
+    at = bubble.chip_center(Reply.SKIP)
+    assert at is not None
+    click(bubble, at)
+    bubble.follow(Rect(100, 500, 80, 70), [AREA])
+    bubble.dismiss()
+    assert asked == []
+    bubble.close()
+
+
+def test_no_dialogue_code_asks_for_focus_or_activation() -> None:
+    src = Path(__file__).parents[1] / "src" / "moyena"
+    for path in (
+        src / "ui" / "speech.py",
+        src / "ui" / "speech_bubble.py",
+        *src.glob("dialogue/*.py"),
+    ):
+        text = path.read_text(encoding="utf-8")
+        for word in ("activateWindow", "raise_(", "setFocus(", "requestActivate", "grabKeyboard"):
+            assert word not in text, (path.name, word)
+
+
+def test_text_is_plain_and_markup_is_shown_literally(qt: QApplication) -> None:
+    bubble = SpeechBubble()
+    anchor = Rect(400, 500, 80, 70)
+    bubble.present("hi", anchor=anchor, areas=[AREA])
+    plain_width = bubble.width()
+    markup = "<b>hi</b> <a href='https://example.com'>x</a> &amp;"
+    bubble.present(markup, anchor=anchor, areas=[AREA])
+    assert bubble.text == markup  # nothing interpreted, nothing stripped
+    assert bubble.width() > plain_width  # the tags take up room: drawn as text
+    assert bubble.findChildren(QWidget) == []  # no QLabel, no QPushButton: no rich text
+    bubble.present("A & B", [(Reply.SKIP, "&Skip")], anchor=anchor, areas=[AREA])
+    assert bubble.chips[0].label == "&Skip"  # no mnemonic
+    bubble.close()
+
+
+def test_chips_and_text_clicks_and_the_timeout(qt: QApplication) -> None:
+    bubble = SpeechBubble()
+    got: list[Any] = []
+    bubble.replied.connect(got.append)
+    bubble.closed.connect(lambda: got.append("closed"))
+    bubble.timed_out.connect(lambda: got.append("timeout"))
+    replies = [(Reply.TAKE_BREAK, "Take a break"), (Reply.SKIP, "Skip")]
+    bubble.present("Break?", replies, anchor=Rect(400, 500, 80, 70), areas=[AREA])
+    assert not bubble.timer_active  # an offer waits for its state's deadline
+    at = bubble.chip_center(Reply.SKIP)
+    assert at is not None
+    click(bubble, at)
+    click(bubble, QPointF(14, 14))  # on the text
+    assert got == [Reply.SKIP, "closed"]
+    bubble.present("Hello again!", anchor=Rect(400, 500, 80, 70), areas=[AREA], timeout=0.01)
+    assert bubble.timer_active
+    deadline = time.monotonic() + 2
+    while bubble.isVisible() and time.monotonic() < deadline:
+        qt.processEvents()
+        time.sleep(0.005)
+    assert not bubble.isVisible() and got[-1] == "timeout"
+    assert not bubble.timer_active  # nothing runs while nothing shows
+    bubble.close()
+
+
+def test_it_flips_and_stays_on_screen_and_follows(qt: QApplication) -> None:
+    bubble = SpeechBubble()
+    bubble.present("Hi there!", anchor=Rect(1190, 640, 80, 70), areas=[AREA])
+    assert bubble.placement is not None and bubble.placement.extends_left
+    assert bubble.x() + bubble.width() <= AREA.right and bubble.y() >= AREA.y
+    bubble.follow(Rect(10, 30, 80, 70), [AREA])  # dragged to the top-left corner
+    assert bubble.placement is not None
+    assert bubble.placement.side.value == "below" and not bubble.placement.extends_left
+    assert bubble.x() >= AREA.x and bubble.y() >= 30 + 70
+    bubble.close()
+
+
+def test_the_macos_helper_sets_window_properties_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[tuple[int, bytes, object]] = []
+
+    class Fake:
+        def cls(self, name: bytes) -> int:
+            return 0x9000
+
+        def sel(self, name: bytes) -> bytes:
+            return name
+
+        def send0(self, receiver: int, sel: bytes) -> int:
+            sent.append((receiver, sel, None))
+            return 0x2000
+
+        def send_bool_ptr(self, receiver: int, sel: bytes, arg: int) -> bool:
+            sent.append((receiver, sel, arg))
+            return True
+
+        def get_ulong(self, receiver: int, sel: bytes) -> int:
+            sent.append((receiver, sel, None))
+            return 0  # borderless
+
+        def set_ulong(self, receiver: int, sel: bytes, value: int) -> None:
+            sent.append((receiver, sel, value))
+
+        def set_bool(self, receiver: int, sel: bytes, value: bool) -> None:
+            sent.append((receiver, sel, value))
+
+    monkeypatch.setattr(macos, "IS_MACOS", True)
+    monkeypatch.setattr(macos, "_objc", Fake)
+    assert macos.make_non_activating(0x1000)
+    assert (0x2000, b"setStyleMask:", 1 << 7) in sent
+    assert (0x2000, b"setBecomesKeyOnlyIfNeeded:", True) in sent
+    selectors = {s for _r, s, _a in sent}
+    assert not selectors & {b"makeKeyAndOrderFront:", b"orderFront:", b"activateIgnoringOtherApps:"}
+    monkeypatch.setattr(macos, "IS_MACOS", False)
+    assert not macos.make_non_activating(0x1000)
+
+
+def test_the_renderer_no_longer_draws_words() -> None:
+    assert not hasattr(renderer.CharacterRenderer, "_bubble")
+    assert "break?" not in Path(renderer.__file__).read_text(encoding="utf-8")
+
+
+# -- the app ------------------------------------------------------------------------------
+
+
+def offer(app: MoyenaApp, kind: DecisionKind, topic: Topic) -> int:
+    """Issue a request through the real policy and publish its decision."""
+    policy = app.state.engine.policy
+    now = time.monotonic()
+    ikind = {
+        DecisionKind.CHECK_IN: InteractionKind.CHECK_IN,
+        DecisionKind.SUGGEST_BREAK: InteractionKind.SUGGEST_BREAK,
+        DecisionKind.GREET: InteractionKind.GREET,
+    }[kind]
+    episode = ("session", now) if kind is DecisionKind.SUGGEST_BREAK else ("check_in", now)
+    req = policy.interactions.issue(ikind, "test", episode, now, 600.0, topic=topic.value)
+    policy._last_state = None  # no human state yet: revalidation checks the switches only
+    decision = BehaviourDecision(kind, "test", now, request_id=req.id, attempt=1, topic=topic)
+    app.bus.publish(BehaviourDecided(decision))
+    return req.id
+
+
+def status(app: MoyenaApp, rid: int) -> InteractionOutcome:
+    req = app.state.engine.policy.interactions.get(rid)
+    assert req is not None
+    return req.status
+
+
+def test_a_check_in_shows_words_options_and_its_expression(app: MoyenaApp) -> None:
+    rid = offer(app, DecisionKind.CHECK_IN, Topic.CHECK_IN_ACTIVE)
+    assert app.model.state is CharacterState.CHECKING_IN
+    assert status(app, rid) is OC.DISPLAYED
+    spoken = app.speech.spoken
+    assert spoken is not None and spoken.showing is Showing.OFFER
+    assert "25 minutes" in spoken.text
+    assert [c.label for c in app.speech.bubble.chips] == [
+        "Still working",
+        "Just browsing",
+        "Don't disturb",
+    ]
+    assert app.speech.bubble.isVisible()
+    assert app.renderer.speech_expression is spoken.expression
+
+
+def test_clicking_an_option_answers_acknowledges_and_applies_feedback(app: MoyenaApp) -> None:
+    rid = offer(app, DecisionKind.CHECK_IN, Topic.CHECK_IN_ACTIVE)
+    bubble = app.speech.bubble
+    at = bubble.chip_center(Reply.DONT_DISTURB)
+    assert at is not None
+    click(bubble, at)
+    assert status(app, rid) is OC.ANSWERED
+    assert app.model.state is CharacterState.REACTING  # the acknowledgement
+    spoken = app.speech.spoken
+    assert spoken is not None and spoken.showing is Showing.ACK and spoken.replies == ()
+    assert "an hour" in spoken.text
+    assert bubble.timer_active and abs(bubble._timer.interval() - ACK_SECONDS * 1000) < 2
+    policy = app.state.engine.policy
+    assert policy.do_not_disturb_left(time.monotonic()) > 59 * 60
+    assert not app.config.companion.quiet_mode  # nothing permanent
+    assert app.check_in_status().startswith("Don't disturb")
+    app.end_do_not_disturb()
+    assert policy.do_not_disturb_left(time.monotonic()) == 0
+
+
+def test_remind_me_later_on_a_break_offer(app: MoyenaApp) -> None:
+    rid = offer(app, DecisionKind.SUGGEST_BREAK, Topic.BREAK_SESSION)
+    assert app.model.state is CharacterState.SUGGESTING_BREAK
+    labels = [c.label for c in app.speech.bubble.chips]
+    assert labels == ["Take a break", "Remind me later", "Skip"]
+    at = app.speech.bubble.chip_center(Reply.REMIND_LATER)
+    assert at is not None
+    click(app.speech.bubble, at)
+    assert status(app, rid) is OC.ANSWERED
+    assert "reminder" in app.state.engine.policy.cooldowns(time.monotonic())
+    assert "dismissed" not in app.state.engine.policy.cooldowns(time.monotonic())
+
+
+def test_clicking_the_text_closes_a_check_in_without_a_break_snooze(app: MoyenaApp) -> None:
+    rid = offer(app, DecisionKind.CHECK_IN, Topic.CHECK_IN_ACTIVE)
+    click(app.speech.bubble, QPointF(14, 14))
+    assert status(app, rid) is OC.DISMISSED
+    assert not app.speech.bubble.isVisible() and app.speech.spoken is None
+    assert app.renderer.speech_expression is None
+    assert "dismissed" not in app.state.engine.policy.cooldowns(time.monotonic())
+
+
+def test_clicking_the_text_of_a_break_offer_is_still_not_now(app: MoyenaApp) -> None:
+    rid = offer(app, DecisionKind.SUGGEST_BREAK, Topic.BREAK_SESSION)
+    click(app.speech.bubble, QPointF(14, 14))
+    assert status(app, rid) is OC.DISMISSED
+    assert "dismissed" in app.state.engine.policy.cooldowns(time.monotonic())
+
+
+def test_an_ignored_offer_times_out_as_completed_not_as_a_no(app: MoyenaApp) -> None:
+    rid = offer(app, DecisionKind.CHECK_IN, Topic.CHECK_IN_ACTIVE)
+    deadline = app.model.next_deadline()
+    assert deadline is not None
+    app.model._reaction_started = (app.model._reaction_started or 0) - 31.0  # 30 s pass
+    app.overlay.sync()
+    assert app.model.state is CharacterState.IDLE
+    assert status(app, rid) is OC.COMPLETED
+    assert not app.speech.bubble.isVisible()
+    cd = app.state.engine.policy.cooldowns(time.monotonic())
+    assert "dismissed" not in cd and "do_not_disturb" not in cd
+
+
+@pytest.mark.parametrize("what", ["drag", "pause", "hide", "quiet", "off"])
+def test_drag_pause_hide_quiet_and_off_take_the_bubble_down(app: MoyenaApp, what: str) -> None:
+    app.tray.available = True  # offscreen has no tray; hiding needs one
+    rid = offer(app, DecisionKind.CHECK_IN, Topic.CHECK_IN_ACTIVE)
+    assert app.speech.bubble.isVisible()
+    if what == "drag":
+        app.model.begin_drag()
+    elif what == "pause":
+        app.toggle_paused()
+    elif what == "hide":
+        app.toggle_visible()
+    elif what == "quiet":
+        app.toggle_quiet()
+    else:
+        app.set_check_ins("off")
+    assert not app.speech.bubble.isVisible()
+    assert app.renderer.speech_expression is None
+    expected = OC.INTERRUPTED if what in ("drag", "pause") else OC.CANCELLED
+    assert status(app, rid) is expected
+    if what == "off":
+        assert app.config.companion.check_ins == "off"
+        assert app.menu.check_in_actions["off"].isChecked()
+
+
+def test_a_greeting_bubble_lingers_and_has_no_options(app: MoyenaApp) -> None:
+    offer(app, DecisionKind.GREET, Topic.GREET_RESUMED)
+    spoken = app.speech.spoken
+    assert spoken is not None and spoken.showing is Showing.GREETING and spoken.replies == ()
+    assert "welcome back" not in spoken.text.lower()
+    assert app.speech.bubble.timer_active
+    assert spoken.expression in (Expression.HAPPY, Expression.PLAYFUL)
+
+
+def test_the_bubble_follows_the_character(app: MoyenaApp) -> None:
+    offer(app, DecisionKind.CHECK_IN, Topic.CHECK_IN_ACTIVE)
+    before = app.speech.bubble.pos()
+    app.overlay.move(app.overlay.pos() - QPoint(200, 0))
+    after = app.speech.bubble.pos()
+    assert after != before
+
+
+def test_the_menu_shows_check_ins(app: MoyenaApp) -> None:
+    app._refresh_menu()
+    menu = app.menu
+    assert set(menu.check_in_actions) == {"off", "fewer", "normal"}
+    assert menu.check_in_actions["normal"].isChecked()
+    assert menu.check_in_status_action is not None
+    assert menu.check_in_status_action.text() == "Check-ins: after 25 min of activity"
+    app.set_check_ins("fewer")
+    assert app.state.engine.policy.config.frequency == "fewer"
+    assert menu.check_in_status_action.text().endswith("(fewer)")
+    assert menu.end_dnd_action is not None and not menu.end_dnd_action.isEnabled()
