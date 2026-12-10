@@ -1,0 +1,280 @@
+"""System and child-process memory readings. System totals only; no process or app names.
+
+macOS: sysctl (pressure level, swap), vm_stat (compressor, swap-ins and -outs),
+memory_pressure (free percentage), and proc_pid_rusage for the child's
+physical footprint, which is what Activity Monitor's Memory column shows and
+which includes Metal buffers the process owns. Linux: /proc.
+The parsers are pure functions so they can be tested anywhere.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import platform
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+MB = 1024 * 1024
+PRESSURE_LEVELS = {1: "normal", 2: "warn", 4: "critical"}
+PRESSURE_RANK = {"normal": 0, "warn": 1, "critical": 2}
+
+_VM_STAT_PAGES = {
+    "Pages free": "free_mb",
+    "Pages active": "active_mb",
+    "Pages inactive": "inactive_mb",
+    "Pages speculative": "speculative_mb",
+    "Pages wired down": "wired_mb",
+    "Pages occupied by compressor": "compressor_mb",
+    "Pages stored in compressor": "compressed_data_mb",
+    "Pages purgeable": "purgeable_mb",
+    "File-backed pages": "file_backed_mb",
+    "Anonymous pages": "anonymous_mb",
+}
+_VM_STAT_COUNTS = {
+    "Swapins": "swapins",
+    "Swapouts": "swapouts",
+    "Pageins": "pageins",
+    "Pageouts": "pageouts",
+}
+
+
+def _sh(cmd: list[str], timeout: float = 10) -> str:
+    try:
+        return subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, check=False
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+# --- pure parsers ------------------------------------------------------------
+
+
+def parse_vm_stat(text: str) -> dict[str, float]:
+    page = re.search(r"page size of (\d+) bytes", text)
+    page_size = int(page.group(1)) if page else 16384
+    out: dict[str, float] = {}
+    for line in text.splitlines():
+        name, _, value = line.partition(":")
+        value = value.strip().rstrip(".")
+        if not value.isdigit():
+            continue
+        name = name.strip().strip('"')
+        if name in _VM_STAT_PAGES:
+            out[_VM_STAT_PAGES[name]] = round(int(value) * page_size / MB, 1)
+        elif name in _VM_STAT_COUNTS:
+            out[_VM_STAT_COUNTS[name]] = int(value)
+    return out
+
+
+def parse_swapusage(text: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for key in ("total", "used"):
+        m = re.search(rf"{key} = ([\d.]+)([MG])", text)
+        if m:
+            value = float(m.group(1)) * (1024 if m.group(2) == "G" else 1)
+            out[f"swap_{key}_mb"] = round(value, 1)
+    return out
+
+
+def parse_memory_pressure(text: str) -> dict[str, float]:
+    m = re.search(r"free percentage: (\d+)%", text)
+    return {"free_pct": int(m.group(1))} if m else {}
+
+
+def parse_pressure_level(text: str) -> str | None:
+    text = text.strip()
+    return PRESSURE_LEVELS.get(int(text)) if text.isdigit() else None
+
+
+def parse_meminfo(text: str) -> dict[str, float]:
+    raw: dict[str, int] = {}
+    for line in text.splitlines():
+        m = re.match(r"(\w+):\s+(\d+) kB", line)
+        if m:
+            raw[m.group(1)] = int(m.group(2))
+    out: dict[str, float] = {}
+    if "MemTotal" in raw:
+        out["ram_mb"] = round(raw["MemTotal"] / 1024, 1)
+    if "MemAvailable" in raw:
+        out["available_mb"] = round(raw["MemAvailable"] / 1024, 1)
+        if raw.get("MemTotal"):
+            out["free_pct"] = round(100 * raw["MemAvailable"] / raw["MemTotal"])
+    if "SwapTotal" in raw and "SwapFree" in raw:
+        out["swap_total_mb"] = round(raw["SwapTotal"] / 1024, 1)
+        out["swap_used_mb"] = round((raw["SwapTotal"] - raw["SwapFree"]) / 1024, 1)
+    return out
+
+
+def parse_proc_vmstat(text: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for line in text.splitlines():
+        key, _, value = line.partition(" ")
+        if key in ("pswpin", "pswpout") and value.strip().isdigit():
+            out["swapins" if key == "pswpin" else "swapouts"] = int(value)
+    return out
+
+
+def parse_psi(text: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for line in text.splitlines():
+        m = re.match(r"(some|full) avg10=([\d.]+)", line)
+        if m:
+            out[f"psi_{m.group(1)}_avg10"] = float(m.group(2))
+    return out
+
+
+def parse_proc_status(text: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for key, name in (("VmRSS", "rss_mb"), ("VmHWM", "peak_rss_mb")):
+        m = re.search(rf"{key}:\s+(\d+) kB", text)
+        if m:
+            out[name] = round(int(m.group(1)) / 1024, 1)
+    return out
+
+
+def delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str, float]:
+    return {
+        k: round(after[k] - before[k], 1)
+        for k in before
+        if k in after
+        and isinstance(before[k], int | float)
+        and isinstance(after[k], int | float)
+        and not isinstance(before[k], bool)
+    }
+
+
+# --- live readings -------------------------------------------------------------
+
+
+def _read(path: str) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def pressure_and_swap() -> dict[str, Any]:
+    """Cheap reading for the sampler: pressure level and swap in use."""
+    out: dict[str, Any]
+    if sys.platform == "darwin":
+        out = {
+            "pressure_level": parse_pressure_level(
+                _sh(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"])
+            )
+        }
+        out.update(parse_swapusage(_sh(["sysctl", "-n", "vm.swapusage"])))
+        return out
+    out = {"pressure_level": None}
+    out.update({k: v for k, v in parse_meminfo(_read("/proc/meminfo")).items() if "swap" in k})
+    out.update(parse_psi(_read("/proc/pressure/memory")))
+    return out
+
+
+def snapshot() -> dict[str, Any]:
+    """Full system memory reading for before/after comparisons."""
+    out: dict[str, Any] = {"platform": sys.platform}
+    if sys.platform == "darwin":
+        mem = _sh(["sysctl", "-n", "hw.memsize"]).strip()
+        if mem.isdigit():
+            out["ram_mb"] = round(int(mem) / MB, 1)
+        out.update(pressure_and_swap())
+        out.update(parse_vm_stat(_sh(["vm_stat"])))
+        out.update(parse_memory_pressure(_sh(["memory_pressure"], timeout=20)))
+        return out
+    out.update(parse_meminfo(_read("/proc/meminfo")))
+    out.update(parse_proc_vmstat(_read("/proc/vmstat")))
+    out.update(parse_psi(_read("/proc/pressure/memory")))
+    out["pressure_level"] = None
+    return out
+
+
+class _RusageInfoV4(ctypes.Structure):
+    # <sys/resource.h>: 16-byte uuid, then 35 uint64 fields up to rusage_info_v4.
+    _fields_ = [("uuid", ctypes.c_uint8 * 16), ("values", ctypes.c_uint64 * 35)]
+
+
+_V0_RESIDENT, _V0_FOOTPRINT, _V4_LIFETIME_MAX_FOOTPRINT = 6, 7, 28
+_libproc: Any = None
+
+
+def _darwin_rusage(pid: int) -> dict[str, float]:
+    global _libproc  # noqa: PLW0603 - load the library once
+    if _libproc is None:
+        try:
+            _libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        except OSError:
+            _libproc = False
+    if not _libproc:
+        return {}
+    info = _RusageInfoV4()
+    if _libproc.proc_pid_rusage(pid, 4, ctypes.byref(info)) != 0:
+        return {}
+    values = info.values
+    out = {
+        "rss_mb": round(values[_V0_RESIDENT] / MB, 1),
+        "footprint_mb": round(values[_V0_FOOTPRINT] / MB, 1),
+    }
+    lifetime = values[_V4_LIFETIME_MAX_FOOTPRINT]
+    # Sanity check on the v4 layout: the peak can't be below the current value.
+    if values[_V0_FOOTPRINT] <= lifetime < 256 * 1024 * MB:
+        out["lifetime_max_footprint_mb"] = round(lifetime / MB, 1)
+    return out
+
+
+def process_memory(pid: int) -> dict[str, float]:
+    """Memory of one process (the child). Empty if it has exited."""
+    if sys.platform == "darwin":
+        out = _darwin_rusage(pid)
+        if not out:
+            rss = _sh(["ps", "-o", "rss=", "-p", str(pid)]).strip()
+            if rss.isdigit():
+                out = {"rss_mb": round(int(rss) / 1024, 1)}
+        return out
+    return parse_proc_status(_read(f"/proc/{pid}/status"))
+
+
+def host_info() -> dict[str, Any]:
+    """Machine facts for the report. No host name, user name or serial number."""
+    info: dict[str, Any] = {
+        "system": platform.system(),
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+    }
+    if sys.platform == "darwin":
+        info["macos_version"] = _sh(["sw_vers", "-productVersion"]).strip()
+        info["macos_build"] = _sh(["sw_vers", "-buildVersion"]).strip()
+        info["chip"] = _sh(["sysctl", "-n", "machdep.cpu.brand_string"]).strip()
+        info["model"] = _sh(["sysctl", "-n", "hw.model"]).strip()
+        mem = _sh(["sysctl", "-n", "hw.memsize"]).strip()
+        if mem.isdigit():
+            info["ram_gb"] = round(int(mem) / 2**30, 1)
+        info["gpu_cores"] = gpu_cores(_sh(["system_profiler", "-json", "SPDisplaysDataType"], 30))
+    else:
+        info["kernel"] = platform.release()
+        cpu = re.search(r"model name\s*:\s*(.+)", _read("/proc/cpuinfo"))
+        info["chip"] = cpu.group(1).strip() if cpu else ""
+        info["ram_gb"] = round(parse_meminfo(_read("/proc/meminfo")).get("ram_mb", 0) / 1024, 1)
+    import os  # noqa: PLC0415
+
+    info["cpu_count"] = os.cpu_count()
+    return info
+
+
+def gpu_cores(system_profiler_json: str) -> int | None:
+    """GPU core count from `system_profiler -json SPDisplaysDataType` (only this field is kept)."""
+    try:
+        data = json.loads(system_profiler_json)
+    except json.JSONDecodeError:
+        return None
+    for gpu in data.get("SPDisplaysDataType", []):
+        cores = gpu.get("sppci_cores")
+        if isinstance(cores, str) and cores.isdigit():
+            return int(cores)
+        if isinstance(cores, int):
+            return cores
+    return None
