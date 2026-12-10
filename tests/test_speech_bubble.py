@@ -288,6 +288,20 @@ def test_clicking_an_option_answers_acknowledges_and_applies_feedback(app: Moyen
     assert policy.do_not_disturb_left(time.monotonic()) == 0
 
 
+def test_a_click_the_policy_refuses_is_not_answered_or_acknowledged(app: MoyenaApp) -> None:
+    rid = offer(app, DecisionKind.CHECK_IN, Topic.CHECK_IN_ACTIVE)
+    policy = app.state.engine.policy
+    policy._answered.append(rid)  # the policy already took an answer for this request
+    assert not policy.accepts(rid, Reply.STILL_WORKING)
+    bubble = app.speech.bubble
+    at = bubble.chip_center(Reply.STILL_WORKING)
+    assert at is not None
+    click(bubble, at)
+    assert status(app, rid) is not OC.ANSWERED
+    assert app.model.state is not CharacterState.REACTING
+    assert app.speech.spoken is None or app.speech.spoken.showing is not Showing.ACK
+
+
 def test_remind_me_later_on_a_break_offer(app: MoyenaApp) -> None:
     rid = offer(app, DecisionKind.SUGGEST_BREAK, Topic.BREAK_SESSION)
     assert app.model.state is CharacterState.SUGGESTING_BREAK

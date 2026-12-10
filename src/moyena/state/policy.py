@@ -748,18 +748,25 @@ class BehaviourPolicy:
         count = used[1] if used is not None and used[0] == req.episode else 0
         return max(0, self.config.max_reminders - count)
 
-    def feedback(self, request_id: int, reply: Reply, now: float) -> bool:
-        """The user clicked ``reply`` on a request's bubble. Applies its
-        session-only effect and passes it to the feedback sink. Returns False
-        (and does nothing) unless the request was shown and is not yet
-        answered, and the reply fits its kind."""
+    def accepts(self, request_id: int, reply: Reply) -> bool:
+        """Whether ``feedback`` would take ``reply`` for this request now: it
+        was shown, is not yet answered, and the reply fits its kind. Changes
+        nothing, so the bubble can check before the character reacts."""
         req = self.interactions.get(request_id)
         if req is None or request_id in self._answered:
             return False
         if req.status not in (InteractionOutcome.DISPLAYED, InteractionOutcome.ANSWERED):
             return False
-        if reply not in REPLIES_FOR[req.kind]:
+        return reply in REPLIES_FOR[req.kind]
+
+    def feedback(self, request_id: int, reply: Reply, now: float) -> bool:
+        """The user clicked ``reply`` on a request's bubble. Applies its
+        session-only effect and passes it to the feedback sink. Returns False
+        (and does nothing) unless ``accepts`` holds."""
+        if not self.accepts(request_id, reply):
             return False
+        req = self.interactions.get(request_id)
+        assert req is not None
         self._answered.append(request_id)
         c = self.config
         if reply is Reply.DONT_DISTURB:

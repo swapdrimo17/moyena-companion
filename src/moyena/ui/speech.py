@@ -251,7 +251,10 @@ class SpeechController(QObject):
         spoken = self.spoken
         if spoken is None or spoken.showing is not Showing.OFFER or spoken.request_id is None:
             return
-        if reply not in spoken.replies or not self._model.answer():
+        # Check with the policy first, so the ledger never ends ANSWERED (and
+        # no acknowledgement shows) for a click the policy would refuse.
+        valid = reply in spoken.replies and self._policy.accepts(spoken.request_id, reply)
+        if not valid or not self._model.answer():
             self.hide("option no longer valid")
             return
         accepted = self._policy.feedback(spoken.request_id, reply, self._clock())
