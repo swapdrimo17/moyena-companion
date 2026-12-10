@@ -2,8 +2,10 @@
 
 macOS: sysctl (pressure level, swap), vm_stat (compressor, swap-ins and -outs),
 memory_pressure (free percentage), and proc_pid_rusage for the child's
-physical footprint, which is what Activity Monitor's Memory column shows and
-which includes Metal buffers the process owns. Linux: /proc.
+physical footprint (ri_phys_footprint, the same number as task_info's
+phys_footprint and Activity Monitor's Memory column, including Metal buffers
+the process owns), cross-checked a few times per run with `footprint -p` or
+`vmmap --summary`. Linux: /proc.
 The parsers are pure functions so they can be tested anywhere.
 """
 
@@ -11,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import platform
 import re
 import subprocess
@@ -137,6 +140,38 @@ def parse_proc_status(text: str) -> dict[str, float]:
     return out
 
 
+def parse_footprint_tool(text: str) -> dict[str, float]:
+    """`footprint -p PID` (macOS): '... Footprint: 812 MB (16384 bytes per page)'."""
+    m = re.search(r"Footprint:\s*([\d.]+)\s*(KB|MB|GB)", text)
+    if not m:
+        return {}
+    scale = {"KB": 1 / 1024, "MB": 1.0, "GB": 1024.0}[m.group(2)]
+    return {"footprint_tool_mb": round(float(m.group(1)) * scale, 1)}
+
+
+def parse_vmmap_summary(text: str) -> dict[str, float]:
+    """`vmmap --summary PID` (macOS): 'Physical footprint:  812.3M' and its peak."""
+    out: dict[str, float] = {}
+    scale = {"K": 1 / 1024, "M": 1.0, "G": 1024.0}
+    for label, key in (
+        ("Physical footprint", "vmmap_footprint_mb"),
+        ("Physical footprint (peak)", "vmmap_footprint_peak_mb"),
+    ):
+        m = re.search(rf"^{re.escape(label)}:\s*([\d.]+)([KMG])", text, re.M)
+        if m:
+            out[key] = round(float(m.group(1)) * scale[m.group(2)], 1)
+    return out
+
+
+def darwin_available_estimate(vm: dict[str, float]) -> float | None:
+    """free + inactive + speculative + purgeable pages, in MB. An estimate of what the
+    kernel could hand out without swapping (macOS has no MemAvailable)."""
+    parts = [vm.get(k) for k in ("free_mb", "inactive_mb", "speculative_mb", "purgeable_mb")]
+    if any(p is None for p in parts):
+        return None
+    return round(sum(p for p in parts if p is not None), 1)
+
+
 def delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str, float]:
     return {
         k: round(after[k] - before[k], 1)
@@ -168,9 +203,11 @@ def pressure_and_swap() -> dict[str, Any]:
             )
         }
         out.update(parse_swapusage(_sh(["sysctl", "-n", "vm.swapusage"])))
+        out.update(load_average())
         return out
     out = {"pressure_level": None}
     out.update({k: v for k, v in parse_meminfo(_read("/proc/meminfo")).items() if "swap" in k})
+    out.update(load_average())
     out.update(parse_psi(_read("/proc/pressure/memory")))
     return out
 
@@ -183,13 +220,39 @@ def snapshot() -> dict[str, Any]:
         if mem.isdigit():
             out["ram_mb"] = round(int(mem) / MB, 1)
         out.update(pressure_and_swap())
-        out.update(parse_vm_stat(_sh(["vm_stat"])))
+        vm = parse_vm_stat(_sh(["vm_stat"]))
+        out.update(vm)
+        available = darwin_available_estimate(vm)
+        if available is not None:
+            out["available_mb"] = available
         out.update(parse_memory_pressure(_sh(["memory_pressure"], timeout=20)))
+        out.update(load_average())
         return out
     out.update(parse_meminfo(_read("/proc/meminfo")))
     out.update(parse_proc_vmstat(_read("/proc/vmstat")))
     out.update(parse_psi(_read("/proc/pressure/memory")))
     out["pressure_level"] = None
+    out.update(load_average())
+    return out
+
+
+def load_average() -> dict[str, float]:
+    """System run-queue load (1 min). Totals only."""
+    try:
+        one, _, _ = os.getloadavg()
+    except OSError:
+        return {}
+    return {"load_1m": round(one, 2)}
+
+
+def footprint_once(pid: int) -> dict[str, float]:
+    """One cross-check of the child's physical footprint with Apple's own tools (slow,
+    about a second; called a few times per run, not by the sampler)."""
+    out: dict[str, float] = {}
+    if sys.platform == "darwin":
+        out = parse_footprint_tool(_sh(["footprint", "-p", str(pid)], timeout=20))
+        if not out:
+            out = parse_vmmap_summary(_sh(["vmmap", "--summary", str(pid)], timeout=30))
     return out
 
 
@@ -259,8 +322,6 @@ def host_info() -> dict[str, Any]:
         cpu = re.search(r"model name\s*:\s*(.+)", _read("/proc/cpuinfo"))
         info["chip"] = cpu.group(1).strip() if cpu else ""
         info["ram_gb"] = round(parse_meminfo(_read("/proc/meminfo")).get("ram_mb", 0) / 1024, 1)
-    import os  # noqa: PLC0415
-
     info["cpu_count"] = os.cpu_count()
     return info
 

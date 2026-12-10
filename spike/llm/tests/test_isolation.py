@@ -15,7 +15,16 @@ def test_spike_never_imports_the_app() -> None:
 
 
 def test_parent_side_never_imports_a_runtime_at_module_level() -> None:
-    for name in ("runner.py", "summary.py", "fetch.py", "manifest.py", "worker.py", "sysmem.py"):
+    for path in SRC.glob("*.py"):
+        name = path.name
         text = (SRC / name).read_text(encoding="utf-8")
         top_level = [ln for ln in text.splitlines() if ln.startswith(("import ", "from "))]
         assert not any(rt in ln for ln in top_level for rt in ("llama_cpp", "apple_fm_sdk")), name
+
+
+def test_runner_takes_no_free_text() -> None:
+    """Only the fixed prompt files are ever sent; no option carries a message."""
+    from llm_spike import runner  # noqa: PLC0415
+
+    options = vars(runner.parse_args([]))
+    assert not {"message", "text", "prompt_text", "user_text", "input"} & set(options)

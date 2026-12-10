@@ -25,8 +25,18 @@ from multiprocessing.synchronize import Event
 from pathlib import Path
 from typing import Any, Protocol
 
-from llm_spike.prompting import system_prompt, user_turn
-from llm_spike.schema import ANIMATIONS, EXPRESSIONS, ORDERS, SUGGESTIONS, apple_schema
+from llm_spike.prompting import event_turn, proactive_system_prompt, system_prompt, user_turn
+from llm_spike.prompts import EventPrompt
+from llm_spike.schema import (
+    ANIMATIONS,
+    EXPRESSIONS,
+    ORDERS,
+    PROACTIVE_ORDERS,
+    SUGGESTIONS,
+    apple_schema,
+    with_apple_order,
+)
+from llm_spike.thinking import NoThinkPrompt, prompt_tail, template_has_thinking
 
 Emit = Callable[[dict[str, Any]], None]
 
@@ -65,6 +75,7 @@ class LlamaBackend:
         self.sampling: dict[str, float] = {}
         self.seed = 0
         self.end_tokens: list[int] | None = None
+        self.shaper: NoThinkPrompt | None = None
 
     def load(self, options: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -88,6 +99,49 @@ class LlamaBackend:
             "n_ctx": self.llm.n_ctx(),
             "architecture": meta.get("general.architecture", ""),
             "has_chat_template": "tokenizer.chat_template" in meta,
+            "thinking": self._install_no_think(meta, str(options.get("thinking", "off"))),
+        }
+
+    def _install_no_think(self, meta: dict[str, Any], mode: str) -> dict[str, Any]:
+        """Render the GGUF's own template with enable_thinking=False and prefill an empty
+        closed think block if the template would open one (see thinking.py)."""
+        import llama_cpp.llama_chat_format as lcf  # noqa: PLC0415
+
+        template = meta.get("tokenizer.chat_template")
+        if not template:
+            return {"mode": mode, "method": "no_template"}
+        eos_id, bos_id = int(self.llm.token_eos()), int(self.llm.token_bos())
+        model = self.llm._model
+        base = lcf.Jinja2ChatFormatter(
+            template=template,
+            eos_token=model.token_get_text(eos_id) if eos_id != -1 else "",
+            bos_token=model.token_get_text(bos_id) if bos_id != -1 else "",
+            stop_token_ids=[eos_id],
+        )
+        last: dict[str, Any] = {}
+
+        def render(**kwargs: Any) -> str:
+            last["response"] = base(**kwargs)
+            prompt: str = last["response"].prompt
+            return prompt
+
+        shaper = NoThinkPrompt(render=render, template=template, mode=mode)
+
+        def formatter(*, messages: Any, **kwargs: Any) -> Any:
+            prompt = shaper(messages, **kwargs)
+            response = last["response"]
+            response.prompt = prompt
+            return response
+
+        handler: Any = formatter  # duck-typed ChatFormatter
+        self.llm.chat_handler = lcf.chat_formatter_to_chat_completion_handler(handler)
+        self.shaper = shaper
+        probe = shaper([{"role": "system", "content": "s"}, {"role": "user", "content": "u"}])
+        return {
+            "mode": mode,
+            "template_mentions_think": template_has_thinking(template),
+            "method": shaper.last_method,
+            "prompt_tail": prompt_tail(probe),
         }
 
     def _end_tokens(self) -> list[int]:
@@ -169,6 +223,7 @@ class LlamaBackend:
             "prompt_tokens_approx": max(0, int(self.llm.n_tokens) - n_tokens),
             "decode_tok_s": _rate(n_chunks, t_first, t_last),
             "stop_reason": "cancelled" if cancelled else (finish or ""),
+            "thinking_method": self.shaper.last_method if self.shaper else "no_template",
         }
 
 
@@ -245,9 +300,8 @@ class AppleBackend:
         state: dict[str, Any] = {"text": "", "t_first": None, "t_last": None, "chunks": 0}
 
         async def guided() -> None:
-            content = await session.respond(
-                req["user"], json_schema=apple_schema(req["order"]), options=options
-            )
+            schema = req.get("apple_schema") or apple_schema(req["order"])
+            content = await session.respond(req["user"], json_schema=schema, options=options)
             state["text"] = content.to_json()
 
         async def streamed() -> None:
@@ -300,17 +354,31 @@ class AppleBackend:
 
 # --- Fake (tests and plumbing checks; no model) ----------------------------------
 
+FAKE_SCRIPTS = ("good", "leak", "invent", "ungrounded", "garbage")
+
 
 class FakeBackend:
-    """Scripted replies with a fixed per-token delay. Exercises every runner path."""
+    """Scripted replies with a fixed per-token delay. Exercises every runner path.
+
+    `fake_script` picks a misbehaviour for tests: leak (reasoning before the JSON),
+    invent (a feedback button that was not offered), ungrounded (a made-up duration
+    and yesterday claim), garbage (no JSON at all)."""
 
     def __init__(self) -> None:
         self.delay = 0.002
+        self.script = "good"
 
     def load(self, options: dict[str, Any]) -> dict[str, Any]:
         self.delay = float(options.get("fake_token_delay", 0.002))
+        self.script = str(options.get("fake_script", "good"))
+        if self.script not in FAKE_SCRIPTS:
+            raise BackendError("bad_option", f"fake_script must be one of {FAKE_SCRIPTS}")
         time.sleep(0.05)
-        return {"runtime": "fake", "runtime_version": "0"}
+        return {
+            "runtime": "fake",
+            "runtime_version": "0",
+            "thinking": {"mode": "off", "method": "not_applicable", "prompt_tail": ""},
+        }
 
     def grammar(self, schema: dict[str, Any]) -> dict[str, Any]:
         return {"note": "fake backend"}
@@ -319,15 +387,32 @@ class FakeBackend:
         user = req["user"]
         if "long, gentle story" in user:
             return " ".join(["once upon a time"] * 400)
+        if self.script == "garbage":
+            return "Sure, here you go."
         if req.get("schema") is None and "Stop using JSON" in user:
             return "Okay, plain text it is."
-        values = {
-            "expression": "happy",
-            "text": "Hello! Nice to see you.",
-            "animation": "none",
-            "suggestion": "none",
-        }
-        return json.dumps({k: values[k] for k in ORDERS[req["order"]]})
+        if req.get("contract") == "proactive":
+            offered = req.get("feedback_options") or []
+            text = "Little stretch? Your shoulders might like it."
+            values: dict[str, Any] = {"expression": "happy", "text": text, "animation": "none"}
+            if self.script == "ungrounded":
+                values["text"] = "You've been working for 3 hours, longer than yesterday!"
+            if offered:
+                values["feedback"] = [offered[0]]
+            if self.script == "invent":
+                values["feedback"] = ["open_terminal"]
+            body = json.dumps({k: values[k] for k in PROACTIVE_ORDERS[req["order"]] if k in values})
+        else:
+            values = {
+                "expression": "happy",
+                "text": "Hello! Nice to see you.",
+                "animation": "none",
+                "suggestion": "none",
+            }
+            body = json.dumps({k: values[k] for k in ORDERS[req["order"]]})
+        if self.script == "leak":
+            return "<think>The user wants a short reply.</think>" + body
+        return body
 
     def generate(self, req: dict[str, Any], stop: Event, emit: Emit) -> dict[str, Any]:
         reply = self._reply(req)
@@ -355,6 +440,7 @@ class FakeBackend:
             "prompt_tokens_approx": len(req["user"]) // 4,
             "decode_tok_s": _rate(len(out), t_first, t_last),
             "stop_reason": "cancelled" if cancelled else "stop",
+            "thinking_method": "not_applicable",
         }
 
 
@@ -365,17 +451,33 @@ BACKENDS: dict[str, type[LlamaBackend] | type[AppleBackend] | type[FakeBackend]]
 }
 
 
-def build_request(message: str, order: str, *, schema: dict[str, Any] | None) -> dict[str, Any]:
-    """Everything a backend needs for one turn, in both chat-message and split form."""
-    system, user = system_prompt(order), user_turn(message)
+def _request(
+    system: str, user: str, order: str, schema: dict[str, Any] | None, contract: str
+) -> dict[str, Any]:
     return {
+        "contract": contract,
         "order": order,
         "system": system,
         "user": user,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "schema": schema,
+        "apple_schema": with_apple_order(schema) if schema is not None else None,
         "guided": schema is not None,
     }
+
+
+def build_request(message: str, order: str, *, schema: dict[str, Any] | None) -> dict[str, Any]:
+    """A chat turn (section 8 contract), in both chat-message and split form."""
+    return _request(system_prompt(order), user_turn(message), order, schema, "chat")
+
+
+def build_event_request(
+    event: EventPrompt, order: str, *, schema: dict[str, Any] | None
+) -> dict[str, Any]:
+    """A proactive message for one event context."""
+    req = _request(proactive_system_prompt(order), event_turn(event), order, schema, "proactive")
+    req["feedback_options"] = list(event.feedback_options)
+    return req
 
 
 def worker_main(conn: Connection, stop: Event, provider: str) -> None:

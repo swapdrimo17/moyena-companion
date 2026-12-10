@@ -18,7 +18,18 @@ _URL = re.compile(
     r"https://huggingface\.co/(?P<repo>[^/]+/[^/]+)/resolve/(?P<rev>[^/]+)/(?P<file>[^/?#]+)"
 )
 _TIERS = ("A", "B")
-_SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty")
+_SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty")
+# Provenance a verified entry must carry, each with where it was read (see models.toml).
+PROVENANCE_FIELDS = (
+    "publisher",
+    "base_publisher",
+    "licence_id",
+    "licence_source",
+    "provenance_checked_on",
+    "provenance_source",
+    "chat_template_thinking",
+)
+THINKING_TEMPLATES = ("off_unless_enable_thinking_true", "none")
 
 
 class ManifestError(ValueError):
@@ -44,6 +55,21 @@ class ModelEntry:
     base_model: str = ""
     notes: str = ""
     sampling: dict[str, float] = field(default_factory=dict)
+    publisher: str = ""  # owner of the GGUF repository
+    base_publisher: str = ""  # owner of the base model
+    licence_id: str = ""  # the Hugging Face licence tag of the GGUF repository at `revision`
+    licence_source: str = ""
+    provenance_checked_on: str = ""
+    provenance_source: str = ""
+    chat_template_thinking: str = ""
+
+    @property
+    def api_tree_url(self) -> str:
+        return f"https://huggingface.co/api/models/{self.repo}/tree/{self.revision}"
+
+    @property
+    def api_revision_url(self) -> str:
+        return f"https://huggingface.co/api/models/{self.repo}/revision/{self.revision}"
 
     @property
     def fetchable(self) -> bool:
@@ -112,6 +138,15 @@ def parse_entry(raw: dict[str, Any], index: int) -> ModelEntry:  # noqa: PLR0912
         if key not in _SAMPLING_KEYS or not isinstance(value, int | float):
             raise ManifestError(f"{where}: bad sampling key {key!r}")
         sampling[key] = float(value)
+    provenance = {key: _str(raw, key, where, required=verified) for key in PROVENANCE_FIELDS}
+    if verified and provenance["publisher"] != repo.split("/")[0]:
+        raise ManifestError(f"{where}: publisher must be the owner of repo {repo!r}")
+    if verified and provenance["base_publisher"] != base_model_owner(raw):
+        raise ManifestError(f"{where}: base_publisher must be the owner of base_model")
+    if provenance["chat_template_thinking"] and (
+        provenance["chat_template_thinking"] not in THINKING_TEMPLATES
+    ):
+        raise ManifestError(f"{where}: chat_template_thinking must be one of {THINKING_TEMPLATES}")
     return ModelEntry(
         id=model_id,
         name=_str(raw, "name", where),
@@ -130,7 +165,13 @@ def parse_entry(raw: dict[str, Any], index: int) -> ModelEntry:  # noqa: PLR0912
         base_model=_str(raw, "base_model", where, required=False),
         notes=_str(raw, "notes", where, required=False),
         sampling=sampling,
+        **provenance,
     )
+
+
+def base_model_owner(raw: dict[str, Any]) -> str:
+    base = raw.get("base_model", "")
+    return base.split("/")[0] if isinstance(base, str) and "/" in base else ""
 
 
 def parse_manifest(text: str) -> dict[str, ModelEntry]:

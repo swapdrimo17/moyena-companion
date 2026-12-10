@@ -312,6 +312,7 @@ llama = [
 [package.dev-dependencies]
 dev = [
     { name = "gguf" },
+    { name = "jinja2" },
     { name = "mypy" },
     { name = "pytest" },
     { name = "ruff" },
@@ -327,6 +328,7 @@ provides-extras = ["llama", "apple"]
 [package.metadata.requires-dev]
 dev = [
     { name = "gguf", specifier = "==0.19.0" },
+    { name = "jinja2", specifier = "==3.1.6" },
     { name = "mypy", specifier = "==2.4.1" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "ruff", specifier = "==0.17.6" },

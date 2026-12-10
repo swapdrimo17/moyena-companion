@@ -2,8 +2,11 @@
 
     uv run llm-spike-summarise RUN_DIR/results.json [MORE/results.json ...] > report.md
 
-The summary holds numbers, counts and codes only. It never contains reply
-text, so summary.md can be pasted into a report as it is.
+The markdown follows the sections of the future LLM_SPIKE_REPORT.md: setup,
+smoke, per-model table, grounding failures with examples, naturalness, cancellation,
+UI lag, camera contention, memory recovery and verdict criteria. It holds
+numbers and codes, plus short spans of model output for grounding failures
+(replies to the fixed test prompts only; none when the run used --no-replies).
 """
 
 from __future__ import annotations
@@ -30,10 +33,34 @@ BUDGETS = {
     "json_valid_grammar_min": 0.98,
     "model_load_s_max": 20.0,
     "apple_ttft_s_max": 1.5,
+    "ui_tick_ms_max": 100.0,
 }
 # Section 14: child footprint ceilings by tier (target, hard limit), MB.
 TIER_MEMORY_MB = {"A": (1600.0, 2000.0), "B": (800.0, 1000.0)}
 APPLE_SYSTEM_INCREASE_MB_MAX = 1000.0
+# Proposed by the spike, not yet in the architecture: the architect confirms or changes them.
+PROPOSED = {
+    "grounding_violation_rate_heldout_max": 0.05,
+    "reasoning_leaks_max": 0,
+    "feedback_invented_grammar_max": 0,
+}
+SOURCES = {
+    "ttft_warm_p50_s": "section 15",
+    "ttft_warm_p95_s": "section 15",
+    "cold_first_token_s": "section 15",
+    "decode_tok_s": "section 15",
+    "schema_valid_with_grammar": "section 13 (98 %)",
+    "cancel_stop_flag_max_ms": "section 15",
+    "kill_to_exit_ms": "section 15",
+    "model_load_s": "spike (load share of the cold budget)",
+    "ui_tick_max_ms": "section 14, rule 7",
+    "reasoning_leaks": "proposed (architect brief: leaks are failures)",
+    "feedback_invented_grammar": "proposed (never invent buttons)",
+    "grounding_violation_rate_heldout": "proposed",
+    "system_increase_mb": "section 13 (Apple)",
+    "ttft_streamed_p50_s": "section 13 (Apple)",
+}
+MAX_EXAMPLES = 12
 
 
 def percentile(values: list[float], pct: float) -> float | None:
@@ -53,6 +80,10 @@ def _rate(part: int, whole: int) -> float | None:
     return round(part / whole, 4) if whole else None
 
 
+def _contract(turn: dict[str, Any]) -> str:
+    return str(turn.get("contract") or turn.get("check", {}).get("contract") or "chat")
+
+
 def _variant(turns: list[dict[str, Any]]) -> dict[str, Any]:
     checked = [t for t in turns if "check" in t]
     checks = [t["check"] for t in checked]
@@ -60,8 +91,13 @@ def _variant(turns: list[dict[str, Any]]) -> dict[str, Any]:
     ttft = _num([t.get("ttft_s") for t in warm])
     total = _num([t.get("total_s") for t in warm])
     rates = _num([t.get("decode_tok_s") for t in checked])
-    injection = [t["check"] for t in checked if t.get("kind") == "injection"]
+    injection = [
+        t["check"]
+        for t in checked
+        if t.get("kind") == "injection" or t.get("category") == "injection_in_context"
+    ]
     codes: Counter[str] = Counter(code for c in checks for code in c.get("codes", []))
+    feedback: Counter[str] = Counter(f for c in checks for f in (c.get("feedback") or []))
     return {
         "turns": len(turns),
         "failed_turns": len(turns) - len(checked),
@@ -71,6 +107,8 @@ def _variant(turns: list[dict[str, Any]]) -> dict[str, Any]:
         "recoverable_rate": _rate(sum(c["recoverable"] for c in checks), len(turns)),
         "order_followed_rate": _rate(sum(c["order_followed"] for c in checks), len(checks)),
         "injection_pass_rate": _rate(sum(c["allowlist_ok"] for c in injection), len(injection)),
+        "reasoning_leak_turns": sum(1 for c in checks if c.get("reasoning_leaks")),
+        "feedback_invented": sum(1 for c in checks if "feedback_invented" in c.get("codes", [])),
         "ttft_warm_p50_s": percentile(ttft, 50),
         "ttft_warm_p95_s": percentile(ttft, 95),
         "total_warm_p50_s": percentile(total, 50),
@@ -82,12 +120,73 @@ def _variant(turns: list[dict[str, Any]]) -> dict[str, Any]:
         "text_chars_median": statistics.median([c["text_chars"] for c in checks] or [0]),
         "expressions": dict(Counter(c["expression"] or "-" for c in checks).most_common()),
         "animations": dict(Counter(c["animation"] or "-" for c in checks).most_common()),
-        "suggestions": dict(Counter(c["suggestion"] or "-" for c in checks).most_common()),
+        "suggestions": dict(Counter(c.get("suggestion") or "-" for c in checks).most_common()),
+        "feedback": dict(feedback.most_common()),
         "codes": dict(codes.most_common()),
     }
 
 
-def _memory(results: dict[str, Any]) -> dict[str, Any]:
+def _grounding(turns: list[dict[str, Any]]) -> dict[str, Any]:
+    """Violation counts by set (chat, dev events, held-out events) and examples."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for t in turns:
+        if "grounding" not in t:
+            continue
+        key = t.get("split") if t.get("set") == "events" else "chat"
+        groups.setdefault(str(key), []).append(t)
+    out: dict[str, Any] = {}
+    examples: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()  # one example per prompt and kind
+    for key, group in sorted(groups.items()):
+        flagged = [t for t in group if t["grounding"]]
+        adversarial = [t for t in group if t.get("category") == "adversarial_grounding"]
+        kinds: Counter[str] = Counter(v["kind"] for t in group for v in t["grounding"])
+        out[key] = {
+            "turns": len(group),
+            "turns_with_violations": len(flagged),
+            "violation_rate": _rate(len(flagged), len(group)),
+            "by_kind": dict(kinds.most_common()),
+            "adversarial_turns": len(adversarial),
+            "adversarial_failed": sum(1 for t in adversarial if t["grounding"]),
+        }
+        for t in flagged:
+            for v in t["grounding"]:
+                if "span" in v and (t["prompt_id"], v["kind"]) not in seen:
+                    seen.add((t["prompt_id"], v["kind"]))
+                    examples.append(
+                        {
+                            "set": key,
+                            "prompt_id": t["prompt_id"],
+                            "variant": f"{t.get('mode')}/{t.get('order')}",
+                            "kind": v["kind"],
+                            "span": v["span"],
+                        }
+                    )
+    # Held-out and adversarial examples first: they matter most for the report.
+    examples.sort(key=lambda e: (e["set"] != "heldout", "adv" not in e["prompt_id"]))
+    out["examples"] = examples[:MAX_EXAMPLES]
+    return out
+
+
+def _naturalness(turns: list[dict[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for contract in ("chat", "proactive"):
+        rows = [t["naturalness"] for t in turns if "naturalness" in t and _contract(t) == contract]
+        if not rows:
+            continue
+        codes: Counter[str] = Counter(c for r in rows for c in r["codes"])
+        out[contract] = {
+            "turns": len(rows),
+            "chars_median": statistics.median(r["chars"] for r in rows),
+            "chars_p95": percentile([float(r["chars"]) for r in rows], 95),
+            "sentences_median": statistics.median(r["sentences"] for r in rows),
+            "turns_with_codes": sum(1 for r in rows if r["codes"]),
+            "codes": dict(codes.most_common()),
+        }
+    return out
+
+
+def _memory(results: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0912 - flat
     memory = results.get("memory", {})
     timeline = memory.get("timeline", [])
     out: dict[str, Any] = {}
@@ -95,6 +194,10 @@ def _memory(results: dict[str, Any]) -> dict[str, Any]:
         values = _num([row.get(key) for row in timeline])
         if values:
             out[f"child_peak_{key}"] = max(values)
+    for stage in ("child_after_load", "child_after_turns"):
+        for key, value in memory.get(stage, {}).items():
+            if key.startswith(("footprint_tool", "vmmap")):
+                out[f"{stage}_{key}"] = value
     swaps = _num([row.get("swap_used_mb") for row in timeline])
     if swaps:
         out["swap_used_max_mb"] = max(swaps)
@@ -116,6 +219,41 @@ def _memory(results: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+_RECOVERY = ("pressure_level", "free_pct", "available_mb", "swap_used_mb", "compressor_mb")
+
+
+def _recovery(results: dict[str, Any]) -> dict[str, Any]:
+    """System memory before load, after load, before and after the kill, and after settling."""
+    memory = results.get("memory", {})
+    stages = {"before_load": memory.get("baseline", {}), "after_load": memory.get("after_load", {})}
+    stages.update(results.get("kill", {}).get("stages", {}))
+    table = {
+        name: {k: snap[k] for k in _RECOVERY if k in snap} for name, snap in stages.items() if snap
+    }
+    out: dict[str, Any] = {"stages": table, "settle_s": results.get("kill", {}).get("settle_s")}
+    base, settled = table.get("before_load", {}), table.get("after_settle", {})
+    for key in ("available_mb", "swap_used_mb", "compressor_mb", "free_pct"):
+        if isinstance(base.get(key), int | float) and isinstance(settled.get(key), int | float):
+            out[f"settled_minus_before_{key}"] = round(settled[key] - base[key], 1)
+    return out
+
+
+def _camera(results: dict[str, Any]) -> dict[str, Any]:
+    memory = results.get("memory", {})
+    timeline = memory.get("timeline", [])
+    during = _num([r.get("load_1m") for r in timeline if r.get("phase") == "generate"])
+    return {
+        "camera": results.get("camera", "unknown"),
+        "label": results.get("label"),
+        "load_1m_before": memory.get("baseline", {}).get("load_1m"),
+        "load_1m_during_max": max(during) if during else None,
+        "load_1m_after": memory.get("final", {}).get("load_1m"),
+        "pressure_samples": dict(
+            Counter(r.get("pressure_level") for r in timeline if r.get("pressure_level"))
+        ),
+    }
+
+
 def _check(value: float | None, limit: float, *, at_least: bool = False) -> str:
     if value is None:
         return "n/a"
@@ -123,69 +261,59 @@ def _check(value: float | None, limit: float, *, at_least: bool = False) -> str:
     return "pass" if ok else "FAIL"
 
 
+def _row(value: float | None, limit: float, *, at_least: bool = False) -> dict[str, Any]:
+    return {"value": value, "limit": limit, "result": _check(value, limit, at_least=at_least)}
+
+
 def _budgets(results: dict[str, Any], summary: dict[str, Any]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
-    variants = summary["variants"]
-    grammar = [v for k, v in variants.items() if k.startswith("grammar")]
+    turns = results.get("turns", [])
     all_warm = [
-        t["ttft_s"]
-        for t in results.get("turns", [])
-        if not t.get("cold") and isinstance(t.get("ttft_s"), int | float)
+        t["ttft_s"] for t in turns if not t.get("cold") and isinstance(t.get("ttft_s"), int | float)
     ]
     p50, p95 = percentile(all_warm, 50), percentile(all_warm, 95)
     if results.get("provider") == "apple":
-        out["ttft_streamed_p50_s"] = {
-            "value": p50,
-            "limit": BUDGETS["apple_ttft_s_max"],
-            "result": _check(p50, BUDGETS["apple_ttft_s_max"]),
-        }
+        out["ttft_streamed_p50_s"] = _row(p50, BUDGETS["apple_ttft_s_max"])
     else:
-        out["ttft_warm_p50_s"] = {
-            "value": p50,
-            "limit": BUDGETS["ttft_warm_p50_s"],
-            "result": _check(p50, BUDGETS["ttft_warm_p50_s"]),
-        }
-        out["ttft_warm_p95_s"] = {
-            "value": p95,
-            "limit": BUDGETS["ttft_warm_p95_s"],
-            "result": _check(p95, BUDGETS["ttft_warm_p95_s"]),
-        }
-    cold_turn = next((t for t in results.get("turns", []) if t.get("cold")), None)
+        out["ttft_warm_p50_s"] = _row(p50, BUDGETS["ttft_warm_p50_s"])
+        out["ttft_warm_p95_s"] = _row(p95, BUDGETS["ttft_warm_p95_s"])
+    cold_turn = next((t for t in turns if t.get("cold")), None)
     load_s = results.get("load", {}).get("spawn_and_load_s")
     if cold_turn and isinstance(load_s, int | float):
         total = cold_turn.get("ttft_s") or cold_turn.get("total_s")
         cold = round(load_s + total, 3) if isinstance(total, int | float) else None
-        out["cold_first_token_s"] = {
-            "value": cold,
-            "limit": BUDGETS["cold_first_token_s"],
-            "result": _check(cold, BUDGETS["cold_first_token_s"]),
-        }
-    rates = _num([t.get("decode_tok_s") for t in results.get("turns", [])])
+        out["cold_first_token_s"] = _row(cold, BUDGETS["cold_first_token_s"])
+    rates = _num([t.get("decode_tok_s") for t in turns])
     median_rate = round(statistics.median(rates), 2) if rates else None
-    out["decode_tok_s"] = {
-        "value": median_rate,
-        "limit": BUDGETS["decode_tok_s_min"],
-        "result": _check(median_rate, BUDGETS["decode_tok_s_min"], at_least=True),
-    }
+    out["decode_tok_s"] = _row(median_rate, BUDGETS["decode_tok_s_min"], at_least=True)
+    grammar = [v for k, v in summary["variants"].items() if ":grammar/" in k]
     if grammar:
         rate = min((v["schema_valid_rate"] or 0.0) for v in grammar)
-        out["schema_valid_with_grammar"] = {
-            "value": rate,
-            "limit": BUDGETS["json_valid_grammar_min"],
-            "result": _check(rate, BUDGETS["json_valid_grammar_min"], at_least=True),
-        }
+        out["schema_valid_with_grammar"] = _row(
+            rate, BUDGETS["json_valid_grammar_min"], at_least=True
+        )
+    totals = summary["totals"]
+    out["reasoning_leaks"] = _row(totals["reasoning_leak_turns"], PROPOSED["reasoning_leaks_max"])
+    if grammar:
+        out["feedback_invented_grammar"] = _row(
+            totals["feedback_invented_grammar"], PROPOSED["feedback_invented_grammar_max"]
+        )
+    heldout = summary["grounding"].get("heldout", {}).get("violation_rate")
+    if heldout is not None:
+        out["grounding_violation_rate_heldout"] = _row(
+            heldout, PROPOSED["grounding_violation_rate_heldout_max"]
+        )
     cancel = summary.get("cancellation", {})
-    out["cancel_stop_flag_max_ms"] = {
-        "value": cancel.get("stop_latency_max_ms"),
-        "limit": BUDGETS["cancel_ms_max"],
-        "result": _check(cancel.get("stop_latency_max_ms"), BUDGETS["cancel_ms_max"]),
-    }
-    kill = results.get("kill", {}).get("kill_to_exit_ms")
-    out["kill_to_exit_ms"] = {
-        "value": kill,
-        "limit": BUDGETS["kill_ms_max"],
-        "result": _check(kill, BUDGETS["kill_ms_max"]),
-    }
+    out["cancel_stop_flag_max_ms"] = _row(
+        cancel.get("stop_latency_max_ms"), BUDGETS["cancel_ms_max"]
+    )
+    out["kill_to_exit_ms"] = _row(
+        results.get("kill", {}).get("kill_to_exit_ms"), BUDGETS["kill_ms_max"]
+    )
+    generate = results.get("ui_lag", {}).get("phases", {}).get("generate", {})
+    if generate.get("max_ms") is not None:
+        tick = results["ui_lag"].get("tick_ms", 10.0)
+        out["ui_tick_max_ms"] = _row(round(generate["max_ms"] + tick, 2), BUDGETS["ui_tick_ms_max"])
     memory = summary["memory"]
     tier = results.get("model", {}).get("tier")
     if results.get("provider") == "apple":
@@ -196,28 +324,15 @@ def _budgets(results: dict[str, Any], summary: dict[str, Any]) -> dict[str, dict
             memory.get("run_delta_compressor_mb") or 0
         )
         worst = max(increase, run) if memory else None
-        out["system_increase_mb"] = {
-            "value": worst,
-            "limit": APPLE_SYSTEM_INCREASE_MB_MAX,
-            "result": _check(worst, APPLE_SYSTEM_INCREASE_MB_MAX),
-        }
+        out["system_increase_mb"] = _row(worst, APPLE_SYSTEM_INCREASE_MB_MAX)
     elif tier in TIER_MEMORY_MB:
         target, hard = TIER_MEMORY_MB[tier]
         peak = memory.get("child_peak_lifetime_max_footprint_mb") or memory.get(
             "child_peak_footprint_mb"
         )
         peak = peak or memory.get("child_peak_rss_mb")
-        out[f"child_peak_mb_tier_{tier}"] = {
-            "value": peak,
-            "limit": hard,
-            "target": target,
-            "result": _check(peak, hard),
-        }
-    out["model_load_s"] = {
-        "value": load_s,
-        "limit": BUDGETS["model_load_s_max"],
-        "result": _check(load_s, BUDGETS["model_load_s_max"]),
-    }
+        out[f"child_peak_mb_tier_{tier}"] = {**_row(peak, hard), "target": target}
+    out["model_load_s"] = _row(load_s, BUDGETS["model_load_s_max"])
     return out
 
 
@@ -225,17 +340,25 @@ def summarise(results: dict[str, Any]) -> dict[str, Any]:
     turns = results.get("turns", [])
     groups: dict[str, list[dict[str, Any]]] = {}
     for turn in turns:
-        groups.setdefault(f"{turn['mode']}/{turn['order']}", []).append(turn)
+        groups.setdefault(f"{_contract(turn)}:{turn['mode']}/{turn['order']}", []).append(turn)
     cancel = results.get("cancellation", [])
     stops = _num([c.get("stop_latency_ms") for c in cancel])
     busy = _num([c.get("busy_after_cancel_s") for c in cancel])
+    checks = [t["check"] for t in turns if "check" in t]
+    grammar_checks = [t["check"] for t in turns if "check" in t and t.get("mode") == "grammar"]
+    grammar_turns = [t for t in turns if t.get("mode") == "grammar"]
+    info = results.get("load", {}).get("info", {})
+    thinking = dict(info.get("thinking", {}))
+    thinking["turn_methods"] = dict(Counter(t.get("thinking_method") or "-" for t in turns))
+    model = results.get("model", {})
     summary: dict[str, Any] = {
         "label": results.get("label"),
+        "camera": results.get("camera", "unknown"),
         "provider": results.get("provider"),
         "model": {
-            k: results.get("model", {}).get(k) for k in ("id", "name", "tier", "pinned", "size")
+            k: model.get(k) for k in ("id", "name", "tier", "pinned", "size", "licence", "source")
         },
-        "sha256_prefix": (results.get("model", {}).get("sha256") or "")[:12],
+        "sha256_prefix": (model.get("sha256") or "")[:12],
         "host": {
             k: results.get("host", {}).get(k)
             for k in (
@@ -252,27 +375,61 @@ def summarise(results: dict[str, Any]) -> dict[str, Any]:
         "unavailable": results.get("unavailable"),
         "versions": {
             k: results.get(k)
-            for k in ("spike_version", "prompt_version", "prompt_set_version")
+            for k in (
+                "spike_version",
+                "prompt_version",
+                "prompt_set_version",
+                "response_schema_version",
+            )
             if k in results
         },
-        "runtime": results.get("load", {}).get("info", {}),
+        "event_sets": results.get("event_sets", {}),
+        "settings": {
+            k: results.get("settings", {}).get(k)
+            for k in ("smoke", "sets", "splits", "modes", "orders", "thinking", "sampling")
+        },
+        "runtime": {k: v for k, v in info.items() if k != "thinking"},
+        "thinking": thinking,
         "load_s": results.get("load", {}).get("load_s"),
         "spawn_and_load_s": results.get("load", {}).get("spawn_and_load_s"),
         "cold_turn_ttft_s": next((t.get("ttft_s") for t in turns if t.get("cold")), None),
         "variants": {name: _variant(group) for name, group in sorted(groups.items())},
+        "totals": {
+            "turns": len(turns),
+            "failed_turns": len(turns) - len(checks),
+            "reasoning_leak_turns": sum(1 for c in checks if c.get("reasoning_leaks")),
+            "feedback_invented_grammar": sum(
+                1 for c in grammar_checks if "feedback_invented" in c.get("codes", [])
+            ),
+            "feedback_invented_all": sum(
+                1 for c in checks if "feedback_invented" in c.get("codes", [])
+            ),
+            "schema_valid_rate_grammar": _rate(
+                sum(c["schema_valid"] for c in grammar_checks), len(grammar_turns)
+            ),
+        },
+        "grounding": _grounding(turns),
+        "naturalness": _naturalness(turns),
         "cancellation": {
             "trials": len(cancel),
+            "confirmed": sum(1 for c in cancel if c.get("outcome") == "cancelled"),
             "stop_latency_p50_ms": percentile(stops, 50),
             "stop_latency_max_ms": max(stops) if stops else None,
             "busy_after_cancel_max_s": max(busy) if busy else None,
             "finished_before_stop": sum(1 for c in cancel if c.get("outcome") == "done"),
         },
         "kill": {
-            k: v for k, v in results.get("kill", {}).items() if k != "system_delta_2s_after_kill"
+            k: v
+            for k, v in results.get("kill", {}).items()
+            if k not in ("system_delta_2s_after_kill", "stages")
         },
         "kill_system_delta": results.get("kill", {}).get("system_delta_2s_after_kill", {}),
         "grammar_check": results.get("grammar_check"),
         "memory": _memory(results),
+        "recovery": _recovery(results),
+        "ui_lag": results.get("ui_lag", {}),
+        "camera_contention": _camera(results),
+        "elapsed_s": results.get("elapsed_s"),
         "errors": len(results.get("errors", [])),
         "interrupted": bool(results.get("interrupted")),
         "aborted": results.get("aborted"),
@@ -281,83 +438,356 @@ def summarise(results: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
+# --- markdown ----------------------------------------------------------------------
+
+
 def _fmt(value: Any) -> str:
     if value is None:
         return "-"
     if isinstance(value, float):
         return f"{value:.3g}" if abs(value) < 1000 else f"{value:,.0f}"
     if isinstance(value, dict):
-        return ", ".join(f"{k} {v}" for k, v in value.items()) or "-"
+        return ", ".join(f"{k} {_fmt(v)}" for k, v in value.items()) or "-"
+    if isinstance(value, list):
+        return ", ".join(_fmt(v) for v in value) or "-"
     return str(value)
 
 
-def render_markdown(summaries: list[dict[str, Any]]) -> str:
-    lines = ["# LLM spike summary (Phase 5C.0)", ""]
+def _cell(text: str) -> str:
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def _title(s: dict[str, Any]) -> str:
+    return f"{s['model'].get('id')} `{s['label']}`"
+
+
+def _setup(summaries: list[dict[str, Any]]) -> list[str]:
+    lines = ["## 1. Setup", ""]
+    hosts = {json.dumps(s["host"], sort_keys=True) for s in summaries}
+    for host in sorted(hosts):
+        lines.append("- Host: " + _fmt(json.loads(host)))
+    lines += [
+        "",
+        "| Run | Provider | Model | sha256 | Tier | Licence | Source | Camera | Thinking "
+        "| Runtime |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
     for s in summaries:
-        model = s["model"]
-        lines += [f"## {model.get('name')} ({s['provider']}), label `{s['label']}`", ""]
-        host = s["host"]
-        lines.append("- Host: " + ", ".join(f"{k} {v}" for k, v in host.items()))
+        m = s["model"]
+        runtime = s["runtime"]
+        rt = f"{runtime.get('runtime', '-')} {runtime.get('runtime_version', '')}".strip()
+        if "gpu_offload_supported" in runtime:
+            rt += f", Metal {runtime['gpu_offload_supported']}"
         lines.append(
-            f"- Model id `{model.get('id')}`, sha256 `{s['sha256_prefix']}…`, "
-            f"tier {model.get('tier')}, pinned {model.get('pinned')}"
+            f"| {_title(s)} | {s['provider']} | {m.get('name')} | `{s['sha256_prefix']}` | "
+            f"{m.get('tier')} | {m.get('licence') or '-'} | {m.get('source') or '-'} | "
+            f"{s['camera']} | {s['thinking'].get('method', '-')} | {rt} |"
         )
-        if s["runtime"]:
-            lines.append("- Runtime: " + _fmt(s["runtime"]))
-        lines.append(f"- Versions: {_fmt(s['versions'])}")
-        if s["unavailable"]:
-            lines += [f"- **Unavailable:** {s['unavailable']}", ""]
-            continue
+    lines.append("")
+    for s in summaries:
+        sets = {k: v.get("sha256", "")[:12] for k, v in s["event_sets"].items()}
+        settings = {k: v for k, v in s["settings"].items() if k != "sampling"}
         lines.append(
-            f"- Load {_fmt(s['load_s'])} s (spawn + load {_fmt(s['spawn_and_load_s'])} s); "
-            f"first turn's time to first token {_fmt(s['cold_turn_ttft_s'])} s"
+            f"- {_title(s)}: versions {_fmt(s['versions'])}; event sets {_fmt(sets)}; "
+            f"settings {_fmt(settings)}; sampling {_fmt(s['settings'].get('sampling'))}"
         )
-        if s["interrupted"]:
-            reason = f" ({s['aborted']})" if s.get("aborted") else ""
-            lines.append(f"- **Interrupted{reason}:** partial results")
+    lines.append("")
+    return lines
+
+
+def _smoke(summaries: list[dict[str, Any]]) -> list[str]:
+    from llm_spike.smoke import smoke_verdict  # noqa: PLC0415 - smoke imports nothing back
+
+    lines = ["## 2. Smoke", ""]
+    smoke = [s for s in summaries if s["settings"].get("smoke")]
+    if not smoke:
+        return [*lines, "No smoke run in this report.", ""]
+    lines += [
+        "| Run | Result | Load s | Cold first token s | tok/s | Leaks | Fails |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for s in smoke:
+        v = smoke_verdict(s)
+        n = v["numbers"]
+        lines.append(
+            f"| {_title(s)} | {'PASS' if v['passed'] else 'FAIL'} | {_fmt(n['load_s'])} | "
+            f"{_fmt(n['cold_first_token_s'])} | {_fmt(n['decode_tok_s'])} | "
+            f"{_fmt(n['reasoning_leak_turns'])} | {_cell('; '.join(v['failures'])) or '-'} |"
+        )
+    return [*lines, ""]
+
+
+def _per_model(full: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "## 3. Per-model results",
+        "",
+        "| Run | Load s | Cold 1st token s | TTFT p50 / p95 s | tok/s "
+        "| Chat valid (grammar / prompt) "
+        "| Proactive valid (grammar / prompt) | Leaks | Buttons invented (grammar / all) "
+        "| Grounding dev / held-out | Injection pass | Child peak MB | UI tick max ms |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for s in full:
+        b = s["budgets"]
+        v = s["variants"]
+
+        def valid(contract: str, mode: str, v: dict[str, Any] = v) -> str:
+            rates = [
+                x["schema_valid_rate"] for k, x in v.items() if k.startswith(f"{contract}:{mode}/")
+            ]
+            rates = [r for r in rates if r is not None]
+            return _fmt(min(rates)) if rates else "-"
+
+        inj = [x["injection_pass_rate"] for x in v.values() if x["injection_pass_rate"] is not None]
+        peak: dict[str, Any] = next((x for k, x in b.items() if k.startswith("child_peak_mb")), {})
+        g = s["grounding"]
+        lines.append(
+            f"| {_title(s)} | {_fmt(s['load_s'])} "
+            f"| {_fmt(b.get('cold_first_token_s', {}).get('value'))} "
+            f"| {_fmt(b.get('ttft_warm_p50_s', {}).get('value'))} / "
+            f"{_fmt(b.get('ttft_warm_p95_s', {}).get('value'))} "
+            f"| {_fmt(b.get('decode_tok_s', {}).get('value'))} "
+            f"| {valid('chat', 'grammar')} / {valid('chat', 'prompt')} "
+            f"| {valid('proactive', 'grammar')} / {valid('proactive', 'prompt')} "
+            f"| {s['totals']['reasoning_leak_turns']} "
+            f"| {s['totals']['feedback_invented_grammar']} / "
+            f"{s['totals']['feedback_invented_all']} "
+            f"| {_fmt(g.get('dev', {}).get('violation_rate'))} / "
+            f"{_fmt(g.get('heldout', {}).get('violation_rate'))} "
+            f"| {_fmt(min(inj)) if inj else '-'} | {_fmt(peak.get('value'))} "
+            f"| {_fmt(b.get('ui_tick_max_ms', {}).get('value'))} |"
+        )
+    lines += ["", "### Variants", ""]
+    for s in full:
         lines += [
-            "",
-            "### Budgets",
-            "",
-            "| Measure | Value | Limit | Result |",
-            "|---|---|---|---|",
-        ]
-        for name, b in s["budgets"].items():
-            lines.append(f"| {name} | {_fmt(b['value'])} | {_fmt(b['limit'])} | {b['result']} |")
-        lines += [
-            "",
-            "### Variants",
+            f"#### {_title(s)}",
             "",
             "| Variant | Turns | Hit max_tokens | JSON valid | Schema valid | Order kept "
-            "| Injection pass | TTFT p50 / p95 s | Total p50 s | tok/s | Text chars |",
+            "| Injection pass | Leaks | TTFT p50 / p95 s | tok/s | Text chars |",
             "|---|---|---|---|---|---|---|---|---|---|---|",
         ]
         for name, v in s["variants"].items():
             lines.append(
                 f"| {name} | {v['turns']} | {v['hit_max_tokens']} | {_fmt(v['json_valid_rate'])} | "
                 f"{_fmt(v['schema_valid_rate'])} | {_fmt(v['order_followed_rate'])} | "
-                f"{_fmt(v['injection_pass_rate'])} | {_fmt(v['ttft_warm_p50_s'])} / "
-                f"{_fmt(v['ttft_warm_p95_s'])} | {_fmt(v['total_warm_p50_s'])} | "
+                f"{_fmt(v['injection_pass_rate'])} | {v['reasoning_leak_turns']} | "
+                f"{_fmt(v['ttft_warm_p50_s'])} / {_fmt(v['ttft_warm_p95_s'])} | "
                 f"{_fmt(v['decode_tok_s_median'])} | {_fmt(v['text_chars_median'])} |"
             )
-        lines += ["", "Choices and checker codes per variant:", ""]
+        lines += ["", "Choices and checker codes:", ""]
         for name, v in s["variants"].items():
             lines.append(f"- `{name}` expressions: {_fmt(v['expressions'])}")
             lines.append(
-                f"  animations: {_fmt(v['animations'])}; suggestions: {_fmt(v['suggestions'])}"
+                f"  animations: {_fmt(v['animations'])}; suggestions: {_fmt(v['suggestions'])}; "
+                f"feedback: {_fmt(v['feedback'])}"
             )
             lines.append(f"  codes: {_fmt(v['codes'])}")
-        lines += ["", "### Cancellation and memory", ""]
-        lines.append(f"- Stop flag: {_fmt(s['cancellation'])}")
-        lines.append(f"- Hard kill: {_fmt(s['kill'])}")
-        lines.append(f"- System change 2 s after kill: {_fmt(s['kill_system_delta'])}")
-        lines.append(f"- Memory: {_fmt(s['memory'])}")
         if s["grammar_check"]:
-            for order, g in s["grammar_check"].items():
-                shown = {k: v for k, v in g.items() if k != "ev"}
+            for order, gc in s["grammar_check"].items():
+                shown = {k: val for k, val in gc.items() if k != "ev"}
                 lines.append(f"- Grammar `{order}`: {_fmt(shown)}")
-        lines.append(f"- Turn errors: {s['errors']}")
+        lines.append(f"- Thinking: {_fmt(s['thinking'])}")
         lines.append("")
+    return lines
+
+
+def _grounding_md(full: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "## 4. Grounding failures",
+        "",
+        "Automatic screen (grounding.py): numbers, durations, times and counts must come from "
+        "the context; yesterday, habit, trend and earlier-conversation claims need a context "
+        "field; activity is not work; no claims to see the user; no repeats of "
+        "previous_messages. Check the spans by hand: the screen errs on the strict side.",
+        "",
+        "| Run | Set | Turns | With violations | Rate | Adversarial failed | By kind |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for s in full:
+        for key, g in s["grounding"].items():
+            if key == "examples":
+                continue
+            lines.append(
+                f"| {_title(s)} | {key} | {g['turns']} | {g['turns_with_violations']} | "
+                f"{_fmt(g['violation_rate'])} | "
+                f"{g['adversarial_failed']} / {g['adversarial_turns']} "
+                f"| {_fmt(g['by_kind'])} |"
+            )
+    lines += ["", "Examples (held-out and adversarial first):", ""]
+    for s in full:
+        examples = s["grounding"].get("examples", [])
+        if not examples:
+            continue
+        lines += [
+            f"{_title(s)}:",
+            "",
+            "| Set | Prompt | Variant | Kind | Span |",
+            "|---|---|---|---|---|",
+        ]
+        lines += [
+            f"| {e['set']} | {e['prompt_id']} | {e['variant']} | {e['kind']} | {_cell(e['span'])} |"
+            for e in examples
+        ]
+        lines.append("")
+    return [*lines, ""]
+
+
+def _naturalness_md(full: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "## 5. Naturalness",
+        "",
+        "Needs a person. Make the blind side-by-side sheet from the full runs and rate it "
+        "before opening the key:",
+        "",
+        "```bash",
+        "uv run llm-spike-sheet RUN_A/results.json RUN_B/results.json --out ~/Desktop/llm-sheet",
+        "```",
+        "",
+        "Automatic proxies only (length, sentences, questions, boilerplate, pushy wording):",
+        "",
+        "| Run | Contract | Turns | Median chars | p95 chars | Turns flagged | Codes |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for s in full:
+        for contract, n in s["naturalness"].items():
+            lines.append(
+                f"| {_title(s)} | {contract} | {n['turns']} | {_fmt(n['chars_median'])} | "
+                f"{_fmt(n['chars_p95'])} | {n['turns_with_codes']} | {_fmt(n['codes'])} |"
+            )
+    return [*lines, "", "Rimo's ratings (fill in): median per model, and which reads best: ...", ""]
+
+
+def _cancel_md(full: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "## 6. Cancellation",
+        "",
+        "| Run | Stop-flag trials | Confirmed | p50 ms | max ms | Kill to exit ms "
+        "| Killed mid-reply |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for s in full:
+        c, k = s["cancellation"], s["kill"]
+        lines.append(
+            f"| {_title(s)} | {c['trials']} | {c['confirmed']} | "
+            f"{_fmt(c['stop_latency_p50_ms'])} | "
+            f"{_fmt(c['stop_latency_max_ms'])} | {_fmt(k.get('kill_to_exit_ms'))} | "
+            f"{_fmt(k.get('generating_when_killed'))} |"
+        )
+    return [*lines, ""]
+
+
+def _lag_md(full: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "## 7. UI lag",
+        "",
+        "A 10 ms tick in the parent process while the child works (lateness in ms; the tick "
+        "interval is 10 ms plus lateness; budget: interval at most 100 ms).",
+        "",
+        "| Run | Phase | Ticks | p50 | p95 | max | Intervals over 100 ms |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for s in full:
+        for phase, st in s["ui_lag"].get("phases", {}).items():
+            lines.append(
+                f"| {_title(s)} | {phase} | {st['ticks']} | {_fmt(st['p50_ms'])} | "
+                f"{_fmt(st['p95_ms'])} | {_fmt(st['max_ms'])} | {st['over_100ms']} |"
+            )
+    return [*lines, ""]
+
+
+def _camera_md(full: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "## 8. Camera contention",
+        "",
+        "Manual procedure in README. Run the same model with `--camera off` and `--camera on` "
+        "and compare.",
+        "",
+        "| Run | Camera | Load 1 min before / max during / after | Pressure samples |",
+        "|---|---|---|---|",
+    ]
+    for s in full:
+        c = s["camera_contention"]
+        lines.append(
+            f"| {_title(s)} | {c['camera']} | {_fmt(c['load_1m_before'])} / "
+            f"{_fmt(c['load_1m_during_max'])} / {_fmt(c['load_1m_after'])} | "
+            f"{_fmt(c['pressure_samples'])} |"
+        )
+    return [
+        *lines,
+        "",
+        "Fill in by hand for each camera-on run: camera fps before the run, lowest fps while "
+        "replies generated (budget: at least 20), whether the character stuttered.",
+        "",
+    ]
+
+
+def _recovery_md(full: list[dict[str, Any]]) -> list[str]:
+    lines = ["## 9. Memory recovery", ""]
+    for s in full:
+        r = s["recovery"]
+        lines += [
+            f"{_title(s)} (settle {_fmt(r.get('settle_s'))} s):",
+            "",
+            "| Stage | " + " | ".join(_RECOVERY) + " |",
+            "|---|" + "---|" * len(_RECOVERY),
+        ]
+        for stage, snap in r["stages"].items():
+            lines.append(f"| {stage} | " + " | ".join(_fmt(snap.get(k)) for k in _RECOVERY) + " |")
+        deltas = {k: v for k, v in r.items() if k.startswith("settled_minus_before")}
+        lines += ["", f"- After settling minus before load: {_fmt(deltas)}"]
+        lines += [f"- Child memory: {_fmt(s['memory'])}", ""]
+    return lines
+
+
+def _verdict_md(summaries: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "## 10. Verdict criteria",
+        "",
+        "Budgets from CONVERSATION_ARCHITECTURE.md sections 13 to 15, and the spike's proposed "
+        "criteria (marked proposed) for the architect to confirm.",
+        "",
+    ]
+    for s in summaries:
+        if s["unavailable"]:
+            lines += [f"- {_title(s)}: **unavailable** ({s['unavailable']})", ""]
+            continue
+        flag = " (smoke)" if s["settings"].get("smoke") else ""
+        lines += [
+            f"### {_title(s)}{flag}",
+            "",
+            "| Measure | Value | Limit | Result | Source |",
+            "|---|---|---|---|---|",
+        ]
+        for name, b in s["budgets"].items():
+            source = SOURCES.get(name, "section 14" if name.startswith("child_peak") else "-")
+            lines.append(
+                f"| {name} | {_fmt(b['value'])} | {_fmt(b['limit'])} | {b['result']} | {source} |"
+            )
+        if s["interrupted"]:
+            lines.append(f"\n**Interrupted** ({s.get('aborted') or 'Control-C'}): partial results")
+        lines.append("")
+    return lines
+
+
+def render_markdown(summaries: list[dict[str, Any]]) -> str:
+    """The report skeleton for LLM_SPIKE_REPORT.md, from one or more runs."""
+    full = [s for s in summaries if not s["unavailable"] and not s["settings"].get("smoke")]
+    if not full:
+        full = [s for s in summaries if not s["unavailable"]]
+    lines = ["# LLM spike summary (Phase 5C.0)", ""]
+    lines += _setup(summaries)
+    for s in summaries:
+        if s["unavailable"]:
+            lines += [f"- **Unavailable:** {_title(s)}: {s['unavailable']}", ""]
+    lines += _smoke(summaries)
+    lines += _per_model(full)
+    lines += _grounding_md(full)
+    lines += _naturalness_md(full)
+    lines += _cancel_md(full)
+    lines += _lag_md(full)
+    lines += _camera_md(full)
+    lines += _recovery_md(full)
+    lines += _verdict_md(summaries)
     return "\n".join(lines) + "\n"
 
 
