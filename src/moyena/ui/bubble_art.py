@@ -1,17 +1,18 @@
 """The speech bubble's drawn parts: the cloud outline, the tail, the small
-icons on the reply pills and the decoration in the bubble's top-right corner.
+outline icons on the reply pills and the illustration in the bubble.
 
 Everything is a vector ``QPainterPath`` built from numbers here: no image
-files, no emoji, no fonts. The outline and the decoration are painted once
+files, no emoji, no fonts. The outline and the illustration are painted once
 into the bubble's cached backdrop (``moyena.ui.speech_bubble``); the pill
-icons are a handful of paths per paint.
+icons are a handful of strokes per paint.
 
-The cloud ("Mochi Cloud" v2) is a ring of overlapping circles around a
-rounded rectangle, the way a marshmallow cloud is drawn: soft bumps along
-the top and the bottom, big round ends, and small round dips between the
-bumps (each dip is a little circle touching its two neighbours, so there are
-no sharp creases). The number of bumps follows the bubble's width; the same
-size always gives the same outline.
+The cloud ("Mochi Cloud" v3) is a ring of overlapping circles, the way a
+marshmallow cloud is drawn: a big round lobe at each top corner, fewer and
+rounder lobes rising highest along the top between them, broad flat lobes
+underneath, and small round dips between the lobes (each dip is a little
+circle touching its two neighbours, so there are no sharp creases). The
+lobes grow with the cloud's height; the number of them follows its width.
+The same size always gives the same outline.
 """
 
 from __future__ import annotations
@@ -23,13 +24,11 @@ from enum import Enum
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
-    QBrush,
     QColor,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
-    QRadialGradient,
     QTransform,
 )
 
@@ -37,12 +36,20 @@ from moyena.dialogue.feedback import Reply
 
 # -- the cloud -------------------------------------------------------------------------
 
-BUMP_MIN, BUMP_MAX = 16.0, 42.0  # bump radius, logical px at 1x
-BUMP_SPACING = 2.5  # distance between bump centres along the top, in bump radii
-BOTTOM_SPACING = 2.5  # the same along the bottom: fewer, softer bumps
-DIP = 1.2  # radius of the rounded dip between two bumps, in bump radii
-# A fixed, slightly uneven rhythm for the bump sizes (no randomness).
-_RHYTHM = (0.12, -0.10, 0.18, -0.04, 0.08, -0.14, 0.14, -0.06)
+# Radii and positions are fractions of the cloud's height, so a taller cloud
+# gets bigger lobes, not more of them; the width only decides how many lobes
+# fit along the top and the bottom.
+CORNER_LOBE = 0.40  # the big round lobe at each top corner
+CORNER_DROP = 0.10  # the corner lobes sit this much lower than the middle
+TOP_LOBE = 0.36  # the lobes along the top, between the corners
+TOP_SPACING = 1.7  # distance between their centres, in their radii
+END_LOBE = 0.36  # the lobe at each bottom corner
+BOTTOM_LOBE = 0.42  # the broad, flat lobes underneath
+BOTTOM_SPACING = 1.35
+LOBE_MIN, LOBE_MAX = 14.0, 62.0  # lobe radius limits, logical px at 1x
+DIP = 0.50  # radius of the rounded dip between two lobes, in top lobe radii
+# A fixed, slightly uneven rhythm for the lobe sizes (no randomness).
+_RHYTHM = (0.06, -0.05, 0.09, -0.02, 0.04, -0.07, 0.07, -0.03)
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,45 +59,49 @@ class _Circle:
     r: float
 
 
+def _lobe(height: float, fraction: float) -> float:
+    return min(max(height * fraction, LOBE_MIN), LOBE_MAX)
+
+
 def bump_radius(height: float) -> float:
-    return min(max(height * 0.33, BUMP_MIN), BUMP_MAX)
+    """The radius of a lobe along the cloud's top."""
+    return _lobe(height, TOP_LOBE)
 
 
-def _row(x0: float, x1: float, spacing: float, *, half_step: bool) -> list[float]:
-    """Bump centres from ``x0`` to ``x1``, at most about ``spacing`` apart."""
-    n = max(1, math.ceil((x1 - x0) / spacing - 0.2))
+def _row(x0: float, x1: float, spacing: float) -> list[float]:
+    """Lobe centres between ``x0`` and ``x1``, at most about ``spacing`` apart."""
+    n = max(1, math.ceil((x1 - x0) / spacing - 0.25))
     step = (x1 - x0) / n
-    if half_step:  # between the other row's bumps: less regular, more cloud
-        return [x0 + (i + 0.5) * step for i in range(n)]
-    return [x0 + i * step for i in range(n + 1)]
+    return [x0 + (i + 0.5) * step for i in range(n)]
 
 
 def _ring(width: float, height: float) -> list[_Circle]:
-    """The cloud's circles, clockwise from the top-left: a row of bumps
-    along the top, a round end of two lobes on the right, a row of softer
-    bumps along the bottom (in between the top ones) and two lobes on the
-    left. Each touches the box (0, 0, width, height) from inside."""
-    r = bump_radius(height)
-    # Each round end is two overlapping lobes, one a little fuller.
-    big, small = min(height * 0.39, width / 4), min(height * 0.34, width / 4)
-    x0, x1 = height * 0.40, width - height * 0.40
-    out: list[_Circle] = []
+    """The cloud's circles, clockwise from the top-left: a big lobe at each
+    top corner, rounder lobes rising highest along the top in between, a
+    lobe at each bottom corner and broad, flat lobes along the bottom. Each
+    touches the box (0, 0, width, height) from inside."""
+    corner = min(_lobe(height, CORNER_LOBE), width / 4)
+    top = min(bump_radius(height), width / 5)
+    end = min(_lobe(height, END_LOBE), width / 4)
+    bottom = min(_lobe(height, BOTTOM_LOBE), width / 4)
+    drop = CORNER_DROP * height
 
     def rhythm(i: int) -> float:
         return 1.0 + _RHYTHM[i % len(_RHYTHM)]
 
-    for i, x in enumerate(_row(x0, x1, BUMP_SPACING * r, half_step=False)):
-        ri = r * rhythm(i)
+    out = [_Circle(corner, corner + drop, corner)]
+    for i, x in enumerate(_row(corner * 1.5, width - corner * 1.5, TOP_SPACING * top)):
+        ri = top * rhythm(i)
         out.append(_Circle(x, ri, ri))
-    out.append(_Circle(width - small, height * 0.38, small))
-    out.append(_Circle(width - big, height * 0.60, big))
-    bottom = _row(x0, x1, BOTTOM_SPACING * r, half_step=True)
-    for i, x in enumerate(reversed(bottom)):
-        # Softer, shallower bumps underneath.
-        ri = r * (rhythm(i + 3) + 0.15)
+    right = corner * 0.97
+    out.append(_Circle(width - right, right + drop * 0.7, right))
+    out.append(_Circle(width - end, height - end, end))
+    under = _row(end * 1.3, width - end * 1.3, BOTTOM_SPACING * bottom)
+    for i, x in enumerate(reversed(under)):
+        ri = bottom * rhythm(i + 3)
         out.append(_Circle(x, height - ri, ri))
-    out.append(_Circle(small, height * 0.64, small))
-    out.append(_Circle(big, height * 0.40, big))
+    left = end * 0.97
+    out.append(_Circle(left, height - left, left))
     return out
 
 
@@ -176,116 +187,94 @@ def tail_path(tip: QPointF, direction: QPointF, depth: float) -> QPainterPath:
 
 # -- pill icons ------------------------------------------------------------------------------
 
-ICON = 12.0  # the icons' box, logical px
+ICON = 16.0  # the icons' box, logical px
+ICON_STROKE = 1.6  # outline icons, drawn with a round pen of this width
+
+
+def _pen(ink: QColor, width: float = ICON_STROKE) -> QPen:
+    pen = QPen(ink, width)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    return pen
 
 
 def _laptop(p: QPainter, ink: QColor) -> None:
-    pen = QPen(ink, 1.45)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    p.setPen(pen)
+    p.setPen(_pen(ink))
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.drawRoundedRect(QRectF(-4.4, -4.6, 8.8, 6.6), 1.3, 1.3)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(ink)
-    base = QPainterPath()
-    base.moveTo(-6.2, 3.1)
-    base.lineTo(6.2, 3.1)
-    base.quadTo(6.0, 4.9, 4.6, 4.9)
-    base.lineTo(-4.6, 4.9)
-    base.quadTo(-6.0, 4.9, -6.2, 3.1)
+    p.drawRoundedRect(QRectF(-5.4, -5.2, 10.8, 7.6), 1.4, 1.4)
+    base = QPainterPath(QPointF(-7.4, 4.6))
+    base.lineTo(7.4, 4.6)
     p.drawPath(base)
 
 
-def _pointer(p: QPainter, ink: QColor) -> None:
-    arrow = QPainterPath()
-    arrow.moveTo(-2.6, -3.6)
-    arrow.lineTo(-2.6, 5.6)
-    arrow.lineTo(-0.3, 3.5)
-    arrow.lineTo(1.3, 6.6)
-    arrow.lineTo(3.0, 5.8)
-    arrow.lineTo(1.5, 2.8)
-    arrow.lineTo(4.6, 2.6)
-    arrow.closeSubpath()
-    pen = QPen(ink, 0.9)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    p.setPen(pen)
-    p.setBrush(ink)
-    p.drawPath(arrow)
-    # Three short "click" rays above and to the left.
-    ray = QPen(ink, 1.2)
-    ray.setCapStyle(Qt.PenCapStyle.RoundCap)
-    p.setPen(ray)
-    p.drawLine(QPointF(-5.6, -3.4), QPointF(-4.4, -2.6))
-    p.drawLine(QPointF(-3.4, -6.4), QPointF(-3.1, -5.1))
-    p.drawLine(QPointF(-0.4, -6.0), QPointF(-0.9, -4.9))
+def _magnifier(p: QPainter, ink: QColor) -> None:
+    p.setPen(_pen(ink))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(QPointF(-1.4, -1.4), 4.6, 4.6)
+    p.setPen(_pen(ink, ICON_STROKE * 1.35))
+    p.drawLine(QPointF(2.2, 2.2), QPointF(6.2, 6.2))
 
 
 def _moon(p: QPainter, ink: QColor) -> None:
     disc = QPainterPath()
-    disc.addEllipse(QPointF(-0.4, 0.3), 5.6, 5.6)
+    disc.addEllipse(QPointF(-0.6, 0.4), 6.4, 6.4)
     bite = QPainterPath()
-    bite.addEllipse(QPointF(2.6, -2.3), 4.7, 4.7)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(ink)
+    bite.addEllipse(QPointF(2.8, -2.6), 5.2, 5.2)
+    p.setPen(_pen(ink))
+    p.setBrush(Qt.BrushStyle.NoBrush)
     p.drawPath(disc.subtracted(bite))
 
 
 def _cup(p: QPainter, ink: QColor) -> None:
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(ink)
-    cup = QPainterPath()
-    cup.moveTo(-5.2, -1.2)
-    cup.lineTo(3.4, -1.2)
-    cup.cubicTo(3.4, 3.2, 1.6, 4.6, -0.9, 4.6)
-    cup.cubicTo(-3.4, 4.6, -5.2, 3.2, -5.2, -1.2)
-    p.drawPath(cup)
-    p.drawRoundedRect(QRectF(-6.2, 5.0, 10.6, 1.5), 0.75, 0.75)
-    pen = QPen(ink, 1.3)
-    p.setPen(pen)
+    p.setPen(_pen(ink))
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.drawEllipse(QPointF(4.3, 0.9), 1.6, 1.5)
-    steam = QPen(ink, 1.1)
-    steam.setCapStyle(Qt.PenCapStyle.RoundCap)
-    p.setPen(steam)
-    for dx in (-2.6, 0.6):
-        s = QPainterPath(QPointF(dx, -2.6))
-        s.cubicTo(dx - 1.2, -3.8, dx + 1.2, -4.8, dx, -6.2)
+    cup = QPainterPath(QPointF(-5.8, -0.6))
+    cup.lineTo(3.8, -0.6)
+    cup.cubicTo(3.8, 3.6, 2.0, 5.4, -1.0, 5.4)
+    cup.cubicTo(-4.0, 5.4, -5.8, 3.6, -5.8, -0.6)
+    cup.closeSubpath()
+    p.drawPath(cup)
+    handle = QPainterPath(QPointF(3.8, 0.6))
+    handle.cubicTo(6.8, 0.2, 7.0, 3.4, 3.2, 3.6)
+    p.drawPath(handle)
+    p.drawLine(QPointF(-7.0, 7.2), QPointF(5.0, 7.2))
+    p.setPen(_pen(ink, ICON_STROKE * 0.85))
+    for dx in (-3.0, 0.8):
+        s = QPainterPath(QPointF(dx, -2.8))
+        s.cubicTo(dx - 1.4, -4.2, dx + 1.4, -5.4, dx, -7.0)
         p.drawPath(s)
 
 
 def _bell(p: QPainter, ink: QColor) -> None:
-    bell = QPainterPath()
-    bell.moveTo(-5.6, 3.4)
-    bell.quadTo(-4.0, 2.2, -4.0, -0.4)
-    bell.cubicTo(-4.0, -3.8, -2.2, -5.2, 0.0, -5.2)
-    bell.cubicTo(2.2, -5.2, 4.0, -3.8, 4.0, -0.4)
-    bell.quadTo(4.0, 2.2, 5.6, 3.4)
+    bell = QPainterPath(QPointF(-6.2, 3.6))
+    bell.quadTo(-4.6, 2.2, -4.6, -0.6)
+    bell.cubicTo(-4.6, -4.4, -2.6, -6.0, 0.0, -6.0)
+    bell.cubicTo(2.6, -6.0, 4.6, -4.4, 4.6, -0.6)
+    bell.quadTo(4.6, 2.2, 6.2, 3.6)
     bell.closeSubpath()
-    p.setPen(QPen(ink, 0.8))
-    p.setBrush(ink)
+    p.setPen(_pen(ink))
+    p.setBrush(Qt.BrushStyle.NoBrush)
     p.drawPath(bell)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.drawEllipse(QPointF(0.0, 4.9), 1.6, 1.4)
-    p.drawEllipse(QPointF(0.0, -5.6), 1.0, 1.0)
+    clapper = QPainterPath(QPointF(-1.8, 5.6))
+    clapper.quadTo(0.0, 7.6, 1.8, 5.6)
+    p.drawPath(clapper)
+    p.drawLine(QPointF(0.0, -6.0), QPointF(0.0, -7.2))
 
 
 def _skip(p: QPainter, ink: QColor) -> None:
-    pen = QPen(ink, 1.1)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    p.setPen(pen)
+    p.setPen(_pen(ink, 1.2))
     p.setBrush(ink)
-    for x in (-5.6, 0.2):
-        t = QPainterPath()
-        t.moveTo(x, -4.2)
-        t.lineTo(x + 5.2, 0.0)
-        t.lineTo(x, 4.2)
+    for x in (-6.4, 0.2):
+        t = QPainterPath(QPointF(x, -4.6))
+        t.lineTo(x + 6.0, 0.0)
+        t.lineTo(x, 4.6)
         t.closeSubpath()
         p.drawPath(t)
 
 
 _ICONS: dict[Reply, Callable[[QPainter, QColor], None]] = {
     Reply.STILL_WORKING: _laptop,
-    Reply.JUST_BROWSING: _pointer,
+    Reply.JUST_BROWSING: _magnifier,
     Reply.DONT_DISTURB: _moon,
     Reply.TAKE_BREAK: _cup,
     Reply.REMIND_LATER: _bell,
@@ -298,8 +287,9 @@ def has_icon(reply: Reply) -> bool:
 
 
 def paint_icon(p: QPainter, reply: Reply, centre: QPointF, ink: QColor) -> None:
-    """The reply's small icon (about ``ICON`` px), centred on ``centre``: a
-    laptop, a pointer, a crescent moon, a teacup, a bell or a double chevron."""
+    """The reply's small outline icon (about ``ICON`` px), centred on
+    ``centre``: a laptop, a magnifier, a crescent moon, a teacup, a bell or
+    a double chevron."""
     draw = _ICONS.get(reply)
     if draw is None:
         return
@@ -311,10 +301,9 @@ def paint_icon(p: QPainter, reply: Reply, centre: QPointF, ink: QColor) -> None:
         p.restore()
 
 
-# -- decorations ---------------------------------------------------------------------------
+# -- illustrations -------------------------------------------------------------------------
 
-DECORATION = 28.0  # the decoration's box, logical px
-DECO_SCALE = 1.12  # the drawings below are made for a 25 px box
+DECORATION = 36.0  # the illustration's box, logical px
 
 
 class Decoration(Enum):
@@ -328,7 +317,7 @@ def _c(r: int, g: int, b: int, a: int = 255) -> QColor:
     return QColor(r, g, b, a)
 
 
-def _star(x: float, y: float, s: float, waist: float = 0.24) -> QPainterPath:
+def _star(x: float, y: float, s: float, waist: float = 0.22) -> QPainterPath:
     p = QPainterPath()
     k = s * waist
     p.moveTo(x, y - s)
@@ -336,32 +325,34 @@ def _star(x: float, y: float, s: float, waist: float = 0.24) -> QPainterPath:
     p.quadTo(x + k, y + k, x, y + s)
     p.quadTo(x - k, y + k, x - s, y)
     p.quadTo(x - k, y - k, x, y - s)
+    p.closeSubpath()
     return p
 
 
 def _sparkles(p: QPainter, dark: bool) -> None:
-    gold, gold_edge = _c(248, 202, 92), _c(226, 168, 54)
-    p.setPen(QPen(gold_edge, 0.9))
-    p.setBrush(gold)
-    p.drawPath(_star(2.0, -1.0, 9.6))
-    p.setPen(QPen(_c(104, 186, 154), 0.7))
-    p.setBrush(_c(150, 216, 188))
-    p.drawPath(_star(-7.8, 6.6, 4.4))
-    p.setPen(QPen(_c(232, 140, 160), 0.7))
-    p.setBrush(_c(248, 178, 196))
-    p.drawPath(_star(9.6, 8.4, 3.2))
+    edge = _c(214, 150, 52) if not dark else _c(240, 190, 96)
+    p.setPen(_pen(edge, 1.5))
+    p.setBrush(_c(252, 214, 120))
+    p.drawPath(_star(2.0, -1.0, 12.0))
+    p.setPen(_pen(_c(96, 168, 136) if not dark else _c(150, 214, 186), 1.3))
+    p.setBrush(_c(190, 232, 210))
+    p.drawPath(_star(-10.0, 9.0, 5.4))
+    p.setPen(_pen(_c(226, 120, 146), 1.2))
+    p.setBrush(_c(252, 200, 212))
+    p.drawPath(_star(12.6, 10.6, 4.0))
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(_c(248, 202, 92, 220))
-    p.drawEllipse(QPointF(-7.4, -6.4), 1.5, 1.5)
-    p.setBrush(_c(255, 255, 255, 200 if not dark else 150))
-    p.drawEllipse(QPointF(0.4, -3.0), 1.6, 1.6)
+    p.setBrush(_c(240, 180, 70))
+    p.drawEllipse(QPointF(-10.0, -9.0), 1.6, 1.6)
+    p.setBrush(_c(255, 255, 255, 220 if not dark else 160))
+    p.drawEllipse(QPointF(-0.6, -4.4), 1.9, 1.9)
 
 
 def _leaf(length: float, width: float, angle: float, at: QPointF) -> QPainterPath:
     p = QPainterPath()
     p.moveTo(0, 0)
-    p.cubicTo(length * 0.25, -width, length * 0.75, -width * 0.9, length, 0)
-    p.cubicTo(length * 0.7, width * 0.75, length * 0.3, width * 0.8, 0, 0)
+    p.cubicTo(length * 0.25, -width, length * 0.75, -width * 0.95, length, 0)
+    p.cubicTo(length * 0.72, width * 0.85, length * 0.28, width * 0.85, 0, 0)
+    p.closeSubpath()
     t = QTransform()
     t.translate(at.x(), at.y())
     t.rotate(angle)
@@ -369,103 +360,87 @@ def _leaf(length: float, width: float, angle: float, at: QPointF) -> QPainterPat
 
 
 def _sprout(p: QPainter, dark: bool) -> None:
-    stem_c, edge = _c(96, 160, 88), _c(84, 146, 78)
-    stem = QPen(stem_c, 1.7)
-    stem.setCapStyle(Qt.PenCapStyle.RoundCap)
-    p.setPen(stem)
+    p.scale(1.15, 1.15)
+    line = _c(122, 146, 66) if not dark else _c(180, 210, 130)
+    fill = _c(232, 240, 200, 220) if not dark else _c(92, 118, 64, 220)
     p.setBrush(Qt.BrushStyle.NoBrush)
-    s = QPainterPath(QPointF(-1.0, 11.0))
-    s.cubicTo(-0.4, 6.0, -1.8, 2.0, 0.2, -2.0)
-    p.drawPath(s)
-    base = QPointF(0.2, -1.6)
-    big = _leaf(15.5, 6.6, -38.0, base)
-    small = _leaf(11.0, 5.0, -150.0, QPointF(-0.2, 0.4))
-    for leaf, top, bottom in (
-        (small, _c(170, 220, 140), _c(118, 186, 104)),
-        (big, _c(182, 228, 150), _c(112, 182, 98)),
+    p.setPen(_pen(line, 1.9))
+    stem = QPainterPath(QPointF(-2.6, 16.0))
+    stem.cubicTo(-1.4, 9.0, -3.4, 4.0, 0.6, -1.6)
+    p.drawPath(stem)
+    for length, width, angle, at in (
+        (13.0, 5.6, -146.0, QPointF(-1.2, 3.0)),  # the small leaf, up and left
+        (17.0, 7.0, -42.0, QPointF(0.6, -1.6)),  # the big one, up and right
     ):
-        g = QLinearGradient(leaf.boundingRect().topLeft(), leaf.boundingRect().bottomRight())
-        g.setColorAt(0, top)
-        g.setColorAt(1, bottom)
-        p.setPen(QPen(edge, 0.9))
-        p.setBrush(g)
+        leaf = _leaf(length, width, angle, at)
+        p.setPen(_pen(line, 1.7))
+        p.setBrush(fill)
         p.drawPath(leaf)
-    vein = QPen(_c(240, 255, 228, 200 if not dark else 150), 0.9)
-    vein.setCapStyle(Qt.PenCapStyle.RoundCap)
-    p.setPen(vein)
-    a = math.radians(-38.0)
-    p.drawLine(
-        QPointF(base.x() + 2.5 * math.cos(a), base.y() + 2.5 * math.sin(a)),
-        QPointF(base.x() + 11.0 * math.cos(a), base.y() + 11.0 * math.sin(a)),
-    )
+        a = math.radians(angle)
+        p.setPen(_pen(line, 1.1))
+        p.drawLine(
+            QPointF(at.x() + 2.5 * math.cos(a), at.y() + 2.5 * math.sin(a)),
+            QPointF(at.x() + length * 0.72 * math.cos(a), at.y() + length * 0.72 * math.sin(a)),
+        )
 
 
 def _teacup(p: QPainter, dark: bool) -> None:
-    outline = _c(206, 140, 100)
+    outline = _c(150, 92, 58) if not dark else _c(222, 170, 130)
     # Saucer.
-    p.setPen(QPen(outline, 0.9))
-    p.setBrush(_c(246, 196, 162))
-    p.drawEllipse(QPointF(0.0, 9.4), 11.6, 2.9)
+    p.setPen(_pen(outline, 1.3))
+    p.setBrush(_c(222, 146, 104))
+    p.drawEllipse(QPointF(0.0, 12.0), 14.0, 3.6)
     # Handle.
-    handle = QPen(outline, 2.0)
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(handle)
-    p.drawEllipse(QPointF(8.2, 2.6), 3.0, 2.8)
-    p.setPen(QPen(_c(255, 250, 242), 0.9))
-    p.drawEllipse(QPointF(8.2, 2.6), 3.0, 2.8)
+    p.setPen(_pen(outline, 1.7))
+    p.drawEllipse(QPointF(9.6, 3.8), 3.6, 3.2)
     # Cup.
-    cup = QPainterPath()
-    cup.moveTo(-8.4, -1.4)
-    cup.lineTo(7.4, -1.4)
-    cup.cubicTo(7.4, 5.6, 4.2, 9.0, -0.5, 9.0)
-    cup.cubicTo(-5.2, 9.0, -8.4, 5.6, -8.4, -1.4)
-    g = QLinearGradient(QPointF(-8.4, 0), QPointF(7.4, 0))
-    g.setColorAt(0, _c(255, 253, 248))
-    g.setColorAt(1, _c(246, 226, 208))
-    p.setPen(QPen(outline, 1.0))
+    cup = QPainterPath(QPointF(-10.0, -0.4))
+    cup.lineTo(9.0, -0.4)
+    cup.cubicTo(9.0, 7.6, 5.2, 11.6, -0.5, 11.6)
+    cup.cubicTo(-6.2, 11.6, -10.0, 7.6, -10.0, -0.4)
+    cup.closeSubpath()
+    g = QLinearGradient(QPointF(-10.0, 0), QPointF(9.0, 0))
+    g.setColorAt(0, _c(255, 254, 250))
+    g.setColorAt(1, _c(244, 228, 212))
+    p.setPen(_pen(outline, 1.4))
     p.setBrush(g)
     p.drawPath(cup)
     # Tea.
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(_c(186, 112, 72))
-    p.drawEllipse(QPointF(-0.5, -1.1), 7.2, 1.5)
+    p.setBrush(_c(150, 86, 50))
+    p.drawEllipse(QPointF(-0.5, 0.2), 8.4, 1.6)
     # Steam.
-    steam = QPen(_c(196, 170, 150, 200) if not dark else _c(230, 214, 200, 190), 1.3)
-    steam.setCapStyle(Qt.PenCapStyle.RoundCap)
-    p.setPen(steam)
+    p.setPen(_pen(_c(168, 118, 88) if not dark else _c(230, 206, 186), 1.4))
     p.setBrush(Qt.BrushStyle.NoBrush)
-    for dx, top in ((-3.6, -10.0), (0.0, -12.4), (3.6, -10.0)):
-        s = QPainterPath(QPointF(dx, -3.6))
-        s.cubicTo(dx - 2.0, -5.6, dx + 2.0, top + 3.4, dx, top)
+    for dx, top in ((-4.2, -11.0), (0.0, -14.4), (4.2, -11.0)):
+        s = QPainterPath(QPointF(dx, -3.4))
+        s.cubicTo(dx - 2.4, -5.8, dx + 2.4, top + 3.8, dx, top)
         p.drawPath(s)
 
 
 def _heart_path(x: float, y: float, s: float) -> QPainterPath:
     p = QPainterPath()
-    p.moveTo(x, y + s * 0.78)
-    p.cubicTo(x - s * 1.25, y, x - s * 0.75, y - s * 1.05, x, y - s * 0.42)
-    p.cubicTo(x + s * 0.75, y - s * 1.05, x + s * 1.25, y, x, y + s * 0.78)
+    p.moveTo(x, y + s * 0.80)
+    p.cubicTo(x - s * 1.30, y - s * 0.05, x - s * 0.80, y - s * 1.10, x, y - s * 0.42)
+    p.cubicTo(x + s * 0.80, y - s * 1.10, x + s * 1.30, y - s * 0.05, x, y + s * 0.80)
+    p.closeSubpath()
     return p
 
 
 def _heart(p: QPainter, dark: bool) -> None:
-    heart = _heart_path(-1.0, 3.0, 9.4)
-    g = QRadialGradient(QPointF(-4.0, -0.5), 12.0)
-    g.setColorAt(0, _c(252, 170, 186))
-    g.setColorAt(1, _c(238, 112, 140))
-    p.setPen(QPen(_c(222, 98, 126), 0.9))
-    p.setBrush(QBrush(g))
-    p.drawPath(heart)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(_c(255, 255, 255, 190 if not dark else 140))
-    p.drawEllipse(QPointF(-5.0, -0.6), 1.9, 1.3)
-    # A couple of tiny tick marks, as if it just popped up.
-    tick = QPen(_c(240, 130, 156), 1.6)
-    tick.setCapStyle(Qt.PenCapStyle.RoundCap)
-    p.setPen(tick)
-    p.drawLine(QPointF(7.4, -6.6), QPointF(9.6, -8.8))
-    p.drawLine(QPointF(9.4, -2.2), QPointF(12.0, -2.8))
-    p.drawLine(QPointF(3.4, -9.4), QPointF(4.0, -12.0))
+    pink = _c(232, 112, 136) if not dark else _c(246, 150, 170)
+    p.setPen(_pen(pink, 2.1))
+    p.setBrush(_c(255, 214, 222, 110) if not dark else _c(246, 150, 170, 50))
+    p.drawPath(_heart_path(0.0, 5.0, 12.0))
+    # Three little tick marks above, as if it just popped up.
+    p.setPen(_pen(_c(240, 132, 156) if not dark else _c(250, 170, 186), 2.2))
+    for x0, y0, x1, y1 in (
+        (-7.4, -9.6, -9.2, -14.6),
+        (0.0, -10.4, 0.0, -16.0),
+        (7.4, -9.6, 9.2, -14.6),
+    ):
+        p.drawLine(QPointF(x0, y0), QPointF(x1, y1))
 
 
 _DECORATIONS: dict[Decoration, Callable[[QPainter, bool], None]] = {
@@ -478,12 +453,12 @@ _DECORATIONS: dict[Decoration, Callable[[QPainter, bool], None]] = {
 
 def paint_decoration(p: QPainter, kind: Decoration, centre: QPointF, dark: bool) -> None:
     """The bubble's illustration (about ``DECORATION`` px), centred on
-    ``centre``: sparkles (greeting), a two-leaf sprout (check-in), a steaming
-    teacup on a saucer (break offer) or a heart (acknowledgement)."""
+    ``centre``, outline and soft fill: sparkles (greeting), a two-leaf sprout
+    (check-in), a steaming teacup on a saucer (break offer) or an outline
+    heart with three tick marks (acknowledgement)."""
     p.save()
     try:
         p.translate(centre)
-        p.scale(DECO_SCALE, DECO_SCALE)
         _DECORATIONS[kind](p, dark)
     finally:
         p.restore()
