@@ -390,7 +390,7 @@ def render(
         stage.scene(Rect(0, 0, *PANEL), Point(PANEL[0] - 175, PANEL[1] - HEIGHT - 16))
     name = "before-contact-sheet" if before else "contact-sheet"
     title = (
-        f"Speech bubble {'before' if before else 'Mochi Cloud v2'}, actual size at {tag} "
+        f"Speech bubble {'before' if before else 'Mochi Cloud v3'}, actual size at {tag} "
         "(backgrounds: light, dark, busy; all synthetic)"
     )
     path = out / f"{name}{tag}.png"

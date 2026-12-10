@@ -41,11 +41,11 @@ from moyena.dialogue.feedback import Reply
 # fit along the top and the bottom.
 CORNER_LOBE = 0.40  # the big round lobe at each top corner
 CORNER_DROP = 0.10  # the corner lobes sit this much lower than the middle
-TOP_LOBE = 0.36  # the lobes along the top, between the corners
-TOP_SPACING = 1.7  # distance between their centres, in their radii
+TOP_LOBE = 0.40  # the lobes along the top, between the corners
+TOP_SPACING = 1.8  # distance between their centres, in their radii
 END_LOBE = 0.36  # the lobe at each bottom corner
-BOTTOM_LOBE = 0.42  # the broad, flat lobes underneath
-BOTTOM_SPACING = 1.35
+BOTTOM_LOBE = 0.36  # the broad, flat lobes underneath
+BOTTOM_SPACING = 1.65
 LOBE_MIN, LOBE_MAX = 14.0, 62.0  # lobe radius limits, logical px at 1x
 DIP = 0.50  # radius of the rounded dip between two lobes, in top lobe radii
 # A fixed, slightly uneven rhythm for the lobe sizes (no randomness).

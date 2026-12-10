@@ -128,9 +128,9 @@ MAX_LINES_ALONE = 3
 TEXT_PX = 20
 TEXT_WEIGHT = 800  # Nunito's weight axis: ExtraBold
 LEADING = 1.12  # line pitch, in TEXT_PX (Nunito's own is about 1.36)
-CHIP_PX = 14
-CHIP_WEIGHT = 760
-CHIP_LEADING = 14.0  # line pitch of a label on two lines, px
+CHIP_PX = 13
+CHIP_WEIGHT = 780
+CHIP_LEADING = 13.5  # line pitch of a label on two lines, px
 CHIP_HEIGHT = 34.0
 CHIP_PAD = 9.0  # inside a pill, left and right
 ICON_GAP = 5.0  # between a pill's icon and its label
@@ -195,6 +195,7 @@ class BubblePalette:
     primary_hover: QColor
     primary_edge: QColor
     primary_ink: QColor
+    pill_gloss: QColor  # the thin light just inside a pill's top edge
 
 
 def _c(r: int, g: int, b: int, a: int = 255) -> QColor:
@@ -227,7 +228,7 @@ def palette_for(tone: BubbleTone, dark: bool) -> BubblePalette:
             body_bottom=CREAM_WARM,
             border=_c(234, 194, 150, 120),
             ink=_c(88, 52, 28),
-            glow=_c(255, 242, 220, 24),
+            glow=_c(255, 242, 220, 19),
             shadow=_c(150, 90, 40, 11),
             sheen=_c(255, 255, 255, 220),
             rim=_c(250, 186, 124, 13),
@@ -239,6 +240,7 @@ def palette_for(tone: BubbleTone, dark: bool) -> BubblePalette:
             primary_hover=_c(78, 104, 42),
             primary_edge=_c(80, 106, 44),
             primary_ink=_c(255, 251, 236),
+            pill_gloss=_c(255, 255, 255, 120),
         )
     return BubblePalette(
         body_top=CHARCOAL,
@@ -257,6 +259,7 @@ def palette_for(tone: BubbleTone, dark: bool) -> BubblePalette:
         primary_hover=_c(194, 224, 152),
         primary_edge=_c(196, 226, 156),
         primary_ink=_c(30, 46, 14),
+        pill_gloss=_c(255, 255, 255, 50),
     )
 
 
@@ -975,6 +978,13 @@ class SpeechBubble(QWidget):
                 painter.setBrush(fill)
                 painter.drawRoundedRect(r.adjusted(0.65, 0.65, -0.65, -0.65), radius, radius)
                 ink = pal.chip_ink
+            # A thin gloss just inside its top edge (clear of the label).
+            gloss = QLinearGradient(r.topLeft(), QPointF(r.left(), r.top() + radius))
+            gloss.setColorAt(0.0, pal.pill_gloss)
+            gloss.setColorAt(1.0, Qt.GlobalColor.transparent)
+            painter.setPen(QPen(gloss, 1.2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(r.adjusted(1.6, 1.6, -1.6, -1.6), radius - 1.6, radius - 1.6)
             left = r.left() + CHIP_PAD
             if has_icon(chip.reply):
                 paint_icon(painter, chip.reply, QPointF(left + ICON / 2, r.center().y()), ink)
