@@ -29,6 +29,7 @@ from PySide6.QtGui import (
     QFontInfo,
     QFontMetricsF,
     QMouseEvent,
+    QPainter,
     QPainterPath,
 )
 from PySide6.QtWidgets import QApplication, QWidget
@@ -248,6 +249,61 @@ def test_the_shadow_is_drawn_once_and_reused(qt: QApplication) -> None:
     bubble.present("Hi!", anchor=ANCHOR, areas=[AREA], tone=BubbleTone.BREAK)
     bubble.grab()
     assert bubble.backdrop_renders == 4  # another size
+    bubble.close()
+
+
+def test_a_tail_sliding_along_the_edge_redraws_only_the_tail(qt: QApplication) -> None:
+    # Held at the top of the screen while the character moves up and down,
+    # the bubble stays put and only its tail slides: the cloud's slow
+    # backdrop (glow, shading) is not redrawn for that, only the tail's patch.
+    bubble = SpeechBubble(animate=False)
+    bubble.set_dark(False)
+    bubble.present(LINE, CHECK_IN, anchor=Rect(200, 30, 80, 70), areas=[AREA])
+    bubble.grab()
+    assert (bubble.backdrop_renders, bubble.tail_renders) == (1, 1)
+    first = bubble.placement
+    assert first is not None
+    tails = {first.tail}
+    for y in range(32, 80, 4):
+        bubble.follow(Rect(200, y, 80, 70), [AREA])
+        bubble.grab()
+        p = bubble.placement
+        assert p is not None and p.side is first.side and p.position == first.position
+        tails.add(p.tail)
+    assert len(tails) >= 5  # the tail did slide
+    assert bubble.backdrop_renders == 1
+    assert bubble.tail_renders == len(tails)
+    # The patch is all that changes: the backdrop with the tail added looks
+    # like one drawn in one go from the outline of cloud and tail, but for
+    # the faintest rounding (the cloud alone is drawn from its curves).
+    patch = bubble.tail_patch()
+    assert patch.width() < bubble.width() / 2
+    added = bubble._backdrop_for(1.0).toImage()
+    whole = bubble._blank(1.0)
+    painter = QPainter(whole)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    bubble._paint_backdrop(painter, bubble.outline(), QRectF(bubble.rect()))
+    painter.end()
+    one_go = whole.toImage()
+
+    def premultiplied(c: QColor) -> tuple[float, ...]:
+        a = c.alphaF()
+        return (c.red() * a, c.green() * a, c.blue() * a, c.alpha())
+
+    diffs = [
+        max(
+            abs(u - v)
+            for u, v in zip(
+                premultiplied(added.pixelColor(x, y)),
+                premultiplied(one_go.pixelColor(x, y)),
+                strict=True,
+            )
+        )
+        for y in range(added.height())
+        for x in range(added.width())
+    ]
+    assert max(diffs) <= 32
+    assert sum(diffs) / len(diffs) < 0.5
     bubble.close()
 
 

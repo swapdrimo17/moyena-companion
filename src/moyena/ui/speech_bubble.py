@@ -42,14 +42,17 @@ contrast over any desktop.
 
 Cheap: no frame timer. The glow, body, highlight, border and illustration
 are painted once into a cached pixmap, redrawn only when the size, side,
-tail, tone, theme or pixel ratio changes; a paint is that pixmap plus the
-text and pills. It repaints only when its content changes or the pointer
-moves onto another pill. A short entrance (fade and a small scale from the
-tail, ``ENTER_MS``) and exit (``EXIT_MS``) run on one ``QVariantAnimation``
-that stops itself; once settled nothing runs. One single-shot timer
-dismisses it after its timeout, if it has one. The exit is visual only:
-``timed_out`` is emitted, and ``shown`` turns False, at the moment the
-bubble is dismissed, and it takes no clicks while it fades.
+tone, theme or pixel ratio changes; the tail is added to a copy of it by
+redrawing just the patch around the tail, so a tail sliding along the edge
+(the bubble held at a screen edge while the character moves) is cheap. A
+paint is that pixmap plus the text and pills. It repaints only when its
+content changes or the pointer moves onto another pill. A short entrance
+(fade and a small scale from the tail, ``ENTER_MS``) and exit
+(``EXIT_MS``) run on one ``QVariantAnimation`` that stops itself; once
+settled nothing runs. One single-shot timer dismisses it after its
+timeout, if it has one. The exit is visual only: ``timed_out`` is emitted,
+and ``shown`` turns False, at the moment the bubble is dismissed, and it
+takes no clicks while it fades.
 """
 
 from __future__ import annotations
@@ -67,8 +70,10 @@ from PySide6.QtCore import (
     QByteArray,
     QEasingCurve,
     QPointF,
+    QRect,
     QRectF,
     QSize,
+    QSizeF,
     Qt,
     QTimer,
     QVariantAnimation,
@@ -83,6 +88,7 @@ from PySide6.QtGui import (
     QFontMetricsF,
     QGuiApplication,
     QHideEvent,
+    QImage,
     QLinearGradient,
     QMouseEvent,
     QPainter,
@@ -123,6 +129,9 @@ TAIL_REACH = GLOW  # room past the tail's tip for its glow and drop shadow, as a
 TAIL_OUT = 7 + TAIL_REACH  # extra room for the tail on its side (placement adds it)
 TAIL_INTO = 11.0  # the tail's base reaches at least this far into the cloud's box
 TAIL_DEEPER = 40.0  # and at most this much further, to sit inside the cloud
+TAIL_PATCH = 24  # how far the tail changes the backdrop around it (glow, rim)
+GLOW_RES = 0.5  # the glow is drawn at this much of the pixel ratio, then smoothed up
+GLOW_EDGE = 4.0  # and a little beyond what it covers (an even number of pixels)
 PAD_X = 20.0  # the cloud's lobes and round ends need room around the content
 PAD_TOP = 32.0
 PAD_BOTTOM = 23.0
@@ -424,11 +433,15 @@ class SpeechBubble(QWidget):
         self.placement: Placement | None = None
         self._hover: int | None = None
         self._dark: bool | None = None  # None: follow the system
-        self._backdrop: QPixmap | None = None
+        self._body_pix: QPixmap | None = None  # the cloud alone (the slow part)
+        self._body_key: tuple[object, ...] | None = None
+        self._backdrop: QPixmap | None = None  # that, with the tail added
         self._backdrop_key: tuple[object, ...] | None = None
-        self.backdrop_renders = 0  # how often the cached backdrop was redrawn
+        self.backdrop_renders = 0  # how often the cloud's backdrop was drawn
+        self.tail_renders = 0  # how often the tail was added to it
         self._shape_key: tuple[object, ...] | None = None
-        self._shape = QPainterPath()  # the outline, for the current geometry
+        # The cloud, the tail and their outline, for the current geometry.
+        self._shape = (QPainterPath(), QPainterPath(), QPainterPath())
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._on_timeout)
@@ -711,18 +724,22 @@ class SpeechBubble(QWidget):
                 depth += 2.0
         return tip, directions[0], start
 
-    def outline(self) -> QPainterPath:
-        """The bubble's outline (cloud and tail), in window coordinates.
-        Worked out once per size, side and tail position."""
+    def _shapes(self) -> tuple[QPainterPath, QPainterPath, QPainterPath]:
+        """The cloud, the tail and the outline of both, in window
+        coordinates. Worked out once per size, side and tail position."""
         body = self._body_rect()
         tip = self.tail_tip()
         key = (body.getRect(), self._side(), tip.x(), tip.y())
         if key != self._shape_key:
             cloud = cloud_body(body.width(), body.height()).translated(body.topLeft())
             tail = tail_path(*self._tail_geometry(cloud))
-            self._shape = cloud.united(tail).simplified()
+            self._shape = (cloud, tail, cloud.united(tail).simplified())
             self._shape_key = key
         return self._shape
+
+    def outline(self) -> QPainterPath:
+        """The bubble's outline (cloud and tail), in window coordinates."""
+        return self._shapes()[2]
 
     def set_window_mode(self, mode: str) -> None:
         self._mode = mode
@@ -822,31 +839,82 @@ class SpeechBubble(QWidget):
     # -- painting -------------------------------------------------------------------
 
     def _backdrop_for(self, dpr: float) -> QPixmap:
-        """Glow, body, highlight, border and illustration, drawn once per
-        size, side, tail, tone, theme and pixel ratio, and reused for every
-        paint after that."""
+        """Glow, body, highlight, border, illustration and tail, reused for
+        every paint. In two layers, as the tail moves on its own: the cloud
+        alone (the slow part: its glow and shading) is drawn once per size,
+        side, tone, theme and pixel ratio; the tail is added to a copy of it
+        by redrawing only the patch of the backdrop around the tail, so a
+        tail sliding along the cloud's edge (the bubble held at a screen
+        edge while the character moves) costs only that patch."""
+        cloud, _, outline = self._shapes()
+        body_key = (
+            self.size(),
+            self._side(),
+            self._body.getRect(),
+            self._deco.x(),
+            self._deco.y(),
+            self.tone,
+            self.dark,
+            dpr,
+        )
+        if self._body_pix is None or body_key != self._body_key:
+            pix = self._blank(dpr)
+            p = QPainter(pix)
+            try:
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                self._paint_backdrop(p, cloud, QRectF(self.rect()))
+            finally:
+                p.end()
+            self._body_pix, self._body_key = pix, body_key
+            self.backdrop_renders += 1
         tip = self.tail_tip()
-        key = (self.size(), self._side(), tip.x(), tip.y(), self.tone, self.dark, dpr)
+        key = (body_key, tip.x(), tip.y())
         if self._backdrop is not None and key == self._backdrop_key:
             return self._backdrop
-        pix = QPixmap(QSize(round(self.width() * dpr), round(self.height() * dpr)))
-        pix.setDevicePixelRatio(dpr)
-        pix.fill(Qt.GlobalColor.transparent)
+        patch = self.tail_patch()
+        # The outline near the patch only: far fewer edges to stroke. Its
+        # cut edges lie TAIL_PATCH beyond the patch, too far to show in it.
+        near = QPainterPath()
+        near.addRect(QRectF(patch).adjusted(-TAIL_PATCH, -TAIL_PATCH, TAIL_PATCH, TAIL_PATCH))
+        pix = self._body_pix.copy()
         p = QPainter(pix)
         try:
+            p.setClipRect(patch)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            p.fillRect(patch, Qt.GlobalColor.transparent)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            self._paint_backdrop(p)
+            self._paint_backdrop(p, outline.intersected(near), QRectF(patch))
         finally:
             p.end()
         self._backdrop, self._backdrop_key = pix, key
-        self.backdrop_renders += 1
+        self.tail_renders += 1
         return pix
 
-    def _paint_backdrop(self, p: QPainter) -> None:
+    def tail_patch(self) -> QRect:
+        """The part of the backdrop the tail changes: around it, as far as
+        the glow, the drop shadow and the warm rim inside the edge reach
+        (whole logical pixels, so the patch fits the cloud's pixels)."""
+        _, tail, _ = self._shapes()
+        around = tail.boundingRect().adjusted(-TAIL_PATCH, -TAIL_PATCH, TAIL_PATCH, TAIL_PATCH)
+        # Even corners: the glow's half-resolution pixels then line up with
+        # the cloud's (``GLOW_RES``).
+        left, top = math.floor(around.left() / 2) * 2, math.floor(around.top() / 2) * 2
+        right, bottom = math.ceil(around.right() / 2) * 2, math.ceil(around.bottom() / 2) * 2
+        return QRect(left, top, right - left, bottom - top).intersected(self.rect())
+
+    def _blank(self, dpr: float) -> QPixmap:
+        pix = QPixmap(QSize(round(self.width() * dpr), round(self.height() * dpr)))
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(Qt.GlobalColor.transparent)
+        return pix
+
+    def _paint_backdrop(self, p: QPainter, path: QPainterPath, area: QRectF) -> None:
+        """Everything but the text and pills, for the outline ``path``, over
+        ``area`` (window coordinates)."""
         pal = self.palette_now()
         body = self._body_rect()
-        path = self.outline()
-        self._paint_glow(p, path, pal)
+        self._paint_glow(p, path, pal, area)
         # The body: brightest a little above the middle, creamier and warmer
         # towards its edges (an ellipse of light the cloud's own shape).
         centre = QPointF(body.center().x(), body.top() + body.height() * 0.42)
@@ -863,7 +931,7 @@ class SpeechBubble(QWidget):
         p.setBrush(brush)
         p.drawPath(path)
         p.save()
-        p.setClipPath(path)
+        p.setClipPath(path, Qt.ClipOperation.IntersectClip)
         self._paint_puff(p, path, body, pal)
         p.restore()
         border = QPen(pal.border, 1.0)
@@ -873,23 +941,46 @@ class SpeechBubble(QWidget):
         p.drawPath(path)
         paint_decoration(p, DECORATIONS[self.tone], self._deco + body.topLeft(), self.dark)
 
-    def _paint_glow(self, p: QPainter, path: QPainterPath, pal: BubblePalette) -> None:
+    @staticmethod
+    def _paint_glow(p: QPainter, path: QPainterPath, pal: BubblePalette, area: QRectF) -> None:
         """A soft drop shadow below and a warm glow all around: stacked
         translucent strokes outside the outline, wider ones fainter by
-        overlap. Never blurred per paint: drawn once into the backdrop."""
+        overlap. Never blurred per paint: drawn once into the backdrop.
+        Being soft, it is drawn at ``GLOW_RES`` of the pixel ratio (about
+        half the work) and smoothed up, then cut along the outline at full
+        resolution. It covers ``area`` and a little beyond, so where only a
+        patch of the backdrop is redrawn it matches its surroundings."""
+        scale = p.device().devicePixelRatioF() * GLOW_RES
+        soft = area.adjusted(-GLOW_EDGE, -GLOW_EDGE, GLOW_EDGE, GLOW_EDGE)
+        img = QImage(
+            math.ceil(soft.width() * scale),
+            math.ceil(soft.height() * scale),
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        img.fill(Qt.GlobalColor.transparent)
+        q = QPainter(img)
+        try:
+            q.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            q.scale(scale, scale)
+            q.translate(-soft.topLeft())
+            q.setBrush(Qt.BrushStyle.NoBrush)
+            for color, offset, step in ((pal.shadow, SHADOW_DROP, 2.2), (pal.glow, 0.0, 2.6)):
+                moved = path.translated(0, offset)
+                for i in range(SHADOW_LAYERS, 0, -1):
+                    pen = QPen(color, i * step)
+                    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                    q.setPen(pen)
+                    q.drawPath(moved)
+        finally:
+            q.end()
         outside = QPainterPath()
-        outside.addRect(QRectF(self.rect()))
+        outside.addRect(area)
         outside = outside.subtracted(path)
         p.save()
-        p.setClipPath(outside)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        for color, offset, step in ((pal.shadow, SHADOW_DROP, 2.2), (pal.glow, 0.0, 2.6)):
-            moved = path.translated(0, offset)
-            for i in range(SHADOW_LAYERS, 0, -1):
-                pen = QPen(color, i * step)
-                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-                p.setPen(pen)
-                p.drawPath(moved)
+        p.setClipPath(outside, Qt.ClipOperation.IntersectClip)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        size = QSizeF(img.width() / scale, img.height() / scale)
+        p.drawImage(QRectF(soft.topLeft(), size), img)
         p.restore()
 
     @staticmethod
