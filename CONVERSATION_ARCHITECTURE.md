@@ -198,11 +198,11 @@ All conditions are computed by the policy from existing observation. Minutes are
 
 | Event (`ProactiveEvent`) | Condition | Ledger kind / character state | Default options | Example predefined message (expression) |
 |---|---|---|---|---|
-| `SESSION_CHECK_IN` | The active session reaches `checkin_minutes` (default 25, bounds 10–120, and at least 5 below the break time, else skipped) | `CHECK_IN` / `CHECKING_IN` (new) | Still working, Just browsing, Don't disturb | "You've been active for 25 minutes. Still working?" (`curious`) |
-| `BREAK_OFFER` | The active session reaches `break_reminder_minutes` (existing: default 60, bounds 15–240). This is the existing time-on-task break offer. | `SUGGEST_BREAK` / `SUGGESTING_BREAK` | Take a break, Remind me later, Skip | "An hour already! Want to take a little break?" (`happy`). For other values: "You've been active for 90 minutes. Want to take a little break?" |
+| `SESSION_CHECK_IN` | The active session reaches `checkin_minutes` (default 25, bounds 10–120, and at least 5 below the break time, else skipped) | `CHECK_IN` / `CHECKING_IN` (new) | Still working, Just browsing, Don't disturb | "25 minutes already! Still working?" (`surprised`); the number is the setting, and some variants leave it out ("Psst… still at it?") |
+| `BREAK_OFFER` | The active session reaches `break_reminder_minutes` (existing: default 60, bounds 15–240). This is the existing time-on-task break offer. | `SUGGEST_BREAK` / `SUGGESTING_BREAK` | Take a break, Remind me later, Skip | "A little breather? It's been an hour." (`curious`). For other values: "It's been 1 hour 30 minutes." |
 | `VISUAL_RETURN` | Existing greeting: camera on, user absent ≥ 60 s, then present | `GREET` / `GREETING` | none | "Welcome back!" (`happy`) |
-| `SESSION_RESUMED` | Existing greeting: computer locked or asleep ≥ 300 s, then present | `GREET` / `GREETING` | none | "Hi again!" (`happy`) |
-| `EXTENDED_INACTIVITY` | No activity for `inactivity_minutes` (default 10, bounds 5–60) with the computer unlocked. The bubble shows at the first activity after it, unless a greeting covers the same moment. The session count has already restarted (the 300 s rule). | `RESUME_AFTER_IDLE` / `GREETING` | none | "Back at it? I'll start a fresh count." (`curious`) |
+| `SESSION_RESUMED` | Existing greeting: computer locked or asleep ≥ 300 s, then present | `GREET` / `GREETING` | none | "Hello again!" (`happy`) |
+| `EXTENDED_INACTIVITY` | No activity for `inactivity_minutes` (default 10, bounds 5–60) with the computer unlocked. The bubble shows at the first activity after it, unless a greeting covers the same moment. The session count has already restarted (the 300 s rule). | `RESUME_AFTER_IDLE` / `GREETING` | none | "Hello again. It was quiet here for a while." (`happy`) |
 | `OPTION_CHOSEN` | The user clicks a button | same request (a follow-up line) | – | see 4.2 |
 
 The existing fatigue-evidence break offer keeps working unchanged. Its bubble uses the break offer's buttons and a predefined line that claims nothing about the user ("Want to take a little break?"). It is never model-written, because the only context that explains it is a human-state estimate, which the model never sees.
@@ -213,11 +213,11 @@ Labels are fixed in code. The model can only choose among ids the policy supplie
 
 | Option id | Label | Effect (policy) | Follow-up line |
 |---|---|---|---|
-| `still_working` | Still working | Feedback only | "Got it. I'll stay out of the way." |
-| `just_browsing` | Just browsing | Feedback only | "Okay, enjoy!" |
-| `dont_disturb` | Don't disturb | No proactive bubbles for `dnd_minutes` (default 60, bounds 15–240). The menu shows "Not disturbing until 15:40" with a Resume item. Quiet mode is not changed. | "Okay, I'll stay quiet until 15:40." |
-| `take_break` | Take a break | The break episode closes as accepted. Nothing on the computer changes: no lock, no app action. | "Enjoy your break!" |
-| `remind_later` | Remind me later | The same episode is re-armed for one more offer after `remind_later_minutes` (default 15, bounds 5–60), at most twice per episode | "Okay, I'll ask again in 15 minutes." |
+| `still_working` | Still working | Feedback only | "Hehe, okay. I'll be right here." |
+| `just_browsing` | Just browsing | Feedback only | "Enjoy!" |
+| `dont_disturb` | Don't disturb | No proactive bubbles for `dnd_minutes` (default 60, bounds 15–240). The menu shows "Not disturbing until 15:40" with a Resume item. Quiet mode is not changed. | "Okay, I'll stay quiet for {quiet}." |
+| `take_break` | Take a break | The break episode closes as accepted. Nothing on the computer changes: no lock, no app action. | "Go stretch. I'll guard the desktop!" |
+| `remind_later` | Remind me later | The same episode is re-armed for one more offer after `remind_later_minutes` (default 15, bounds 5–60), at most twice per episode | "Deal! See you in {snooze}." |
 | `skip` | Skip | No more break offers this episode; the existing dismiss snooze applies (`dismiss_snooze`, 60 min) | "No problem." |
 
 Times and minutes in follow-up lines are filled in by code.
@@ -1040,7 +1040,7 @@ UNLOADED ──first request (chat, or proactive if allowed)──► LOADING �
 
 **The catalogue** (`predefined.py`):
 
-- Proactive: 3–5 variants per event (section 4.1) and one line per option follow-up (section 4.2), each tagged with an expression. Templates take code-computed values only (minutes, clock times). Selection uses `utility.select` for no-repeat.
+- Proactive: about 8–12 variants per main event (section 4.1; rarer events fewer) and about nine lines per option follow-up (section 4.2), each tagged with an expression. Templates take code-computed values only (minutes, clock times). Selection uses `utility.select` for no-repeat.
 - Chat fallback: about 40 short phrases. A small fixed matcher picks a category from a few exact patterns (greeting, thanks, "what can you do", "what can you see"). Anything else gets: "I can't answer that without the language model. You can turn it on in Conversation settings."
 - "What can you see" always gets the fixed truthful answer.
 - Grounding fallback lines (section 11).

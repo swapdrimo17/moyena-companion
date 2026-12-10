@@ -58,19 +58,21 @@ the bubble only shows them.
 
 ### Catalogue (`src/moyena/dialogue/catalogue.py`, `feedback.py`)
 
-- **Lines.** Each `Topic` has 2 or 3 `Line(text, expression, replies)`
-  variants. The acknowledgements, one or two per reply, have their own
-  expressions.
+- **Lines.** Each main `Topic` has about ten `Line(text, expression, replies)`
+  variants (the rarer hello after a quiet stretch, camera-evidence break
+  offer and reminder have seven or eight). The acknowledgements, nine per
+  reply, have their own expressions. (Expanded after Rimo's 5C.1 review.)
 - **Placeholders.** `{minutes}`, `{duration}`, `{snooze}` and `{quiet}` are
-  filled from the live configuration (`Durations`). `duration_phrase` gives
-  values like "an hour" or "1 hour 30 minutes".
+  filled from the live configuration (`Durations`), each only in the topic
+  or reply it belongs to; no line has a number of its own. `duration_phrase`
+  gives values like "25 minutes", "an hour" or "1 hour 30 minutes".
 - **No repeats.** `LineChooser(seed)` never repeats a key's previous line
   and never repeats the line said just before, whatever its key. The seed
   makes it deterministic.
-- **Accurate words.** The lines say "active", "activity" and "the computer's
-  been busy". "Working" appears only as the question the user answers
-  ("Still working?"). A test enforces this with a list of forbidden
-  phrasings.
+- **Accurate words.** No line states that the user is working, busy or
+  tired, or says anything about their mood, health or posture. "Working"
+  appears only as the question the user answers ("Still working?"). A test
+  enforces this with a list of forbidden phrasings.
 - **Plain text.** `plain_text` removes control and bidi characters, collapses
   whitespace and caps the length: 80 for a line, 16 for a label.
 - **Replies.** `Reply` and `REPLIES_FOR` define which replies fit which kind:
