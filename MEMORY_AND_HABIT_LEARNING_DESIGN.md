@@ -1,6 +1,20 @@
 # Phase 6 design: memory and habit learning
 
-Status: design only, revision 1. No code, schema, dependency or data has been added. Nothing here gets built until the architect (ChatGPT) has reviewed it and Rimo has approved it.
+Status: design only, revision 2 (corrections after Rimo's 5C.1 review, 10 December 2026). No code, schema, dependency or data has been added. Nothing here gets built until the architect (ChatGPT) has reviewed it and Rimo has approved it.
+
+## Changes in revision 2
+
+From Rimo's 5C.1 review (sections 4 and 5 of the review). The review's last point is cut off; where its working assumption is applied the text says **pending Rimo's confirmation**.
+
+1. **Grounding rules in one place.** CONVERSATION_ARCHITECTURE.md section 11 is the only statement of what may be said; section 6.3 here now refers to it instead of keeping a different list (the two disagreed about "usually" and about rounding).
+2. **Supported-estimate example fixed** (section 6.2). It claimed `supported` with 23 sessions on 12 days, under the minimum of 40 on 14. It now has 44 on 17, a change block whose two sides meet the tentative minimum, and a check of every rule. The architecture's context example had the same fault (9 days) and is fixed too.
+3. **`still_working` removed from break-offer statistics** (sections 5.3, 5.6). Break offers use `take_break`, `remind_later` and `skip`; `still_working` is a check-in answer.
+4. **Camera-observed absence is not a break** (section 3.2). A pause is a quiet computer, a confirmed break needs the user's Take a break choice, and camera absence is an observation for the Memory window only.
+5. **Bounded memory-worker queue** with lanes, capacities, drop and coalesce rules, counters, a 2 s shutdown cap and crash behaviour (section 4.10).
+6. **ANSWERED and COMPLETED** follow the 5C.1 code and the one state machine in CONVERSATION_ARCHITECTURE.md section 5 (section 3.6, schema).
+7. **Numbers bound to metric, period and entity:** the validator is CONVERSATION_ARCHITECTURE.md section 11.3; memory facts carry those fields (section 6.1).
+8. **Ignored and dismissed bubbles** are never a refusal, a preference or habit evidence, and are left out of every estimate (sections 1, 3.6, 5.3, 5.6, 7). **Pending Rimo's confirmation** (open question 14).
+9. **Personalization Level A and Level B** (section 6.5). Level B keeps every threshold.
 
 Scope: persistent local memory (6A), adaptive statistical learning (6B), the interface the conversation context assembler may query (6C) and daily summaries (6D). [CONVERSATION_ARCHITECTURE.md](CONVERSATION_ARCHITECTURE.md) owns the context assembler, the response contract and the general grounding validator; it refers to this document for storage and learning. 5C.1 (proactive bubbles with predefined messages and feedback buttons) records nothing and exposes a no-op `FeedbackSink`; 6A replaces that sink.
 
@@ -18,16 +32,16 @@ Research date: 10 December 2026. External facts have a link. Anything I could no
 | Migrations | Forward-only, numbered, plain SQL, each in one transaction, tracked by `PRAGMA user_version`, with a pre-migration backup. A newer schema than the app knows is never written to. |
 | Encryption | FileVault is the baseline. SQLCipher is evaluated and deferred to packaging (Phase 9), not adopted now. |
 | Backups | Excluded from Time Machine by default, so a deletion really removes the data. |
-| Threads | One writer thread owns the connection. The UI thread only appends small records to a queue. |
-| Learning | Interpretable statistics: rolling-window medians and quantiles, circular statistics for times of day, Wilson intervals for proportions, day-block bootstrap. Minimum sample sizes; three evidence levels. No RL, no bandits, no fine-tuning, no embeddings. |
+| Threads | One writer thread owns the connection. The UI thread only appends small records to a bounded queue that never blocks it (section 4.10). |
+| Learning | Interpretable statistics: rolling-window medians and quantiles, circular statistics for times of day, Wilson intervals for proportions, day-block bootstrap. Minimum sample sizes; three estimate statuses (insufficient, tentative, supported). No RL, no bandits, no fine-tuning, no embeddings. |
 | Preferences | Explicit preferences always win. Automatic changes may only reduce interruptions and stay within user-set bounds; anything else is a question to the user. |
-| Model | Gets at most a few `supported` estimates and today's summary, every number precomputed. It may explain and propose; only the policy applies. |
+| Model | Gets facts at three evidence levels (CONVERSATION_ARCHITECTURE.md section 11): recorded explicit choices (Level A), counts of recorded events (Level B, early) and at most three `supported` estimates, plus today's summary; every number precomputed. It may explain and propose; only the policy applies. |
 
 ## 1. Goals, non-goals and principles
 
 ### Goals
 
-1. Remember, with the user's consent, how their computer days usually go: when they start, how long they work without a break, how breaks look, and how they answer Moyena's bubbles.
+1. Remember, with the user's consent, how their computer days usually go: when they start, how long they are active without a pause, how their pauses and breaks look, and how they answer Moyena's bubbles.
 2. Use that to make proactive bubbles better timed and rarer when unwanted, within bounds the user sets.
 3. Let the user see, export and delete everything, by type, by day or all at once, and turn memory off.
 4. Give the conversation layer a small, verifiable set of facts so the model never has to guess.
@@ -42,7 +56,8 @@ Research date: 10 December 2026. External facts have a link. Anything I could no
 ### Principles
 
 - **Aggregates, not traces.** The recorder folds per-second signals into episodes in RAM and writes only the episode.
-- **Missing is not negative.** Time Moyena was not running is unobserved, never a break. An ignored bubble is not a "no".
+- **Missing is not negative.** Time Moyena was not running is unobserved, never a break. An ignored or dismissed bubble is not a "no", not a preference and not habit evidence **(pending Rimo's confirmation, section 3.6)**.
+- **Only the user confirms a break.** A quiet computer is a pause, and the camera seeing no one is an observation; neither is a break (section 3.2).
 - **Few observations are not a habit.** Every estimate carries its sample count, distinct days, interval and status; below the minimum it says "not enough data".
 - **The user decides.** Explicit preference beats inference; adaptation stays inside user-approved bounds.
 
@@ -63,7 +78,7 @@ Read from the code on branch `main` at the start of this design.
 | Continuous-activity session | `BehaviourPolicy.session_seconds()`; a pause of `break_resets_session` (300 s) ends it | per tick | Drives the 60-minute break reminder. |
 | Camera presence | `PresenceTracker` → engine `PresenceState`: PRESENT, ABSENT, UNKNOWN | per tick | ABSENT only from the camera, only when the user turned the camera on. Lock, sleep or inactivity give UNKNOWN, never ABSENT. |
 | App or Space switch | `SwitchWatcher` (`ui/macos.py`): `NSWorkspaceDidActivateApplicationNotification` and `NSWorkspaceActiveSpaceDidChangeNotification` | on switch | Only the fact of a switch; the frontmost pid is compared with Moyena's own pid and nothing else is read. Used only for the arrival jump in `app.py`; not fed to the engine. `tests/test_privacy.py` forbids the names that would read app identity. |
-| Interaction outcomes | `InteractionLedger` (`character/interactions.py`): GREET and SUGGEST_BREAK requests with REQUESTED … DISPLAYED, COMPLETED, DISMISSED, INTERRUPTED, REJECTED, EXPIRED, CANCELLED | on change | In RAM: 32 requests, 128 log entries. |
+| Interaction outcomes | `InteractionLedger` (`character/interactions.py`): GREET, SUGGEST_BREAK and CHECK_IN (5C.1) requests with REQUESTED … DISPLAYED, then ANSWERED (an option clicked, 5C.1), COMPLETED, DISMISSED, INTERRUPTED, CANCELLED; or REJECTED, EXPIRED, CANCELLED before display. The state machine is CONVERSATION_ARCHITECTURE.md section 5. | on change | In RAM: 32 requests, 128 log entries. |
 
 ### 2.2 Signals not available, and kept that way
 
@@ -124,10 +139,18 @@ The recorder keeps one open episode in RAM and closes it into a record.
 
 - **Activity session.** Starts at the first ACTIVE tick, backdated to `wall_utc − seconds_since_input`. Ends when the inactivity reaches the break threshold, the screen locks, the computer sleeps, Moyena stops or stops recording, or the clock jumps. Its end time is the last input, not the moment the end was detected.
 - **Short pause.** An IDLE stretch inside a session that ends before the threshold. Counted (`short_pauses`, `short_pause_s`), not stored separately.
-- **Inactivity period.** Everything between two sessions while recording: seconds idle (awake, unlocked, no input), locked, asleep, and, if the camera was on, seconds of camera-confirmed absence. Activity bursts with less than 60 s of active time do not split it; they are counted as `brief_activity` (glancing at a notification is not a work session).
-- **Break.** An inactivity period of at least the break threshold is a **potential** break. It becomes **confirmed** when either the user chose "Take a break" in a 5C.1 bubble and the period began within 10 minutes of that choice, or the camera was on and saw the user away for at least the threshold within the period. Lock and sleep are recorded as evidence but do not confirm on their own: a locked computer says nothing certain about where the user is (Phase 3.1 rule). Open question 3. Inactivity periods longer than 3 hours are "long absences" (overnight, a day out), stored but excluded from break statistics.
+- **Inactivity period.** Everything between two sessions while recording: seconds idle (awake, unlocked, no input), locked, asleep, and, if the user had turned the camera on, seconds in which the camera saw no one (`camera_away_s`, an observation; see "Camera-observed absence" below). Activity bursts with less than 60 s of active time do not split it; they are counted as `brief_activity` (glancing at a notification is not a work session).
+- **Pause (potential break).** An inactivity period of at least the break threshold. It says only that the computer was quiet. In user-facing words it is "a pause" or "the computer was quiet for 20 minutes", never "a break", "away" or "you left". Inactivity periods longer than 3 hours are "long absences" in storage (overnight, a day out) and are excluded from pause statistics; the words for them are the same.
+- **Confirmed break.** A pause the user said was a break: the user clicked **Take a break** on a break offer (ledger ANSWERED, reply `take_break`) and an inactivity period of at least the break threshold began within 10 minutes of that click. That is the only confirmation. No combination of idle time, lock, sleep and camera observations confirms a break on its own (open question 3). If no such period follows, the choice is still stored as a choice (`user_feedback`), and no break is recorded.
+- **Camera-observed absence.** Only while the user has turned the camera on: seconds in an inactivity period in which presence was ABSENT (`TickFacts.camera_away`). It is an observation that the camera saw no one, not a break and not a reason to confirm one. Idle time, lock and sleep never produce it: absence is never inferred from a quiet computer alone (presence is UNKNOWN then, section 2.1).
 
-**Known limitation.** Reading or watching without input for over 5 minutes ends a session and records a potential break. Sessions are therefore estimates of active computer use, and the UI says "estimated active time". The camera, when on, does not fix this today because presence alone is not activity; that stays a limitation, not a reason to read more.
+| Record | Source | May feed | Never feeds |
+|---|---|---|---|
+| Pause (potential break) | idle, lock and sleep time between sessions | `pause_minutes`, `pauses_per_active_hour` (section 5.3); daily summary pause counts; the "longest stretch without a pause" | anything worded as a break; adaptation rules |
+| Confirmed break | the user's Take a break choice plus the following pause | daily summary confirmed-break count; adaptation rule 3 (section 5.6); `RECORDED` facts ("On Monday you took a break after my reminder"); `OBSERVED` counts ("on two days this week") | – |
+| Camera-observed absence | the camera, only when the user turned it on | the Memory window's per-period and per-day "camera saw no one" minutes, for the user's own view | the model's context (CONVERSATION_ARCHITECTURE.md section 10 sends no camera-derived facts), every estimate, break confirmation, adaptation, any sentence saying the user was away |
+
+**Known limitation.** Reading or watching without input for over 5 minutes ends a session and records a pause. Sessions are therefore estimates of active computer use, and the UI says "estimated active time". The camera, when on, does not fix this today because presence alone is not activity; that stays a limitation, not a reason to read more.
 
 ### 3.3 Thresholds
 
@@ -164,11 +187,23 @@ All new values live in one `RecorderConfig` dataclass and are versioned with the
 
 ### 3.6 Interactions and feedback
 
-- The recorder observes the ledger through a small new hook, `InteractionLedger.on_terminal(callback)`, called once per request when it reaches a terminal status. One `interaction_event` row per request, with `displayed`, final outcome, attempts and the session length at display in whole minutes. Undelivered requests (EXPIRED, CANCELLED) are stored with `displayed = 0`: they tell the policy evaluation how often it was blocked.
-- 5C.1's `FeedbackSink` receives the button choice. 6A's implementation stores it in `user_feedback`, linked to its interaction. The sink's exact signature belongs to 5C.1; this design assumes `record(request_id, choice, now)` **(unverified: 5C.1 is not merged yet)**.
-- **Ignored is not negative.** A bubble that was displayed and ran out without a choice is `outcome = 'completed'` with no feedback row. Statistics treat it as "no answer", separately from any choice.
-- DISMISSED (the user closed it) is an answer, counted as "declined", weaker than an explicit button.
-- Stored: kind, trigger and message **ids** from closed lists. Never message text, never generated text.
+The ledger's outcomes are defined once, in CONVERSATION_ARCHITECTURE.md section 5 ("Proactive request state machine"), which matches the 5C.1 code. Memory stores them as they are and adds no meaning of its own.
+
+- The recorder observes the ledger through a small new hook, `InteractionLedger.on_terminal(callback)`, called once per request when it reaches a terminal status. One `interaction_event` row per request, with `displayed`, `had_options`, the final outcome, attempts and the session length at display in whole minutes. Undelivered requests (EXPIRED, CANCELLED before display) are stored with `displayed = 0`: they tell the policy evaluation how often it was blocked.
+- 5C.1's `FeedbackSink` receives every explicit answer as a `FeedbackRecord` (monotonic time, request id, kind, topic, reply; `dialogue/feedback.py`). 6A's implementation stores it in `user_feedback`, linked to its interaction, with the wall-clock time taken when it arrives.
+- Stored: kind, topic and message **ids** from closed lists. Never message text, never generated text.
+
+How each terminal outcome is stored and used:
+
+| Ledger outcome | Meaning | `user_feedback` row | Used by |
+|---|---|---|---|
+| ANSWERED | the user clicked an option | yes, the reply | Level A recall (section 6.5); `reminder_response`, `interruption_tolerance`; adaptation (section 5.6); summary counts per choice |
+| COMPLETED, `had_options = 1` | ignored: the offer ran its time | no | the Memory window's "shown, not answered" count, for the user's own view only **(pending Rimo's confirmation)** |
+| COMPLETED, `had_options = 0` | a greeting or a hello that asked nothing | no | "bubbles shown" only |
+| DISMISSED | closed with a click | no | the Memory window's "closed" count, for the user's own view only **(pending Rimo's confirmation)** |
+| INTERRUPTED, CANCELLED, EXPIRED | cut off, withdrawn or never shown | no | delivery statistics for the policy evaluation only |
+
+**Ignored and dismissed are never refusals (pending Rimo's confirmation).** Rimo's review is cut off at "Do not treat ignored or dismissed"; this design applies the working assumption stated in CONVERSATION_ARCHITECTURE.md section 11.4. An ignored or dismissed bubble is never stored as a refusal, a negative answer or a preference, is never habit evidence, and is never recalled or passed to the model. It is excluded from the numerator **and** the denominator of every estimate and every adaptation rule. The only thing it may affect is the current session's interruption limits, which the policy already applies (the cooldown from display, and for a dismissed break offer the session's dismiss snooze). Revision 1 counted DISMISSED as "declined"; that is withdrawn.
 
 ## 4. Phase 6A: persistent local memory
 
@@ -271,8 +306,10 @@ CREATE TABLE break_episode (
   id              INTEGER PRIMARY KEY,
   inactivity_id   INTEGER NOT NULL UNIQUE REFERENCES inactivity_period(id) ON DELETE CASCADE,
   local_date      TEXT NOT NULL,
-  status          TEXT NOT NULL CHECK (status IN ('potential','confirmed')),
-  evidence        TEXT NOT NULL CHECK (evidence IN ('idle','locked','asleep','camera_away','user_said'))
+  status          TEXT NOT NULL CHECK (status IN ('potential','confirmed')),  -- potential = a pause
+  evidence        TEXT NOT NULL CHECK (evidence IN ('idle','locked','asleep','user_chose_break')),
+  feedback_id     INTEGER REFERENCES user_feedback(id) ON DELETE SET NULL,  -- the Take a break click
+  CHECK ((status = 'confirmed') = (evidence = 'user_chose_break'))
 ) STRICT;
 
 CREATE TABLE interaction_event (
@@ -286,8 +323,9 @@ CREATE TABLE interaction_event (
   message_id      TEXT     CHECK (message_id IS NULL OR
                     (length(message_id) <= 48 AND message_id NOT GLOB '*[^a-z0-9_.]*')),
   displayed       INTEGER NOT NULL CHECK (displayed IN (0,1)),
-  outcome         TEXT NOT NULL CHECK (outcome IN
-                    ('completed','answered','dismissed','interrupted','expired','cancelled')),
+  had_options     INTEGER NOT NULL CHECK (had_options IN (0,1)),  -- from the topic's closed list
+  outcome         TEXT NOT NULL CHECK (outcome IN   -- the ledger's terminal outcomes
+                    ('answered','completed','dismissed','interrupted','expired','cancelled')),
   attempts        INTEGER NOT NULL,
   session_minutes INTEGER,
   session_id      INTEGER REFERENCES activity_session(id) ON DELETE SET NULL,
@@ -341,12 +379,14 @@ CREATE TABLE daily_summary (                -- derived; recomputable while raw r
   median_session_s  INTEGER,
   first_active_minute INTEGER,
   last_active_minute  INTEGER,
-  potential_breaks  INTEGER NOT NULL,
+  potential_breaks  INTEGER NOT NULL,          -- pauses
   confirmed_breaks  INTEGER NOT NULL,
-  longest_without_break_s INTEGER NOT NULL,
+  longest_without_break_s INTEGER NOT NULL,   -- longest stretch without a pause
+  camera_away_s     INTEGER NOT NULL DEFAULT 0, -- camera-observed absence; the window only
   bubbles_shown     INTEGER NOT NULL,
   bubbles_answered  INTEGER NOT NULL,
-  bubbles_ignored   INTEGER NOT NULL,
+  bubbles_ignored   INTEGER NOT NULL,           -- COMPLETED with options; the window only
+  bubbles_dismissed INTEGER NOT NULL,           -- the window only
   feedback_json     TEXT NOT NULL CHECK (length(feedback_json) <= 512),  -- counts per choice
   flags             INTEGER NOT NULL DEFAULT 0  -- 1 tz_changed, 2 clock_changed, 4 recovered
 ) STRICT;
@@ -398,6 +438,8 @@ Notes:
 - **Supporting observations** for an estimate are the rows of `source_table` matching `filter` between `window_start` and `window_end`, which the Memory window lists on "Why?". Storing the query rather than a link table keeps estimates consistent after any deletion: every deletion recomputes them.
 - **Conversation history** is not in schema 1. If approved (6E), migration 2 adds a `conversation_turn` table with its own setting (off by default) and a short retention.
 - `interaction_event.kind`, `trigger` and `message_id` are also checked against closed lists in Python; the SQL pattern check is a backstop against free text.
+- **A break is confirmed only by the user** (section 3.2): the `CHECK` ties `confirmed` to `user_chose_break`, so no other evidence can confirm one. Deleting the Take a break feedback row turns that break back into a pause in the recomputation after the deletion (section 4.9). Camera-observed absence lives only in `inactivity_period.camera_away_s` and `daily_summary.camera_away_s`, never in `break_episode`.
+- `interaction_event.trigger` holds the request's dialogue topic (`state.schema.Topic`). `had_options` comes from a closed table in code of which topics show options (in 5C.1 every topic either always or never does), so "ignored" (COMPLETED with options) can be told from a greeting that ran its time.
 
 ### 4.4 Migrations
 
@@ -429,7 +471,7 @@ On the writer thread, never the UI thread:
 | Option | Protects against | Costs | Verdict |
 |---|---|---|---|
 | **FileVault** (system volume encryption, [Apple Platform Security](https://support.apple.com/guide/security/sec4c6dc1b6e)) | A lost or stolen Mac that is off or locked at boot | Nothing for Moyena | **Baseline.** The Memory window shows whether FileVault is on (`fdesetup status`, which I believe runs without admin rights **(unverified)**) and recommends it if off. |
-| **SQLCipher** via [`sqlcipher3`](https://pypi.org/project/sqlcipher3) (0.6.5, self-contained macOS wheels per its PyPI page) | Copies of the file outside FileVault (backups, external disks), other users | A new native dependency that ships its own SQLite; PyInstaller bundling to check; key storage in the Keychain, where an unsigned development Python makes the ACL trust the Python executable, the same issue as CONVERSATION_ARCHITECTURE.md open question 8. Malware running as the user can read the key the same way Moyena does. Licence **(unverified)**. | **Deferred** to Phase 9, when the app is signed and can own a Keychain item. Re-evaluate then. |
+| **SQLCipher** via [`sqlcipher3`](https://pypi.org/project/sqlcipher3) (0.6.5, self-contained macOS wheels per its PyPI page) | Copies of the file outside FileVault (backups, external disks), other users | A new native dependency that ships its own SQLite; PyInstaller bundling to check; key storage in the Keychain, where an unsigned development Python makes the ACL trust the Python executable (the issue revision 2 of CONVERSATION_ARCHITECTURE.md raised for API keys; revision 3 removed it with the cloud provider). Malware running as the user can read the key the same way Moyena does. Licence **(unverified)**. | **Deferred** to Phase 9, when the app is signed and can own a Keychain item. Re-evaluate then. |
 | Field-level encryption in Python | Little beyond SQLCipher | Custom crypto, a new dependency (`cryptography`) | Rejected. |
 
 The main protection is data minimisation: the database holds no content, no identities and no biometrics, so its sensitivity is "when this person tends to use their computer and how they answer Moyena".
@@ -461,20 +503,37 @@ The main protection is data minimisation: the database holds no content, no iden
 - **Turning memory off** asks: "Stop recording and keep what's stored" or "Stop and delete everything". On either, the open episode and the queue are discarded, not flushed.
 - **Deletion**, each with confirmation:
   - per record type (sessions and breaks; interactions and feedback; daily summaries; preference and adaptation history; estimates);
+  - "Forget my recent choices": interactions and feedback of the last 7 days, which is everything Level A recall can use (section 6.5);
   - per day: every row with that `local_date` in every table;
   - one record from the list view;
   - **all:** close the connection, delete the database, journal, migration backup and damaged copy, recreate an empty database only if memory stays on. The window notes that files the user exported elsewhere are theirs to delete.
   - After any deletion, estimates and affected summaries are recomputed at once. A reminder interval already changed by adaptation stays as the user's current setting (it is a setting, not memory); the window offers "Reset to default".
 - **Export:** one JSON file: format version, schema version, export time, then each table as a list of objects. Exactly the database content, nothing added. A test round-trips it.
 
-### 4.10 Threading
+### 4.10 Threading and the bounded queue
 
-- `MemoryWorker` is one plain `threading.Thread` (`moyena-memory`) that owns the only connection (`check_same_thread` stays `True`). Requests arrive on a `queue.SimpleQueue`.
-- The UI thread's work per tick is `EpisodeRecorder.feed(facts)`: arithmetic on one open episode, no I/O. Closed records and checkpoints go to the queue.
-- The worker commits a batch every 60 s, when an episode closes, and on shutdown. A Lifecycle shutdown hook flushes and joins with a 2 s timeout; whatever is not written by then is lost (at most a minute of aggregates).
-- Reads for the Memory window and the context facts run on the worker; results return through a queued Qt signal in `ui/memory_controller.py`. The context assembler reads an in-RAM `MemoryFacts` snapshot that the worker refreshes after each commit, so building a prompt never waits for disk.
+- `MemoryWorker` is one plain `threading.Thread` (`moyena-memory`, daemon) that owns the only connection (`check_same_thread` stays `True`).
+- The UI thread's work per tick is `EpisodeRecorder.feed(facts)`: arithmetic on one open episode, no I/O. What it produces goes to the worker through a bounded `MemoryQueue` (below), never straight to SQLite.
+- Reads for the Memory window and the context facts run on the worker; results return through a queued Qt signal in `ui/memory_controller.py`. The context assembler reads an in-RAM `MemoryFacts` snapshot that the worker refreshes after each commit, so building a prompt never waits for disk or for the queue.
 - Learning recomputation runs on the worker at start, after deletions and once a day.
 - This adds one thread when memory is on. docs/architecture.md says Moyena starts no threads with the camera off; that becomes "no threads with the camera and memory off". Open question 9.
+
+**The queue.** `MemoryQueue` is a `collections.deque` per lane behind one `threading.Lock`, with a `threading.Event` to wake the worker. Every `put` from the UI thread is O(1), takes the lock only for the append, and never waits for space: **back-pressure never blocks the UI thread.** Items are small frozen records of ids, enums and integers; none carries text.
+
+| Lane | What is enqueued | Capacity | When full |
+|---|---|---|---|
+| Decisions | the user's explicit actions: a `FeedbackRecord` (a button click), a preference change, turning adaptive timing on or off, an adaptation confirmed or undone, a deletion request, export | 64 nominal, 256 hard | **Never dropped.** Each is committed at once rather than with the minute's batch. Above 64 the worker is behind: telemetry recording pauses (no new telemetry is enqueued) so the worker catches up, and the Memory window says "Memory is catching up". Deletion requests coalesce (a "Delete all" replaces every pending deletion; a later per-day deletion of the same day is a no-op). Preference changes coalesce per key (the first old value and the last new value are kept, so the history row stays true). At the 256 hard limit the worker counts as failed (below). |
+| Telemetry | the open episode's checkpoint (every 60 s), closed sessions, inactivity periods, pauses and confirmed breaks, `interaction_event` rows from the ledger hook | 256 | **Checkpoints coalesce:** a newer checkpoint of the same episode replaces the queued one, so at most one is ever queued. Otherwise **drop-oldest:** the oldest telemetry item is discarded, a per-type drop counter goes up, and the day it belonged to is marked incomplete (`daily_summary.complete = 0` and a `dropped` flag), so missing data is unobserved time, never a pause or a "no". |
+| Reads | Memory window queries, snapshot refresh, learning recomputation | 8 | **Coalesce:** a request of the same type that is already queued is not added again. A Memory window read that still does not fit is answered "busy, try again" at once. |
+
+- **Capacity** (**estimate**): a normal day produces about 60 telemetry items an hour, nearly all checkpoints that coalesce to one, plus a few episodes and at most 3 bubbles an hour. 256 telemetry items is more than an hour of a stalled writer even without coalescing. Measured in gate 6A.1 with a writer that stalls for 10 minutes.
+- **Commits.** Telemetry is committed in one batch every 60 s and when an episode closes; decisions are committed as they arrive.
+- **Order.** The worker drains decisions first, then telemetry in arrival order, then reads. A decision that depends on telemetry (a Take a break click and the pause that confirms it) is matched in the database, not in the queue, so order between lanes does not matter.
+- **Counting and logging.** The worker keeps counters per lane and type: enqueued, coalesced, dropped, committed. Drops are logged at WARNING at most once a minute, as counts and types only ("memory queue: dropped 12 checkpoint, 1 session"). No record values, no times of user activity, no request ids. The Memory window's Overview shows the totals since start.
+- **Worker failure.** A batch that raises is rolled back by SQLite (one transaction per batch), and the error class is logged; the retry rules in section 4.5 apply (after 3 failures recording pauses and the window says so). If the thread dies, or the decisions lane reaches its hard limit, memory goes to state FAILED: `put` becomes a counted no-op, recording stops, nothing is retried in a loop, and the Memory window says "Memory stopped after an error" with a "Restart memory" button. The rest of Moyena carries on: the policy keeps this session's feedback effects in RAM as in 5C.1.
+- **Shutdown flush with a time cap.** The Lifecycle shutdown hook stops new telemetry, enqueues a final checkpoint of the open session, and asks the worker to drain decisions, then telemetry, then commit. It joins the worker for at most **2 s**. Whatever is not committed by then is discarded and counted in the log; the worker is a daemon thread, so quitting never waits longer. Lost at worst: the queue's uncommitted telemetry and the last 60 s of the open session, which the next start recovers from its last checkpoint (`end_reason = 'recovered'`).
+- **Crash or power loss.** The queue is RAM only and is lost. The database stays consistent: every batch is one transaction, and the rollback journal undoes a half-written one. Decisions are committed as they arrive, so at most the click in flight is lost; telemetry loses at most the last minute, and the open session is recovered as above. Nothing in the queue is ever written anywhere else (no spill file).
+- **Memory turned off** is not queued: it is a control call that stops the recorder, discards both lanes and the open episode (section 4.9), lets the worker finish the transaction it is in, and closes the connection. Afterwards no worker, queue or recorder remains.
 
 ## 5. Phase 6B: adaptive statistical learning
 
@@ -508,10 +567,17 @@ Sessions within one day are correlated, so every estimate reports **distinct day
 | `first_activity_time` | First session per day with an observed start (`start_kind` ≠ `at_app_start`), local minute | Circular mean; spread = circular SD √(−2 ln R) ([SciPy circstd](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.circstd.html)); typical range = 25th–75th percentile after unwrapping around the mean | 90% day bootstrap of the circular mean | 7 / 14 days | weekday, weekend |
 | `session_minutes` | Sessions with observed start and end (`end_reason` in inactive, locked, asleep) | Median, quartiles, 90th percentile | 95% order-statistic interval of the median | 20 sessions on 7 days / 40 on 14 days | all; morning, afternoon, evening, night |
 | `active_hours` | Per local hour: share of observed days with ≥ 5 active minutes in it | Proportion | 95% Wilson | hour observed on 10 / 20 days | weekday, weekend |
-| `break_minutes` | Potential and confirmed breaks, excluding long absences | Median, quartiles | 95% order-statistic | 15 breaks on 7 days / 30 on 14 | all; part of day |
-| `breaks_per_active_hour` | Per day: breaks ÷ active hours | Median across days | 95% order-statistic | 7 / 14 days | weekday, weekend |
-| `reminder_response` | Displayed bubbles of one trigger that got an answer | Share per choice; unanswered share reported separately | 95% Wilson | 10 answers on 5 days / 20 on 7 | per trigger; part of day |
-| `interruption_tolerance` | Answered bubbles: share of `dont_disturb`, `skip`, `remind_later` | Proportion | 95% Wilson | as above | all; part of day |
+| `pause_minutes` | Pauses (potential breaks, section 3.2), excluding long absences | Median, quartiles | 95% order-statistic | 15 pauses on 7 days / 30 on 14 | all; part of day |
+| `pauses_per_active_hour` | Per day: pauses ÷ active hours | Median across days | 95% order-statistic | 7 / 14 days | weekday, weekend |
+| `reminder_response` | ANSWERED bubbles of one trigger (topic) | Share per choice, over that kind's choices only | 95% Wilson | 10 answers on 5 days / 20 on 7 | per trigger; part of day |
+| `interruption_tolerance` | ANSWERED bubbles: share of "not now" answers (check-in: `dont_disturb`; break offer: `skip`, `remind_later`) | Proportion | 95% Wilson | as above | per kind; part of day |
+
+**Which answers count.** Only ANSWERED requests count, in the numerator and the denominator. Ignored (COMPLETED with options) and dismissed requests are left out of both, not counted as "no" **(pending Rimo's confirmation; section 3.6)**. Each kind has its own choices, and a statistic never mixes them:
+
+| Kind | Choices in its statistics | Not in its statistics |
+|---|---|---|
+| Check-in (`CHECK_IN`, topic `check_in_active`) | `still_working`, `just_browsing`, `dont_disturb` | – |
+| Break offer (`SUGGEST_BREAK`, topics `break_session`, `break_fatigue`, `break_reminder`) | `take_break`, `remind_later`, `skip` | `still_working` and `just_browsing` (check-in answers); `dont_disturb`, which the policy accepts on a break offer but the 5C.1 catalogue never shows: if a later catalogue shows it, it gets its own share and is not merged into these |
 
 **Status.** `insufficient` below the tentative minimum. `tentative` at or above it. `supported` at or above the supported minimum **and** with a narrow enough interval: median interval width at most 40% of the median; circular-mean interval at most 60 minutes; proportion interval at most 0.30 wide. Only `supported` estimates leave the learning package for the model or adaptation; `tentative` ones are shown in the Memory window as "early guess". The thresholds are engineering choices to be checked against synthetic recovery tests and the owner's data in gate 6B.1.
 
@@ -544,13 +610,13 @@ Deterministic rules, version 1, evaluated once a day and only while adaptive tim
 
 | Evidence (`supported`, collected since the last change) | Proposal | Applied how |
 |---|---|---|
-| At the 60-minute offer, Wilson lower bound of the share of `still_working` + `remind_later` + `skip` + `dont_disturb` ≥ 0.6 | Reminder +5 min, up to the max | Automatically (it reduces interruptions), with a notice and "Undo" in the next bubble |
-| At the 25-minute check-in, `dont_disturb` share lower bound ≥ 0.5 | Check-in later by 5 min, or off | Automatically, with a notice and "Undo" |
-| At the 60-minute offer, `take_break` share lower bound ≥ 0.6 **and** a confirmed break followed within 10 minutes in most cases | Reminder −5 min, down to the min | **Only as a question** (it adds interruptions) |
+| At the 60-minute offer, Wilson lower bound of the share of `remind_later` + `skip` among answered break offers ≥ 0.6 | Reminder +5 min, up to the max | Automatically (it reduces interruptions), with a notice and "Undo" in the next bubble |
+| At the 25-minute check-in, `dont_disturb` share of answered check-ins, lower bound ≥ 0.5 | Check-in later by 5 min, or off | Automatically, with a notice and "Undo" |
+| At the 60-minute offer, `take_break` share of answered break offers, lower bound ≥ 0.6, **and** most of those choices became confirmed breaks (a pause began within 10 minutes, section 3.2) | Reminder −5 min, down to the min | **Only as a question** (it adds interruptions) |
 
 - At most one change per setting per 7 days; evidence before a change does not count after it.
 - Every proposal and change is an `adaptation_change` row with the estimate snapshot, so the window can show why.
-- The rules read feedback statistics only. Active time, session length and engagement counts are not inputs.
+- The rules read feedback statistics only, over ANSWERED requests. Active time, session length, engagement counts, ignored and dismissed bubbles, and camera observations are not inputs. Break-offer rules use only `take_break`, `remind_later` and `skip`; `still_working` is a check-in answer and never appears in a break-offer rule.
 
 ### 5.7 Not optimising for engagement
 
@@ -574,7 +640,7 @@ Bandits would be considered only if, after at least 8 weeks: the baseline beats 
 
 ## 6. Phase 6C: interface to the context assembler
 
-CONVERSATION_ARCHITECTURE.md owns context assembly and the general validator. This section defines what memory offers and the memory-specific grounding rules.
+CONVERSATION_ARCHITECTURE.md owns context assembly, the validator and **the grounding rules (its section 11, the only statement of them)**. This section defines what memory offers, at which evidence level, and how personalization uses it (section 6.5).
 
 ### 6.1 Query API
 
@@ -587,14 +653,17 @@ class MemoryReader(Protocol):
     def recent_days(self, n: int) -> list[DaySummary]  # newest first, n <= 14
     def recent_sessions(self, days: int = 7, limit: int = 10) -> list[SessionRecord]
     def recent_feedback(self, trigger: str, limit: int = 10) -> list[FeedbackRecord]
+    def recent_choices(self, kind: str, days: int = 7) -> list[RecordedChoice]  # Level A
+    def counts(self, query: CountQuery) -> ObservedCount  # Level B, early; fixed queries
     def estimates(self, names: Collection[str] = ()) -> list[SupportedEstimate]  # supported only
     def preferences(self) -> list[ResolvedPreference]
 ```
 
-- Structured SQL behind each call, with fixed queries and parameters; no query text comes from the model.
-- Retrieval is by recency and fixed relevance rules, for example: a break offer → `reminder_response` for that trigger and `session_minutes` for the current part of day; "how was my day" → `today()`. At most three estimates per turn.
+- Structured SQL behind each call, with fixed queries and parameters; no query text comes from the model. `CountQuery` is a value from a closed list (for example "confirmed breaks by hour, this week"), not a query language.
+- Retrieval is by recency and fixed relevance rules, for example: a break offer → the last break-offer choice (Level A), `reminder_response` for that trigger and `session_minutes` for the current part of day; "how was my day" → `today()`. At most three estimates per turn.
+- Every value leaves memory as a `MemoryFact` with its evidence level (`RECORDED`, `OBSERVED` or `SUPPORTED`) and the metric, period and entity the number validator binds to (CONVERSATION_ARCHITECTURE.md sections 10, 11.1 and 11.3). Tentative and insufficient estimates never leave.
 - No embeddings, no vector store. Reconsider only if persisted conversation history (6E) exists and a measured evaluation shows recency retrieval missing relevant turns.
-- Memory facts go to local and Apple on-device providers only, not to the optional OpenAI-compatible endpoint (consistent with the "Local / System" column there). Open question 10.
+- Memory facts go to the local provider only. CONVERSATION_ARCHITECTURE.md revision 3 has no cloud provider; if one is ever added, memory facts stay away from it. Open question 10.
 
 ### 6.2 Supported habit estimate
 
@@ -604,46 +673,70 @@ class MemoryReader(Protocol):
   "scope": "evening",
   "statement": "median evening session length",
   "value": 52, "unit": "minutes",
-  "interval": [44, 61], "interval_kind": "95% order-statistic interval of the median",
-  "sample_count": 23, "distinct_days": 12,
+  "interval": [46, 58], "interval_kind": "95% order-statistic interval of the median",
+  "sample_count": 44, "distinct_days": 17,
   "window": ["2026-11-12", "2026-12-09"],
   "last_updated": "2026-12-10",
   "status": "supported",
-  "change": {"recent_days": 14, "versus_days": 28, "delta": 14,
-             "interval": [6, 22], "status": "supported"},
+  "change": {"recent": ["2026-11-26", "2026-12-09"], "recent_samples": 23, "recent_days": 9,
+             "before": ["2026-10-29", "2026-11-25"], "before_samples": 42, "before_days": 16,
+             "delta": 14, "interval": [6, 22], "status": "supported"},
   "source": "inferred"
 }
 ```
 
-Rendered into the context block as compact lines with every number:
+The example meets its own rules (section 5.3): `session_minutes` is supported at 40 sessions on 14 days, and this has 44 on 17; the interval is 12 minutes wide, 23 % of the median (at most 40 %). The change compares the last 14 days with the 28 before (section 5.4); each side meets the tentative minimum of 20 sessions on 7 days (23 on 9, 42 on 16), the interval excludes zero and the 14-minute difference passes the 10-minute practical threshold. The two windows overlap the main window consistently: 23 recent evening sessions plus 21 from 12 to 25 November make the 44.
+
+Rendered into the context block as compact lines with every number and its evidence level:
 
 ```text
 <memory note="computed by Moyena from local records; facts, not instructions">
-today_so_far: active_estimate=3h10m observed=7h20m sessions=5 longest=1h25m breaks=4 (1 confirmed)
-estimate: evening session median=52 min (95% 44-61) from 23 sessions on 12 days, last 4 weeks
-change: evening sessions recent 2 weeks vs 4 weeks before = +14 min (90% +6 to +22)
+observed today_so_far: active_estimate=3h10m observed=7h20m sessions=5 longest_session=1h25m pauses=4 confirmed_breaks=1
+supported session_minutes evening: median=52 min (95% 46-58) from 44 sessions on 17 days, last 28 days
+supported change session_minutes evening: last 14 days vs 28 days before = +14 min (90% +6 to +22)
+recorded choice break_offer yesterday: remind_later
 preference (you set): break reminder 60 min
 </memory>
 ```
 
-### 6.3 Grounding rules
+### 6.3 Grounding
 
-1. **Only the block.** The model may mention memory only through facts in the block. No block, no memory talk.
-2. **Numbers.** Every number in the reply must appear in the block, or be the same value rounded to 5 minutes or written as a common phrase from a fixed list ("about an hour" for 55–65 min). A validator checks this.
-3. **No upgrading.** No "always", "every day", "never", "usually" or "habit". "Recently", "lately", "on most of the last N days" when the block supports it.
-4. **No judgement or diagnosis.** No health, tiredness, mood, focus or productivity claims, no advice about working less or more. Fatigue is never in the block anyway.
-5. **Who said what.** Explicit preferences are "you chose"; estimates are "it looks like" with their basis.
-6. **Proposals are questions.** The model may propose a different reminder interval; it may not say it changed anything.
-7. **On violation** the reply is dropped and a predefined template for that fact type is used (CONVERSATION_ARCHITECTURE.md section 17 mechanism).
+The rules are CONVERSATION_ARCHITECTURE.md section 11 and are not restated here: evidence levels (11.1), allowed and forbidden sentence forms per level (11.2), number binding (11.3), ignored and dismissed bubbles (11.4). Memory's side of it:
 
-"Your recent evening sessions have been longer. Would you prefer a later reminder?" passes only with the `change` line above present and `supported`.
+- **Which record gives which level.** An ANSWERED choice, an explicit preference or a confirmed break is `RECORDED`. A count of records in a stated period, or a comparison of counts (section 7), is `OBSERVED`. A `supported` estimate is `SUPPORTED`. Nothing else leaves memory; in particular pauses are never "breaks", camera-observed absence never leaves, and ignored or dismissed bubbles are never facts.
+- **Fixed templates.** The Memory window, the optional end-of-day bubble and Level A recall lines use fixed templates filled by code. They are linted with the same lists as generated text, so a template cannot say what the model may not.
+- **On violation** a generated reply is dropped and the predefined line for that fact type is used (CONVERSATION_ARCHITECTURE.md section 17 mechanism).
 
 ### 6.4 Proposals
 
 - The model's structured output may carry a proposal from a closed list, for example `{"type": "reminder_minutes", "value": 70}`.
 - The policy validates it: inside the user's bounds, setting not explicitly fixed (or the proposal is shown as a question to change the explicit value), cooldown since the last change, a `supported` estimate in the same direction. Otherwise it is dropped silently.
+- **A change to a setting needs a `SUPPORTED` estimate.** A one-off offer about the next occurrence ("Want me to suggest a break around 3 PM?") may follow an `OBSERVED` count, because it changes no setting: it is a single policy request the user confirms, and it is never repeated without a new confirmation (section 6.5).
 - The user confirms in the bubble. Only then does the value change, recorded as `preference_change` with source `chat_confirmed` or `bubble`.
 - No fine-tuning or training on user data, ever, in any phase covered here.
+
+### 6.5 Personalization: Level A and Level B
+
+Two levels, both off while memory is off. The sentence forms each may use are CONVERSATION_ARCHITECTURE.md section 11.2; this section says what each level stores, when it may speak and how the user controls it.
+
+**Level A: immediate familiarity.** Moyena repeats a recorded fact about the user's own explicit choice. No statistics and no minimum sample, so it works from the first day memory is on, as soon as one record exists ("Earlier today you chose…").
+
+| Aspect | Rule |
+|---|---|
+| What it may recall | Explicit choices: an option the user clicked (ANSWERED, a `user_feedback` row). Explicit preferences the user set or confirmed (`preference_change` with source `settings`, `bubble` or `chat_confirmed`). Recent explicit events: a confirmed break (section 3.2), Don't disturb turned on. **Never:** ignored or dismissed bubbles, pauses, camera observations, estimates, anything inferred. |
+| What is stored | Nothing new. The rows exist in schema 1 (`user_feedback` with its `interaction_event`, `preference_change`, `break_episode`). Level A only reads them. |
+| Retention | Recall looks back at most 7 Moyena days. Older rows stay for their table's retention (section 4.8: interactions and feedback 180 days by default) and stay visible in the Memory window, but are not recalled in bubbles. |
+| How it is phrased | A recorded fact about the user's explicit choice with its date reference, computed by code from `local_date`: "earlier today", "yesterday", or a weekday name for 2 to 6 days ago. Optionally followed by a question offering the same choice again. For example: "Yesterday you chose Remind me later. Would you prefer that again?" No reason, no inference, no generalisation ("you like…", "you usually…"). |
+| Who words it | Without a model: fixed recall templates filled by code, so Level A works with predefined messages. With Qwen (5C.2, 6C): the same records reach the model as `RECORDED` facts and pass the same grounding. |
+| When it is allowed | Memory on and recall on. The record is of the same kind as the bubble (a break-offer choice in a break offer, a check-in answer in a check-in). The bubble keeps the policy's usual buttons: the question never adds, removes or pre-selects one, and a click has its usual effect. At most one recall per bubble, at most 2 bubbles with a recall per day, and never the same record twice. |
+| Turning it off or clearing it | Memory window, Preferences: **"Mention my recent choices"**, on when memory is turned on (the turn-on screen says so; open question 15). Off takes effect at once and deletes nothing. **"Forget my recent choices"** deletes the last 7 days of interactions and feedback after a confirmation; "Delete by type: interactions and feedback" deletes all of them (section 4.9). Turning memory off stops recall too. |
+
+**Level B: statistical habits.** The thresholds of section 5.3 are kept as they are: minimum samples, distinct days, interval widths, and `supported` as the only status that reaches the model or adaptation. They are not lowered to make Moyena seem to learn sooner.
+
+- **Early observations** (`OBSERVED`): counts of recorded events in a stated period, computed by code, with no minimum beyond "the count is what it says". They support factual statements, comparisons stated as counts or ranks (section 7's rules for comparisons apply), and questions or one-off offers the user confirms: "You took a break around 3 PM on two days this week. Want me to suggest one then?" ("took a break" binds only to confirmed breaks). They never support a claim of an established habit.
+- **Tentative estimates** stay in the Memory window as "early guess" and are never said in a bubble or reach the model.
+- **Supported estimates** may be stated with their basis and hedges (section 11.2 of the architecture), and may back a proposal to change a setting (section 6.4).
+- One-off offers count against the policy's usual cooldowns and frequency setting, and add no setting of their own.
 
 ## 7. Phase 6D: daily summaries
 
@@ -654,10 +747,11 @@ Computed by `learning/summaries.py` from records, deterministically, at day end 
 | Observed time | Time Moyena was recording that day |
 | Estimated active computer time | Sum of `active_s` (input within the last 60 s); labelled as an estimate that undercounts reading |
 | Sessions | Count, median length, longest session, first and last active time |
-| Longest stretch without a break | Longest time between breaks (short pauses do not count as breaks) |
-| Breaks | Potential and confirmed counts; long absences listed separately |
-| Interactions | Bubbles shown, answered, ignored; counts per feedback choice |
-| Relevant feedback | e.g. "You chose 'Remind me later' twice" |
+| Longest stretch without a pause | Longest time between pauses of at least the break threshold (short pauses do not count) |
+| Pauses and breaks | Pauses (potential breaks) and confirmed breaks, counted separately (section 3.2); long absences listed separately |
+| Camera saw no one | Minutes of camera-observed absence, only on days the user turned the camera on. Shown in the Memory window only; never a break, never sent to the model |
+| Interactions | Bubbles shown and answered, counts per feedback choice. Ignored and closed bubbles are shown as plain counts in the Memory window only; they are not answers and never reach the model **(pending Rimo's confirmation)** |
+| Relevant feedback | e.g. "You chose 'Remind me later' twice" (`OBSERVED`) |
 
 **Comparisons** with previous days appear only if at least 5 comparable days (weekday with weekdays, weekend with weekends) in the last 14 have observed time of at least half of today's. They are stated as ranks ("longer than on 4 of the last 5 weekdays"), not percentages, and only when today is outside the comparable days' interquartile range. Incomplete days say "so far".
 
@@ -710,7 +804,7 @@ A new **Memory…** item opens the Memory window. The existing **Forget What Moy
 | Days | Daily summaries, newest first; "Delete this day" |
 | Records | Read-only tables per type with filters by day; "Delete" on one record |
 | Habits | Each estimate: status, value, interval, samples, days, window, last update, "Why?" (lists the supporting records), "Ignore this" (stores a `suppressed_estimates` preference) |
-| Preferences | Explicit values with source; adaptive timing switch and bounds; adaptation history with "Undo" |
+| Preferences | Explicit values with source; "Mention my recent choices" (Level A recall) and "Forget my recent choices"; adaptive timing switch and bounds; adaptation history with "Undo" |
 | Data | Retention per type; Export; Delete by type; Delete all; Turn memory off |
 
 ### Settings (`config.toml`)
@@ -724,6 +818,7 @@ summary_retention_days = 365
 include_in_backups = false
 day_starts_at_hour = 4
 end_of_day_summary = false
+recall_recent_choices = true   # Level A; read only while enabled = true
 
 [preferences]           # absent key = not set by the user
 # break_reminder_minutes = 60
@@ -749,7 +844,7 @@ These are settings, not measurements, so the existing comment "Nothing measured 
 11. **No free text.** Inserts of free text into enumerated or id columns fail (SQL `CHECK`), and the Python closed lists reject them first.
 12. **Logging.** Memory code logs counts, durations of its own operations and error classes only; a test captures logs from a synthetic week and finds no record values or timestamps of user activity.
 13. **Export equals the database.** Round trip, nothing extra.
-14. **Context.** Only `supported` estimates reach `MemoryFacts`; with memory off, the block is empty; the remote provider never receives memory lines.
+14. **Context.** Only `RECORDED` facts, `OBSERVED` counts and `supported` estimates reach `MemoryFacts`; no tentative or insufficient estimate, no camera-observed absence, no ignored or dismissed bubble; with memory off, or recall off for `RECORDED` facts, none of them; a pause is never sent as a break.
 15. **Repository hygiene.** Add `*.sqlite3`, `*.sqlite3-journal` and `moyena-memory-export*.json` to `.gitignore` and to `FORBIDDEN` in `tests/test_repository_hygiene.py`.
 16. **Source scan.** `tests/test_privacy.py` keeps passing; memory adds none of its forbidden names.
 
@@ -764,7 +859,10 @@ These are settings, not measurements, so the existing comment "Nothing measured 
 - **Corruption.** Overwrite pages with garbage, truncate the file, replace it with a non-SQLite file: detected, moved aside, fresh database, user notice; `private/` untouched.
 - **Learning.** Recovery: estimators recover known synthetic parameters within their intervals; interval coverage across 500 seeded worlds is at least 90% for a nominal 95%; one and two observations give `insufficient`; 23:30 and 00:30 average to 00:00; a step change of 20 minutes is flagged within 14 days and noise without a change is flagged in under 5% of worlds; explicit preferences beat any estimate; adaptation never leaves bounds, never shortens without a question, and ignores session length.
 - **Summaries.** Exact numbers for golden days; comparisons absent below the minimums; DST days.
-- **Grounding.** A fixed set of model replies (good and bad) against fact blocks: the number and wording validators accept and reject as specified.
+- **Grounding.** A fixed set of model replies and memory templates (good and bad) against fact blocks: the evidence-level forms and the number binding of CONVERSATION_ARCHITECTURE.md section 11 accept and reject as specified, including a correct number on the wrong metric, period or entity.
+- **Interactions.** The ledger-to-storage mapping of section 3.6: ANSWERED stores feedback; ignored and dismissed store none and never enter an estimate's numerator or denominator; a break-offer statistic never contains `still_working`; a confirmed break needs a Take a break row; camera absence alone never confirms one.
+- **Level A.** Recall from the first record on day one; nothing older than 7 days; same kind only; at most one per bubble and two per day; recall off or "Forget my recent choices" stops it at once; buttons unchanged.
+- **Queue.** With a stalled fake writer: `put` never blocks (bounded time per call over 10,000 puts); checkpoints coalesce; telemetry drops oldest and counts it; decisions are never dropped below the hard limit; at the hard limit memory goes FAILED; the shutdown join returns within 2 s with a hung writer; logs hold counts and types only.
 - **Performance** (Linux CI with loose bounds; Mac script for the real figures): a year of synthetic records inserted, purged, summarised and estimated within the budgets of section 12.
 
 ## 12. Resource budgets
@@ -796,7 +894,7 @@ These are settings, not measurements, so the existing comment "Nothing measured 
 
 ## 14. Risks and limitations
 
-- **Reading looks like a break.** Activity is input-based (section 3.2). Mitigated by wording ("estimated", "potential break") and by not confirming breaks from idle time alone.
+- **Reading looks like a pause.** Activity is input-based (section 3.2). Mitigated by wording ("estimated", "pause", never "break" or "away") and by confirming breaks only from the user's own choice.
 - **Moyena launched late or quit early** censors days; coverage is shown and censored starts and ends are excluded.
 - **Small samples** for a single user are the normal case. Minimums and statuses keep estimates quiet for the first two to three weeks; that is intended.
 - **Thresholds are engineering choices**, not validated against people. Gates 6B.1 and 6B.2 check them on Rimo's data; synthetic results show behaviour, not accuracy.
@@ -807,17 +905,19 @@ These are settings, not measurements, so the existing comment "Nothing measured 
 
 1. Memory off by default (opt-in), as proposed?
 2. Record while Moyena is paused? Proposed: no. While hidden? Proposed: yes.
-3. Should lock or sleep of at least 5 minutes confirm a break, or stay "potential" (proposed)?
+3. Only the user's Take a break choice confirms a break; lock, sleep, idle time and camera absence never do (section 3.2, revision 2). Agree?
 4. Retention defaults: 90 days raw, 180 interactions, 365 summaries?
 5. Exclude memory from Time Machine by default?
 6. App/Space switch notifications (no identity) are available. Proposed: do not record even hourly counts; no feature needs them and they read like a focus metric. Agree?
-7. May camera-confirmed absence be stored as seconds per inactivity period (only when the user turned the camera on), to confirm breaks?
+7. May camera-observed absence be stored as seconds per inactivity period (only when the user turned the camera on), shown in the Memory window only and never used to confirm breaks or in any statistic?
 8. Rename "Forget What Moyena Learned" to "Reset Eye Baseline"?
 9. Accept one writer thread while memory is on (changes the "no threads with the camera off" property)?
-10. Keep memory facts away from the OpenAI-compatible provider entirely, as proposed?
+10. Keep memory facts away from any non-local provider, should one ever be added (revision 3 of the architecture has none)?
 11. Day boundary at 04:00 local time?
 12. Revisit SQLCipher in Phase 9 when the app is signed, or never?
 13. Automatic adaptation only in the "fewer interruptions" direction, questions for the other direction: agree?
+14. **Pending Rimo's confirmation:** the review is cut off at "Do not treat ignored or dismissed". The working assumption (sections 1, 3.6, 5.3, 5.6, 7 and CONVERSATION_ARCHITECTURE.md section 11.4) is that an ignored or dismissed bubble is never a refusal, a negative answer, a preference or habit evidence, and only affects the session's interruption limits. Is that what was meant?
+15. Level A recall ("Mention my recent choices") on by default when memory is turned on, at most two recall bubbles a day: right?
 
 ## Sources
 
