@@ -92,16 +92,16 @@ Nothing about the user is written to disk today. `config.toml` holds settings an
 ```python
 @dataclass(frozen=True, slots=True)
 class TickFacts:
-    mono: float                    # time.monotonic()
-    wall_utc: float                # time.time()
-    utc_offset_min: int            # time.localtime().tm_gmtoff // 60
-    activity: str                  # "active" | "idle" | "unknown"
-    computer: str                  # "available" | "locked" | "sleeping" | "unknown"
+    mono: float  # time.monotonic()
+    wall_utc: float  # time.time()
+    utc_offset_min: int  # time.localtime().tm_gmtoff // 60
+    activity: str  # "active" | "idle" | "unknown"
+    computer: str  # "available" | "locked" | "sleeping" | "unknown"
     seconds_since_input: float | None
-    woke_after_s: float | None     # set on the tick that saw a wake
-    camera_on: bool                # camera sensor AVAILABLE
-    camera_away: bool              # camera on and presence ABSENT
-    recording: bool                # memory on, app not paused (section 3.5)
+    woke_after_s: float | None  # set on the tick that saw a wake
+    camera_on: bool  # camera sensor AVAILABLE
+    camera_away: bool  # camera on and presence ABSENT
+    recording: bool  # memory on, app not paused (section 3.5)
 ```
 
 That is the whole input. No fatigue, baseline, evidence window or observation can pass through it; a test pins the field set.
