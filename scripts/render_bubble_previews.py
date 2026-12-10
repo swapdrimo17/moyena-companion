@@ -314,6 +314,11 @@ def comparison(stage: Stage, reference: Path) -> QImage:
     ref = QImage(str(reference)).copy(REFERENCE_CROP)
     width = ref.width()
     ours.setDevicePixelRatio(1.0)
+    # Only as wide as Moyena and the three bubbles (plus a margin), with the
+    # reference's aspect, so both rows show the bubbles at a similar size.
+    used = min(w, x + 8 + 24)
+    crop_h = min(h, round(used * ref.height() / ref.width()))
+    ours = ours.copy(QRect(0, 2 * (h - crop_h), 2 * used, 2 * crop_h))
     ours = ours.scaledToWidth(width, Qt.TransformationMode.SmoothTransformation)
     pad, label_h = 16, 30
     out = QImage(
@@ -335,8 +340,8 @@ def comparison(stage: Stage, reference: Path) -> QImage:
     y += ref.height() + pad
     p.drawText(
         QRectF(pad, y, width, label_h),
-        "Ours: rendered at @2x by the app's own code (synthetic background), "
-        "scaled to the same width",
+        "Ours (Mochi Cloud v3): rendered at @2x by the app's own code "
+        "(synthetic background), scaled to the same width",
     )
     y += label_h
     p.drawImage(QPoint(pad, y), ours)
