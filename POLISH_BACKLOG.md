@@ -86,7 +86,12 @@ confirm.
   in 10 of 10 runs; before adopting it, check the menu bar icon, the context
   menu, the diagnostics panel and a Finder launch.
 
-  **Fixed, pending Mac verification** (branch `fix-launch-focus`).
+  **Fixed and verified on the Mac** (`de757af`, 9 December): 10 of 10 hands-off
+  overlay checks passed and the movement check's focus test passed. Still to
+  check by hand: menu-bar icon, context menu, diagnostics panel, Finder launch
+  of the packaged app.
+
+  Details of the fix (branch `fix-launch-focus`).
   `create_qt_app` (used by `moyena.__main__`, so the packaged app, and by both
   Mac check scripts) sets the variable on macOS before QApplication exists,
   unless the user set it. It skips Qt's switch to a Dock app and its launch
