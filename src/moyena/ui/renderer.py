@@ -289,7 +289,9 @@ class CharacterRenderer:
         )
         body = self._body(width, height, pose)
         art.draw_body(painter, body, pose.roll, height)
-        draw_face(painter, art, body, face, look=pose.look, closure=closure, height=height)
+        draw_face(
+            painter, art, body, face, look=pose.look, closure=closure, height=height, width=width
+        )
 
     def _bubble(self, painter: QPainter, body: QRectF, height: float, text: str) -> None:
         """A small speech bubble above the character's head."""
