@@ -69,6 +69,14 @@ def click(widget: QWidget, at: QPointF) -> None:
         QApplication.sendEvent(widget, event)
 
 
+def assert_gone_once_faded(bubble: SpeechBubble) -> None:
+    """Dismissed: only the fade is left, then the window is hidden and
+    nothing keeps running."""
+    bubble.finish_motion()
+    assert not bubble.isVisible()
+    assert not bubble.animating and not bubble.timer_active
+
+
 # -- the window itself ----------------------------------------------------------------
 
 
@@ -290,7 +298,8 @@ def test_clicking_the_text_closes_a_check_in_without_a_break_snooze(app: MoyenaA
     rid = offer(app, DecisionKind.CHECK_IN, Topic.CHECK_IN_ACTIVE)
     click(app.speech.bubble, QPointF(14, 14))
     assert status(app, rid) is OC.DISMISSED
-    assert not app.speech.bubble.isVisible() and app.speech.spoken is None
+    assert not app.speech.bubble.shown and app.speech.spoken is None  # gone at once
+    assert_gone_once_faded(app.speech.bubble)
     assert app.renderer.speech_expression is None
     assert "dismissed" not in app.state.engine.policy.cooldowns(time.monotonic())
 
@@ -310,7 +319,8 @@ def test_an_ignored_offer_times_out_as_completed_not_as_a_no(app: MoyenaApp) -> 
     app.overlay.sync()
     assert app.model.state is CharacterState.IDLE
     assert status(app, rid) is OC.COMPLETED
-    assert not app.speech.bubble.isVisible()
+    assert not app.speech.bubble.shown
+    assert_gone_once_faded(app.speech.bubble)
     cd = app.state.engine.policy.cooldowns(time.monotonic())
     assert "dismissed" not in cd and "do_not_disturb" not in cd
 
@@ -330,7 +340,8 @@ def test_drag_pause_hide_quiet_and_off_take_the_bubble_down(app: MoyenaApp, what
         app.toggle_quiet()
     else:
         app.set_check_ins("off")
-    assert not app.speech.bubble.isVisible()
+    assert not app.speech.bubble.shown
+    assert_gone_once_faded(app.speech.bubble)
     assert app.renderer.speech_expression is None
     expected = OC.INTERRUPTED if what in ("drag", "pause") else OC.CANCELLED
     assert status(app, rid) is expected
