@@ -198,6 +198,14 @@ class CharacterModel:
         True if an offer with options was showing."""
         return self._fire(Trigger.ANSWER)
 
+    def complete_check_in(self) -> bool:
+        """Phase 5C.1: end a check-in that asks nothing (a hello after a quiet
+        stretch) once its words have been read, as if its deadline had passed
+        (COMPLETED). True if one was showing."""
+        if self._state is not CharacterState.CHECKING_IN:
+            return False
+        return self._fire(Trigger.DEADLINE)
+
     def dismiss_suggestion(self) -> bool:
         """The user dismissed the break offer or check-in. Returns True if one
         was showing."""

@@ -367,3 +367,13 @@ def test_the_menu_shows_check_ins(app: MoyenaApp) -> None:
     assert app.state.engine.policy.config.frequency == "fewer"
     assert menu.check_in_status_action.text().endswith("(fewer)")
     assert menu.end_dnd_action is not None and not menu.end_dnd_action.isEnabled()
+
+
+def test_a_hello_after_a_quiet_stretch_ends_completed_once_read(app: MoyenaApp) -> None:
+    rid = offer(app, DecisionKind.CHECK_IN, Topic.CHECK_IN_RESUMED)
+    spoken = app.speech.spoken
+    assert spoken is not None and spoken.replies == () and app.speech.bubble.timer_active
+    app.speech.bubble._on_timeout()  # the reading time is over
+    assert app.model.state is CharacterState.IDLE
+    assert status(app, rid) is OC.COMPLETED
+    assert "dismissed" not in app.state.engine.policy.cooldowns(time.monotonic())

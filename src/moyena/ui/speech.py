@@ -19,7 +19,9 @@ What ends a bubble:
   the pointer), pause, hide, or the app quitting.
 
 Greetings have no options; their bubble stays a little longer than the
-greeting bounce (``linger``) so the words can be read.
+greeting bounce (``linger``) so the words can be read. A check-in that asks
+nothing (the hello after a quiet stretch) shows for the same reading time
+and then ends COMPLETED.
 
 The bubble follows the character when its window moves (a roll, a reclamp,
 a return to its resting place). Nothing here takes focus, polls or runs a
@@ -177,7 +179,10 @@ class SpeechController(QObject):
                 Spoken(rid, Showing.GREETING, topic, text, line.expression, ()), linger(text)
             )
         else:
-            self._show(Spoken(rid, Showing.OFFER, topic, text, line.expression, replies), None)
+            # An offer waits for an answer until the character's own deadline;
+            # one that asks nothing (a hello) only needs reading time.
+            timeout = None if replies else linger(text)
+            self._show(Spoken(rid, Showing.OFFER, topic, text, line.expression, replies), timeout)
         log.info(
             "Bubble #%s: %s (%s, %d option(s))",
             rid,
@@ -258,7 +263,12 @@ class SpeechController(QObject):
         self.hide("closed by a click")
 
     def _on_timed_out(self) -> None:
+        spoken = self.spoken
         self.hide()
+        # Read, and nothing to answer: the check-in ends COMPLETED, not a "no".
+        hello = spoken is not None and spoken.showing is Showing.OFFER and not spoken.replies
+        if hello and self._model.complete_check_in():
+            self._overlay.sync()
 
     # -- what else ends it ------------------------------------------------------------
 
