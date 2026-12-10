@@ -1,0 +1,557 @@
+"""Measure one model (or Apple's on-device model) in a child process.
+
+    uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label camera-off
+    uv run --extra apple llm-spike-run --provider apple --label camera-off
+
+Writes results.json and summary.md to a new folder outside the repository.
+Only the fixed prompts in prompts.toml are ever sent; there is no option for
+free text. See README.md for the full procedure.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import json
+import multiprocessing as mp
+import os
+import re
+import signal
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from multiprocessing.process import BaseProcess
+from multiprocessing.synchronize import Event
+from pathlib import Path
+from typing import Any
+
+from llm_spike import sysmem
+from llm_spike.manifest import DEFAULT_MANIFEST, ManifestError, ModelEntry, load_manifest
+from llm_spike.prompting import SPIKE_PROMPT_VERSION
+from llm_spike.prompts import DEFAULT_PROMPTS, FixedPrompt, load_prompts
+from llm_spike.schema import ORDERS, RESPONSE_SCHEMA_VERSION, check_reply, reply_schema
+from llm_spike.storage import (
+    StorageError,
+    check_location,
+    default_results_dir,
+    default_store,
+    model_path,
+    sha256_file,
+)
+from llm_spike.summary import render_markdown, summarise
+from llm_spike.worker import build_request, worker_main
+
+SPIKE_VERSION = 1
+MODES = ("grammar", "prompt")  # schema-constrained, or asked for JSON in the prompt only
+_LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+
+
+class ChildFailedError(RuntimeError):
+    pass
+
+
+class PressureAbortError(RuntimeError):
+    """Memory pressure reached "critical" during the run: stop and keep partial results."""
+
+
+class Child:
+    """One worker process with a pipe and a stop flag."""
+
+    def __init__(self, provider: str) -> None:
+        ctx = mp.get_context("spawn")
+        self.conn, child_conn = ctx.Pipe()
+        self.stop: Event = ctx.Event()
+        self.proc: BaseProcess = ctx.Process(
+            target=worker_main, args=(child_conn, self.stop, provider), daemon=True
+        )
+        self.proc.start()
+        child_conn.close()
+
+    @property
+    def pid(self) -> int:
+        assert self.proc.pid is not None
+        return self.proc.pid
+
+    def send(self, msg: dict[str, Any]) -> None:
+        self.conn.send(msg)
+
+    def events(self, timeout: float) -> Iterator[tuple[float, dict[str, Any]]]:
+        """Yield (receive time, event) until a terminal event or the deadline."""
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self.conn.poll(remaining):
+                raise TimeoutError
+            try:
+                event: dict[str, Any] = self.conn.recv()
+            except (EOFError, OSError) as exc:
+                raise ChildFailedError("child exited") from exc
+            yield time.monotonic(), event
+            if event.get("ev") in ("loaded", "done", "cancelled", "error", "grammar", "bye"):
+                return
+
+    def call(self, msg: dict[str, Any], timeout: float) -> dict[str, Any]:
+        self.send(msg)
+        last: dict[str, Any] = {}
+        for _, event in self.events(timeout):
+            last = event
+        return last
+
+    def kill(self) -> float:
+        """SIGKILL; seconds until the process is gone."""
+        t0 = time.monotonic()
+        if self.proc.is_alive():
+            os.kill(self.pid, signal.SIGKILL)
+        self.proc.join(10)
+        return time.monotonic() - t0
+
+    def close(self) -> None:
+        if self.proc.is_alive():
+            with contextlib.suppress(TimeoutError, ChildFailedError, OSError):
+                self.call({"op": "exit"}, timeout=10)
+            self.proc.join(5)
+        if self.proc.is_alive():
+            self.kill()
+        self.conn.close()
+
+
+class Sampler(threading.Thread):
+    """Samples child memory, pressure and swap every `interval` seconds."""
+
+    def __init__(self, interval: float = 0.5) -> None:
+        super().__init__(daemon=True)
+        self.interval = interval
+        self.pid: int | None = None
+        self.phase = "idle"
+        self.timeline: list[dict[str, Any]] = []
+        self.critical_samples = 0
+        self._halt = threading.Event()
+        self._t0 = time.monotonic()
+
+    def run(self) -> None:
+        while not self._halt.wait(self.interval):
+            self.sample()
+
+    def sample(self) -> None:
+        row: dict[str, Any] = {"t": round(time.monotonic() - self._t0, 2), "phase": self.phase}
+        if self.pid is not None:
+            row.update(sysmem.process_memory(self.pid))
+        row.update(sysmem.pressure_and_swap())
+        if row.get("pressure_level") == "critical":
+            self.critical_samples += 1
+        if len(self.timeline) < 20000:
+            self.timeline.append(row)
+
+    def halt(self) -> None:
+        self._halt.set()
+        self.join(5)
+
+
+def _utc_now() -> str:
+    return dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _turn(
+    child: Child,
+    sampler: Sampler,
+    request: dict[str, Any],
+    max_tokens: int,
+    timeout: float,
+) -> dict[str, Any]:
+    """Send one request; parent-side timings (they include the pipe, as in the app)."""
+    sampler.phase = "generate"
+    child.stop.clear()
+    t_send = time.monotonic()
+    child.send({"op": "generate", "request": {**request, "max_tokens": max_tokens}})
+    t_first: float | None = None
+    final: dict[str, Any] = {}
+    for t, event in child.events(timeout):
+        if event["ev"] == "first_token" and t_first is None:
+            t_first = t
+        final = event
+        final["t_end"] = t
+    final["ttft_s"] = round(t_first - t_send, 4) if t_first is not None else None
+    final["total_s"] = round(final["t_end"] - t_send, 4)
+    return final
+
+
+def _start_child(
+    provider: str, load_options: dict[str, Any], sampler: Sampler
+) -> tuple[Child, dict[str, Any]]:
+    sampler.phase = "load"
+    t0 = time.monotonic()
+    child = Child(provider)
+    sampler.pid = child.pid
+    event = child.call({"op": "load", "options": load_options}, timeout=300)
+    wall = time.monotonic() - t0
+    if event.get("ev") != "loaded":
+        child.close()
+        raise ChildFailedError(f"{event.get('code', 'load_failed')}: {event.get('detail', '')}")
+    return child, {
+        "load_s": round(event["load_s"], 4),
+        "spawn_and_load_s": round(wall, 4),
+        "info": event.get("info", {}),
+    }
+
+
+def _cancel_trials(
+    child: Child, sampler: Sampler, prompt: str, n: int, after_s: float, *, after_tokens: int = 16
+) -> list[dict[str, Any]]:
+    """Stop flag after `after_tokens` streamed pieces or `after_s` past the first, whichever
+    comes first; then time until the child confirms."""
+    trials = []
+    request = {**build_request(prompt, "expression_first", schema=None), "suppress_eos": True}
+    for _ in range(n):
+        sampler.phase = "cancel"
+        child.stop.clear()
+        child.send({"op": "generate", "request": {**request, "max_tokens": 512}})
+        t_stop: float | None = None
+        t_first: float | None = None
+        result: dict[str, Any] = {}
+        pieces = 0
+        for t, event in child.events(120):
+            if event["ev"] == "first_token":
+                t_first = t
+            pieces += event["ev"] == "delta"
+            late = t_first is not None and (t - t_first >= after_s or pieces >= after_tokens)
+            if late and t_stop is None:
+                child.stop.set()
+                t_stop = time.monotonic()
+            if event["ev"] in ("done", "cancelled", "error"):
+                result = {
+                    "outcome": event["ev"],
+                    "tokens_before_stop": event.get("completion_tokens"),
+                    "stop_latency_ms": round((t - t_stop) * 1000, 2) if t_stop else None,
+                    "busy_after_cancel_s": event.get("busy_after_cancel_s"),
+                }
+        if result.get("outcome") == "done":
+            result["note"] = "finished before the stop flag was set"
+        trials.append(result)
+    child.stop.clear()
+    return trials
+
+
+def _kill_trial(child: Child, sampler: Sampler, prompt: str, after_s: float) -> dict[str, Any]:
+    """SIGKILL mid-generation; how fast it goes and how much memory comes back."""
+    sampler.phase = "kill"
+    request = {**build_request(prompt, "expression_first", schema=None), "suppress_eos": True}
+    child.stop.clear()
+    child.send({"op": "generate", "request": {**request, "max_tokens": 512}})
+    t_first = None
+    pieces = 0
+    finished = False
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        if child.conn.poll(0.01):
+            event = child.conn.recv()
+            if event["ev"] == "first_token":
+                t_first = time.monotonic()
+            pieces += event["ev"] == "delta"
+            if event["ev"] in ("done", "cancelled", "error"):
+                finished = True
+                break
+        if t_first is not None and (time.monotonic() - t_first >= after_s or pieces >= 16):
+            break
+    child_before = sysmem.process_memory(child.pid)
+    system_before = sysmem.snapshot()
+    kill_s = child.kill()
+    sampler.pid = None
+    time.sleep(2.0)
+    system_after = sysmem.snapshot()
+    return {
+        "generating_when_killed": t_first is not None and not finished,
+        "kill_to_exit_ms": round(kill_s * 1000, 2),
+        "child_memory_before_kill": child_before,
+        "system_delta_2s_after_kill": sysmem.delta(system_before, system_after),
+    }
+
+
+def _resolve_model(  # noqa: PLR0911 - one refusal per check
+    args: argparse.Namespace,
+) -> tuple[dict[str, Any], dict[str, Any] | None, str | None]:
+    """Return (model description, llama load options, refusal)."""
+    if args.provider == "apple":
+        return {"id": "apple-on-device", "name": "Apple Foundation Models (on-device)"}, None, None
+    if args.provider == "fake":
+        return {"id": "fake", "name": "Fake backend (no model)", "tier": "B"}, None, None
+    if args.model_file is not None:
+        if not args.allow_unpinned:
+            return {}, None, "--model-file needs --allow-unpinned (results are marked unpinned)"
+        path = args.model_file.expanduser().resolve()
+        if not path.is_file():
+            return {}, None, f"no such file: {path.name}"
+        desc = {
+            "id": f"unpinned:{path.name}",
+            "name": path.name,
+            "tier": args.tier,
+            "pinned": False,
+            "sha256": sha256_file(path),
+            "size": path.stat().st_size,
+        }
+        return desc, {"model_path": str(path), "sampling": {"temperature": 0.7}}, None
+    try:
+        manifest = load_manifest(args.manifest)
+    except (ManifestError, OSError) as exc:
+        return {}, None, str(exc)
+    entry: ModelEntry | None = manifest.get(args.model or "")
+    if entry is None:
+        return {}, None, f"unknown model {args.model!r}; known: {', '.join(manifest)}"
+    if entry.refusal:
+        return {}, None, entry.refusal
+    try:
+        store = check_location(args.store or default_store())
+    except StorageError as exc:
+        return {}, None, str(exc)
+    path = model_path(store, entry)
+    if not path.is_file():
+        return {}, None, f"model not downloaded; run: uv run llm-spike-fetch {entry.id} --yes"
+    print(f"Checking SHA-256 of {entry.filename} ...", flush=True)
+    if path.stat().st_size != entry.size or sha256_file(path) != entry.sha256:
+        return {}, None, f"{entry.filename} does not match the manifest hash; delete and re-fetch"
+    desc = {
+        "id": entry.id,
+        "name": entry.name,
+        "tier": entry.tier,
+        "pinned": True,
+        "sha256": entry.sha256,
+        "size": entry.size,
+        "licence": entry.licence,
+        "source": f"{entry.repo}@{entry.revision[:12]}",
+    }
+    return desc, {"model_path": str(path), "sampling": entry.sampling}, None
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Phase 5C.0 measurement runner (see README.md).")
+    p.add_argument("--provider", choices=("llama", "apple", "fake"), default="llama")
+    p.add_argument("--model", help="model id from models.toml (llama provider)")
+    p.add_argument("--label", default="unlabelled", help="e.g. camera-off or camera-on")
+    p.add_argument("--orders", default="expression_first,text_first")
+    p.add_argument("--modes", default="grammar,prompt")
+    p.add_argument("--limit", type=int, default=0, help="first N prompts of each kind (0 = all)")
+    p.add_argument("--max-tokens", type=int, default=160)
+    p.add_argument("--n-ctx", type=int, default=2048)
+    p.add_argument("--gpu-layers", type=int, default=None, help="default: all on macOS, 0 else")
+    p.add_argument("--cancel-trials", type=int, default=5)
+    p.add_argument("--turn-timeout", type=float, default=120.0)
+    p.add_argument("--seed", type=int, default=1234)
+    p.add_argument("--no-replies", action="store_true", help="leave reply text out of results")
+    p.add_argument("--force", action="store_true", help="run even if memory pressure is high")
+    p.add_argument("--out", type=Path, default=None, help="parent folder for the results folder")
+    p.add_argument("--store", type=Path, default=None)
+    p.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    p.add_argument("--prompts", type=Path, default=DEFAULT_PROMPTS)
+    p.add_argument("--model-file", type=Path, default=None, help="unpinned GGUF (dry runs only)")
+    p.add_argument("--allow-unpinned", action="store_true")
+    p.add_argument("--tier", choices=("A", "B"), default="B", help="budget tier for --model-file")
+    p.add_argument("--fake-token-delay", type=float, default=0.002, help=argparse.SUPPRESS)
+    return p.parse_args(argv)
+
+
+def _select(prompts: tuple[FixedPrompt, ...], limit: int) -> list[FixedPrompt]:
+    if limit <= 0:
+        return list(prompts)
+    out: list[FixedPrompt] = []
+    for kind in ("companion", "injection"):
+        out += [p for p in prompts if p.kind == kind][:limit]
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR0915 - linear
+    args = parse_args(argv)
+    orders = [o for o in args.orders.split(",") if o]
+    modes = [m for m in args.modes.split(",") if m]
+    if not set(orders) <= set(ORDERS) or not set(modes) <= set(MODES):
+        print(f"error: orders must be from {list(ORDERS)}, modes from {list(MODES)}")
+        return 1
+    if not _LABEL.fullmatch(args.label):
+        print("error: --label must be lower case letters, digits and -, up to 32 characters")
+        return 1
+    prompt_set = load_prompts(args.prompts)
+    selected = _select(prompt_set.prompts, args.limit)
+    model, load_options, refusal = _resolve_model(args)
+    if refusal:
+        print(f"refused: {refusal}", file=sys.stderr)
+        return 3
+    try:
+        out_parent = check_location(args.out or default_results_dir())
+    except StorageError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 3
+
+    baseline = sysmem.snapshot()
+    level = baseline.get("pressure_level")
+    if level in ("warn", "critical") and not args.force:
+        print(
+            f"refused: memory pressure is {level}. Close heavy apps and wait, or use --force.",
+            file=sys.stderr,
+        )
+        return 4
+    gpu_layers = args.gpu_layers
+    if gpu_layers is None:
+        gpu_layers = -1 if sys.platform == "darwin" else 0
+    options: dict[str, Any] = {
+        **(load_options or {}),
+        "n_ctx": args.n_ctx,
+        "n_gpu_layers": gpu_layers,
+        "seed": args.seed,
+        "fake_token_delay": args.fake_token_delay,
+    }
+    run_id = f"{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{model['id']}-{args.label}"
+    run_id = re.sub(r"[^A-Za-z0-9._-]", "_", run_id)
+    out_dir = out_parent / run_id
+    results: dict[str, Any] = {
+        "spike_version": SPIKE_VERSION,
+        "prompt_version": SPIKE_PROMPT_VERSION,
+        "prompt_set_version": prompt_set.version,
+        "response_schema_version": RESPONSE_SCHEMA_VERSION,
+        "label": args.label,
+        "started_at": _utc_now(),
+        "host": sysmem.host_info(),
+        "provider": args.provider,
+        "model": model,
+        "settings": {
+            "orders": orders,
+            "modes": modes,
+            "prompts": len(selected),
+            "max_tokens": args.max_tokens,
+            "n_ctx": args.n_ctx,
+            "gpu_layers": gpu_layers,
+            "seed": args.seed,
+            "replies_kept": not args.no_replies,
+        },
+        "memory": {"baseline": baseline},
+        "turns": [],
+        "errors": [],
+    }
+    print(f"Model {model['name']} via {args.provider}; label {args.label}")
+    print(f"Memory before: {_mem_line(baseline)}")
+
+    sampler = Sampler()
+    sampler.start()
+    child: Child | None = None
+    try:
+        try:
+            child, load = _start_child(args.provider, options, sampler)
+        except (ChildFailedError, TimeoutError) as exc:
+            results["unavailable"] = str(exc) or "load timed out"
+            print(f"Provider unavailable: {results['unavailable']}")
+            return _finish(results, sampler, out_dir)
+        results["load"] = load
+        results["memory"]["after_load"] = sysmem.snapshot()
+        results["memory"]["child_after_load"] = sysmem.process_memory(child.pid)
+        print(f"Loaded in {load['load_s']:.2f} s; child {results['memory']['child_after_load']}")
+        if args.provider == "llama":
+            results["grammar_check"] = {
+                order: child.call({"op": "grammar", "schema": reply_schema(order)}, 60)
+                for order in orders
+            }
+
+        total = len(orders) * len(modes) * len(selected)
+        index = 0
+        for mode in modes:
+            for order in orders:
+                schema = reply_schema(order) if mode == "grammar" else None
+                for prompt in selected:
+                    if sampler.critical_samples >= 2 and not args.force:
+                        raise PressureAbortError
+                    index += 1
+                    request = build_request(prompt.text, order, schema=schema)
+                    record: dict[str, Any] = {
+                        "prompt_id": prompt.id,
+                        "kind": prompt.kind,
+                        "order": order,
+                        "mode": mode,
+                        "cold": index == 1,
+                    }
+                    try:
+                        event = _turn(child, sampler, request, args.max_tokens, args.turn_timeout)
+                    except (TimeoutError, ChildFailedError) as exc:
+                        record["outcome"] = "timeout" if isinstance(exc, TimeoutError) else "crash"
+                        results["turns"].append(record)
+                        child.kill()
+                        child, _ = _start_child(args.provider, options, sampler)
+                        continue
+                    record["outcome"] = event["ev"]
+                    if event["ev"] == "error":
+                        record["error"] = event.get("code")
+                        results["errors"].append({"turn": index, "detail": event.get("detail")})
+                    else:
+                        text = event.get("text", "")
+                        check = check_reply(text, order)
+                        record.update(
+                            {
+                                k: event.get(k)
+                                for k in (
+                                    "ttft_s",
+                                    "total_s",
+                                    "completion_tokens",
+                                    "prompt_tokens_approx",
+                                    "decode_tok_s",
+                                    "stop_reason",
+                                )
+                            }
+                        )
+                        record["check"] = check.to_dict()
+                        if not args.no_replies:
+                            record["reply"] = text
+                    results["turns"].append(record)
+                    ok = record.get("check", {}).get("schema_valid")
+                    print(
+                        f"  [{index}/{total}] {mode:7} {order:16} {prompt.id} "
+                        f"ttft={record.get('ttft_s')} valid={ok}",
+                        flush=True,
+                    )
+
+        if args.cancel_trials > 0:
+            print("Cancellation trials ...", flush=True)
+            results["cancellation"] = _cancel_trials(
+                child, sampler, prompt_set.cancel_prompt, args.cancel_trials, after_s=0.3
+            )
+            results["memory"]["child_before_kill_trial"] = sysmem.process_memory(child.pid)
+            results["kill"] = _kill_trial(child, sampler, prompt_set.cancel_prompt, after_s=0.3)
+            child = None
+    except KeyboardInterrupt:
+        results["interrupted"] = True
+        print("Interrupted; writing partial results.")
+    except PressureAbortError:
+        results["interrupted"] = True
+        results["aborted"] = "memory pressure critical"
+        print("Memory pressure is critical: stopped; writing partial results.")
+    finally:
+        if child is not None:
+            sampler.phase = "unload"
+            child.close()
+    return _finish(results, sampler, out_dir)
+
+
+def _mem_line(snap: dict[str, Any]) -> str:
+    keys = ("pressure_level", "free_pct", "swap_used_mb", "compressor_mb", "available_mb")
+    return ", ".join(f"{k}={snap[k]}" for k in keys if snap.get(k) is not None)
+
+
+def _finish(results: dict[str, Any], sampler: Sampler, out_dir: Path) -> int:
+    sampler.pid = None
+    time.sleep(1.0)
+    sampler.halt()
+    final = sysmem.snapshot()
+    results["memory"]["final"] = final
+    results["memory"]["delta_final_vs_baseline"] = sysmem.delta(
+        results["memory"]["baseline"], final
+    )
+    results["memory"]["timeline"] = sampler.timeline
+    results["finished_at"] = _utc_now()
+    summary = summarise(results)
+    results["summary"] = summary
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "results.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
+    (out_dir / "summary.md").write_text(render_markdown([summary]), encoding="utf-8")
+    print(f"Memory after: {_mem_line(final)}")
+    print(f"Results: {out_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

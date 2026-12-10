@@ -1,0 +1,5 @@
+# Never commit models, measurement results or local environments.
+.venv/
+*.gguf
+results/
+*.results.json

@@ -1,0 +1,95 @@
+"""Memory parsers, with sample output from macOS and Linux."""
+
+from __future__ import annotations
+
+import json
+import os
+
+from llm_spike import sysmem
+
+VM_STAT = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               12345.
+Pages active:                            100000.
+Pages inactive:                           98000.
+Pages speculative:                         1000.
+Pages throttled:                              0.
+Pages wired down:                         90000.
+Pages purgeable:                           2000.
+"Translation faults":                 123456789.
+Pages copy-on-write:                    1234567.
+Pages zero filled:                     98765432.
+Pages reactivated:                      1234567.
+Pages purged:                            123456.
+File-backed pages:                        50000.
+Anonymous pages:                         150000.
+Pages stored in compressor:              200000.
+Pages occupied by compressor:             64000.
+Decompressions:                         1234567.
+Compressions:                           2345678.
+Pageins:                                3456789.
+Pageouts:                                 12345.
+Swapins:                                 456789.
+Swapouts:                                567890.
+"""
+
+
+def test_parse_vm_stat() -> None:
+    out = sysmem.parse_vm_stat(VM_STAT)
+    assert out["compressor_mb"] == 1000.0  # 64000 pages x 16 KB
+    assert out["free_mb"] == round(12345 * 16384 / 2**20, 1)
+    assert out["swapins"] == 456789 and out["swapouts"] == 567890
+    assert "Translation faults" not in json.dumps(out)
+
+
+def test_parse_swapusage() -> None:
+    text = "total = 7168.00M  used = 6012.25M  free = 1155.75M  (encrypted)"
+    assert sysmem.parse_swapusage(text) == {"swap_total_mb": 7168.0, "swap_used_mb": 6012.2}
+    assert sysmem.parse_swapusage("total = 2.00G  used = 1.50G")["swap_used_mb"] == 1536.0
+
+
+def test_parse_memory_pressure_and_level() -> None:
+    assert sysmem.parse_memory_pressure("System-wide memory free percentage: 37%") == {
+        "free_pct": 37
+    }
+    assert sysmem.parse_pressure_level("1\n") == "normal"
+    assert sysmem.parse_pressure_level("2") == "warn"
+    assert sysmem.parse_pressure_level("4") == "critical"
+    assert sysmem.parse_pressure_level("") is None
+
+
+def test_parse_linux_files() -> None:
+    meminfo = (
+        "MemTotal:  8000000 kB\nMemAvailable: 2000000 kB\n"
+        "SwapTotal: 1048576 kB\nSwapFree: 524288 kB\n"
+    )
+    out = sysmem.parse_meminfo(meminfo)
+    assert out["free_pct"] == 25 and out["swap_used_mb"] == 512.0
+    assert sysmem.parse_proc_vmstat("pswpin 10\npswpout 20\nother 3\n") == {
+        "swapins": 10,
+        "swapouts": 20,
+    }
+    psi = "some avg10=1.50 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.25 avg60=0 avg300=0 total=1"
+    assert sysmem.parse_psi(psi) == {"psi_some_avg10": 1.5, "psi_full_avg10": 0.25}
+    status = "Name: x\nVmHWM:   204800 kB\nVmRSS:   102400 kB\n"
+    assert sysmem.parse_proc_status(status) == {"rss_mb": 100.0, "peak_rss_mb": 200.0}
+
+
+def test_delta_ignores_text_and_flags() -> None:
+    before = {"swap_used_mb": 100.0, "pressure_level": "normal", "flag": True, "only_before": 1}
+    after = {"swap_used_mb": 350.5, "pressure_level": "warn", "flag": False}
+    assert sysmem.delta(before, after) == {"swap_used_mb": 250.5}
+
+
+def test_gpu_cores_reads_only_the_core_count() -> None:
+    data = {"SPDisplaysDataType": [{"sppci_model": "Apple M3", "sppci_cores": "8"}]}
+    assert sysmem.gpu_cores(json.dumps(data)) == 8
+    assert sysmem.gpu_cores("not json") is None
+
+
+def test_live_readings_work_here() -> None:
+    snap = sysmem.snapshot()
+    assert "platform" in snap
+    assert sysmem.process_memory(os.getpid()).get("rss_mb", 0) > 0
+    info = sysmem.host_info()
+    assert info["cpu_count"]
+    assert "node" not in info and "hostname" not in info
