@@ -28,6 +28,7 @@ from moyena.appearance.expressions import Expression
 from moyena.character.interactions import InteractionKind, InteractionOutcome
 from moyena.character.movement import Rect
 from moyena.core.events import CharacterState
+from moyena.dialogue.catalogue import ACKNOWLEDGEMENTS, CATALOGUE, Durations, render
 from moyena.dialogue.feedback import Reply
 from moyena.state.events import BehaviourDecided
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
@@ -243,7 +244,9 @@ def test_a_check_in_shows_words_options_and_its_expression(app: MoyenaApp) -> No
     assert status(app, rid) is OC.DISPLAYED
     spoken = app.speech.spoken
     assert spoken is not None and spoken.showing is Showing.OFFER
-    assert "25 minutes" in spoken.text
+    # One of the topic's lines, with the configured 25 minutes filled in.
+    lines = CATALOGUE[Topic.CHECK_IN_ACTIVE]
+    assert spoken.text in {render(x, Durations(check_in=25)) for x in lines}
     assert [c.label for c in app.speech.bubble.chips] == [
         "Still working",
         "Just browsing",
@@ -263,7 +266,9 @@ def test_clicking_an_option_answers_acknowledges_and_applies_feedback(app: Moyen
     assert app.model.state is CharacterState.REACTING  # the acknowledgement
     spoken = app.speech.spoken
     assert spoken is not None and spoken.showing is Showing.ACK and spoken.replies == ()
-    assert "an hour" in spoken.text
+    # A don't-disturb answer, with the configured hour filled in.
+    quiet = {render(x, Durations(quiet=60)) for x in ACKNOWLEDGEMENTS[Reply.DONT_DISTURB]}
+    assert spoken.text in quiet
     assert bubble.timer_active and abs(bubble._timer.interval() - ACK_SECONDS * 1000) < 2
     policy = app.state.engine.policy
     assert policy.do_not_disturb_left(time.monotonic()) > 59 * 60
@@ -345,7 +350,7 @@ def test_a_greeting_bubble_lingers_and_has_no_options(app: MoyenaApp) -> None:
     assert spoken is not None and spoken.showing is Showing.GREETING and spoken.replies == ()
     assert "welcome back" not in spoken.text.lower()
     assert app.speech.bubble.timer_active
-    assert spoken.expression in (Expression.HAPPY, Expression.PLAYFUL)
+    assert spoken.expression not in (Expression.SAD, Expression.ANNOYED, Expression.CONCERNED)
 
 
 def test_the_bubble_follows_the_character(app: MoyenaApp) -> None:

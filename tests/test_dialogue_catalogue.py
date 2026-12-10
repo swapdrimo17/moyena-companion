@@ -1,12 +1,14 @@
-"""Phase 5C.1: the predefined dialogue catalogue is valid, accurate and plain."""
+"""Phase 5C.1: the predefined dialogue catalogue is valid, accurate, varied and plain."""
 
 from __future__ import annotations
 
 import itertools
 import re
+import string
 
 import pytest
 
+from moyena import config
 from moyena.appearance.expressions import FACES, Expression
 from moyena.character.interactions import InteractionKind
 from moyena.dialogue.catalogue import (
@@ -34,30 +36,140 @@ KIND_OF = {
     Topic.BREAK_FATIGUE: InteractionKind.SUGGEST_BREAK,
     Topic.BREAK_REMINDER: InteractionKind.SUGGEST_BREAK,
 }
-SETTINGS = [Durations(), Durations(5, 15, 5, 10), Durations(120, 240, 60, 480)]
 
 ALL_LINES = [(t, line) for t, lines in CATALOGUE.items() for line in lines]
 ALL_ACKS = [(r, line) for r, lines in ACKNOWLEDGEMENTS.items() for line in lines]
+GROUPS: list[tuple[object, tuple[Line, ...]]] = [*CATALOGUE.items(), *ACKNOWLEDGEMENTS.items()]
+
+# Rarer topics have fewer variants; every other topic and reply is a main one.
+SMALL = {Topic.CHECK_IN_RESUMED, Topic.BREAK_FATIGUE, Topic.BREAK_REMINDER}
+
+# The duration each topic or reply really has: the setting that just applied
+# (the check-in or break threshold) or the one the click just started
+# (remind me later, don't disturb). Everything else names no time.
+PLACEHOLDERS: dict[object, set[str]] = {
+    Topic.CHECK_IN_ACTIVE: {"minutes"},
+    Topic.BREAK_SESSION: {"duration"},
+    Reply.REMIND_LATER: {"snooze"},
+    Reply.DONT_DISTURB: {"quiet"},
+}
+
+# The user setting behind each ``Durations`` field (``SpeechController.durations``).
+SETTING_OF = {
+    "check_in": "check_in_minutes",
+    "session": "break_reminder_minutes",
+    "snooze": "remind_later_minutes",
+    "quiet": "do_not_disturb_minutes",
+}
+
+
+def _longest(setting: str) -> int:
+    """The value within the setting's bounds with the longest phrase (the largest of ties)."""
+    lo, hi = config._LIMITS[setting]
+    return max(range(int(lo), int(hi) + 1), key=lambda m: (len(duration_phrase(m)), m))
+
+
+LONGEST = Durations(**{field: _longest(key) for field, key in SETTING_OF.items()})
+SETTINGS = [Durations(), Durations(5, 15, 5, 10), Durations(120, 240, 60, 480), LONGEST]
 
 # Things Moyena cannot know. Computer activity is not proof of work, and
-# nothing here senses how the user feels.
+# nothing here senses how the user feels, their health or their posture.
 CLAIMS = [
-    r"\byou(?:'ve| have|'re| are)(?: been)? working\b",
+    # work and productivity
+    r"\byou(?:'ve| have|'re| are)(?: been)? (?:working|busy|focused|productive)\b",
     r"\bhard work",
     r"\bworking hard\b",
-    r"\b(?:tired|exhausted|stressed|sleepy|bored|focused|productive)\b",
-    r"\byou look\b",
-    r"\bi (?:see|saw|watch)",
-    r"\byou (?:left|were away|went away)\b",
+    r"\b(?:productive|productivity|focused|in the zone|on a roll|getting things done)\b",
+    r"\b(?:great|good|nice) (?:job|work)\b",
+    r"\bwell done\b",
+    # mood, tiredness, health, posture
+    r"\b(?:tired|exhausted|stressed|sleepy|bored|weary|drained|worn out|overworked)\b",
+    r"\bburn(?:ed|t)?[ -]?out\b",
+    r"\byou (?:look|seem|sound|feel|must be|need)\b",
+    r"\byou(?:'re| are) (?:feeling|looking)\b",
+    r"\byour (?:eyes|back|neck|shoulders|posture|body|health|wrists?|mind)\b",
+    r"\b(?:posture|health\w*|hydrat\w*|strain\w*|sore|stiff)\b",
+    r"\bdeserve",
+    r"\bneeds? (?:a|some) (?:break|rest)\b",
+    # observation and whereabouts
+    r"\bi (?:see|saw|watch\w*|notice\w*|can tell)\b",
+    r"\byou (?:left|were away|went away|were gone|stepped away|disappeared)\b",
+    r"\bwhere were you\b",
+    # robotic forms
+    r"\byou(?:'ve| have) been active for\b",
+    r"\bof activity\b",
+    r"\b(?:detected|the user|session|usage)\b",
+    # forced cuteness
+    r"\b(?:uwu|owo|teehee|he(?:he){2,}|nyan|smol|pwease|wuv|cutie)\b",
+    r"~|<3|[:;]-?[)(3pd]",
 ]
+
+# Only a camera-confirmed return (GREET_RETURN) may say the user came back.
+RETURN_WORDS = r"welcome back|you're back|you are back|there you are|look who's|good to see you"
+
+# Promises only the matching reply keeps: Don't disturb holds everything
+# proactive for {quiet}; Remind me later re-offers the break after {snooze}.
+QUIET_WORDS = r"\b(?:quiet\w*|hush|shh|silent|peep|zip\w*)\b"
+AGAIN_WORDS = r"\b(?:again|later|remind\w*|nudge|knock|back in|check back|pop up|timer)\b"
+
+# Numbers come only through placeholders: no digits, no number words and no
+# time units of a line's own.
+NUMBER_WORDS = (
+    r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty"
+    r"|thirty|forty|fifty|sixty|ninety|hundred|half|quarter|dozen|couple|few|several"
+    r"|seconds?|minutes?|hours?)\b"
+)
+
+# Playful sounds are welcome, but at most two per topic.
+SOUNDS = r"\b(?:hehe|psst|ooh|yay|ta-da|ding|knock knock|tick tock|mm|hmm|whee|woo)\b"
+
+# Faces that would guilt-trip the user over an offer or an answer.
+NEVER_FACES = {Expression.ANNOYED, Expression.SAD}
+
+
+def _fields(text: str) -> set[str]:
+    return {name for _lit, name, _spec, _conv in string.Formatter().parse(text) if name}
+
+
+def _opening(text: str) -> tuple[str, ...]:
+    return tuple(re.findall(r"[a-z{}'-]+", text.lower())[:2])
 
 
 def test_every_topic_and_reply_has_varied_lines() -> None:
     assert set(CATALOGUE) == set(Topic)
     assert set(ACKNOWLEDGEMENTS) == set(Reply) == set(REPLY_LABELS)
-    for topic, lines in CATALOGUE.items():
-        assert len(lines) >= 2, topic
-        assert len({x.text for x in lines}) == len(lines), topic
+    for key, lines in GROUPS:
+        low = 5 if key in SMALL else 8
+        assert low <= len(lines) <= 12, (key, len(lines))
+        assert len({x.text for x in lines}) == len(lines), key
+    # Never the same words for two different topics or replies either.
+    assert len({x.text for _k, x in ALL_LINES}) == len(ALL_LINES)
+    assert len({x.text for _k, x in ALL_ACKS}) == len(ALL_ACKS)
+
+
+@pytest.mark.parametrize(("key", "lines"), GROUPS, ids=lambda x: str(x)[:30])
+def test_variants_open_differently_and_go_easy_on_exclamations(
+    key: object, lines: tuple[Line, ...]
+) -> None:
+    openings = [_opening(x.text) for x in lines]
+    assert len(set(openings)) == len(openings), openings
+    first = [o[0] for o in openings]
+    assert max(first.count(w) for w in first) <= 3, first
+    texts = [x.text for x in lines]
+    assert 3 * sum("!" in t for t in texts) <= len(texts), texts
+    assert all(t.count("!") <= 1 and "!!" not in t and "?!" not in t for t in texts)
+    assert sum(len(re.findall(SOUNDS, t.lower())) for t in texts) <= 2, texts
+
+
+@pytest.mark.parametrize(("key", "lines"), GROUPS, ids=lambda x: str(x)[:30])
+def test_expressions_vary_and_fit_the_tone(key: object, lines: tuple[Line, ...]) -> None:
+    faces = [x.expression for x in lines]
+    assert len(set(faces)) >= 3, faces
+    assert 2 * max(faces.count(f) for f in faces) <= len(faces) + 1, faces
+    assert not set(faces) & NEVER_FACES
+    for line in lines:
+        if line.replies:  # an offer is asked awake
+            assert line.expression is not Expression.SLEEPY, line.text
 
 
 @pytest.mark.parametrize(("topic", "line"), ALL_LINES, ids=lambda x: getattr(x, "text", x))
@@ -88,40 +200,100 @@ def test_every_line_renders_short_plain_and_complete(durations: Durations) -> No
         assert text == plain_text(text)
         assert text[0].isupper() or text[0].isdigit()
         assert not re.search(r"[<>&]|https?:|www\.", text)
+        # Plain ASCII and the ellipsis only: no emoji, no curly quotes.
+        assert all(" " <= ch <= "~" or ch == "\u2026" for ch in text), text
     for label in REPLY_LABELS.values():
         assert 0 < len(label) <= MAX_LABEL and label == plain_text(label)
 
 
 @pytest.mark.parametrize(("key", "line"), [*ALL_LINES, *ALL_ACKS], ids=lambda x: str(x)[:40])
 def test_wording_claims_nothing_moyena_cannot_know(key: object, line: Line) -> None:
+    for durations in SETTINGS:
+        text = render(line, durations).lower()
+        for pattern in CLAIMS:
+            assert not re.search(pattern, text), (pattern, text)
     text = render(line, Durations()).lower()
-    for pattern in CLAIMS:
-        assert not re.search(pattern, text), (pattern, text)
-    # "working" only ever as the question the user answers, never a statement.
-    for sentence in re.split(r"(?<=[.!])\s+", text):
-        if "working" in sentence:
+    # "working" and "busy" only ever as the question the user answers.
+    for sentence in re.split(r"(?<=[.!?\u2026])\s+", text):
+        if re.search(r"\b(?:working|busy)\b", sentence):
             assert sentence.rstrip().endswith("?"), sentence
     # Only a camera-confirmed return may say the user came back.
     if key is not Topic.GREET_RETURN:
-        assert "welcome back" not in text and "you're back" not in text
+        assert not re.search(RETURN_WORDS, text), text
+    # "I'll stay quiet" only where quiet happens, "again in" only where a
+    # re-offer is due.
+    if isinstance(key, Reply):
+        if key is not Reply.DONT_DISTURB:
+            assert not re.search(QUIET_WORDS, text), text
+        if key is not Reply.REMIND_LATER:
+            assert not re.search(AGAIN_WORDS, text), text
 
 
-def test_activity_check_ins_say_active_and_name_the_setting() -> None:
-    for line in CATALOGUE[Topic.CHECK_IN_ACTIVE]:
-        assert "25 minutes" in render(line, Durations(check_in=25))
-        assert "40 minutes" in render(line, Durations(check_in=40))
-    assert any("active" in line.text for line in CATALOGUE[Topic.CHECK_IN_ACTIVE])
-    assert render(CATALOGUE[Topic.BREAK_SESSION][0], Durations()) == (
-        "An hour already! Want to take a little break?"
+@pytest.mark.parametrize(("key", "line"), [*ALL_LINES, *ALL_ACKS], ids=lambda x: str(x)[:40])
+def test_numbers_come_only_from_the_settings(key: object, line: Line) -> None:
+    assert not re.search(r"\d", line.text), line.text
+    bare = re.sub(r"\{\w*\}", " ", line.text).lower()
+    assert not re.search(NUMBER_WORDS, bare), line.text
+    assert not re.search(r"\ban? (?:hour|minute|second)", bare), line.text
+    # Plain fields only (no format spec, index or attribute), and only the
+    # duration this topic or reply really has.
+    assert "{" not in re.sub(r"\{(?:minutes|duration|snooze|quiet)\}", "", line.text)
+    assert _fields(line.text) <= PLACEHOLDERS.get(key, set()), line.text
+
+
+def test_the_settings_fill_the_durations() -> None:
+    for key, (name, field) in {
+        Topic.CHECK_IN_ACTIVE: ("minutes", "check_in"),
+        Topic.BREAK_SESSION: ("duration", "session"),
+        Reply.REMIND_LATER: ("snooze", "snooze"),
+        Reply.DONT_DISTURB: ("quiet", "quiet"),
+    }.items():
+        if isinstance(key, Topic):
+            lines = CATALOGUE[key]
+        else:
+            assert isinstance(key, Reply)
+            lines = ACKNOWLEDGEMENTS[key]
+        named = [x for x in lines if name in _fields(x.text)]
+        assert 3 * len(named) >= len(lines), key  # some lines leave the time out
+        for line in named:
+            for minutes, phrase in ((25, "25 minutes"), (40, "40 minutes"), (60, "an hour")):
+                text = render(line, Durations(**{field: minutes})).lower()
+                assert phrase in text, text
+    assert render(CATALOGUE[Topic.CHECK_IN_ACTIVE][2], Durations()) == (
+        "25 minutes already! Still working?"
     )
+    assert render(CATALOGUE[Topic.BREAK_SESSION][0], Durations()) == (
+        "A little breather? It's been an hour."
+    )
+    assert render(CATALOGUE[Topic.BREAK_SESSION][3], Durations(session=90)) == (
+        "1 hour 30 minutes already! Want a little break?"
+    )
+    assert render(ACKNOWLEDGEMENTS[Reply.REMIND_LATER][2], Durations()) == (
+        "Deal! See you in 10 minutes."
+    )
+
+
+def test_the_longest_settings_still_fit() -> None:
+    assert LONGEST.values() == {
+        "minutes": "1 hour 59 minutes",
+        "duration": "3 hours 59 minutes",
+        "snooze": "59 minutes",
+        "quiet": "7 hours 59 minutes",
+    }
+    longest = max(len(render(x, LONGEST)) for _k, x in [*ALL_LINES, *ALL_ACKS])
+    assert longest <= MAX_LINE
 
 
 def test_duration_phrases() -> None:
     assert duration_phrase(60) == "an hour"
     assert duration_phrase(120) == "2 hours"
+    assert duration_phrase(480) == "8 hours"
     assert duration_phrase(25) == "25 minutes"
     assert duration_phrase(1) == "1 minute"
-    assert duration_phrase(90) == "90 minutes"
+    assert duration_phrase(90) == "1 hour 30 minutes"
+    assert duration_phrase(61) == "1 hour 1 minute"
+    assert duration_phrase(150) == "2 hours 30 minutes"
+    assert duration_phrase(24.6) == "25 minutes"
 
 
 def test_no_line_is_said_twice_in_a_row() -> None:
@@ -150,7 +322,7 @@ def test_the_chooser_is_seeded_and_varied() -> None:
     b = [two.choose(Topic.CHECK_IN_ACTIVE).text for _ in range(10)]
     assert a == b
     chooser = LineChooser(seed=5)
-    seen = {chooser.choose(Topic.CHECK_IN_ACTIVE).text for _ in range(60)}
+    seen = {chooser.choose(Topic.CHECK_IN_ACTIVE).text for _ in range(80)}
     assert len(seen) == len(CATALOGUE[Topic.CHECK_IN_ACTIVE])
 
 
