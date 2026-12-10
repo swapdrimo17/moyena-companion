@@ -4,7 +4,7 @@ Status: design only, revision 2 (corrections after Rimo's 5C.1 review, 10 Decemb
 
 ## Changes in revision 2
 
-From Rimo's 5C.1 review (sections 4 and 5 of the review). The review's last point is cut off; where its working assumption is applied the text says **pending Rimo's confirmation**.
+From Rimo's 5C.1 review (sections 4 and 5 of the review).
 
 1. **Grounding rules in one place.** CONVERSATION_ARCHITECTURE.md section 11 is the only statement of what may be said; section 6.3 here now refers to it instead of keeping a different list (the two disagreed about "usually" and about rounding).
 2. **Supported-estimate example fixed** (section 6.2). It claimed `supported` with 23 sessions on 12 days, under the minimum of 40 on 14. It now has 44 on 17, a change block whose two sides meet the tentative minimum, and a check of every rule. The architecture's context example had the same fault (9 days) and is fixed too.
@@ -13,8 +13,12 @@ From Rimo's 5C.1 review (sections 4 and 5 of the review). The review's last poin
 5. **Bounded memory-worker queue** with lanes, capacities, drop and coalesce rules, counters, a 2 s shutdown cap and crash behaviour (section 4.10).
 6. **ANSWERED and COMPLETED** follow the 5C.1 code and the one state machine in CONVERSATION_ARCHITECTURE.md section 5 (section 3.6, schema).
 7. **Numbers bound to metric, period and entity:** the validator is CONVERSATION_ARCHITECTURE.md section 11.3; memory facts carry those fields (section 6.1).
-8. **Ignored and dismissed bubbles** are never a refusal, a preference or habit evidence, and are left out of every estimate (sections 1, 3.6, 5.3, 5.6, 7). **Pending Rimo's confirmation** (open question 14).
+8. **Ignored and dismissed bubbles are never explicit preference changes** (the review's rule). Applied strictly: they are also never a refusal or habit evidence, and are left out of every estimate (sections 1, 3.6, 5.3, 5.6, 7; open question 14).
 9. **Personalization Level A and Level B** (section 6.5). Level B keeps every threshold.
+10. **Operational settings are kept apart from inferred habits** (section 5.5). `config.toml` holds only what the user set; adapted values live in memory, are labelled as adapted, and disappear with it. Revision 1 let an adapted reminder interval become "the user's current setting"; that is withdrawn.
+11. **Explicit preferences win over inferred ones** at every step of the resolver (section 5.5), and nothing inferred ever writes an explicit value.
+12. **Opt-in, inspection, export, deletion and retention** (sections 4.8 and 4.9) are part of the 6A foundation and its gate, not later polish.
+13. **Scope kept:** SQLite and interpretable statistics only. No vector database, no embeddings, no reinforcement learning, no bandits, no fine-tuning.
 
 Scope: persistent local memory (6A), adaptive statistical learning (6B), the interface the conversation context assembler may query (6C) and daily summaries (6D). [CONVERSATION_ARCHITECTURE.md](CONVERSATION_ARCHITECTURE.md) owns the context assembler, the response contract and the general grounding validator; it refers to this document for storage and learning. 5C.1 (proactive bubbles with predefined messages and feedback buttons) records nothing and exposes a no-op `FeedbackSink`; 6A replaces that sink.
 
@@ -56,7 +60,7 @@ Research date: 10 December 2026. External facts have a link. Anything I could no
 ### Principles
 
 - **Aggregates, not traces.** The recorder folds per-second signals into episodes in RAM and writes only the episode.
-- **Missing is not negative.** Time Moyena was not running is unobserved, never a break. An ignored or dismissed bubble is not a "no", not a preference and not habit evidence **(pending Rimo's confirmation, section 3.6)**.
+- **Missing is not negative.** Time Moyena was not running is unobserved, never a break. An ignored or dismissed bubble is not a "no", not a preference and not habit evidence (section 3.6).
 - **Only the user confirms a break.** A quiet computer is a pause, and the camera seeing no one is an observation; neither is a break (section 3.2).
 - **Few observations are not a habit.** Every estimate carries its sample count, distinct days, interval and status; below the minimum it says "not enough data".
 - **The user decides.** Explicit preference beats inference; adaptation stays inside user-approved bounds.
@@ -198,12 +202,12 @@ How each terminal outcome is stored and used:
 | Ledger outcome | Meaning | `user_feedback` row | Used by |
 |---|---|---|---|
 | ANSWERED | the user clicked an option | yes, the reply | Level A recall (section 6.5); `reminder_response`, `interruption_tolerance`; adaptation (section 5.6); summary counts per choice |
-| COMPLETED, `had_options = 1` | ignored: the offer ran its time | no | the Memory window's "shown, not answered" count, for the user's own view only **(pending Rimo's confirmation)** |
+| COMPLETED, `had_options = 1` | ignored: the offer ran its time | no | the Memory window's "shown, not answered" count, for the user's own view only |
 | COMPLETED, `had_options = 0` | a greeting or a hello that asked nothing | no | "bubbles shown" only |
-| DISMISSED | closed with a click | no | the Memory window's "closed" count, for the user's own view only **(pending Rimo's confirmation)** |
+| DISMISSED | closed with a click | no | the Memory window's "closed" count, for the user's own view only |
 | INTERRUPTED, CANCELLED, EXPIRED | cut off, withdrawn or never shown | no | delivery statistics for the policy evaluation only |
 
-**Ignored and dismissed are never refusals (pending Rimo's confirmation).** Rimo's review is cut off at "Do not treat ignored or dismissed"; this design applies the working assumption stated in CONVERSATION_ARCHITECTURE.md section 11.4. An ignored or dismissed bubble is never stored as a refusal, a negative answer or a preference, is never habit evidence, and is never recalled or passed to the model. It is excluded from the numerator **and** the denominator of every estimate and every adaptation rule. The only thing it may affect is the current session's interruption limits, which the policy already applies (the cooldown from display, and for a dismissed break offer the session's dismiss snooze). Revision 1 counted DISMISSED as "declined"; that is withdrawn.
+**Ignored and dismissed are never explicit preference changes, and never refusals.** Rimo's review: "Do not treat ignored or dismissed bubbles as explicit preference changes." This design applies it strictly (CONVERSATION_ARCHITECTURE.md section 11.4). An ignored or dismissed bubble is never stored as a refusal, a negative answer or a preference, is never habit evidence, and is never recalled or passed to the model. It is excluded from the numerator **and** the denominator of every estimate and every adaptation rule. The only thing it may affect is the current session's interruption limits, which the policy already applies (the cooldown from display, and for a dismissed break offer the session's dismiss snooze). Revision 1 counted DISMISSED as "declined"; that is withdrawn.
 
 ## 4. Phase 6A: persistent local memory
 
@@ -342,15 +346,15 @@ CREATE TABLE user_feedback (
   response_s      INTEGER                     -- display to choice
 ) STRICT;
 
-CREATE TABLE preference_change (            -- history; config.toml holds current values
+CREATE TABLE preference_change (            -- explicit choices only; config.toml holds current values
   id              INTEGER PRIMARY KEY,
   changed_utc     INTEGER NOT NULL,
   local_date      TEXT    NOT NULL,
   key             TEXT NOT NULL CHECK (length(key) <= 48 AND key NOT GLOB '*[^a-z0-9_.]*'),
   old_value       TEXT CHECK (old_value IS NULL OR length(old_value) <= 32),
   new_value       TEXT CHECK (new_value IS NULL OR length(new_value) <= 32),
-  source          TEXT NOT NULL CHECK (source IN ('settings','bubble','chat_confirmed','adaptation'))
-) STRICT;
+  source          TEXT NOT NULL CHECK (source IN ('settings','bubble','chat_confirmed'))
+) STRICT;                                   -- adapted values live in adaptation_change, never here
 
 CREATE TABLE adaptation_change (
   id              INTEGER PRIMARY KEY,
@@ -507,7 +511,7 @@ The main protection is data minimisation: the database holds no content, no iden
   - per day: every row with that `local_date` in every table;
   - one record from the list view;
   - **all:** close the connection, delete the database, journal, migration backup and damaged copy, recreate an empty database only if memory stays on. The window notes that files the user exported elsewhere are theirs to delete.
-  - After any deletion, estimates and affected summaries are recomputed at once. A reminder interval already changed by adaptation stays as the user's current setting (it is a setting, not memory); the window offers "Reset to default".
+  - After any deletion, estimates and affected summaries are recomputed at once. An adapted value lives in memory, not in the settings (section 5.5), so deleting the adaptation history or everything removes it and the value falls back to the user's explicit setting or the default. The window says which value is now in force.
 - **Export:** one JSON file: format version, schema version, export time, then each table as a list of objects. Exactly the database content, nothing added. A test round-trips it.
 
 ### 4.10 Threading and the bounded queue
@@ -572,7 +576,7 @@ Sessions within one day are correlated, so every estimate reports **distinct day
 | `reminder_response` | ANSWERED bubbles of one trigger (topic) | Share per choice, over that kind's choices only | 95% Wilson | 10 answers on 5 days / 20 on 7 | per trigger; part of day |
 | `interruption_tolerance` | ANSWERED bubbles: share of "not now" answers (check-in: `dont_disturb`; break offer: `skip`, `remind_later`) | Proportion | 95% Wilson | as above | per kind; part of day |
 
-**Which answers count.** Only ANSWERED requests count, in the numerator and the denominator. Ignored (COMPLETED with options) and dismissed requests are left out of both, not counted as "no" **(pending Rimo's confirmation; section 3.6)**. Each kind has its own choices, and a statistic never mixes them:
+**Which answers count.** Only ANSWERED requests count, in the numerator and the denominator. Ignored (COMPLETED with options) and dismissed requests are left out of both, not counted as "no" (section 3.6). Each kind has its own choices, and a statistic never mixes them:
 
 | Kind | Choices in its statistics | Not in its statistics |
 |---|---|---|
@@ -601,6 +605,15 @@ This is what would ground "Your recent evening sessions have been longer": `sess
 3. **Default** from code.
 
 Each resolved value carries its source, so the UI and the model can say "you chose 60 minutes" versus "Moyena adjusted this to 65 minutes within your 45–90 range".
+
+**Operational settings and inferred habits are stored apart.**
+
+- `config.toml` holds operational settings: only values the user set, in settings or by confirming a proposal. Nothing learned is ever written there, and the learning code has no write access to the settings object (a test checks that `learning/` never imports the config writer).
+- Inferred habits are `habit_estimate` rows in the memory database. They describe the user; they never act on their own.
+- An adapted value is the current output of the rules in section 5.6, stored as the latest `adaptation_change` row, never copied into `config.toml`. It is shown with its source ("adjusted by Moyena within your 45–90 range") and an Undo.
+- If memory is turned off, the data is deleted, or adaptive timing is turned off, every adapted value is dropped and the resolver returns the explicit value or the default. The app keeps working unchanged without memory.
+- A newer explicit choice always replaces an adapted value, and resets that value's adaptation, so a learned value never silently overrides something the user just chose.
+- Ignored and dismissed bubbles never create a `preference_change` row (section 3.6).
 
 ### 5.6 Reminder adaptation within bounds
 
@@ -750,7 +763,7 @@ Computed by `learning/summaries.py` from records, deterministically, at day end 
 | Longest stretch without a pause | Longest time between pauses of at least the break threshold (short pauses do not count) |
 | Pauses and breaks | Pauses (potential breaks) and confirmed breaks, counted separately (section 3.2); long absences listed separately |
 | Camera saw no one | Minutes of camera-observed absence, only on days the user turned the camera on. Shown in the Memory window only; never a break, never sent to the model |
-| Interactions | Bubbles shown and answered, counts per feedback choice. Ignored and closed bubbles are shown as plain counts in the Memory window only; they are not answers and never reach the model **(pending Rimo's confirmation)** |
+| Interactions | Bubbles shown and answered, counts per feedback choice. Ignored and closed bubbles are shown as plain counts in the Memory window only; they are not answers and never reach the model |
 | Relevant feedback | e.g. "You chose 'Remind me later' twice" (`OBSERVED`) |
 
 **Comparisons** with previous days appear only if at least 5 comparable days (weekday with weekdays, weekend with weekends) in the last 14 have observed time of at least half of today's. They are stated as ranks ("longer than on 4 of the last 5 weekdays"), not percentages, and only when today is outside the comparable days' interquartile range. Incomplete days say "so far".
@@ -916,7 +929,7 @@ These are settings, not measurements, so the existing comment "Nothing measured 
 11. Day boundary at 04:00 local time?
 12. Revisit SQLCipher in Phase 9 when the app is signed, or never?
 13. Automatic adaptation only in the "fewer interruptions" direction, questions for the other direction: agree?
-14. **Pending Rimo's confirmation:** the review is cut off at "Do not treat ignored or dismissed". The working assumption (sections 1, 3.6, 5.3, 5.6, 7 and CONVERSATION_ARCHITECTURE.md section 11.4) is that an ignored or dismissed bubble is never a refusal, a negative answer, a preference or habit evidence, and only affects the session's interruption limits. Is that what was meant?
+14. The review rules that ignored or dismissed bubbles are never explicit preference changes. This design goes further: they are also never habit evidence and only affect the current session's interruption limits (sections 1, 3.6, 5.3, 5.6, 7; CONVERSATION_ARCHITECTURE.md section 11.4). Keep the stricter rule, or allow an "ignored rate" to lower check-in frequency within the user's bounds?
 15. Level A recall ("Mention my recent choices") on by default when memory is turned on, at most two recall bubbles a day: right?
 
 ## Sources

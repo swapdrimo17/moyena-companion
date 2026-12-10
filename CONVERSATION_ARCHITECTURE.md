@@ -35,7 +35,7 @@ From Rimo's 5C.1 review, section 5 ("Correct the memory design"). Dialogue and b
 1. **One set of grounding rules** (section 11). Evidence levels, the sentence forms each allows and the forbidden forms are stated only there; MEMORY_AND_HABIT_LEARNING_DESIGN.md refers to it. Revision 3 allowed "usually" for habits and exact numbers only, while the memory design forbade "usually" and allowed rounding; section 11 now has one rule for both.
 2. **Numbers are bound to a metric, period and entity** (section 11.3), with pass and fail examples.
 3. **One proactive request state machine** (section 5) that matches the 5C.1 code: an option click ends ANSWERED, not COMPLETED; a timeout ends COMPLETED and is not an answer.
-4. **Ignored and dismissed bubbles** are never a refusal, a preference or habit evidence. This is a working assumption, because the review is cut off at that point: **pending Rimo's confirmation** (section 11.4).
+4. **Ignored and dismissed bubbles are never explicit preference changes** (Rimo's review, section 5). This design applies the rule strictly: they are also never a refusal, a negative answer or habit evidence (section 11.4).
 5. `MemoryFact` (section 10) carries an evidence level and the binding fields; the context example now meets the memory design's supported minimums.
 
 ## 1. What Moyena is; goals and non-goals
@@ -238,7 +238,7 @@ The policy extends today's delivery rules (Phase 4) rather than replacing them.
 - **Cooldowns:** greeting 600 s and break offer 1,800 s (existing); check-in once per session episode; inactivity bubble at most once per 60 min. A **global gap** between any two proactive bubbles: 10 min at Normal, 30 min at Low. A **rate cap**: at most 3 bubbles in any hour at Normal, 1 at Low.
 - **Frequency setting** `proactive.frequency`: Off (no proactive bubbles), Low (greetings and break offers only), Normal (all events, the proposed default).
 - **Suppression:** quiet mode, paused, hidden (`_blocked()` today); screen locked or asleep; Don't disturb; chat window open or a chat turn running (`set_conversing`, section 12). A suppressed event is not queued. When the suppression ends, a check-in or break offer whose episode is still current and not yet offered may fire then, as the break offer does today, with the current minutes.
-- **Only an explicit option is an answer.** A bubble that times out (ignored) ends COMPLETED, applies no snooze and changes no cooldown beyond the normal one after display. A bubble closed with a click (dismissed) ends DISMISSED; for a break offer the existing session snooze applies, and nothing else. Neither is a refusal or a preference **(pending Rimo's confirmation; section 11.4)**. The full mapping is the state machine in section 5.
+- **Only an explicit option is an answer.** A bubble that times out (ignored) ends COMPLETED, applies no snooze and changes no cooldown beyond the normal one after display. A bubble closed with a click (dismissed) ends DISMISSED; for a break offer the existing session snooze applies, and nothing else. Neither is a refusal or a preference (section 11.4). The full mapping is the state machine in section 5.
 - **Delivery** stays as Phase 4 built it: REQUESTED, then ACCEPTED and DISPLAYED through `StateReactions`; REJECTED when the character is busy, retried at most `delivery_attempts` times; EXPIRED after the kind's TTL.
 
 ### 4.5 Context revalidation
@@ -303,7 +303,7 @@ class FeedbackEvent:
 
 Rules of the contract:
 
-- **Only OPTION carries preference signal.** DISMISSED, NO_RESPONSE, INTERRUPTED and WITHDRAWN are neutral, and consumers must not read them as rejection, a negative preference or habit evidence **(DISMISSED: pending Rimo's confirmation, section 11.4)**. NOT_SHOWN means the user never saw anything. Each `Response` corresponds to one ledger outcome (section 5, "Proactive request state machine").
+- **Only OPTION carries preference signal.** DISMISSED, NO_RESPONSE, INTERRUPTED and WITHDRAWN are neutral, and consumers must not read them as rejection, a negative preference or habit evidence (section 11.4). NOT_SHOWN means the user never saw anything. Each `Response` corresponds to one ledger outcome (section 5, "Proactive request state machine").
 - **5C.1 as built** sends only explicit answers to the `FeedbackSink` (`FeedbackRecord`: time, request id, kind, topic, reply). The full `FeedbackEvent` for every terminal outcome is derived from the ledger's terminal outcome when 6A adds its hook (MEMORY_AND_HABIT_LEARNING_DESIGN.md section 3.6).
 - The option's effect is applied at the click by `policy.choose(request_id, option, now)`. The event is emitted afterwards, when the request ends.
 - Consumers: the policy (this session's state: Don't disturb, remind-later, recent outcomes for context) and, when memory is on, the memory component. How memory stores and learns from it is the memory document's decision.
@@ -403,14 +403,14 @@ REQUESTED ──► ACCEPTED ──► DISPLAYED ──► ANSWERED | COMPLETED 
 | Character busy | – | REJECTED, then retried; EXPIRED when the retries or the TTL run out | NOT_SHOWN (once terminal) | no | nothing |
 | Character shows the bubble | – | ACCEPTED, then DISPLAYED | – | – | the kind's cooldown starts at display |
 | Option clicked | ANSWERED (to REACTING, the acknowledgement line) | ANSWERED; the option is in the `FeedbackRecord`, not the ledger detail | OPTION | **yes, the only answer** | the option's session effect (4.2); with memory on, `user_feedback`, Level A recall and Level B statistics |
-| An offer with options times out (ignored) | COMPLETED | COMPLETED | NO_RESPONSE | no | nothing beyond the cooldown that started at display **(pending Rimo's confirmation)** |
+| An offer with options times out (ignored) | COMPLETED | COMPLETED | NO_RESPONSE | no | nothing beyond the cooldown that started at display |
 | A greeting, or a check-in without options, runs its time | COMPLETED | COMPLETED | NO_RESPONSE, `options_shown` empty | nothing was asked | the cooldown only |
-| Click on the bubble's text or on the character (dismissed) | DISMISSED | DISMISSED | DISMISSED | no | break offer: the existing session "not now" snooze (`dismiss_snooze`); check-in: nothing beyond the cooldown. Never a refusal, a preference or habit evidence **(pending Rimo's confirmation)** |
+| Click on the bubble's text or on the character (dismissed) | DISMISSED | DISMISSED | DISMISSED | no | break offer: the existing session "not now" snooze (`dismiss_snooze`); check-in: nothing beyond the cooldown. Never a refusal, a preference or habit evidence |
 | Drag or pause after display | INTERRUPTED | INTERRUPTED | INTERRUPTED | no | the cooldown only |
 | Quiet mode, check-ins turned off, or hide after display | CANCELLED | CANCELLED (withdrawn) | WITHDRAWN | no | the cooldown only |
 | 5C.2: Qwen late, invalid or ungrounded | – | no ledger change | – | – | the source becomes predefined and a code is logged |
 
-**Pending Rimo's confirmation (ignored/dismissed):** the rows marked so follow the working assumption in section 11.4. "May count toward" lists everything they may affect: the session's interruption limits, which in 5C.1 are the per-kind cooldowns and the break offer's dismiss snooze (the global gap and rate cap of section 4.4 join them when built). They never feed a stored preference, an adaptation rule or a habit estimate.
+**Ignored and dismissed rows** follow section 11.4. "May count toward" lists everything they may affect: the session's interruption limits, which in 5C.1 are the per-kind cooldowns and the break offer's dismiss snooze (the global gap and rate cap of section 4.4 join them when built). They never feed a stored preference, an adaptation rule or a habit estimate.
 
 **Chat turns (`REPLY`):**
 
@@ -852,7 +852,7 @@ this_week: take_break chosen on 2 days, hour_of_day=15 both times
 
 ### 11.4 Ignored and dismissed bubbles
 
-> **Pending Rimo's confirmation (ignored/dismissed).** Rimo's 5C.1 review is cut off at "Do not treat ignored or dismissed". Working assumption, applied here, in section 5 and in MEMORY_AND_HABIT_LEARNING_DESIGN.md sections 1, 3.6, 5.3 and 5.6: an ignored or dismissed bubble is never a refusal, a negative answer, a preference signal or habit evidence.
+> **Rule (Rimo's 5C.1 review, section 5):** "Do not treat ignored or dismissed bubbles as explicit preference changes." This design applies it strictly, here, in section 5 and in MEMORY_AND_HABIT_LEARNING_DESIGN.md sections 1, 3.6, 5.3 and 5.6: an ignored or dismissed bubble never changes a setting or a stored preference, and is also never a refusal, a negative answer or habit evidence. The stricter part (no habit evidence) is a design choice, listed as open question 14 in the memory design so it can be relaxed if Rimo wants ignore rates to inform timing.
 
 - An **ignored** bubble is an offer with options that timed out (ledger COMPLETED, `Response.NO_RESPONSE`). A **dismissed** bubble was closed with a click on its text or on the character (ledger DISMISSED).
 - Neither reaches the model as a fact, and no sentence may mention one ("You ignored me yesterday", "You don't seem to like check-ins").
