@@ -26,12 +26,13 @@ import ctypes
 import os
 import sys
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QTimer
 
+from moyena.app import create_qt_app
 from moyena.character.state import CharacterModel
 from moyena.core.event_bus import EventBus
 from moyena.ui.macos import (
+    FOREGROUND_TRANSFORM_VAR,
     IS_MACOS,
     WINDOW_MODE_SETTINGS,
     LaunchFocusGuard,
@@ -120,20 +121,17 @@ def main() -> int:
         return 1
 
     before = frontmost_pid()
-    qt = QApplication(sys.argv[:1])
+    # The app's own launch path (MoyenaApp): create_qt_app tells Qt not to
+    # activate Moyena; the guard hands focus back, and checks, should it
+    # happen anyway. The check then confirms that nothing after launch
+    # (showing, animating) takes focus either.
+    preset = os.environ.get(FOREGROUND_TRANSFORM_VAR)
+    qt = create_qt_app(sys.argv[:1])
+    print(f"{FOREGROUND_TRANSFORM_VAR}={os.environ.get(FOREGROUND_TRANSFORM_VAR)!r}", end="")
+    print(" (set by the user)" if preset is not None else " (set by create_qt_app)")
     make_accessory_app()
-    # As the app does (MoyenaApp): note the frontmost app now and hand focus
-    # back to it if launching makes Moyena active. The check then confirms
-    # that nothing after launch (showing, animating) takes focus again.
     guard = LaunchFocusGuard()
-    guard.remember()
-
-    def on_state(state: Qt.ApplicationState) -> None:
-        if state is Qt.ApplicationState.ApplicationActive:
-            qt.applicationStateChanged.disconnect(on_state)
-            print(f"Launch activated the app; focus handed back: {guard.restore()}")
-
-    qt.applicationStateChanged.connect(on_state)
+    guard.start(qt)
     model = CharacterModel(EventBus(), ambient=False, seed=1)
     window = OverlayWindow(
         model, CharacterRenderer(), height=120, idle_fps=24, active_fps=60, window_mode=args.mode
@@ -153,6 +151,8 @@ def main() -> int:
         focus = focus_state(int(window.winId()))
         kept = before is not None and after == before and after != os.getpid()
         print("Focus:")
+        outcome = guard.outcome or f"no outcome yet, {guard.handbacks} hand-back(s)"
+        print(f"  launch guard: {outcome}")
         print(f"  frontmost app unchanged {kept!s:<6} {'ok' if kept else 'MISMATCH'}")
         for key, value in focus.items():
             print(f"  {key:<23} {value!s:<6} {'ok' if not value else 'MISMATCH'}")

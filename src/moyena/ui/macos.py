@@ -1,9 +1,10 @@
 """macOS-only window behaviour, via the Objective-C runtime (no extra deps).
 
-Makes Moyena an "accessory" app: no Dock icon and no app menu. Also hands
-keyboard focus back after launch: when started from a terminal (or any app
-that is frontmost), Qt activates Moyena in that app's place, which would take
-focus away from the user. Keeps the character window over every app, on every
+Makes Moyena an "accessory" app: no Dock icon and no app menu. Stops Qt
+activating Moyena at launch (``prepare_qt_environment``) and, as a fallback,
+hands keyboard focus back if it happens anyway: when started from a terminal
+(or any app that is frontmost), Qt activates Moyena in that app's place,
+which would take focus away from the user. Keeps the character window over every app, on every
 desktop Space, including full-screen apps, and tells the app when the user
 switches app or desktop. Elsewhere these are no-ops.
 """
@@ -12,12 +13,16 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import functools
 import logging
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from typing import Any
+
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtGui import QGuiApplication
 
 log = logging.getLogger(__name__)
 
@@ -156,30 +161,86 @@ def float_above_all_spaces(win_id: int, mode: str = "always_visible") -> bool:
         return False
 
 
-class LaunchFocusGuard:
-    """Remembers the frontmost app at startup and gives focus back to it once.
+# Qt's macOS platform plugin, unless this variable is non-empty, (1) turns a
+# process started from a plain executable into a regular Dock app while
+# QApplication is created (QCocoaIntegration's constructor) and (2) when
+# launching finishes, activates the app "ignoring other apps", taking focus
+# from the terminal or app it was started from, then on macOS 14+ activates it
+# a second time (QCocoaApplicationDelegate applicationDidFinishLaunching). An
+# accessory app wants neither: make_accessory_app sets the policy itself, and
+# the user's windows (diagnostics) still activate the app when shown and
+# raised (QCocoaWindow::raise). Must be set before QApplication exists.
+FOREGROUND_TRANSFORM_VAR = "QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM"
 
-    Call ``remember()`` before the event loop starts, and ``restore()`` when
-    Moyena first becomes the active app.
+
+def prepare_qt_environment(environ: MutableMapping[str, str] | None = None) -> bool:
+    """macOS: stop Qt activating Moyena at launch. Call before QApplication is
+    created. A value the user already set (even empty) is left alone. Returns
+    whether the variable was set."""
+    env = os.environ if environ is None else environ
+    if not IS_MACOS or FOREGROUND_TRANSFORM_VAR in env:
+        return False
+    env[FOREGROUND_TRANSFORM_VAR] = "1"
+    return True
+
+
+# The launch focus guard acts only this long after the event loop starts...
+LAUNCH_FOCUS_WINDOW_MS = 3000
+# ...and, after handing focus back, re-checks at these delays (ms after the
+# hand-back, about 1 s in all), handing back again if Moyena is still frontmost.
+LAUNCH_FOCUS_RECHECKS_MS = (100, 250, 450, 700, 1000)
+LAUNCH_FOCUS_MAX_HANDBACKS = 3
+
+Schedule = Callable[[int, Callable[[], None]], None]
+
+
+def _qt_single_shot(ms: int, callback: Callable[[], None]) -> None:
+    QTimer.singleShot(ms, callback)
+
+
+class LaunchFocusGuard(QObject):
+    """Gives focus back to the app that was frontmost when Moyena launched,
+    if launching makes Moyena the active app, and checks that it stuck.
+
+    A fallback for ``prepare_qt_environment``. ``start(qt_app)`` (before the
+    event loop) remembers the frontmost app. The first time Moyena becomes
+    active, within ``LAUNCH_FOCUS_WINDOW_MS`` of the event loop starting, it
+    hands focus back, then re-checks with single-shot timers (no polling
+    loop, no threads) and hands back again, at most
+    ``LAUNCH_FOCUS_MAX_HANDBACKS`` times. A mouse press on a Moyena window, a
+    Moyena menu opening or a window the user opens (``user_acted``) ends the
+    guard for good, so focus the user gives Moyena is never taken away.
+    Apps are compared by process id only. The outcome is logged once.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, schedule: Schedule | None = None) -> None:
+        super().__init__()
+        self._schedule = schedule or _qt_single_shot
         self._objc: _ObjC | None = None
         self._previous: int | None = None
+        self._qt: QGuiApplication | None = None
+        self._handbacks = 0
+        self._checking = False
+        self.outcome: str | None = None
+
+    @property
+    def armed(self) -> bool:
+        return self._previous is not None
+
+    @property
+    def handbacks(self) -> int:
+        return self._handbacks
 
     def remember(self) -> bool:
-        if not IS_MACOS:
+        """Note the frontmost app, unless it is Moyena itself."""
+        if not IS_MACOS or self.armed:
             return False
         try:
             objc = _objc()
             if objc is None:
                 return False
-            ws = objc.send0(objc.cls(b"NSWorkspace"), objc.sel(b"sharedWorkspace"))
-            front = objc.send0(ws, objc.sel(b"frontmostApplication"))
-            if not front:
-                return False
-            pid = objc.sel(b"processIdentifier")
-            if objc.send_int(front, pid) == os.getpid():
+            front = self._frontmost(objc)
+            if not front or objc.send_int(front, objc.sel(b"processIdentifier")) == os.getpid():
                 return False
             objc.send0(front, objc.sel(b"retain"))
             self._objc, self._previous = objc, front
@@ -188,19 +249,96 @@ class LaunchFocusGuard:
             log.exception("Could not read the frontmost application")
             return False
 
-    def restore(self) -> bool:
+    def start(self, qt_app: QGuiApplication) -> bool:
+        """Remember the frontmost app and watch the launch. Returns whether armed."""
+        if not self.remember():
+            return False
+        self._qt = qt_app
+        qt_app.applicationStateChanged.connect(self._on_state)
+        qt_app.installEventFilter(self)
+        # The window starts with the event loop, so a slow start cannot use it up.
+        self._schedule(0, lambda: self._schedule(LAUNCH_FOCUS_WINDOW_MS, self._expire))
+        return True
+
+    def user_acted(self) -> None:
+        """The user clicked, opened a menu or a window: never take focus back now."""
+        if self.armed:
+            self._finish(f"stopped by a user action after {self._handbacks} hand-back(s)")
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802 (Qt API)
+        if event.type() == QEvent.Type.MouseButtonPress:
+            self.user_acted()
+        return False
+
+    def _on_state(self, state: Qt.ApplicationState) -> None:
+        if state is Qt.ApplicationState.ApplicationActive and self.armed and not self._checking:
+            self._checking = True
+            self._hand_back()
+            self._schedule_rechecks()
+
+    def _schedule_rechecks(self) -> None:
+        last = len(LAUNCH_FOCUS_RECHECKS_MS) - 1
+        for i, delay in enumerate(LAUNCH_FOCUS_RECHECKS_MS):  # each from now
+            self._schedule(delay, functools.partial(self._recheck, last=i == last))
+
+    def _recheck(self, *, last: bool) -> None:
+        """Hand back again if Moyena is still frontmost; the last check only verifies."""
+        if not self.armed:
+            return  # already finished: a user action
+        still = self._moyena_frontmost()
+        if not still and last:
+            self._finish(f"focus returned to the launching app ({self._handbacks} hand-back(s))")
+        elif still and (last or self._handbacks >= LAUNCH_FOCUS_MAX_HANDBACKS):
+            self._finish(f"Moyena still active after {self._handbacks} hand-back(s); gave up")
+        elif still:
+            self._hand_back()
+
+    def _expire(self) -> None:
+        if self.armed and not self._checking:
+            self._finish("Moyena did not become active at launch; nothing to hand back")
+
+    def _hand_back(self) -> bool:
         objc, previous = self._objc, self._previous
-        self._objc = self._previous = None
         if objc is None or previous is None:
             return False
+        self._handbacks += 1
         try:
-            ok = bool(objc.send_long(previous, objc.sel(b"activateWithOptions:"), 0))
-            objc.send0(previous, objc.sel(b"release"))
-            log.debug("Returned focus to the launching app: %s", ok)
-            return ok
+            return bool(objc.send_long(previous, objc.sel(b"activateWithOptions:"), 0))
         except Exception:
             log.exception("Could not return focus to the launching app")
             return False
+
+    def _moyena_frontmost(self) -> bool:
+        objc = self._objc
+        if objc is None:
+            return False
+        try:
+            front = self._frontmost(objc)
+            pid = objc.send_int(front, objc.sel(b"processIdentifier")) if front else None
+            return bool(pid == os.getpid())
+        except Exception:
+            log.exception("Could not read the frontmost application")
+            return False
+
+    @staticmethod
+    def _frontmost(objc: _ObjC) -> int | None:
+        ws = objc.send0(objc.cls(b"NSWorkspace"), objc.sel(b"sharedWorkspace"))
+        front: int | None = objc.send0(ws, objc.sel(b"frontmostApplication"))
+        return front
+
+    def _finish(self, outcome: str) -> None:
+        objc, previous, qt_app = self._objc, self._previous, self._qt
+        self._objc = self._previous = self._qt = None
+        self.outcome = outcome
+        log.info("Launch focus: %s", outcome)
+        if qt_app is not None:
+            qt_app.removeEventFilter(self)
+            qt_app.applicationStateChanged.disconnect(self._on_state)
+        if objc is not None and previous is not None:
+            try:
+                objc.send0(previous, objc.sel(b"release"))
+            except Exception:
+                log.exception("Could not release the launching app")
 
 
 # Workspace notifications that mean "the user is now looking at another app or
