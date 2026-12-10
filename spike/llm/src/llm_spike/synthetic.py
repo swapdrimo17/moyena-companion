@@ -20,6 +20,16 @@ CHAT_TEMPLATE = (
     "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
     "{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
 )
+# The generation-prompt logic of the Qwen3.5 small models' template (checked against the
+# pinned GGUFs' embedded template on 10 December 2026): thinking only when asked for.
+QWEN35_LIKE_TEMPLATE = (
+    "{%- for m in messages %}"
+    "{{- '<|im_start|>' + m['role'] + '\\n' + m['content'] + '<|im_end|>\\n' }}"
+    "{%- endfor %}"
+    "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}"
+    "{%- if enable_thinking is defined and enable_thinking is true %}{{- '<think>\\n' }}"
+    "{%- else %}{{- '<think>\\n\\n</think>\\n\\n' }}{%- endif %}{%- endif %}"
+)
 
 
 def _byte_symbols() -> list[str]:
@@ -34,7 +44,7 @@ def _byte_symbols() -> list[str]:
     return [mapping[b] for b in range(256)]
 
 
-def make_tiny_gguf(path: Path, seed: int = 0) -> Path:
+def make_tiny_gguf(path: Path, seed: int = 0, chat_template: str = CHAT_TEMPLATE) -> Path:
     import numpy as np  # noqa: PLC0415 - dev-only dependencies
     from gguf import GGUFWriter, TokenType  # noqa: PLC0415
 
@@ -69,7 +79,7 @@ def make_tiny_gguf(path: Path, seed: int = 0) -> Path:
     writer.add_bos_token_id(tokens.index("<|endoftext|>"))
     writer.add_eos_token_id(tokens.index("<|im_end|>"))
     writer.add_add_bos_token(False)
-    writer.add_chat_template(CHAT_TEMPLATE)
+    writer.add_chat_template(chat_template)
 
     writer.add_tensor("token_embd.weight", weights(n_vocab, N_EMBD))
     for i in range(N_LAYER):

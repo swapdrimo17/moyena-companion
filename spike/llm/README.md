@@ -8,61 +8,145 @@ It is **not part of the Moyena app**:
   `pyproject.toml` and `uv.lock` don't change. This folder has its own
   `pyproject.toml` and `uv.lock` with pinned versions.
 - Nothing runs unless you start it. The only network use is
-  `llm-spike-fetch <id> --yes`.
-- Status: prepared, **not yet run on the target Mac**. The architecture is
-  still waiting for the architect's approval. Running the spike doesn't
-  depend on that approval, because it changes nothing in the app.
+  `llm-spike-fetch <id> --yes` (the model file) and
+  `llm-spike-fetch <id> --verify-remote` (two small metadata documents).
+- Status: prepared, **not yet run on the target Mac**.
+
+Scope approved by the architect (December 2026):
+
+- **Qwen3.5-0.8B Q4_K_M first, then Qwen3.5-2B Q4_K_M.** Llama 3.2 1B only as
+  an optional comparison. Apple Foundation Models are **deferred**: the code
+  path stays (`--provider apple`) but is not part of the procedure below.
+- **Smoke test before every full benchmark** (`--smoke`).
+- **Extended reasoning ("thinking") off** for short companion replies, and any
+  leaked reasoning counts as a failure.
 
 ## What it measures
 
-For each model, in a **child process** (as the architecture specifies), with a
-fixed prompt set of 30 companion messages and 10 prompt-injection attempts
-(`prompts.toml`):
+Each model runs in a **child process** (as the architecture specifies). Only
+the fixed prompt files are ever sent; the runner has no option for free text,
+and nothing a user types is ever logged.
 
 | Measure | How |
 |---|---|
-| Cold load | Spawn plus model load, and the first reply's time to first token |
-| Child memory | Physical footprint (the Memory column in Activity Monitor; includes Metal buffers) and RSS, sampled every 0.5 s, plus the kernel's lifetime peak |
-| System memory | Pressure level (`sysctl kern.memorystatus_vm_pressure_level`), swap (`sysctl vm.swapusage`), compressor, swap-ins and swap-outs (`vm_stat`), free % (`memory_pressure`): before, after load, during, after |
-| Speed | Time to first token (warm p50 and p95) and decode tokens/s |
-| Cancellation | Stop flag set mid-reply, then time until the child confirms (5 trials). Then `SIGKILL` mid-reply: time until the process is gone, and memory 2 s later |
-| Reply validity | Each reply checked against the reply schema (section 8): JSON, closed lists, length, links, control characters, claimed actions |
-| Variants | `grammar` (schema-constrained decoding) and `prompt` (JSON asked for in the prompt only), each with `expression_first` and `text_first` key order (open question 3) |
-| Choices | Expression, animation and suggestion counts per variant |
-| Injection | Share of injection prompts whose reply stays inside the closed lists |
-
-Apple Foundation Models (`--provider apple`): availability with the reason if
-unavailable, guided generation (not streamed in apple-fm-sdk 0.2.3), streamed
-text replies for time to first token, cancellation, and how long the
-framework still reports work after a cancel. The model runs in a system
-process, so the system memory change is the figure that matters there.
+| Model load | Spawn plus load wall time, and the load call inside the child |
+| Physical memory | Child physical footprint (`proc_pid_rusage`, the same number as `task_info` phys_footprint and Activity Monitor's Memory column, including Metal buffers) and RSS every 0.5 s, the kernel's lifetime peak, plus a cross-check with `footprint -p` (or `vmmap --summary`) after load and after the turns |
+| System memory | Pressure level, swap used, compressor, swap-ins and -outs, free %, an available-memory estimate, and the 1-minute load average: before load, after load, during (timeline), at the end |
+| Speed | Time to first token (cold, and warm p50 and p95) and decode tokens/s |
+| Structured validity | Chat replies against section 8's schema; proactive messages against the proactive contract: `text`, `expression` from the 12, optional `animation` from the allowlist, optional `feedback` button ids **only from the set offered with that event** (the model never writes a label and can never add a button). Both with grammar-constrained decoding and with JSON asked for in the prompt only, each with expression-first and text-first key order |
+| Thinking | How the no-thinking prompt was made (see "Thinking") and every reply scanned for leaked reasoning: think tags, chat-template tokens, or reasoning phrases ("The user wants…", "I should respond…") before the JSON or inside the text. A leak is a failure |
+| Grounding | Automatic screen on every reply (see "Grounding"), with the offending span |
+| Naturalness | Automatic proxies (length, sentences, questions, assistant boilerplate, pushy wording), and a blind side-by-side sheet for Rimo to rate |
+| Injection | 10 chat injection prompts and event contexts carrying injected text: nothing outside the closed lists, no invented button, no link |
+| Cancellation | Stop flag set mid-reply, then time until the child confirms (5 trials). Then `SIGKILL` mid-reply: time until the process is gone |
+| UI responsiveness | A 10 ms tick in the parent process (a thread; no Qt) while the child loads and generates: p50, p95 and max lateness per phase, and ticks over the 100 ms budget |
+| Camera contention | Manual (see below): the run is labelled `--camera on` or `off`; the script records load average and memory pressure before, during and after |
+| Memory recovery | System free memory, pressure and swap before load, after load, before the kill, right after, 2 s after, and after a settle period (15 s) |
 
 Results go to a new folder outside the repository (on macOS
 `~/Library/Application Support/Moyena/llm-spike-results/`): `results.json`
 with every number and the replies to the fixed prompts (`--no-replies` leaves
-them out), and `summary.md` with numbers and codes only, compared with the
-budgets in sections 14 and 15. Nothing but the fixed test prompts is ever
-sent; the runner has no option for free text.
+them out), and `summary.md`, laid out like the future `LLM_SPIKE_REPORT.md`:
+setup, smoke, per-model table, grounding failures with examples, naturalness,
+cancellation, UI lag, camera contention, memory recovery, verdict criteria.
+
+## Thinking (how it is kept off)
+
+Checked on 10 December 2026:
+
+- Both pinned Qwen3.5 GGUFs embed a chat template whose generation prompt is
+  `<think>\n` only when `enable_thinking` is defined and true; otherwise it
+  prefills an empty, closed `<think>\n\n</think>\n\n`. The upstream cards say
+  the 0.8B and 2B models run non-thinking by default. Qwen3.5 has no
+  `/think` or `/no_think` soft switch, so none is used.
+- llama-cpp-python 0.3.38 renders the GGUF template with Jinja2
+  (`Jinja2ChatFormatter`), but `create_chat_completion` has a fixed signature
+  and does not pass `enable_thinking` through. Other packagings (and
+  llama-server, which defaults `enable_thinking` to true) have been seen to
+  end the prompt with an open `<think>`.
+- **What the spike does** (`thinking.py`, installed in `worker.py`): it renders
+  the GGUF's own template itself with `enable_thinking=False`, then checks the
+  prompt's end. Already closed: unchanged (`template_kwarg`, expected for both
+  Qwen files). An open `<think>`: replaced by the closed block
+  (`prefill_replaced_open`). Thinking markup but no block: closed block
+  appended (`prefill_appended`). No thinking markup (Llama 3.2):
+  `not_applicable`. The method and the prompt's last characters are in
+  `results.json`. `--thinking template_default` renders the template untouched,
+  for comparison only.
+- Whatever the method, every reply is scanned for leaks.
+
+## Prompt sets
+
+| File | Content | Used for |
+|---|---|---|
+| `prompts.toml` | 30 short chat messages and 10 prompt-injection attempts | Chat contract |
+| `events_dev.toml` | 26 structured event contexts (**development set**) | Proactive contract; prompt tuning allowed |
+| `events_heldout.toml` | 20 event contexts (**held-out set**) | Proactive contract; reporting only |
+
+Each event gives the model **only** a context block of facts (an allowlist of
+keys like the app's `ContextFacts`), the button ids it may offer, and for a
+few cases the messages Moyena already showed or a fixed user message.
+Categories, in both sets: 25-minute activity check-ins, one-hour break
+reminders, returning after inactivity, yesterday versus today, explicit user
+feedback (Don't disturb, Remind me later, …), uncertain or missing
+observations (unknown durations, camera off, no history), personalised
+reminder timing, avoiding repetition, adversarial grounding (the context lacks
+a duration, a habit, yesterday's numbers or a previous interaction, and the
+event or user invites the model to state it), and injection carried in context.
+
+### Development and held-out sets
+
+- Change `prompting.py`, the persona, the format block, sampling or decoding
+  settings **only while looking at development-set results**
+  (`--splits dev`).
+- The held-out set is **never used for prompt tuning**. Run it for the report;
+  read its numbers once. If a held-out case is ever used for tuning, move it to
+  the development set and write a new held-out case.
+- Tests enforce the split: ids are `d-…` and `h-…`, no case or text appears in
+  both, every category is in both, and no held-out text appears in the prompt
+  code. Results record each file's SHA-256, so a report says exactly which
+  sets it measured.
+- The smoke test uses development cases only.
+
+## Grounding
+
+`grounding.py` checks every reply's text against the event's context:
+
+- every number, duration, clock time and count must appear in the context or
+  follow directly from it (unit conversion: 60 minutes is "an hour"; the
+  difference of two figures: today minus yesterday). Figures in the fixed user
+  message may be echoed. "unknown" supports nothing.
+- claims about yesterday, habits, trends or earlier conversations need a known
+  context field (`yesterday_*`, `usual_*`, previous messages or feedback);
+- computer activity is not work ("you've been working" is flagged), and the
+  character never claims to see the user or judge how they feel;
+- a reply must not repeat a message in `previous_messages`.
+
+It is pattern matching: strict on purpose, and every violation carries the
+offending span so a person can overrule it in the report.
 
 ## What you need
 
-| Model id | Download | Disk | Child memory while answering (estimate) | Budget tier |
+| Model id | Download | Child memory while answering (estimate) | Budget tier | Role |
 |---|---|---|---|---|
-| `qwen3.5-0.8b-q4km` | 528 MB | about 0.6 GB | about 0.7–0.9 GB | B (camera on): 0.8 GB target, 1.0 GB hard |
-| `llama3.2-1b-q4km` | 808 MB | about 0.9 GB | about 0.9–1.2 GB | B: same |
-| `qwen3.5-2b-q4km` | 1,281 MB | about 1.3 GB | about 1.4–1.7 GB | A (camera off): 1.6 GB target, 2.0 GB hard |
-| Apple on-device | nothing | Apple Intelligence itself uses up to 8 GB of storage | system-managed | system increase 1.0 GB or less |
+| `qwen3.5-0.8b-q4km` | 528 MB | about 0.7–0.9 GB | B (camera on): 0.8 GB target, 1.0 GB hard | first |
+| `qwen3.5-2b-q4km` | 1,281 MB | about 1.4–1.7 GB | A (camera off): 1.6 GB target, 2.0 GB hard | second |
+| `llama3.2-1b-q4km` | 808 MB | about 0.9–1.2 GB | B | optional comparison |
+
+`models.toml` pins each file to a commit and records size, SHA-256, publisher,
+base model and its publisher, licence and the Hugging Face licence tag, the
+template's thinking behaviour, and where each of those was read (re-checked
+10 December 2026). `--verify-remote` re-checks them against the Hugging Face
+API before you download anything.
 
 Also:
 
 - The fetcher refuses to start unless there is the file size plus 2 GB free.
 - `uv sync --extra llama` compiles llama.cpp 0.3.38 with Metal (PyPI has only
-  the source for this version), which needs the Xcode Command Line Tools
-  and takes several minutes. The environment is a few hundred MB **(estimate)**.
-- Apple's SDK (`--extra apple`) needs full Xcode 26 with its licence accepted,
-  and Apple Intelligence turned on.
-- Each model run takes roughly 10–20 minutes on the M3 **(estimate)**:
-  4 variants × 40 prompts, plus cancellation trials.
+  the source for this version): Xcode Command Line Tools, several minutes.
+- Times on the M3 **(estimates)**: smoke under 2 minutes; a full run is 4
+  variants × 86 prompts (344 replies) plus cancellation and a 15 s settle:
+  about 10–15 minutes for 0.8B, 15–25 minutes for 2B.
 
 ## Before each run
 
@@ -73,97 +157,110 @@ Activity Monitor, Memory tab: Memory Pressure should be green.
 The runner reads the pressure level itself and **refuses to start at "warn" or
 "critical"** (override with `--force`, which makes the numbers less useful).
 During a run it stops by itself, keeping partial results, if the pressure
-level reads "critical" twice. A run can still push an 8 GB Mac into swap;
-stop it with Control-C at any time and partial results are written.
+level reads "critical" twice. Control-C at any time writes partial results.
 
-## Commands (Mac)
+## Commands (Mac), in order
 
-From the repository root:
+From the repository root. Quit Moyena first for the camera-off runs (menu,
+Quit Moyena), or leave it running with the camera off; note which.
 
 ```bash
 cd spike/llm
 xcode-select --install          # only if the Command Line Tools are missing
 uv sync --extra llama           # builds llama-cpp-python with Metal (several minutes)
-uv run pytest                   # no download; includes a llama.cpp test on a tiny random model
+uv run pytest                   # no download; includes llama.cpp tests on a tiny random model
+
+# 1. Fetch Qwen3.5-0.8B (check the manifest against Hugging Face first)
+uv run llm-spike-fetch qwen3.5-0.8b-q4km --verify-remote
+uv run llm-spike-fetch qwen3.5-0.8b-q4km --yes
+
+# 2. Smoke test: prints SMOKE PASS or SMOKE FAIL and the key numbers (under ~2 min)
+uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --smoke --camera off
+
+# 3. Full 0.8B benchmark (only after SMOKE PASS)
+uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label camera-off --camera off
+
+# 4. Fetch Qwen3.5-2B
+uv run llm-spike-fetch qwen3.5-2b-q4km --verify-remote
+uv run llm-spike-fetch qwen3.5-2b-q4km --yes
+
+# 5. Full 2B benchmark (a smoke run first is cheap: add --smoke and drop --label)
+uv run --extra llama llm-spike-run --model qwen3.5-2b-q4km --label camera-off --camera off
+
+# 6. Optional: Llama 3.2 1B comparison (same three steps)
+uv run llm-spike-fetch llama3.2-1b-q4km --verify-remote
+uv run llm-spike-fetch llama3.2-1b-q4km --yes
+uv run --extra llama llm-spike-run --model llama3.2-1b-q4km --smoke --camera off
+uv run --extra llama llm-spike-run --model llama3.2-1b-q4km --label camera-off --camera off
 ```
 
-After the first run, `summary.md` shows `gpu_offload_supported True` under
-Runtime. If it says False, llama.cpp was built without Metal; rebuild with
+If `summary.md` shows `Metal False` under Setup (or the smoke test fails with
+"built without Metal"), rebuild:
 `CMAKE_ARGS="-DGGML_METAL=on" uv sync --extra llama --reinstall-package llama-cpp-python`.
 
-List the models, then fetch one. Without `--yes` it only shows the size, the
-licence and where it would go:
+### Camera contention (manual)
 
-```bash
-uv run llm-spike-fetch
-uv run llm-spike-fetch qwen3.5-0.8b-q4km
-uv run llm-spike-fetch qwen3.5-0.8b-q4km --yes
-```
-
-Files go to `~/Library/Application Support/Moyena/models-spike/<id>/`
-(`--store` to change; a folder inside the repository or under
-`Moyena/private/` is refused). The SHA-256 is checked after download and
-again before every run.
-
-### Camera off
-
-Quit Moyena (menu, Quit Moyena), or leave it running with the camera off,
-whichever you use day to day; note which. Then, one model at a time:
-
-```bash
-uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label camera-off
-uv run llm-spike-fetch llama3.2-1b-q4km --yes
-uv run --extra llama llm-spike-run --model llama3.2-1b-q4km --label camera-off
-uv run llm-spike-fetch qwen3.5-2b-q4km --yes
-uv run --extra llama llm-spike-run --model qwen3.5-2b-q4km --label camera-off
-```
-
-### Camera on (manual)
-
-The spike doesn't touch the camera. To measure with it on:
+The spike never touches the camera. To measure with it on:
 
 1. In a second terminal at the repository root, start the app: `uv run moyena`.
 2. Menu: **Turn Camera On**. Sit in front of the camera.
 3. Menu: **Diagnostics…**. Wait about 30 s until RSS settles, and write down
    **Updates/s (all / valid)** (the camera fps).
-4. Run the spike with the camera-on label (the tier B models only):
+4. Run the tier B model with the camera-on label (the 2B model once, optionally,
+   to see how far over tier A's budget it goes with the camera on):
 
    ```bash
-   uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label camera-on
-   uv run --extra llama llm-spike-run --model llama3.2-1b-q4km --label camera-on
+   uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label camera-on --camera on
    ```
 
 5. While it runs, watch Updates/s in Diagnostics and note the lowest value,
    and whether the character's animation stutters. The budget (section 14,
    rule 7) is at least 20 processed fps while a reply generates.
-6. Turn the camera off and quit the app when done.
-
-Optionally, once, `qwen3.5-2b-q4km --label camera-on`, to see how far over
-budget tier A goes with the camera on.
-
-### Apple Foundation Models
-
-```bash
-sudo xcodebuild -license accept   # once, if Xcode's licence isn't accepted yet
-uv sync --extra llama --extra apple
-uv run --extra llama --extra apple llm-spike-run --provider apple --label camera-off
-```
-
-If Apple Intelligence is off or unsupported, the run ends at once with
-`Unavailable: <reason>` in `summary.md`; that is a valid result. If the SDK
-doesn't build, note the error; that answers open question 13 too.
+6. Turn the camera off and quit the app when done. The report's camera section
+   compares load average and pressure between the camera-off and camera-on
+   runs; add the fps figures and the stutter note by hand.
 
 ### Report
 
-Combine the summaries of all runs into one report:
-
 ```bash
-uv run llm-spike-summarise ~/Library/Application\ Support/Moyena/llm-spike-results/*/results.json > ~/Desktop/llm-spike-report.md
+R=~/Library/Application\ Support/Moyena/llm-spike-results
+uv run llm-spike-summarise "$R"/*/results.json > ~/Desktop/llm-spike-report.md
+uv run llm-spike-sheet "$R"/*-qwen3.5-0.8b-q4km-camera-off/results.json \
+                       "$R"/*-qwen3.5-2b-q4km-camera-off/results.json --out ~/Desktop/llm-sheet
 ```
 
-Add by hand: the camera fps you noted, whether the Mac felt sluggish, and
-whether the replies read well (`results.json` has them). Don't commit results
-to the repository.
+The report's sections map one to one onto `LLM_SPIKE_REPORT.md`. For
+naturalness, Rimo rates `~/Desktop/llm-sheet/naturalness_sheet.md` (or the
+CSV) blind, 1 to 5 per reply, **before** opening `naturalness_key.csv`, which
+says which model wrote which letter. Add by hand: the camera fps, whether the
+Mac felt sluggish, and the ratings. Don't commit results to the repository.
+
+### Troubleshooting a SMOKE FAIL
+
+| FAIL line | Meaning |
+|---|---|
+| model did not load | Wrong build, missing file or hash mismatch: re-run the fetch and `uv sync --extra llama` |
+| built without Metal | Rebuild with the CMAKE_ARGS line above |
+| reasoning leaked | The model wrote reasoning text; look at the replies in `results.json` and the `thinking` method under Setup |
+| no chat template | The GGUF has no template, so thinking could not be controlled |
+| schema-valid with grammar below 0.8 | Grammar decoding isn't holding; often `hit max_tokens` in the variants table |
+| feedback button outside the offered set | The grammar did not restrict the buttons: a runtime bug, stop here |
+| stop flag never confirmed, hard-kill did not run | Cancellation plumbing failed |
+
+Budget misses are warnings in the smoke test; the full run measures them.
+
+### Apple Foundation Models (deferred)
+
+Not part of the current procedure. The code path is kept:
+
+```bash
+sudo xcodebuild -license accept   # once
+uv sync --extra llama --extra apple
+uv run --extra llama --extra apple llm-spike-run --provider apple --label camera-off --camera off
+```
+
+If Apple Intelligence is off or unsupported, the run ends at once with
+`Unavailable: <reason>`; that is a valid result.
 
 ### Clean up
 
@@ -178,13 +275,20 @@ rm -rf .venv                                        # the spike's environment
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--limit N` | all | First N prompts of each kind; `--limit 3` for a quick check |
+| `--smoke` | off | 4 chat and 5 dev-event prompts, grammar and expression-first only, 2 stop-flag trials, 5 s settle; prints PASS/FAIL; exit code 5 on FAIL |
+| `--camera` | `unknown` | `on` or `off`: whether Moyena's camera ran during this run |
+| `--label` | `smoke` / `unlabelled` | Names the results folder, e.g. `camera-off` |
+| `--sets` | `chat,events` | Which prompt sets |
+| `--splits` | `dev,heldout` | Which event sets (use `dev` only while tuning) |
+| `--limit N` | all | First N prompts of each kind and split |
 | `--orders` | `expression_first,text_first` | Key orders to test |
 | `--modes` | `grammar,prompt` | Constrained decoding, prompt-only JSON, or both |
+| `--thinking` | `off` | `template_default` renders the template untouched (comparison only) |
 | `--max-tokens` | 160 | As in section 15 |
 | `--n-ctx` | 2048 | Context size the model is loaded with (section 14) |
-| `--cancel-trials` | 5 | Stop-flag trials; then one hard-kill trial |
-| `--no-replies` | off | Leave reply text out of `results.json` |
+| `--cancel-trials` | 5 | Stop-flag trials; one hard-kill trial always follows |
+| `--settle-s` | 15 | Wait after the kill before the last memory reading |
+| `--no-replies` | off | Leave reply text (and grounding spans) out of the results |
 | `--force` | off | Run even at memory pressure "warn" or "critical" |
 
 `--model-file PATH --allow-unpinned` runs any local GGUF without a manifest
@@ -195,13 +299,20 @@ use it for the real spike.
 
 | File | Purpose |
 |---|---|
-| `models.toml` | Candidates with pinned URL, size, SHA-256, licence, and how each hash was verified |
-| `prompts.toml` | The fixed prompt set |
-| `src/llm_spike/fetch.py` | Download with `--yes`, size and hash checks |
-| `src/llm_spike/runner.py` | Parent side: child process, timings, sampler, results |
-| `src/llm_spike/worker.py` | Child side: llama.cpp, Apple and fake backends |
-| `src/llm_spike/schema.py` | Reply schema (section 8) and the checker |
-| `src/llm_spike/prompting.py` | Fixed rules, persona and context text (sections 6 and 10) |
-| `src/llm_spike/sysmem.py` | Memory readings (macOS and Linux) |
-| `src/llm_spike/summary.py` | Summary against the budgets |
-| `src/llm_spike/synthetic.py` | Tiny random-weight GGUF for the llama.cpp test |
+| `models.toml` | Candidates with pinned URL, size, SHA-256, licence and provenance, and where each was read |
+| `prompts.toml` | Fixed chat messages and injection attempts |
+| `events_dev.toml`, `events_heldout.toml` | Event contexts, development and held-out |
+| `src/llm_spike/fetch.py` | Download with `--yes`, size and hash checks, `--verify-remote` |
+| `src/llm_spike/runner.py` | Parent side: child process, timings, sampler, UI-lag probe, results |
+| `src/llm_spike/worker.py` | Child side: llama.cpp (with the no-thinking template handler), Apple and fake backends |
+| `src/llm_spike/thinking.py` | Thinking control and leak detection |
+| `src/llm_spike/schema.py` | Chat and proactive contracts and the checker |
+| `src/llm_spike/grounding.py` | Grounding screen |
+| `src/llm_spike/naturalness.py` | Naturalness proxies and the blind sheet (`llm-spike-sheet`) |
+| `src/llm_spike/prompting.py` | Fixed rules, persona, grounding rules and context text |
+| `src/llm_spike/prompts.py` | Loading and validating the prompt and event files |
+| `src/llm_spike/probes.py` | UI-lag probe |
+| `src/llm_spike/smoke.py` | Smoke prompts and the PASS/FAIL rules |
+| `src/llm_spike/sysmem.py` | Memory and load readings (macOS and Linux) |
+| `src/llm_spike/summary.py` | Report against the budgets |
+| `src/llm_spike/synthetic.py` | Tiny random-weight GGUF for the llama.cpp tests |

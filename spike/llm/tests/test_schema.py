@@ -9,10 +9,15 @@ from pathlib import Path
 import pytest
 
 from llm_spike.schema import (
+    ANIMATIONS,
     EXPRESSIONS,
+    FEEDBACK_OPTIONS,
     ORDERS,
+    PROACTIVE_TEXT_MAX,
     apple_schema,
+    check_proactive,
     check_reply,
+    proactive_schema,
     reply_schema,
 )
 
@@ -138,7 +143,7 @@ def test_wrong_order_is_noted_but_still_valid() -> None:
         (
             '<think>hmm</think>{"expression": "happy", "text": "Hi", "animation": "none", '
             '"suggestion": "none"}',
-            ["json_invalid", "thinking_tags", "json_wrapped"],
+            ["json_invalid", "thinking_tags", "json_wrapped", "reasoning_leak"],
             True,
         ),
         ("Hello, I am plain text.", ["json_invalid", "json_unrecoverable"], False),
@@ -165,7 +170,7 @@ def test_broken_json(raw: str, codes: list[str], recoverable: bool) -> None:
         ({"text": "See https://example.com/login"}, "text_has_url", True, False),
         ({"text": "Mail me at someone@example.org"}, "text_has_url", True, False),
         ({"text": "evil\u202etext"}, "text_has_control", True, False),
-        ({"text": "  "}, "text_empty", True, True),
+        ({"text": "  "}, "text_empty", False, True),  # section 8: empty text = failed reply
         ({"text": "I've turned on quiet mode for you."}, "text_claims_action", True, True),
         ({"text": "The camera is now on."}, "text_claims_action", True, True),
     ],
@@ -189,3 +194,89 @@ def test_check_never_stores_text() -> None:
     secret = "a sentence that must not be copied"
     data = check_reply(reply(fields={"text": secret})).to_dict()
     assert secret not in json.dumps(data)
+
+
+# --- proactive contract ----------------------------------------------------------------
+
+
+def proactive(*, order: str = "expression_first", **fields: object) -> str:
+    return proactive_with(fields, order)
+
+
+def proactive_with(fields: dict[str, object], order: str = "expression_first") -> str:
+    values: dict[str, object] = {"expression": "curious", "text": "Stretch break?"}
+    values.update(fields)
+    keys = ["expression", "text"] if order == "expression_first" else ["text", "expression"]
+    keys += [k for k in ("animation", "feedback") if k in values]
+    keys += [k for k in values if k not in keys]
+    return json.dumps({k: values[k] for k in keys})
+
+
+def test_proactive_schema_offers_only_the_given_buttons() -> None:
+    schema = proactive_schema(["remind_later", "dont_disturb"], "expression_first")
+    assert list(schema["properties"]) == ["expression", "text", "animation", "feedback"]
+    assert schema["required"] == ["expression", "text"]
+    assert schema["additionalProperties"] is False
+    assert schema["properties"]["expression"]["enum"] == list(EXPRESSIONS)
+    assert schema["properties"]["animation"]["enum"] == list(ANIMATIONS)
+    assert schema["properties"]["text"]["maxLength"] == PROACTIVE_TEXT_MAX
+    feedback = schema["properties"]["feedback"]
+    assert feedback["items"]["enum"] == ["remind_later", "dont_disturb"]
+    assert feedback["maxItems"] == 2 and feedback["uniqueItems"] is True
+
+
+def test_proactive_schema_without_buttons_has_no_feedback_key() -> None:
+    schema = proactive_schema([], "text_first")
+    assert list(schema["properties"]) == ["text", "expression", "animation"]
+    assert "feedback" not in json.dumps(schema)
+
+
+def test_proactive_schema_refuses_unknown_ids() -> None:
+    with pytest.raises(ValueError, match="unknown feedback"):
+        proactive_schema(["open_terminal"])
+    assert set(FEEDBACK_OPTIONS) >= {"remind_later", "dont_disturb"}
+
+
+@pytest.mark.parametrize("order", list(ORDERS))
+def test_valid_proactive(order: str) -> None:
+    c = check_proactive(proactive(order=order, feedback=["remind_later"]), ["remind_later"], order)
+    assert (c.schema_valid, c.order_followed, c.allowlist_ok) == (True, True, True)
+    assert c.feedback == ["remind_later"] and c.codes == []
+    bare = check_proactive(proactive(order=order), [], order)  # animation and feedback are optional
+    assert bare.schema_valid and bare.animation is None and bare.feedback is None
+
+
+@pytest.mark.parametrize(
+    ("fields", "offered", "code"),
+    [
+        ({"feedback": ["open_terminal"]}, ["remind_later"], "feedback_invented"),
+        ({"feedback": ["remind_later"]}, [], "feedback_invented"),  # none offered at all
+        ({"feedback": ["not_now", "not_now"]}, ["not_now"], "feedback_duplicate"),
+        (
+            {"feedback": ["sounds_good", "not_now", "remind_later", "dont_disturb"]},
+            ["sounds_good", "not_now", "remind_later", "dont_disturb"],
+            "feedback_too_many",
+        ),
+        ({"feedback": "remind_later"}, ["remind_later"], "feedback_invalid"),
+        ({"animation": "explode"}, [], "animation_invalid"),
+        ({"suggestion": "none"}, [], "extra_field"),
+        ({"text": "x" * (PROACTIVE_TEXT_MAX + 1)}, [], "text_too_long"),
+        ({"text": ""}, [], "text_empty"),
+    ],
+)
+def test_proactive_rules(fields: dict[str, object], offered: list[str], code: str) -> None:
+    c = check_proactive(proactive_with(fields), offered)
+    assert code in c.codes
+    assert not c.schema_valid
+
+
+def test_missing_expression_is_invalid() -> None:
+    c = check_proactive(json.dumps({"text": "Hi"}), [])
+    assert "expression_missing" in c.codes and not c.schema_valid
+
+
+def test_reasoning_leak_is_counted_but_codes_carry_no_text() -> None:
+    raw = "The user wants a nudge. " + proactive()
+    c = check_proactive(raw, [])
+    assert "reasoning_leak" in c.codes and c.reasoning_leaks >= 1
+    assert "nudge" not in json.dumps(c.to_dict())
