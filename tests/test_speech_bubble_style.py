@@ -52,6 +52,7 @@ from moyena.ui.speech_bubble import (
     ENTER_MS,
     EXIT_MS,
     FONT_FILE,
+    PILL_SHINE,
     BubbleTone,
     SpeechBubble,
     bundled_family,
@@ -177,6 +178,12 @@ def test_reply_labels_meet_wcag_aa_normal_and_hovered(tone: BubbleTone, dark: bo
         "primary": (pal.primary_ink, pal.primary_fill),
         "primary hover": (pal.primary_ink, pal.primary_hover),
     }
+    # The pills are a touch lighter at the top: the label keeps AA there too.
+    first, others = PILL_SHINE
+    pairs["primary top"] = (pal.primary_ink, pal.primary_fill.lighter(first))
+    pairs["primary hover top"] = (pal.primary_ink, pal.primary_hover.lighter(first))
+    pairs["chip top"] = (pal.chip_ink, pal.chip_fill.lighter(others))
+    pairs["chip hover top"] = (pal.chip_ink, pal.chip_hover.lighter(others))
     for name, (ink, fill) in pairs.items():
         assert contrast(ink, fill) >= 4.5, (tone, dark, name, round(contrast(ink, fill), 2))
     # The hover is a visible change, not a tint nobody sees.

@@ -122,6 +122,7 @@ CHIP_PAD = 9.5  # inside a pill, left and right
 ICON_GAP = 4.5  # between a pill's icon and its label
 CHIP_GAP = 5.0  # between pills
 CHIP_TOP = 10.0  # between the text and the pills
+PILL_SHINE = (108, 103)  # how much lighter a pill's top is (QColor.lighter): first, others
 DECO_ROOM = DECORATION + 6.0  # kept free right of the text for the illustration
 MIN_TEXT = 40.0
 SHADOW_LAYERS = 7
@@ -214,8 +215,8 @@ def palette_for(tone: BubbleTone, dark: bool) -> BubblePalette:
             chip_hover=hover,
             chip_edge=edge,
             chip_ink=ink,
-            primary_fill=_c(78, 124, 80),
-            primary_hover=_c(62, 104, 66),
+            primary_fill=_c(70, 114, 72),
+            primary_hover=_c(56, 96, 60),
             primary_ink=_c(255, 253, 244),
         )
     return BubblePalette(
@@ -797,7 +798,7 @@ class SpeechBubble(QWidget):
             fill = QLinearGradient(r.topLeft(), r.bottomLeft())
             if chip.primary:
                 base = pal.primary_hover if hover else pal.primary_fill
-                fill.setColorAt(0.0, base.lighter(108))
+                fill.setColorAt(0.0, base.lighter(PILL_SHINE[0]))
                 fill.setColorAt(1.0, base)
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(fill)
@@ -805,7 +806,7 @@ class SpeechBubble(QWidget):
                 ink = pal.primary_ink
             else:
                 base = pal.chip_hover if hover else pal.chip_fill
-                fill.setColorAt(0.0, base.lighter(103))
+                fill.setColorAt(0.0, base.lighter(PILL_SHINE[1]))
                 fill.setColorAt(1.0, base)
                 edge = pal.primary_fill if hover else pal.chip_edge
                 painter.setPen(QPen(edge, 1.0))
