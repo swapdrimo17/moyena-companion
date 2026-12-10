@@ -37,12 +37,12 @@ from moyena.dialogue.feedback import Reply
 
 # -- the cloud -------------------------------------------------------------------------
 
-BUMP_MIN, BUMP_MAX = 16.0, 34.0  # bump radius, logical px at 1x
-BUMP_SPACING = 2.0  # distance between bump centres along the top, in bump radii
-BOTTOM_SPACING = 2.3  # the same along the bottom: fewer, softer bumps
-DIP = 0.6  # radius of the rounded dip between two bumps, in bump radii
+BUMP_MIN, BUMP_MAX = 16.0, 42.0  # bump radius, logical px at 1x
+BUMP_SPACING = 2.5  # distance between bump centres along the top, in bump radii
+BOTTOM_SPACING = 2.5  # the same along the bottom: fewer, softer bumps
+DIP = 1.2  # radius of the rounded dip between two bumps, in bump radii
 # A fixed, slightly uneven rhythm for the bump sizes (no randomness).
-_RHYTHM = (0.10, -0.08, 0.15, -0.03, 0.06, -0.12, 0.12, -0.05)
+_RHYTHM = (0.12, -0.10, 0.18, -0.04, 0.08, -0.14, 0.14, -0.06)
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,12 +53,12 @@ class _Circle:
 
 
 def bump_radius(height: float) -> float:
-    return min(max(height * 0.28, BUMP_MIN), BUMP_MAX)
+    return min(max(height * 0.33, BUMP_MIN), BUMP_MAX)
 
 
 def _row(x0: float, x1: float, spacing: float, *, half_step: bool) -> list[float]:
-    """Bump centres from ``x0`` to ``x1``, about ``spacing`` apart."""
-    n = max(1, round((x1 - x0) / spacing))
+    """Bump centres from ``x0`` to ``x1``, at most about ``spacing`` apart."""
+    n = max(1, math.ceil((x1 - x0) / spacing - 0.2))
     step = (x1 - x0) / n
     if half_step:  # between the other row's bumps: less regular, more cloud
         return [x0 + (i + 0.5) * step for i in range(n)]

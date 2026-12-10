@@ -10,7 +10,9 @@ body (Phase 5C.1 review, "Mochi Cloud" v2):
 * Without room there it takes the other side, then above the character
   (tail on the bottom edge), then below (tail on the top edge). If nothing
   fits, it goes above or below, wherever there is more room, and is pushed
-  inside the screen.
+  inside the screen. (The side facing the middle always has at least as
+  much room as the other, so the other side is mostly the way out for a
+  bubble that kept its side, see ``current``, and reached a screen edge.)
 * A bubble that is already showing keeps its side while that still works
   (``current``), so a character rolling past the middle of the screen does
   not make it jump across.

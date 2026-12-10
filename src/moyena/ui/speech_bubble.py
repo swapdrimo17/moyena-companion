@@ -108,13 +108,13 @@ GLOW = 10  # room for the glow around the body, on every side
 TAIL_OUT = 8  # extra room for the tail on its side (placement adds it)
 TIP_INSET = 1.0  # the tail's tip, from the window's edge
 PAD_X = 22.0  # the cloud's bumps and round ends need room around the content
-PAD_TOP = 24.0
-PAD_BOTTOM = 22.0
+PAD_TOP = 26.0
+PAD_BOTTOM = 24.0
 TEXT_WIDTH = 236.0  # preferred line width; longer lines go to two
 TEXT_WIDTH_ALONE = 170.0  # the same without pills: a rounder, compact cloud
 TEXT_MAX = 300.0  # the widest a line may get (beside a long row of pills)
 TEXT_PX = 17
-TEXT_WEIGHT = 680  # Nunito's weight axis: between SemiBold and Bold
+TEXT_WEIGHT = 720  # Nunito's weight axis: a light Bold
 CHIP_PX = 13
 CHIP_WEIGHT = 760
 CHIP_HEIGHT = 26.0
@@ -166,6 +166,7 @@ class BubblePalette:
     glow: QColor  # one layer of the stacked glow around the cloud
     shadow: QColor  # one layer of the soft shadow under it
     sheen: QColor  # the glossy highlight inside the top edge
+    rim: QColor  # one layer of the soft shading inside the edge (puffiness)
     chip_fill: QColor
     chip_hover: QColor
     chip_edge: QColor
@@ -204,10 +205,11 @@ def palette_for(tone: BubbleTone, dark: bool) -> BubblePalette:
             body_top=IVORY,
             body_bottom=IVORY_WARM,
             border=_c(226, 200, 164, 150),
-            ink=_c(74, 59, 50),
+            ink=_c(72, 54, 42),
             glow=_c(255, 226, 178, 20),
             shadow=_c(120, 78, 36, 7),
             sheen=_c(255, 255, 255, 210),
+            rim=_c(246, 196, 150, 16),
             chip_fill=fill,
             chip_hover=hover,
             chip_edge=edge,
@@ -224,6 +226,7 @@ def palette_for(tone: BubbleTone, dark: bool) -> BubblePalette:
         glow=_c(255, 214, 160, 9),
         shadow=_c(0, 0, 0, 16),
         sheen=_c(255, 240, 220, 40),
+        rim=_c(0, 0, 0, 22),
         chip_fill=fill,
         chip_hover=hover,
         chip_edge=edge,
@@ -686,9 +689,29 @@ class SpeechBubble(QWidget):
         pal = self.palette_now()
         body = self._body_rect()
         path = self.outline()
-        # A soft shadow a little below and a warm glow all around: stacked
-        # translucent strokes outside the outline, wider ones fainter by
-        # overlap. Never blurred per paint: drawn once here.
+        self._paint_glow(p, path, pal)
+        # The body: ivory (or charcoal), a little warmer towards the bottom.
+        g = QLinearGradient(body.topLeft(), body.bottomLeft())
+        g.setColorAt(0.0, pal.body_top)
+        g.setColorAt(1.0, pal.body_bottom)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(g)
+        p.drawPath(path)
+        p.save()
+        p.setClipPath(path)
+        self._paint_puff(p, path, body, pal)
+        p.restore()
+        border = QPen(pal.border, 1.0)
+        border.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(border)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+        paint_decoration(p, DECORATIONS[self.tone], self._deco + body.topLeft(), self.dark)
+
+    def _paint_glow(self, p: QPainter, path: QPainterPath, pal: BubblePalette) -> None:
+        """A soft shadow a little below and a warm glow all around: stacked
+        translucent strokes outside the outline, wider ones fainter by
+        overlap. Never blurred per paint: drawn once into the backdrop."""
         outside = QPainterPath()
         outside.addRect(QRectF(self.rect()))
         outside = outside.subtracted(path)
@@ -703,17 +726,20 @@ class SpeechBubble(QWidget):
                 p.setPen(pen)
                 p.drawPath(moved)
         p.restore()
-        # The body: ivory (or charcoal), a little warmer towards the bottom.
-        g = QLinearGradient(body.topLeft(), body.bottomLeft())
-        g.setColorAt(0.0, pal.body_top)
-        g.setColorAt(1.0, pal.body_bottom)
+
+    @staticmethod
+    def _paint_puff(p: QPainter, path: QPainterPath, body: QRectF, pal: BubblePalette) -> None:
+        """Inside the outline (clipped by the caller). Puffy: a soft warm
+        shading just inside the edge; glossy: a soft light across the top and
+        a bright line just inside the upper edge."""
+        rim = path.translated(0, -1.5)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for width in (22.0, 14.0, 8.0):
+            pen = QPen(pal.rim, width)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.drawPath(rim)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(g)
-        p.drawPath(path)
-        # Glossy: a soft light across the top, and a bright line just inside
-        # the upper edge.
-        p.save()
-        p.setClipPath(path)
         shine = QRadialGradient(
             QPointF(body.left() + body.width() * 0.32, body.top()), body.width() * 0.55
         )
@@ -731,13 +757,6 @@ class SpeechBubble(QWidget):
         p.setPen(QPen(fade, 2.0))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(path.translated(0, 1.6))
-        p.restore()
-        border = QPen(pal.border, 1.0)
-        border.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        p.setPen(border)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(path)
-        paint_decoration(p, DECORATIONS[self.tone], self._deco + body.topLeft(), self.dark)
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
         painter = QPainter(self)
@@ -774,15 +793,23 @@ class SpeechBubble(QWidget):
             r = chip.rect.translated(origin)
             hover = i == self._hover
             radius = CHIP_HEIGHT / 2
+            # Soft and round like the cloud: a touch lighter at the top.
+            fill = QLinearGradient(r.topLeft(), r.bottomLeft())
             if chip.primary:
+                base = pal.primary_hover if hover else pal.primary_fill
+                fill.setColorAt(0.0, base.lighter(108))
+                fill.setColorAt(1.0, base)
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(pal.primary_hover if hover else pal.primary_fill)
+                painter.setBrush(fill)
                 painter.drawRoundedRect(r, radius, radius)
                 ink = pal.primary_ink
             else:
+                base = pal.chip_hover if hover else pal.chip_fill
+                fill.setColorAt(0.0, base.lighter(103))
+                fill.setColorAt(1.0, base)
                 edge = pal.primary_fill if hover else pal.chip_edge
                 painter.setPen(QPen(edge, 1.0))
-                painter.setBrush(pal.chip_hover if hover else pal.chip_fill)
+                painter.setBrush(fill)
                 painter.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
                 ink = pal.chip_ink
             label = r.adjusted(CHIP_PAD, 0, -CHIP_PAD, 0)

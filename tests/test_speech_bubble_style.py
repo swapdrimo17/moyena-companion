@@ -22,12 +22,25 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
 from PySide6.QtCore import QAbstractAnimation, QEvent, QObject, QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFontDatabase, QFontInfo, QMouseEvent, QPainterPath
+from PySide6.QtGui import (
+    QColor,
+    QFontDatabase,
+    QFontInfo,
+    QFontMetricsF,
+    QMouseEvent,
+    QPainterPath,
+)
 from PySide6.QtWidgets import QApplication, QWidget
 
 from moyena.app import create_qt_app
 from moyena.character.movement import Rect
-from moyena.dialogue.catalogue import REPLY_LABELS
+from moyena.dialogue.catalogue import (
+    ACKNOWLEDGEMENTS,
+    CATALOGUE,
+    REPLY_LABELS,
+    Durations,
+    render,
+)
 from moyena.dialogue.feedback import Reply
 from moyena.dialogue.placement import Side
 from moyena.state.schema import Topic
@@ -419,6 +432,28 @@ def test_the_tail_points_sideways_at_the_character(qt: QApplication) -> None:
             text = bubble._text_rect.translated(body.topLeft())
             assert outline.contains(text)
             assert QRectF(bubble.rect()).contains(outline.boundingRect())
+    bubble.close()
+
+
+def test_every_catalogue_line_fits_its_cloud_in_at_most_two_lines(qt: QApplication) -> None:
+    bubble = SpeechBubble(animate=False)
+    lines = [(x, x.replies) for topic in CATALOGUE.values() for x in topic]
+    lines += [(x, ()) for answer in ACKNOWLEDGEMENTS.values() for x in answer]
+    longest = Durations(check_in=117, session=173, snooze=59, quiet=479)
+    for durations in (Durations(), longest):
+        for line, replies in lines:
+            text = render(line, durations)
+            bubble.present(
+                text, [(r, REPLY_LABELS[r]) for r in replies], anchor=ANCHOR, areas=[AREA]
+            )
+            outline = bubble.outline()
+            body = bubble._body_rect()
+            assert outline.contains(bubble._text_rect.translated(body.topLeft())), text
+            for chip in bubble.chips:
+                r = chip.rect.translated(body.topLeft())
+                assert _inside(outline, r, CHIP_HEIGHT / 2), (text, chip.label)
+            fm = QFontMetricsF(bubble._font)
+            assert bubble._text_rect.height() < 2.5 * fm.lineSpacing(), text
     bubble.close()
 
 
