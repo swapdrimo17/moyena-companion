@@ -146,3 +146,11 @@ License 2.0 according to its model card. It is downloaded by
 `scripts/fetch_model.py`, verified against a pinned SHA-256, and not stored in
 this repository. Only the landmark and transform outputs are used; the
 expression ("blendshape") output is switched off.
+
+## Bundled font
+
+The speech bubble's text uses Nunito (variable weight, from the Google Fonts
+repository), copyright 2014 The Nunito Project Authors, under the SIL Open
+Font License 1.1. The font file and its licence are in
+`src/moyena/assets/fonts/` and ship with the package; if the font cannot be
+loaded, the bubble falls back to a rounded system font.
