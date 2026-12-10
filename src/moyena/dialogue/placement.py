@@ -13,9 +13,10 @@ body (Phase 5C.1 review, "Mochi Cloud" v2):
   inside the screen. (The side facing the middle always has at least as
   much room as the other, so the other side is mostly the way out for a
   bubble that kept its side, see ``current``, and reached a screen edge.)
-* A bubble that is already showing keeps its side while that still works
-  (``current``), so a character rolling past the middle of the screen does
-  not make it jump across.
+* A bubble that is already beside the character keeps its side while that
+  still works (``current``), so a character rolling past the middle of the
+  screen does not make it jump across. Above and below are only a way out:
+  a bubble there goes back beside the character as soon as there is room.
 
 It always stays inside the available area of the screen the character is on
 (never under the menu bar or the Dock), and after it has been pushed inside,
@@ -173,7 +174,9 @@ def place_bubble(
     """Place a bubble whose body (glow included) is ``body`` for a character
     whose body is ``anchor`` (global coordinates). ``areas`` are the screens'
     available areas; the one the character is on is used. ``current`` is the
-    side the bubble is on now, kept while it still works."""
+    side the bubble is on now: left or right is kept while it still works;
+    above or below is not, so the bubble goes back beside the character once
+    there is room."""
     if not areas:
         areas = [Rect(anchor.x - 1000, anchor.y - 1000, 2000 + anchor.width, 2000)]
     area = area_for(Point(anchor.x, anchor.y), Size(anchor.width, anchor.height), areas)
@@ -182,7 +185,7 @@ def place_bubble(
     facing = Side.LEFT if cx > area.x + area.width // 2 else Side.RIGHT
     other = Side.RIGHT if facing is Side.LEFT else Side.LEFT
     order = [facing, other, Side.ABOVE, Side.BELOW]
-    if current is not None:
+    if current is not None and current.beside:
         order.remove(current)
         order.insert(0, current)
     for side in order:

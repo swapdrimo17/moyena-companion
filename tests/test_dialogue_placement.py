@@ -140,6 +140,21 @@ def test_it_keeps_its_side_while_that_still_works() -> None:
     assert edge.side is Side.RIGHT  # no room left any more
 
 
+def test_above_or_below_goes_back_beside_once_there_is_room() -> None:
+    # Above and below are only a way out: unlike left and right, they are
+    # not kept once the character has room beside it again.
+    area = Rect(0, 24, 900, 820)
+    bubble = Size(420, 130)  # too wide beside a character in the middle
+    pl = place_bubble(body_at(400, 600), bubble, [area], tail=TAIL)
+    assert pl.side is Side.ABOVE
+    pl = place_bubble(body_at(400, 60), bubble, [area], tail=TAIL, current=pl.side)
+    assert pl.side is Side.BELOW  # no room above any more
+    pl = place_bubble(body_at(60, 60), bubble, [area], tail=TAIL, current=pl.side)
+    assert pl.side is Side.RIGHT
+    pl = place_bubble(body_at(60, 600), bubble, [area], tail=TAIL, current=Side.ABOVE)
+    assert pl.side is Side.RIGHT
+
+
 def test_on_a_second_screen_it_uses_that_screen() -> None:
     second = Rect(1440, 0, 1920, 1080)
     near_left = body_at(1450, 500)  # the second screen's left edge
