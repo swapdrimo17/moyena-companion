@@ -1,7 +1,7 @@
 """Render the speech bubble at real desktop scale, for review.
 
 Usage:  QT_QPA_PLATFORM=offscreen uv run python scripts/render_bubble_previews.py OUT_DIR
-            [--scale 1|2] [--before] [--skin jelly_mochi]
+            [--scale 1|2] [--before] [--skin jelly_mochi] [--reference IMAGE]
 
 Run once per device pixel ratio (``--scale 2`` sets ``QT_SCALE_FACTOR=2`` before
 Qt starts, as a Retina screen would): every pixel in the output is the size it
@@ -14,7 +14,13 @@ backgrounds are drawn here (gradients and shapes from a fixed seed); nothing
 is captured from any screen. Moyena (the real renderer and overlay, offscreen)
 sits beside the bubble, which is placed by the real placement code. Only
 Moyena's own windows are painted (``QWidget.grab()``). A contact sheet puts
-every panel on one page.
+every panel on one page. A placement sheet shows where the bubble goes with
+Moyena at the left, the right, the top and in a corner of a small screen.
+
+``--reference IMAGE`` (with ``--scale 2``) also writes a side-by-side sheet:
+the Mochi Cloud row cropped from the owner's reference art next to ours,
+three bubbles beside Moyena over a warm synthetic background, scaled to the
+same width. It is only for comparing; the reference is never part of Moyena.
 
 ``--before`` renders the bubble as it is, with no tone or theme (for the
 before/after comparison on an older checkout).
@@ -30,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QRadialGradient
 from PySide6.QtWidgets import QApplication
 
@@ -39,15 +45,18 @@ from moyena.appearance.skins import skin_named
 from moyena.character.movement import Point, Rect
 from moyena.character.state import CharacterModel
 from moyena.core.event_bus import EventBus
+from moyena.dialogue.catalogue import REPLY_LABELS
 from moyena.dialogue.feedback import Reply
 from moyena.ui import speech_bubble
 from moyena.ui.overlay import OverlayWindow
 from moyena.ui.renderer import CharacterRenderer
 from moyena.ui.speech_bubble import SpeechBubble
 
-PANEL = (420, 250)  # logical pixels per background panel
+PANEL = (600, 230)  # logical pixels per background panel
 HEIGHT = 120  # the character's default window height (config.window.height)
 BACKGROUNDS = ("light desktop", "dark desktop", "busy desktop")
+# The Mochi Cloud row of the reference art (concept-2.png, 1536 x 1024).
+REFERENCE_CROP = QRect(0, 0, 1536, 340)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,23 +67,24 @@ class Case:
     replies: tuple[tuple[str, str], ...]  # (Reply member name, label)
 
 
+def _labels(*names: str) -> tuple[tuple[str, str], ...]:
+    """The replies' labels as the app shows them (the catalogue's)."""
+    return tuple((name, REPLY_LABELS[Reply[name]]) for name in names)
+
+
 CASES = (
     Case("greeting", "GREETING", "Hi again! Nice to see you.", ()),
     Case(
         "check-in",
         "CHECK_IN",
         "Psst… 25 minutes already. Still at it?",
-        (
-            ("STILL_WORKING", "Still working"),
-            ("JUST_BROWSING", "Just browsing"),
-            ("DONT_DISTURB", "Don't disturb"),
-        ),
+        _labels("STILL_WORKING", "JUST_BROWSING", "DONT_DISTURB"),
     ),
     Case(
         "break-offer",
         "BREAK",
         "A little breather? It's been an hour.",
-        (("TAKE_BREAK", "Take a break"), ("REMIND_LATER", "Remind me later"), ("SKIP", "Skip")),
+        _labels("TAKE_BREAK", "REMIND_LATER", "SKIP"),
     ),
     Case("acknowledgement", "ACK", "Hehe, okay. I'll be right here.", ()),
 )
@@ -87,6 +97,21 @@ def paint_background(p: QPainter, kind: str, w: int, h: int, seed: int = 5) -> N
         g.setColorAt(0, QColor(226, 232, 240))
         g.setColorAt(1, QColor(203, 214, 228))
         p.fillRect(0, 0, w, h, g)
+        return
+    if kind == "warm desktop":  # soft peach, like the reference art's backdrop
+        g = QLinearGradient(0, 0, w, h)
+        g.setColorAt(0, QColor(250, 232, 214))
+        g.setColorAt(1, QColor(238, 214, 200))
+        p.fillRect(0, 0, w, h, g)
+        rng = random.Random(seed)
+        p.setPen(Qt.PenStyle.NoPen)
+        for _ in range(14):
+            x, y, r = rng.uniform(0, w), rng.uniform(0, h), rng.uniform(20, 70)
+            rad = QRadialGradient(QPointF(x, y), r)
+            rad.setColorAt(0, QColor(255, 246, 232, 150))
+            rad.setColorAt(1, QColor(255, 246, 232, 0))
+            p.setBrush(rad)
+            p.drawEllipse(QPointF(x, y), r, r)
         return
     if kind == "dark desktop":
         g = QLinearGradient(0, 0, w, h)
@@ -137,12 +162,18 @@ class Stage:
         self.renderer = CharacterRenderer()
         self.renderer.set_skin(skin_named(skin))
         self.overlay = OverlayWindow(model, self.renderer, height=HEIGHT, idle_fps=1, active_fps=1)
-        self.overlay.place(Point(round(w * 0.62), h - HEIGHT - 6))
+        self.overlay.place(Point(w - 175, h - HEIGHT - 16))
         self.overlay.show()
         kwargs: dict[str, Any] = {} if before else {"animate": False}
         self.bubble = SpeechBubble(**kwargs)
         for _ in range(3):
             QApplication.processEvents()
+
+    def scene(self, area: Rect, at: Point) -> None:
+        """Another screen size, with Moyena at ``at``."""
+        self.area = area
+        self.overlay.place(at)
+        QApplication.processEvents()
 
     def anchor(self) -> Rect:
         o = self.overlay
@@ -165,8 +196,14 @@ class Stage:
         self.bubble.present(case.text, replies, anchor=self.anchor(), areas=[self.area], **kwargs)
         QApplication.processEvents()
 
-    def panel(self, background: str, scale: float, hover: int | None = None) -> QImage:
-        w, h = PANEL
+    def panel(
+        self,
+        background: str,
+        scale: float,
+        hover: int | None = None,
+        extra: tuple[SpeechBubble, ...] = (),
+    ) -> QImage:
+        w, h = self.area.width, self.area.height
         image = QImage(round(w * scale), round(h * scale), QImage.Format.Format_ARGB32)
         image.setDevicePixelRatio(scale)
         p = QPainter(image)
@@ -179,6 +216,8 @@ class Stage:
             p.drawPixmap(QPoint(self.bubble.x(), self.bubble.y()), self.bubble.grab())
             if hover is not None and not self.before:
                 self.bubble._hover = None
+            for b in extra:
+                p.drawPixmap(QPoint(b.x(), b.y()), b.grab())
         finally:
             p.end()
         return image
@@ -225,7 +264,89 @@ def sheet(rows: list[tuple[str, QImage]], scale: float, title: str) -> QImage:
     return out
 
 
-def render(out: Path, scale: float, skin: str, *, before: bool) -> list[str]:
+PLACEMENTS = (
+    # (label, screen size, where Moyena's window is)
+    ("right half of the screen: bubble on its left", (760, 260), (585, 124)),
+    ("left half of the screen: bubble on its right", (760, 260), (40, 124)),
+    ("narrow screen, no room beside: above", (470, 300), (175, 164)),
+    ("narrow screen, at the top: below", (470, 300), (175, 0)),
+)
+
+
+def placement_sheet(stage: Stage, scale: float, tag: str) -> QImage:
+    """Where the bubble goes, by the real placement code (check-in, light)."""
+    rows: list[tuple[str, QImage]] = []
+    for label, (w, h), (x, y) in PLACEMENTS:
+        stage.scene(Rect(0, 0, w, h), Point(x, y))
+        stage.show(CASES[1], False)
+        rows.append((label, stage.panel("light desktop", scale)))
+    return sheet(rows, scale, f"Where the bubble goes, actual size at {tag} (synthetic screens)")
+
+
+def comparison(stage: Stage, reference: Path) -> QImage:
+    """The Mochi Cloud row of the reference art over ours, at the same width.
+    Ours: Moyena and three bubbles over a warm synthetic background, the
+    first placed by the real placement code, the other two lined up after
+    it as in the reference (their tails point at nothing)."""
+    w, h = 1190, 240
+    stage.scene(Rect(0, 0, w, h), Point(6, h - HEIGHT - 18))
+    stage.show(CASES[1], False)
+    extra: list[SpeechBubble] = []
+    x = stage.bubble.x() + stage.bubble.width() - 8
+    for case in (CASES[2], CASES[3]):
+        b = SpeechBubble(animate=False)
+        b.set_dark(False)
+        replies = [(Reply[r], label) for r, label in case.replies]
+        a = stage.anchor()
+        fake = Rect(x - a.width - 2, a.y, a.width, a.height)  # an invisible "character"
+        b.present(
+            case.text,
+            replies,
+            anchor=fake,
+            areas=[Rect(fake.x - 100, 0, 4000, h)],  # facing right, as in the reference
+            tone=speech_bubble.BubbleTone[case.tone],
+        )
+        extra.append(b)
+        x = b.x() + b.width() - 8
+    ours = stage.panel("warm desktop", 2.0, extra=tuple(extra))
+    for b in extra:
+        b.close()
+    ref = QImage(str(reference)).copy(REFERENCE_CROP)
+    width = ref.width()
+    ours.setDevicePixelRatio(1.0)
+    ours = ours.scaledToWidth(width, Qt.TransformationMode.SmoothTransformation)
+    pad, label_h = 16, 30
+    out = QImage(
+        width + 2 * pad,
+        ref.height() + ours.height() + 2 * label_h + 3 * pad,
+        QImage.Format.Format_ARGB32,
+    )
+    out.fill(QColor(250, 250, 250))
+    p = QPainter(out)
+    p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+    font = QFont()
+    font.setPixelSize(20)
+    p.setFont(font)
+    p.setPen(QColor(60, 66, 80))
+    y = pad
+    p.drawText(QRectF(pad, y, width, label_h), "Reference: Mochi Cloud row of concept-2.png")
+    y += label_h
+    p.drawImage(QPoint(pad, y), ref)
+    y += ref.height() + pad
+    p.drawText(
+        QRectF(pad, y, width, label_h),
+        "Ours: rendered at @2x by the app's own code (synthetic background), "
+        "scaled to the same width",
+    )
+    y += label_h
+    p.drawImage(QPoint(pad, y), ours)
+    p.end()
+    return out
+
+
+def render(
+    out: Path, scale: float, skin: str, *, before: bool, reference: Path | None = None
+) -> list[str]:
     QApplication.instance() or QApplication(sys.argv[:1])
     out.mkdir(parents=True, exist_ok=True)
     stage = Stage(skin, before=before)
@@ -258,9 +379,18 @@ def render(out: Path, scale: float, skin: str, *, before: bool) -> list[str]:
         image.save(str(path))
         saved.append(str(path))
         rows.append(("check-in, hover on the second chip (light, dark bubble)", image))
+    if not before:
+        path = out / f"placement{tag}.png"
+        placement_sheet(stage, scale, tag).save(str(path))
+        saved.append(str(path))
+        if reference is not None:
+            path = out / "reference-vs-ours.png"
+            comparison(stage, reference).save(str(path))
+            saved.append(str(path))
+        stage.scene(Rect(0, 0, *PANEL), Point(PANEL[0] - 175, PANEL[1] - HEIGHT - 16))
     name = "before-contact-sheet" if before else "contact-sheet"
     title = (
-        f"Speech bubble {'before' if before else 'Mochi Cloud'}, actual size at {tag} "
+        f"Speech bubble {'before' if before else 'Mochi Cloud v2'}, actual size at {tag} "
         "(backgrounds: light, dark, busy; all synthetic)"
     )
     path = out / f"{name}{tag}.png"
@@ -277,10 +407,14 @@ def main() -> int:
     ap.add_argument("--scale", type=int, default=1, choices=(1, 2), help="device pixel ratio")
     ap.add_argument("--before", action="store_true", help="the bubble as it is (no tones)")
     ap.add_argument("--skin", default="jelly_mochi")
+    ap.add_argument("--reference", type=Path, help="the reference art, for a comparison sheet")
     args = ap.parse_args()
     if args.scale != 1 and "QT_SCALE_FACTOR" not in os.environ:
         os.environ["QT_SCALE_FACTOR"] = str(args.scale)
-    for path in render(args.out, float(args.scale), args.skin, before=args.before):
+    reference = args.reference if args.scale == 2 else None
+    for path in render(
+        args.out, float(args.scale), args.skin, before=args.before, reference=reference
+    ):
         print(path)
     return 0
 
