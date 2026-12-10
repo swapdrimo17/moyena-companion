@@ -17,17 +17,25 @@ no rich text, no link activation and no mnemonic, so ``<b>``, ``&`` or a URL
 are drawn as the characters they are. The replies are painted pills
 ("chips"), hit-tested on press.
 
-Look ("Mochi Cloud" v2, after the owner's reference art): a puffy
-marshmallow cloud (``moyena.ui.bubble_art``) in warm ivory with a soft warm
-glow and a glossy highlight along its top, a small curved tail out of its
-side towards Moyena, the message in Nunito (bundled, SIL Open Font License)
-in warm dark brown, and all the replies on one row as rounded pills with a
-small icon each: the first one filled sage green, the others pale mint. Each
-``BubbleTone`` (greeting, check-in, break offer, acknowledgement) has its
-own illustration in the top-right corner (sparkles, a sprout, a teacup, a
-heart) and pill tint; the layout is the same for all. A dark variant (warm
-charcoal, cream text) follows the system's colour scheme. The body is
-near-opaque, so the text keeps its contrast over any desktop.
+Look ("Mochi Cloud" v3, after the owner's reference art): a puffy
+marshmallow cloud (``moyena.ui.bubble_art``) in cream, brightest in the
+middle with a warm glow inside its edges, a glossy highlight along its top,
+a soft glow around it and a drop shadow under it, and a small curved tail
+out of its side towards Moyena. The message is big and ExtraBold in Nunito
+(bundled, SIL Open Font License), warm dark brown, on at most two lines
+beside the replies. The replies sit on one row as chunky rounded pills, each
+with an outline icon: the first one filled olive green with cream text, the
+others cream-yellow with a soft olive edge. A label of two or more words
+goes on two short lines inside its pill ("Just / browsing", "Take a /
+break"), which keeps the bubble narrow. Each ``BubbleTone`` (greeting,
+check-in, break offer, acknowledgement) has its own outline-and-fill
+illustration (sparkles, a sprout, a steaming teacup, a heart with three tick
+marks) and pill tint. With replies the illustration sits top right; without
+(greetings and acknowledgements) the cloud is compact and round, the
+message on up to three short lines with the illustration below right,
+beside the last one. A dark variant (warm charcoal, cream text) follows the
+system's colour scheme. The body is near-opaque, so the text keeps its
+contrast over any desktop.
 
 Cheap: no frame timer. The glow, body, highlight, border and illustration
 are painted once into a cached pixmap, redrawn only when the size, side,
@@ -64,6 +72,7 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import (
+    QBrush,
     QColor,
     QFont,
     QFontDatabase,
@@ -81,6 +90,7 @@ from PySide6.QtGui import (
     QPixmap,
     QRadialGradient,
     QShowEvent,
+    QTransform,
 )
 from PySide6.QtWidgets import QWidget
 
@@ -104,29 +114,38 @@ from moyena.ui.overlay import _native_macos_window, window_flags
 log = logging.getLogger(__name__)
 
 # Geometry, in logical pixels at 1x.
-GLOW = 10  # room for the glow around the body, on every side
+GLOW = 12  # room for the glow and the drop shadow around the body, on every side
 TAIL_OUT = 8  # extra room for the tail on its side (placement adds it)
 TIP_INSET = 1.0  # the tail's tip, from the window's edge
-PAD_X = 22.0  # the cloud's bumps and round ends need room around the content
-PAD_TOP = 26.0
-PAD_BOTTOM = 24.0
-TEXT_WIDTH = 236.0  # preferred line width; longer lines go to two
-TEXT_WIDTH_ALONE = 170.0  # the same without pills: a rounder, compact cloud
-TEXT_MAX = 300.0  # the widest a line may get (beside a long row of pills)
-TEXT_PX = 17
-TEXT_WEIGHT = 720  # Nunito's weight axis: a light Bold
-CHIP_PX = 13
+PAD_X = 20.0  # the cloud's lobes and round ends need room around the content
+PAD_TOP = 29.0
+PAD_BOTTOM = 21.0
+TEXT_WIDTH_ALONE = 122.0  # line width without pills: short lines, a round cloud
+TEXT_MAX = 300.0  # the widest a line may get (rare: the longest catalogue lines)
+TEXT_MIN = 150.0  # with pills, the text may always be this wide
+MAX_LINES = 2  # with pills; without, up to MAX_LINES_ALONE short lines
+MAX_LINES_ALONE = 3
+TEXT_PX = 20
+TEXT_WEIGHT = 800  # Nunito's weight axis: ExtraBold
+LEADING = 1.12  # line pitch, in TEXT_PX (Nunito's own is about 1.36)
+CHIP_PX = 14
 CHIP_WEIGHT = 760
-CHIP_HEIGHT = 26.0
-CHIP_PAD = 9.5  # inside a pill, left and right
-ICON_GAP = 4.5  # between a pill's icon and its label
-CHIP_GAP = 5.0  # between pills
-CHIP_TOP = 10.0  # between the text and the pills
-PILL_SHINE = (108, 103)  # how much lighter a pill's top is (QColor.lighter): first, others
-DECO_ROOM = DECORATION + 6.0  # kept free right of the text for the illustration
+CHIP_LEADING = 14.0  # line pitch of a label on two lines, px
+CHIP_HEIGHT = 34.0
+CHIP_PAD = 9.0  # inside a pill, left and right
+ICON_GAP = 5.0  # between a pill's icon and its label
+CHIP_GAP = 6.0  # between pills
+CHIP_TOP = 11.0  # between the text and the pills
+ROW_TARGET = 320.0  # lopsided labels stay on one line while the row fits this width
+LOPSIDED = 0.62  # a two-line label whose short line is less than this of the long one
+PILL_SHINE = (103, 103)  # how much lighter a pill's top is (QColor.lighter): first, others
+DECO_ROOM = DECORATION + 4.0  # kept free right of the text for the illustration
+DECO_GAP = 5.0  # between the last short line and the illustration below right
 MIN_TEXT = 40.0
 SHADOW_LAYERS = 7
+SHADOW_DROP = 4.0  # the drop shadow sits this far below the cloud
 SENTENCE_ENDS = frozenset(".?!…")
+BALANCED = 0.6  # two lines are about as long if the shorter is this much of the longer
 
 # Motion: short, and only around a change. Nothing runs once settled.
 ENTER_MS = 190
@@ -160,20 +179,21 @@ DECORATIONS = {
 
 @dataclass(frozen=True, slots=True)
 class BubblePalette:
-    body_top: QColor
-    body_bottom: QColor
+    body_top: QColor  # the body's bright middle
+    body_bottom: QColor  # the body towards its edges (creamier, warmer)
     border: QColor
     ink: QColor  # the message
     glow: QColor  # one layer of the stacked glow around the cloud
-    shadow: QColor  # one layer of the soft shadow under it
+    shadow: QColor  # one layer of the soft drop shadow under it
     sheen: QColor  # the glossy highlight inside the top edge
-    rim: QColor  # one layer of the soft shading inside the edge (puffiness)
+    rim: QColor  # one layer of the warm glow inside the edge (puffiness)
     chip_fill: QColor
     chip_hover: QColor
     chip_edge: QColor
     chip_ink: QColor
     primary_fill: QColor  # the first reply
     primary_hover: QColor
+    primary_edge: QColor
     primary_ink: QColor
 
 
@@ -181,19 +201,19 @@ def _c(r: int, g: int, b: int, a: int = 255) -> QColor:
     return QColor(r, g, b, a)
 
 
-IVORY = _c(255, 249, 236, 252)
-IVORY_WARM = _c(253, 240, 218, 252)
-CHARCOAL = _c(52, 46, 42, 250)
-CHARCOAL_LOW = _c(42, 37, 34, 250)
-# Pale pills per tone (fill, hover, edge, ink); greetings and
-# acknowledgements have no pills, but keep the check-in's.
+CREAM = _c(255, 252, 242, 252)
+CREAM_WARM = _c(253, 236, 206, 252)
+CHARCOAL = _c(54, 48, 43, 250)
+CHARCOAL_LOW = _c(44, 39, 35, 250)
+# Cream-yellow pills with a soft olive edge, per tone (fill, hover, edge,
+# ink); greetings and acknowledgements have no pills, but keep the check-in's.
 _PILLS_LIGHT = {
-    BubbleTone.CHECK_IN: (_c(226, 242, 224), _c(204, 230, 200), _c(196, 222, 190), _c(46, 88, 54)),
-    BubbleTone.BREAK: (_c(236, 241, 214), _c(218, 230, 190), _c(210, 222, 178), _c(62, 84, 40)),
+    BubbleTone.CHECK_IN: (_c(250, 245, 216), _c(238, 236, 192), _c(200, 204, 146), _c(72, 84, 36)),
+    BubbleTone.BREAK: (_c(251, 241, 210), _c(242, 230, 184), _c(210, 198, 140), _c(84, 78, 32)),
 }
 _PILLS_DARK = {
-    BubbleTone.CHECK_IN: (_c(64, 80, 64), _c(80, 100, 80), _c(96, 120, 94), _c(230, 244, 226)),
-    BubbleTone.BREAK: (_c(78, 80, 58), _c(96, 100, 72), _c(116, 120, 86), _c(242, 240, 220)),
+    BubbleTone.CHECK_IN: (_c(70, 74, 52), _c(88, 94, 66), _c(124, 132, 88), _c(240, 242, 216)),
+    BubbleTone.BREAK: (_c(78, 72, 50), _c(98, 90, 64), _c(134, 124, 86), _c(244, 238, 214)),
 }
 
 
@@ -203,38 +223,40 @@ def palette_for(tone: BubbleTone, dark: bool) -> BubblePalette:
     fill, hover, edge, ink = pills.get(tone, pills[BubbleTone.CHECK_IN])
     if not dark:
         return BubblePalette(
-            body_top=IVORY,
-            body_bottom=IVORY_WARM,
-            border=_c(226, 200, 164, 150),
-            ink=_c(72, 54, 42),
-            glow=_c(255, 226, 178, 20),
-            shadow=_c(120, 78, 36, 7),
-            sheen=_c(255, 255, 255, 210),
-            rim=_c(246, 196, 150, 16),
+            body_top=CREAM,
+            body_bottom=CREAM_WARM,
+            border=_c(234, 194, 150, 120),
+            ink=_c(88, 52, 28),
+            glow=_c(255, 242, 220, 24),
+            shadow=_c(150, 90, 40, 11),
+            sheen=_c(255, 255, 255, 220),
+            rim=_c(250, 186, 124, 13),
             chip_fill=fill,
             chip_hover=hover,
             chip_edge=edge,
             chip_ink=ink,
-            primary_fill=_c(70, 114, 72),
-            primary_hover=_c(56, 96, 60),
-            primary_ink=_c(255, 253, 244),
+            primary_fill=_c(90, 118, 50),
+            primary_hover=_c(78, 104, 42),
+            primary_edge=_c(80, 106, 44),
+            primary_ink=_c(255, 251, 236),
         )
     return BubblePalette(
         body_top=CHARCOAL,
         body_bottom=CHARCOAL_LOW,
         border=_c(255, 232, 200, 46),
-        ink=_c(248, 238, 222),
+        ink=_c(250, 240, 224),
         glow=_c(255, 214, 160, 9),
-        shadow=_c(0, 0, 0, 16),
+        shadow=_c(0, 0, 0, 18),
         sheen=_c(255, 240, 220, 40),
-        rim=_c(0, 0, 0, 22),
+        rim=_c(0, 0, 0, 16),
         chip_fill=fill,
         chip_hover=hover,
         chip_edge=edge,
         chip_ink=ink,
-        primary_fill=_c(166, 212, 158),
-        primary_hover=_c(190, 228, 182),
-        primary_ink=_c(26, 52, 30),
+        primary_fill=_c(172, 206, 128),
+        primary_hover=_c(194, 224, 152),
+        primary_edge=_c(196, 226, 156),
+        primary_ink=_c(30, 46, 14),
     )
 
 
@@ -312,6 +334,45 @@ class _Chip:
     label: str
     rect: QRectF  # in body coordinates (the body's top-left is 0, 0)
     primary: bool = False
+    lines: tuple[str, ...] = ()  # the label as drawn: one line, or two short ones
+
+
+def _split_label(label: str, fm: QFontMetricsF) -> tuple[str, ...]:
+    """A label of two or more words on two short lines, broken where the
+    longer line is shortest ("Remind / me later", "Take a / break")."""
+    words = label.split(" ")
+    if len(words) < 2:
+        return (label,)
+    best = min(
+        range(1, len(words)),
+        key=lambda i: max(
+            fm.horizontalAdvance(" ".join(words[:i])), fm.horizontalAdvance(" ".join(words[i:]))
+        ),
+    )
+    return (" ".join(words[:best]), " ".join(words[best:]))
+
+
+def _greedy(words: Sequence[str], limit: float, fm: QFontMetricsF) -> list[str]:
+    """Words into lines of at most ``limit`` (a longer word gets its own
+    line, cut where it must be)."""
+    lines: list[str] = []
+    line = ""
+    for word in words:
+        joined = f"{line} {word}" if line else word
+        if fm.horizontalAdvance(joined) <= limit or not line:
+            line = joined
+        else:
+            lines.append(line)
+            line = word
+        while fm.horizontalAdvance(line) > limit and len(line) > 1:
+            cut = len(line) - 1
+            while cut > 1 and fm.horizontalAdvance(line[:cut]) > limit:
+                cut -= 1
+            lines.append(line[:cut])
+            line = line[cut:]
+    if line:
+        lines.append(line)
+    return lines
 
 
 # -- the window ---------------------------------------------------------------------------
@@ -344,7 +405,8 @@ class SpeechBubble(QWidget):
         self._font = bubble_font(TEXT_PX, TEXT_WEIGHT)
         self._chip_font = bubble_font(CHIP_PX, CHIP_WEIGHT)
         self.text = ""
-        self.display_text = ""  # the text with its chosen line break
+        self.display_text = ""  # the text with its chosen line breaks
+        self.lines: tuple[str, ...] = ()
         self.tone = BubbleTone.CHECK_IN
         self.chips: tuple[_Chip, ...] = ()
         self._text_rect = QRectF()
@@ -430,64 +492,130 @@ class SpeechBubble(QWidget):
             self._leave()
             self.timed_out.emit()
 
-    def _wrap(self, preferred: float, widest: float) -> QRectF:
-        """Choose the text's line breaks; returns its size. A line that fits
-        ``preferred`` stays one line. Otherwise two lines, broken where a
-        sentence ends if both halves fit (else as evenly as they fit), first
-        within ``preferred``, then within ``widest``. Longer text is left to
-        Qt's word wrap at ``widest``. ``display_text`` is ``text`` with the
-        chosen break as a newline."""
+    @property
+    def pitch(self) -> float:
+        """The distance between two lines of the message."""
+        return round(TEXT_PX * LEADING, 1)
+
+    def _wrap(self, preferred: float, widest: float, *, alone: bool) -> list[str]:
+        """Choose the message's line breaks. With pills: a line that fits
+        ``preferred`` stays one line; otherwise two, broken where a sentence
+        ends if both halves fit (else as evenly as they fit), first within
+        ``preferred``, then within ``widest``. Alone (no pills): short lines,
+        filled one after the other, up to ``MAX_LINES_ALONE``, as narrow as
+        that allows, for a compact round cloud. Anything longer is wrapped
+        at ``widest``."""
         fm = QFontMetricsF(self._font)
-        flags = int(Qt.TextFlag.TextWordWrap)
-        self.display_text = self.text
-        one = fm.boundingRect(QRectF(0, 0, 10_000, 10_000), flags, self.text)
-        if one.width() <= preferred:
-            return one
         words = self.text.split(" ")
+        if alone:
+            limit = preferred
+            while limit < widest:
+                lines = _greedy(words, limit, fm)
+                if len(lines) <= MAX_LINES_ALONE:
+                    return lines
+                limit += 8.0
+            return _greedy(words, widest, fm)
+        if fm.horizontalAdvance(self.text) <= preferred:
+            return [self.text]
         for limit in (preferred, widest):
-            options: list[tuple[bool, float, float, int]] = []
+            options: list[tuple[bool, float, int]] = []
             for i in range(1, len(words)):
                 first = fm.horizontalAdvance(" ".join(words[:i]))
                 second = fm.horizontalAdvance(" ".join(words[i:]))
                 if max(first, second) <= limit:
+                    # A sentence's end is the nicer break, unless it leaves
+                    # one line much shorter than the other.
                     ends_sentence = words[i - 1][-1:] in SENTENCE_ENDS
-                    options.append((not ends_sentence, abs(first - second), max(first, second), i))
+                    even = min(first, second) >= BALANCED * max(first, second)
+                    options.append((not (ends_sentence and even), abs(first - second), i))
             if options:
-                _, _, width, i = min(options)
-                self.display_text = " ".join(words[:i]) + "\n" + " ".join(words[i:])
-                return fm.boundingRect(QRectF(0, 0, width + 1, 10_000), flags, self.display_text)
-        return fm.boundingRect(QRectF(0, 0, widest, 10_000), flags, self.text)
+                _, _, i = min(options)
+                return [" ".join(words[:i]), " ".join(words[i:])]
+        return _greedy(words, widest, fm)
+
+    def _pills(
+        self, replies: Sequence[tuple[Reply, str]]
+    ) -> list[tuple[Reply, str, tuple[str, ...], float]]:
+        """Each reply's label lines and pill width. Labels of two words or
+        more go on two short lines, which keeps the row narrow. Where those
+        lines would be lopsided ("Still / working"), the label stays on one
+        line instead, first pill first, while the row still fits
+        ``ROW_TARGET``."""
+        cm = QFontMetricsF(self._chip_font)
+
+        def width(reply: Reply, lines: tuple[str, ...]) -> float:
+            icon = ICON + ICON_GAP if has_icon(reply) else 0.0
+            text = max(cm.horizontalAdvance(line) for line in lines)
+            return float(math.ceil(text + icon + 2 * CHIP_PAD))
+
+        pills = [(r, label, _split_label(label, cm)) for r, label in replies]
+        sized = [(r, label, lines, width(r, lines)) for r, label, lines in pills]
+        gaps = CHIP_GAP * max(0, len(sized) - 1)
+        for i, (reply, label, lines, w) in enumerate(sized):
+            if len(lines) == 1:
+                continue
+            short, long = sorted(cm.horizontalAdvance(line) for line in lines)
+            if short >= LOPSIDED * long:
+                continue  # one line already, or two that balance ("Take a / break")
+            one = width(reply, (label,))
+            if sum(x[3] for x in sized) + gaps - w + one <= ROW_TARGET:
+                sized[i] = (reply, label, (label,), one)
+        return sized
 
     def _layout(self, replies: Sequence[tuple[Reply, str]]) -> None:
-        cm = QFontMetricsF(self._chip_font)
-        pills: list[tuple[Reply, str, float]] = []
-        for reply, label in replies:
-            icon = ICON + ICON_GAP if has_icon(reply) else 0.0
-            pills.append(
-                (reply, label, float(math.ceil(cm.horizontalAdvance(label) + icon + 2 * CHIP_PAD)))
-            )
-        row = sum(w for _, _, w in pills) + CHIP_GAP * max(0, len(pills) - 1)
-        preferred = TEXT_WIDTH if pills else TEXT_WIDTH_ALONE
-        text = self._wrap(preferred, max(TEXT_WIDTH, min(TEXT_MAX, row - DECO_ROOM)))
-        text_w = max(math.ceil(text.width()) + 1.0, MIN_TEXT)
-        width = max(text_w + DECO_ROOM, row)
+        pills = self._pills(replies)
+        row = sum(w for *_, w in pills) + CHIP_GAP * max(0, len(pills) - 1)
+        fm = QFontMetricsF(self._font)
+        pitch = self.pitch
+        alone = not pills
+        if alone:
+            lines = self._wrap(TEXT_WIDTH_ALONE, TEXT_MAX, alone=True)
+        else:
+            room = max(row - DECO_ROOM, TEXT_MIN)
+            lines = self._wrap(room, max(room, TEXT_MAX), alone=False)
+        self.lines = tuple(lines)
+        self.display_text = "\n".join(lines)
+        widths = [fm.horizontalAdvance(line) for line in lines]
+        text_w = max(math.ceil(max(widths)) + 1.0, MIN_TEXT)
+        text_h = pitch * len(lines)
+        half = DECORATION / 2
+        if alone:
+            # The illustration below right, beside the last (short) line,
+            # its top level with that line's top.
+            last_top = PAD_TOP + pitch * (len(lines) - 1)
+            left = max(widths[-1] + DECO_GAP, text_w - DECORATION * 0.55)
+            self._deco = QPointF(PAD_X + left + half, last_top + half)
+            width = max(text_w, left + DECORATION)
+            bottom = max(PAD_TOP + text_h, last_top + DECORATION - 4.0)
+        else:
+            width = max(text_w + DECO_ROOM, row)
+            # Top right, level with the first line, a little into the top lobe.
+            self._deco = QPointF(PAD_X + width - half + 3.0, PAD_TOP + pitch / 2 - 3.0)
+            bottom = PAD_TOP + text_h
         chips: list[_Chip] = []
-        y = PAD_TOP + text.height()
+        y = bottom
         if pills:
             y += CHIP_TOP
             x = PAD_X
-            for reply, label, w in pills:
-                chips.append(_Chip(reply, label, QRectF(x, y, w, CHIP_HEIGHT), not chips))
+            for reply, label, label_lines, w in pills:
+                rect = QRectF(x, y, w, CHIP_HEIGHT)
+                chips.append(_Chip(reply, label, rect, not chips, label_lines))
                 x += w + CHIP_GAP
             y += CHIP_HEIGHT
         self.chips = tuple(chips)
-        self._text_rect = QRectF(PAD_X, PAD_TOP, text_w, text.height())
+        self._text_rect = QRectF(PAD_X, PAD_TOP, text_w, text_h)
         self._body = QRectF(0, 0, math.ceil(width + 2 * PAD_X), math.ceil(y + PAD_BOTTOM))
-        # The illustration: top right, level with the first line.
-        self._deco = QPointF(
-            PAD_X + width - DECORATION / 2 + 2.0, PAD_TOP + min(7.0, text.height() / 2 - 4.0)
-        )
         self._resize()
+
+    def line_rects(self) -> list[QRectF]:
+        """Each line of the message (its advance by the line pitch), in body
+        coordinates."""
+        fm = QFontMetricsF(self._font)
+        r = self._text_rect
+        return [
+            QRectF(r.left(), r.top() + i * self.pitch, fm.horizontalAdvance(line), self.pitch)
+            for i, line in enumerate(self.lines)
+        ]
 
     def body_size(self) -> Size:
         """The cloud with its glow (the window without the tail's extra room)."""
@@ -691,12 +819,20 @@ class SpeechBubble(QWidget):
         body = self._body_rect()
         path = self.outline()
         self._paint_glow(p, path, pal)
-        # The body: ivory (or charcoal), a little warmer towards the bottom.
-        g = QLinearGradient(body.topLeft(), body.bottomLeft())
+        # The body: brightest a little above the middle, creamier and warmer
+        # towards its edges (an ellipse of light the cloud's own shape).
+        centre = QPointF(body.center().x(), body.top() + body.height() * 0.42)
+        g = QRadialGradient(QPointF(0, 0), 1.0)
         g.setColorAt(0.0, pal.body_top)
+        g.setColorAt(0.55, pal.body_top)
         g.setColorAt(1.0, pal.body_bottom)
+        brush = QBrush(g)
+        brush.setTransform(
+            QTransform.fromScale(body.width() * 0.62, body.height() * 0.70)
+            * QTransform.fromTranslate(centre.x(), centre.y())
+        )
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(g)
+        p.setBrush(brush)
         p.drawPath(path)
         p.save()
         p.setClipPath(path)
@@ -710,7 +846,7 @@ class SpeechBubble(QWidget):
         paint_decoration(p, DECORATIONS[self.tone], self._deco + body.topLeft(), self.dark)
 
     def _paint_glow(self, p: QPainter, path: QPainterPath, pal: BubblePalette) -> None:
-        """A soft shadow a little below and a warm glow all around: stacked
+        """A soft drop shadow below and a warm glow all around: stacked
         translucent strokes outside the outline, wider ones fainter by
         overlap. Never blurred per paint: drawn once into the backdrop."""
         outside = QPainterPath()
@@ -719,10 +855,10 @@ class SpeechBubble(QWidget):
         p.save()
         p.setClipPath(outside)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        for color, offset in ((pal.shadow, 2.5), (pal.glow, 0.0)):
+        for color, offset, step in ((pal.shadow, SHADOW_DROP, 2.2), (pal.glow, 0.0, 2.6)):
             moved = path.translated(0, offset)
             for i in range(SHADOW_LAYERS, 0, -1):
-                pen = QPen(color, i * 2.4)
+                pen = QPen(color, i * step)
                 pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
                 p.setPen(pen)
                 p.drawPath(moved)
@@ -731,18 +867,20 @@ class SpeechBubble(QWidget):
     @staticmethod
     def _paint_puff(p: QPainter, path: QPainterPath, body: QRectF, pal: BubblePalette) -> None:
         """Inside the outline (clipped by the caller). Puffy: a soft warm
-        shading just inside the edge; glossy: a soft light across the top and
-        a bright line just inside the upper edge."""
-        rim = path.translated(0, -1.5)
+        glow just inside the edge, deeper along the bottom; glossy: a soft
+        light across the top and a bright line just inside the upper edge."""
         p.setBrush(Qt.BrushStyle.NoBrush)
-        for width in (22.0, 14.0, 8.0):
-            pen = QPen(pal.rim, width)
-            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            p.setPen(pen)
-            p.drawPath(rim)
+        for shift, widths in ((-2.0, (30.0, 20.0, 12.0, 6.0)), (-5.0, (16.0, 8.0))):
+            rim = path.translated(0, shift)
+            for width in widths:
+                pen = QPen(pal.rim, width)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                p.setPen(pen)
+                p.drawPath(rim)
         p.setPen(Qt.PenStyle.NoPen)
         shine = QRadialGradient(
-            QPointF(body.left() + body.width() * 0.32, body.top()), body.width() * 0.55
+            QPointF(body.left() + body.width() * 0.36, body.top() + body.height() * 0.12),
+            body.width() * 0.5,
         )
         top = QColor(pal.sheen)
         top.setAlpha(pal.sheen.alpha() // 3)
@@ -757,7 +895,7 @@ class SpeechBubble(QWidget):
         fade.setColorAt(1.0, clear)
         p.setPen(QPen(fade, 2.0))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(path.translated(0, 1.6))
+        p.drawPath(path.translated(0, 1.8))
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
         painter = QPainter(self)
@@ -782,13 +920,37 @@ class SpeechBubble(QWidget):
         finally:
             painter.end()
 
+    @staticmethod
+    def _draw_lines(
+        painter: QPainter,
+        font: QFont,
+        lines: Sequence[str],
+        *,
+        left: float,
+        centre_y: float,
+        pitch: float,
+    ) -> None:
+        """Lines of text, left-aligned at ``left``, ``pitch`` apart, centred
+        on ``centre_y`` by their capitals (the way the eye centres them)."""
+        cap = QFontMetricsF(font).capHeight()
+        first = centre_y - (cap + pitch * (len(lines) - 1)) / 2 + cap
+        for i, line in enumerate(lines):
+            painter.drawText(QPointF(left, first + i * pitch), line)
+
     def _paint_content(self, painter: QPainter) -> None:
         pal = self.palette_now()
         origin = self._body_rect().topLeft()
         painter.setPen(pal.ink)
         painter.setFont(self._font)
         text = self._text_rect.translated(origin)
-        painter.drawText(text, int(Qt.TextFlag.TextWordWrap), self.display_text)
+        self._draw_lines(
+            painter,
+            self._font,
+            self.lines,
+            left=text.left(),
+            centre_y=text.center().y(),
+            pitch=self.pitch,
+        )
         painter.setFont(self._chip_font)
         for i, chip in enumerate(self.chips):
             r = chip.rect.translated(origin)
@@ -800,28 +962,31 @@ class SpeechBubble(QWidget):
                 base = pal.primary_hover if hover else pal.primary_fill
                 fill.setColorAt(0.0, base.lighter(PILL_SHINE[0]))
                 fill.setColorAt(1.0, base)
-                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setPen(QPen(pal.primary_edge, 1.0))
                 painter.setBrush(fill)
-                painter.drawRoundedRect(r, radius, radius)
+                painter.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
                 ink = pal.primary_ink
             else:
                 base = pal.chip_hover if hover else pal.chip_fill
                 fill.setColorAt(0.0, base.lighter(PILL_SHINE[1]))
                 fill.setColorAt(1.0, base)
                 edge = pal.primary_fill if hover else pal.chip_edge
-                painter.setPen(QPen(edge, 1.0))
+                painter.setPen(QPen(edge, 1.3))
                 painter.setBrush(fill)
-                painter.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+                painter.drawRoundedRect(r.adjusted(0.65, 0.65, -0.65, -0.65), radius, radius)
                 ink = pal.chip_ink
-            label = r.adjusted(CHIP_PAD, 0, -CHIP_PAD, 0)
+            left = r.left() + CHIP_PAD
             if has_icon(chip.reply):
-                paint_icon(
-                    painter, chip.reply, QPointF(label.left() + ICON / 2, r.center().y()), ink
-                )
-                label.setLeft(label.left() + ICON + ICON_GAP)
+                paint_icon(painter, chip.reply, QPointF(left + ICON / 2, r.center().y()), ink)
+                left += ICON + ICON_GAP
             painter.setPen(ink)
-            painter.drawText(
-                label, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), chip.label
+            self._draw_lines(
+                painter,
+                self._chip_font,
+                chip.lines,
+                left=left,
+                centre_y=r.center().y(),
+                pitch=CHIP_LEADING,
             )
 
     # -- input -------------------------------------------------------------------------

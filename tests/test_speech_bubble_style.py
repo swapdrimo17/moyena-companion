@@ -24,6 +24,7 @@ pytest.importorskip("PySide6.QtWidgets")
 from PySide6.QtCore import QAbstractAnimation, QEvent, QObject, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
+    QFont,
     QFontDatabase,
     QFontInfo,
     QFontMetricsF,
@@ -443,6 +444,8 @@ def test_the_tail_points_sideways_at_the_character(qt: QApplication) -> None:
 
 
 def test_every_catalogue_line_fits_its_cloud_in_at_most_two_lines(qt: QApplication) -> None:
+    # Two lines beside the pills; without pills (greetings, acknowledgements)
+    # up to three short ones, for a compact round cloud.
     bubble = SpeechBubble(animate=False)
     lines = [(x, x.replies) for topic in CATALOGUE.values() for x in topic]
     lines += [(x, ()) for answer in ACKNOWLEDGEMENTS.values() for x in answer]
@@ -459,8 +462,12 @@ def test_every_catalogue_line_fits_its_cloud_in_at_most_two_lines(qt: QApplicati
             for chip in bubble.chips:
                 r = chip.rect.translated(body.topLeft())
                 assert _inside(outline, r, CHIP_HEIGHT / 2), (text, chip.label)
-            fm = QFontMetricsF(bubble._font)
-            assert bubble._text_rect.height() < 2.5 * fm.lineSpacing(), text
+            assert len(bubble.lines) <= (2 if replies else 3), text
+            assert bubble.display_text.replace("\n", " ") == bubble.text
+            # The illustration's middle is well inside the cloud too.
+            assert outline.contains(bubble._deco + body.topLeft()), text
+            # Never wider than a long line beside three pills needs.
+            assert bubble.width() <= 420, text
     bubble.close()
 
 
@@ -475,9 +482,46 @@ def test_all_options_sit_on_one_row_each_with_its_icon(qt: QApplication) -> None
         assert lefts == sorted(lefts)
         for a, b in zip(bubble.chips, bubble.chips[1:], strict=False):
             assert a.rect.right() < b.rect.left()  # no overlap
+        for chip in bubble.chips:
+            assert " ".join(chip.lines) == chip.label
+            assert 1 <= len(chip.lines) <= 2
+            assert chip.rect.height() == CHIP_HEIGHT
     for reply in Reply:
         assert bubble_art.has_icon(reply), reply
     assert REPLY_LABELS[Reply.DONT_DISTURB] == "Quiet time"
+    bubble.close()
+
+
+def test_long_labels_go_on_two_short_lines_inside_their_pills(qt: QApplication) -> None:
+    # As in the reference art: "Just / browsing", "Quiet / time", "Take a /
+    # break", "Remind / me later" keep the row narrow; a lopsided split
+    # ("Still / working") and a single word ("Skip") stay on one line.
+    bubble = SpeechBubble(animate=False)
+    bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA])
+    assert [c.lines for c in bubble.chips] == [
+        ("Still working",),
+        ("Just", "browsing"),
+        ("Quiet", "time"),
+    ]
+    bubble.present(LINE, BREAK, anchor=ANCHOR, areas=[AREA])
+    assert [c.lines for c in bubble.chips] == [
+        ("Take a", "break"),
+        ("Remind", "me later"),
+        ("Skip",),
+    ]
+    # A two-line pill is as tall as the others and takes clicks anywhere on it.
+    hits: list[Reply] = []
+    bubble.replied.connect(hits.append)
+    origin = bubble._body_rect().topLeft()
+    for chip in bubble.chips:
+        r = chip.rect.translated(origin)
+        for at in (
+            r.center(),
+            QPointF(r.left() + 6, r.top() + 4),
+            QPointF(r.right() - 6, r.bottom() - 4),
+        ):
+            click(bubble, at)
+    assert hits == [c.reply for c in bubble.chips for _ in range(3)]
     bubble.close()
 
 
@@ -488,44 +532,70 @@ def test_the_illustration_keeps_clear_of_the_text(qt: QApplication) -> None:
         ("Hehe, okay. I'll be right here.", []),
         ("Hi!", []),
         ("It's been a while. Still working, or just browsing?", CHECK_IN),
+        ("No worries. I'll stay quiet.", []),
     ):
         bubble.present(text, replies, anchor=ANCHOR, areas=[AREA])
         deco = bubble._deco
         half = bubble_art.DECORATION / 2
         box = QRectF(deco.x() - half, deco.y() - half, 2 * half, 2 * half)
-        assert not box.intersects(bubble._text_rect), text
+        for line in bubble.line_rects():
+            assert not box.intersects(line), text
         for chip in bubble.chips:
             assert not box.intersects(chip.rect)
+        if not replies:  # below right, beside the last line
+            last = bubble.line_rects()[-1]
+            assert box.left() >= last.right() and box.top() >= last.top() - 0.5
     bubble.close()
 
 
 def test_two_lines_break_where_the_sentence_ends(qt: QApplication) -> None:
     bubble = SpeechBubble(animate=False)
+    bubble.present("A little breather? It's been an hour.", BREAK, anchor=ANCHOR, areas=[AREA])
+    assert bubble.display_text == "A little breather?\nIt's been an hour."
+    # ... unless that leaves one line much shorter: then as evenly as it goes.
     bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA])
     assert bubble.text == LINE  # the text itself is untouched
-    assert bubble.display_text == "Psst… 25 minutes already.\nStill at it?"
+    assert bubble.display_text == "Psst… 25 minutes\nalready. Still at it?"
+    # Without pills: short lines, as in the reference art.
     bubble.present("Hehe, okay. I'll be right here.", anchor=ANCHOR, areas=[AREA])
-    assert bubble.display_text == "Hehe, okay.\nI'll be right here."  # a compact cloud
+    assert bubble.display_text == "Hehe, okay.\nI'll be right\nhere."
     bubble.present("Hi!", anchor=ANCHOR, areas=[AREA])
     assert bubble.display_text == "Hi!"
-    long = "word " * 60
+    long = ("word " * 60).strip()
     bubble.present(long, anchor=ANCHOR, areas=[AREA])
-    assert "\n" not in bubble.display_text  # more than two lines: Qt wraps it
+    assert len(bubble.lines) > 3  # far too long for a bubble: it just wraps
+    assert all(QFontMetricsF(bubble._font).horizontalAdvance(x) <= 300 for x in bubble.lines)
+    bubble.close()
+
+
+def test_the_message_is_big_and_bold(qt: QApplication) -> None:
+    bubble = SpeechBubble(animate=False)
+    assert bubble._font.pixelSize() >= 19
+    assert bubble._font.pixelSize() >= bubble._chip_font.pixelSize() + 5
+    # Weights go through the variable axis on a DemiBold request, never Bold
+    # (Qt would embolden the variable font on top).
+    if bundled_family() is not None:
+        assert bubble._font.variableAxisValue(QFont.Tag("wght")) >= 780
+    assert bubble._font.weight() == QFont.Weight.DemiBold
     bubble.close()
 
 
 def test_its_size_at_1x(qt: QApplication) -> None:
-    # One row of three pills makes it wider than the first Mochi Cloud
-    # (224 x 122); greetings and acknowledgements stay compact.
+    # Three pills, some on two short lines, keep the check-in under 400 px
+    # with its glow and tail; greetings and acknowledgements stay compact
+    # and round.
     bubble = SpeechBubble(animate=False)
     bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA])
     body = bubble._body_rect()
-    assert 330 <= body.width() <= 400 and body.height() <= 135
-    assert bubble.width() <= 430 and bubble.height() <= 155
+    assert 300 <= body.width() <= 365 and 125 <= body.height() <= 150
+    assert bubble.width() <= 400 and bubble.height() <= 175
     bubble.present("A little breather? It's been an hour.", BREAK, anchor=ANCHOR, areas=[AREA])
-    assert 330 <= bubble._body_rect().width() <= 390
-    bubble.present("Hi again! Nice to see you.", anchor=ANCHOR, areas=[AREA])
-    assert bubble.width() <= 250 and bubble.height() <= 120
+    assert 270 <= bubble._body_rect().width() <= 330
+    for text in ("Hi again! Nice to see you.", "Hehe, okay. I'll be right here."):
+        bubble.present(text, anchor=ANCHOR, areas=[AREA])
+        body = bubble._body_rect()
+        assert body.width() <= 180 and body.height() <= 135
+        assert body.width() / body.height() < 1.5  # rounder than a check-in
     bubble.close()
 
 
