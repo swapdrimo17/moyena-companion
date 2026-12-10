@@ -1,22 +1,37 @@
-"""Phase 5C.1: the speech bubble's placement stays on screen and flips at edges."""
+"""Phase 5C.1 (Mochi Cloud v2): the speech bubble goes beside the character,
+on the side facing the middle of the screen, with its tail pointing sideways
+at the body; it falls back to the other side, then above, then below, and
+always stays on the character's screen."""
 
 from __future__ import annotations
 
 import random
 
 from moyena.character.movement import Point, Rect, Size
-from moyena.dialogue.placement import GAP, MARGIN, TAIL_INSET, Side, place_bubble
+from moyena.dialogue.placement import (
+    END_INSET,
+    GAP,
+    LOOK_AT,
+    MARGIN,
+    SIDE_BAND,
+    Placement,
+    Side,
+    place_bubble,
+    window_size,
+)
 
 AREA = Rect(0, 24, 1440, 820)  # below a menu bar, above a Dock
-BUBBLE = Size(240, 90)
+BUBBLE = Size(400, 130)  # the cloud with its glow, without the tail
 BODY = Size(80, 70)
+TAIL = 6
 
 
 def body_at(x: int, y: int) -> Rect:
     return Rect(x, y, BODY.width, BODY.height)
 
 
-def inside(p: Point, size: Size, area: Rect) -> bool:
+def inside(pl: Placement, area: Rect) -> bool:
+    p, size = pl.position, pl.size
     return (
         area.x + MARGIN <= p.x
         and p.x + size.width <= area.right - MARGIN
@@ -25,49 +40,135 @@ def inside(p: Point, size: Size, area: Rect) -> bool:
     )
 
 
-def test_above_the_head_with_the_tail_on_the_character() -> None:
-    anchor = body_at(300, 600)
-    pl = place_bubble(anchor, BUBBLE, [AREA])
+def points_at_the_body(pl: Placement, anchor: Rect) -> bool:
+    tip = pl.tip
+    if pl.side.beside:
+        return anchor.y <= tip.y <= anchor.bottom
+    return anchor.x <= tip.x <= anchor.right
+
+
+def test_on_the_right_half_it_sits_left_of_the_character() -> None:
+    anchor = body_at(1000, 600)
+    pl = place_bubble(anchor, BUBBLE, [AREA], tail=TAIL)
+    assert pl.side is Side.LEFT and pl.extends_left
+    assert pl.size == Size(BUBBLE.width + TAIL, BUBBLE.height)
+    assert pl.position.x + pl.size.width == anchor.x - GAP  # the tail's edge beside it
+    assert pl.tail_x == pl.size.width  # the tail on the bubble's right edge
+    # Level with the upper half of the body, aimed where it looks.
+    assert pl.tip.y == anchor.y + round(anchor.height * LOOK_AT)
+    assert points_at_the_body(pl, anchor)
+
+
+def test_on_the_left_half_it_sits_right_of_the_character() -> None:
+    anchor = body_at(200, 600)
+    pl = place_bubble(anchor, BUBBLE, [AREA], tail=TAIL)
+    assert pl.side is Side.RIGHT and not pl.extends_left
+    assert pl.position.x == anchor.right + GAP
+    assert pl.tail_x == 0  # the tail on the bubble's left edge
+    assert pl.tip.y == anchor.y + round(anchor.height * LOOK_AT)
+    assert points_at_the_body(pl, anchor)
+
+
+def test_without_room_on_its_side_it_takes_the_other_one() -> None:
+    # The side facing the middle always has the most room, so the other side
+    # is needed when the bubble keeps the side it had (``current``) and that
+    # one runs out: at the right edge there is no room right of the character.
+    anchor = body_at(AREA.right - BODY.width - 10, 600)
+    pl = place_bubble(anchor, BUBBLE, [AREA], tail=TAIL, current=Side.RIGHT)
+    assert pl.side is Side.LEFT
+    assert inside(pl, AREA) and points_at_the_body(pl, anchor)
+    anchor = body_at(AREA.x + 10, 600)
+    pl = place_bubble(anchor, BUBBLE, [AREA], tail=TAIL, current=Side.LEFT)
+    assert pl.side is Side.RIGHT
+    assert inside(pl, AREA) and points_at_the_body(pl, anchor)
+
+
+def test_without_room_either_side_it_goes_above_then_below() -> None:
+    area = Rect(0, 24, 560, 820)  # too narrow for the bubble beside the character
+    anchor = body_at(240, 600)
+    pl = place_bubble(anchor, BUBBLE, [area], tail=TAIL)
     assert pl.side is Side.ABOVE
-    assert pl.position.y + BUBBLE.height == anchor.y - GAP
-    assert pl.position.x + pl.tail_x == anchor.x + anchor.width // 2
-
-
-def test_it_grows_towards_the_middle_of_the_screen() -> None:
-    left = place_bubble(body_at(100, 600), BUBBLE, [AREA])
-    right = place_bubble(body_at(1250, 600), BUBBLE, [AREA])
-    assert not left.extends_left and left.tail_x < BUBBLE.width / 2
-    assert right.extends_left and right.tail_x > BUBBLE.width / 2
-
-
-def test_it_flips_below_without_room_above() -> None:
-    anchor = body_at(600, AREA.y + 10)
-    pl = place_bubble(anchor, BUBBLE, [AREA])
+    assert pl.size == Size(BUBBLE.width, BUBBLE.height + TAIL)
+    assert pl.position.y + pl.size.height == anchor.y - GAP
+    assert pl.tail_y == pl.size.height and points_at_the_body(pl, anchor)
+    top = body_at(240, area.y + 20)  # and no room above either
+    pl = place_bubble(top, BUBBLE, [area], tail=TAIL)
     assert pl.side is Side.BELOW
-    assert pl.position.y == anchor.bottom + GAP
+    assert pl.position.y == top.bottom + GAP
+    assert pl.tail_y == 0 and points_at_the_body(pl, top)
 
 
-def test_at_the_very_edges_it_stays_inside_and_the_tail_on_its_edge() -> None:
-    for x in (AREA.x, AREA.right - BODY.width):
-        anchor = body_at(x, AREA.bottom - BODY.height)
-        pl = place_bubble(anchor, BUBBLE, [AREA])
-        assert inside(pl.position, BUBBLE, AREA)
-        assert TAIL_INSET <= pl.tail_x <= BUBBLE.width - TAIL_INSET
+def test_when_nothing_fits_it_is_pushed_inside_where_there_is_more_room() -> None:
+    area = Rect(0, 0, 420, 220)  # a tiny screen
+    for y, side in ((140, Side.ABOVE), (10, Side.BELOW)):
+        anchor = body_at(170, y)
+        pl = place_bubble(anchor, BUBBLE, [area], tail=TAIL)
+        assert pl.side is side
+        assert inside(pl, area)
 
 
-def test_anywhere_on_any_screen_it_stays_inside_that_screen() -> None:
+def test_near_the_top_or_bottom_it_slides_but_the_tail_still_points_at_the_body() -> None:
+    for y in (AREA.y, AREA.y + 5, AREA.bottom - BODY.height, AREA.bottom - BODY.height - 3):
+        anchor = body_at(1100, y)
+        pl = place_bubble(anchor, BUBBLE, [AREA], tail=TAIL)
+        assert pl.side is Side.LEFT
+        assert inside(pl, AREA)
+        assert points_at_the_body(pl, anchor)
+        lo, hi = (round(BUBBLE.height * f) for f in SIDE_BAND)
+        assert lo <= pl.tail <= hi  # out of the round end, never a corner
+
+
+def test_above_and_below_the_tail_keeps_off_the_ends() -> None:
+    area = Rect(0, 24, 470, 820)  # too narrow for the bubble beside the character
+    for x in (area.x, area.right - BODY.width, 200):
+        pl = place_bubble(body_at(x, 600), BUBBLE, [area], tail=TAIL)
+        assert not pl.side.beside
+        assert END_INSET <= pl.tail <= pl.size.width - END_INSET
+        assert inside(pl, area)
+
+
+def test_it_keeps_its_side_while_that_still_works() -> None:
+    # The character rolls from the right half to the left half: the bubble
+    # stays on the left of it while there is room, then gives way.
+    first = place_bubble(body_at(900, 600), BUBBLE, [AREA], tail=TAIL)
+    assert first.side is Side.LEFT
+    moved = place_bubble(body_at(600, 600), BUBBLE, [AREA], tail=TAIL, current=first.side)
+    assert moved.side is Side.LEFT
+    fresh = place_bubble(body_at(600, 600), BUBBLE, [AREA], tail=TAIL)
+    assert fresh.side is Side.RIGHT  # facing the middle, without a current side
+    edge = place_bubble(body_at(200, 600), BUBBLE, [AREA], tail=TAIL, current=Side.LEFT)
+    assert edge.side is Side.RIGHT  # no room left any more
+
+
+def test_on_a_second_screen_it_uses_that_screen() -> None:
+    second = Rect(1440, 0, 1920, 1080)
+    near_left = body_at(1450, 500)  # the second screen's left edge
+    pl = place_bubble(near_left, BUBBLE, [AREA, second], tail=TAIL)
+    assert pl.side is Side.RIGHT and inside(pl, second)
+    near_right = body_at(second.right - 90, 500)
+    pl = place_bubble(near_right, BUBBLE, [AREA, second], tail=TAIL)
+    assert pl.side is Side.LEFT and inside(pl, second)
+
+
+def test_anywhere_on_any_screen_it_stays_inside_and_points_at_the_body() -> None:
     second = Rect(1440, 0, 1920, 1080)
     rng = random.Random(4)
-    for _ in range(2000):
+    for _ in range(3000):
         area = rng.choice([AREA, second])
         x = rng.randint(area.x, area.right - BODY.width)
         y = rng.randint(area.y, area.bottom - BODY.height)
-        size = Size(rng.randint(60, 300), rng.randint(40, 160))
-        pl = place_bubble(body_at(x, y), size, [AREA, second])
-        assert inside(pl.position, size, area), (x, y, size, pl)
-        assert 0 <= pl.tail_x <= size.width
+        body = Size(rng.randint(120, 460), rng.randint(60, 170))
+        anchor = body_at(x, y)
+        current = rng.choice([None, *Side])
+        pl = place_bubble(anchor, body, [AREA, second], tail=TAIL, current=current)
+        assert pl.size == window_size(body, pl.side, TAIL)
+        assert inside(pl, area), (x, y, body, pl)
+        assert 0 <= pl.tail_x <= pl.size.width and 0 <= pl.tail_y <= pl.size.height
+        if pl.side.beside:
+            assert points_at_the_body(pl, anchor), (x, y, body, pl)
 
 
 def test_without_screen_information_it_still_places_the_bubble() -> None:
     pl = place_bubble(body_at(50, 400), BUBBLE, [])
-    assert pl.side is Side.ABOVE
+    assert pl.side.beside
+    assert pl.tip == Point(pl.position.x + pl.tail_x, pl.position.y + pl.tail_y)

@@ -164,15 +164,24 @@ def test_chips_and_text_clicks_and_the_timeout(qt: QApplication) -> None:
     bubble.close()
 
 
-def test_it_flips_and_stays_on_screen_and_follows(qt: QApplication) -> None:
+def test_it_sits_beside_the_character_stays_on_screen_and_follows(qt: QApplication) -> None:
     bubble = SpeechBubble()
     bubble.present("Hi there!", anchor=Rect(1190, 640, 80, 70), areas=[AREA])
     assert bubble.placement is not None and bubble.placement.extends_left
-    assert bubble.x() + bubble.width() <= AREA.right and bubble.y() >= AREA.y
+    assert bubble.placement.side.value == "left"  # facing the middle of the screen
+    assert bubble.x() + bubble.width() <= 1190 and bubble.y() >= AREA.y
+    assert bubble.y() + bubble.height() <= AREA.bottom
     bubble.follow(Rect(10, 30, 80, 70), [AREA])  # dragged to the top-left corner
     assert bubble.placement is not None
-    assert bubble.placement.side.value == "below" and not bubble.placement.extends_left
-    assert bubble.x() >= AREA.x and bubble.y() >= 30 + 70
+    assert bubble.placement.side.value == "right" and not bubble.placement.extends_left
+    assert bubble.x() >= 10 + 80 and bubble.y() >= AREA.y
+    narrow = Rect(0, 24, 400, 720)  # no room beside it: above, then below
+    bubble.follow(Rect(150, 500, 80, 70), [narrow])
+    assert bubble.placement is not None and bubble.placement.side.value == "above"
+    assert bubble.y() + bubble.height() <= 500
+    bubble.follow(Rect(150, 40, 80, 70), [narrow])
+    assert bubble.placement is not None and bubble.placement.side.value == "below"
+    assert bubble.y() >= 40 + 70
     bubble.close()
 
 
@@ -258,7 +267,7 @@ def test_a_check_in_shows_words_options_and_its_expression(app: MoyenaApp) -> No
     assert [c.label for c in app.speech.bubble.chips] == [
         "Still working",
         "Just browsing",
-        "Don't disturb",
+        "Quiet time",  # the Don't disturb reply
     ]
     assert app.speech.bubble.isVisible()
     assert app.speech.bubble.tone is BubbleTone.CHECK_IN

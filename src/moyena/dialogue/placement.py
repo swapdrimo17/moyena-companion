@@ -1,13 +1,29 @@
 """Where a speech bubble goes, as pure geometry. No Qt.
 
-The bubble sits above the character's head, its tail pointing at it. It
-grows towards the middle of the screen: near the right edge it extends to
-the left, near the left edge to the right. Without room above (the
-character at the top of the screen) it flips below. It always stays inside
-the available area of the screen the character is on (never under the menu
-bar or the Dock), and the tail stays on the bubble's straight edge.
+The bubble sits beside the character, level with its upper half, and its
+tail comes out of the bubble's side and points sideways at the character's
+body (Phase 5C.1 review, "Mochi Cloud" v2):
 
-All values are Qt logical pixels, as in ``moyena.character.movement``.
+* It prefers the side that faces the middle of the screen: a character on
+  the right half gets its bubble on its left (tail on the bubble's right
+  edge), one on the left half gets it on its right (tail on the left edge).
+* Without room there it takes the other side, then above the character
+  (tail on the bottom edge), then below (tail on the top edge). If nothing
+  fits, it goes above or below, wherever there is more room, and is pushed
+  inside the screen.
+* A bubble that is already showing keeps its side while that still works
+  (``current``), so a character rolling past the middle of the screen does
+  not make it jump across.
+
+It always stays inside the available area of the screen the character is on
+(never under the menu bar or the Dock), and after it has been pushed inside,
+the tail still points at the character's body: a side is only taken if the
+tail can stay on the bubble's round end and level with the body.
+
+The size given is the bubble's body with its glow; the tail adds ``tail``
+pixels on the side it comes out of, so the window's size depends on the
+side (``Placement.size``). All values are Qt logical pixels, as in
+``moyena.character.movement``.
 """
 
 from __future__ import annotations
@@ -18,48 +34,164 @@ from enum import Enum
 
 from moyena.character.movement import Point, Rect, Size, area_for, clamp_to_area
 
-GAP = 2  # between the tail's tip and the character
+GAP = 2  # between the bubble's window (the tail's tip) and the character
 MARGIN = 4  # between the bubble and the edge of the available area
-TAIL_INSET = 18  # the tail never comes closer than this to a corner
+TAIL = 6  # default: extra room the tail takes beyond the body's glow
+# Where the tail may leave a side: a band of the bubble's height, so it
+# comes out of the round end, never a corner. AIM is where it would like to
+# be (a little below the middle, as in the reference art).
+SIDE_BAND = (0.34, 0.70)
+SIDE_AIM = 0.58
+LOOK_AT = 0.36  # the tail aims at this height of the character's body
+END_INSET = 40  # above or below: the tail keeps this far from either end
 
 
 class Side(Enum):
-    ABOVE = "above"  # bubble above the character, tail pointing down
-    BELOW = "below"  # flipped: bubble below, tail pointing up
+    """Where the bubble is, seen from the character."""
+
+    RIGHT = "right"  # bubble right of the character, tail on its left edge
+    LEFT = "left"  # bubble left of the character, tail on its right edge
+    ABOVE = "above"  # bubble above the character, tail on its bottom edge
+    BELOW = "below"  # bubble below the character, tail on its top edge
+
+    @property
+    def beside(self) -> bool:
+        return self in (Side.LEFT, Side.RIGHT)
 
 
 @dataclass(frozen=True, slots=True)
 class Placement:
     position: Point  # top-left of the bubble window
     side: Side
-    tail_x: int  # where the tail meets the bubble, in bubble coordinates
-    extends_left: bool  # True when it grows to the left of the character
+    size: Size  # the window, tail included
+    # Where the tail's tip sits along the edge it comes out of, in window
+    # coordinates: y for LEFT and RIGHT, x for ABOVE and BELOW.
+    tail: int
+
+    @property
+    def tail_x(self) -> int:
+        """The tail's x in window coordinates (its edge for LEFT/RIGHT)."""
+        if self.side is Side.RIGHT:
+            return 0
+        if self.side is Side.LEFT:
+            return self.size.width
+        return self.tail
+
+    @property
+    def tail_y(self) -> int:
+        """The tail's y in window coordinates (its edge for ABOVE/BELOW)."""
+        if self.side is Side.ABOVE:
+            return self.size.height
+        if self.side is Side.BELOW:
+            return 0
+        return self.tail
+
+    @property
+    def tip(self) -> Point:
+        """Where the tail points, in global coordinates."""
+        return Point(self.position.x + self.tail_x, self.position.y + self.tail_y)
+
+    @property
+    def extends_left(self) -> bool:
+        """True when the bubble lies (mostly) left of the character."""
+        if self.side.beside:
+            return self.side is Side.LEFT
+        return self.tail > self.size.width // 2
 
 
-def place_bubble(anchor: Rect, size: Size, areas: Sequence[Rect]) -> Placement:
-    """Place a bubble of ``size`` (tail included) for a character whose body
-    is ``anchor`` (global coordinates). ``areas`` are the screens' available
-    areas; the one the character is on is used."""
-    if not areas:
-        areas = [Rect(anchor.x - 1000, anchor.y - 1000, 2000 + anchor.width, 2000)]
-    area = area_for(Point(anchor.x, anchor.y), Size(anchor.width, anchor.height), areas)
-    cx = anchor.x + anchor.width // 2
-    extends_left = cx > area.x + area.width // 2
-    share = 0.75 if extends_left else 0.25  # where the character sits along the bubble
-    x = round(cx - size.width * share)
-    above = anchor.y - GAP - size.height
-    if above >= area.y + MARGIN:
-        side, y = Side.ABOVE, above
-    else:
-        side, y = Side.BELOW, anchor.bottom + GAP
-    inner = Rect(
+def window_size(body: Size, side: Side, tail: int = TAIL) -> Size:
+    """The bubble window for a body of ``body`` (glow included) on ``side``."""
+    if side.beside:
+        return Size(body.width + tail, body.height)
+    return Size(body.width, body.height + tail)
+
+
+def _inner(area: Rect) -> Rect:
+    return Rect(
         area.x + MARGIN,
         area.y + MARGIN,
         max(1, area.width - 2 * MARGIN),
         max(1, area.height - 2 * MARGIN),
     )
+
+
+def _beside(anchor: Rect, body: Size, inner: Rect, side: Side, tail: int) -> Placement | None:
+    """The bubble left or right of the character, or None without room."""
+    size = window_size(body, side, tail)
+    if side is Side.RIGHT:
+        x = anchor.right + GAP
+        if x + size.width > inner.right:
+            return None
+    else:
+        x = anchor.x - GAP - size.width
+        if x < inner.x:
+            return None
+    if size.height > inner.height:
+        return None
+    target = anchor.y + round(anchor.height * LOOK_AT)
+    y = target - round(size.height * SIDE_AIM)
+    y = min(max(y, inner.y), inner.bottom - size.height)
+    lo = round(size.height * SIDE_BAND[0])
+    hi = round(size.height * SIDE_BAND[1])
+    tail_y = min(max(target - y, lo), hi)
+    # Pushed inside the screen, the tail must still point at the body.
+    if not anchor.y <= y + tail_y <= anchor.bottom:
+        return None
+    return Placement(Point(x, y), side, size, tail_y)
+
+
+def _vertical_fits(anchor: Rect, size: Size, inner: Rect, side: Side) -> bool:
+    if side is Side.ABOVE:
+        return anchor.y - GAP - size.height >= inner.y
+    return anchor.bottom + GAP + size.height <= inner.bottom
+
+
+def _vertical(anchor: Rect, body: Size, inner: Rect, side: Side, tail: int) -> Placement:
+    """The bubble above or below the character, pushed inside the screen."""
+    size = window_size(body, side, tail)
+    y = anchor.y - GAP - size.height if side is Side.ABOVE else anchor.bottom + GAP
+    cx = anchor.x + anchor.width // 2
+    # It grows towards the middle of the screen.
+    share = 0.72 if cx > inner.x + inner.width // 2 else 0.28
+    x = round(cx - size.width * share)
     pos = clamp_to_area(Point(x, y), size, inner)
-    lo = min(TAIL_INSET, size.width // 2)
-    hi = max(lo, size.width - TAIL_INSET)
-    tail_x = min(max(cx - pos.x, lo), hi)
-    return Placement(pos, side, tail_x, extends_left)
+    lo = min(END_INSET, size.width // 2)
+    hi = max(lo, size.width - END_INSET)
+    return Placement(pos, side, size, min(max(cx - pos.x, lo), hi))
+
+
+def place_bubble(
+    anchor: Rect,
+    body: Size,
+    areas: Sequence[Rect],
+    *,
+    tail: int = TAIL,
+    current: Side | None = None,
+) -> Placement:
+    """Place a bubble whose body (glow included) is ``body`` for a character
+    whose body is ``anchor`` (global coordinates). ``areas`` are the screens'
+    available areas; the one the character is on is used. ``current`` is the
+    side the bubble is on now, kept while it still works."""
+    if not areas:
+        areas = [Rect(anchor.x - 1000, anchor.y - 1000, 2000 + anchor.width, 2000)]
+    area = area_for(Point(anchor.x, anchor.y), Size(anchor.width, anchor.height), areas)
+    inner = _inner(area)
+    cx = anchor.x + anchor.width // 2
+    facing = Side.LEFT if cx > area.x + area.width // 2 else Side.RIGHT
+    other = Side.RIGHT if facing is Side.LEFT else Side.LEFT
+    order = [facing, other, Side.ABOVE, Side.BELOW]
+    if current is not None:
+        order.remove(current)
+        order.insert(0, current)
+    for side in order:
+        if side.beside:
+            found = _beside(anchor, body, inner, side, tail)
+            if found is not None:
+                return found
+        elif _vertical_fits(anchor, window_size(body, side, tail), inner, side):
+            return _vertical(anchor, body, inner, side, tail)
+    room_above = anchor.y - inner.y
+    room_below = inner.bottom - anchor.bottom
+    return _vertical(
+        anchor, body, inner, Side.ABOVE if room_above >= room_below else Side.BELOW, tail
+    )

@@ -19,7 +19,8 @@ Rules the lines keep (``tests/test_dialogue_catalogue.py`` checks them):
   A quiet computer is not proof that anyone left, so only a camera-confirmed
   return (``GREET_RETURN``) says "welcome back". No line says what the user
   is doing or how well.
-* Promises that hold. "I'll stay quiet" only answers Don't disturb (which
+* Promises that hold. "I'll stay quiet" only answers Don't disturb (labelled
+  "Quiet time" on the bubble since the Mochi Cloud v2 look; it
   holds everything proactive for ``{quiet}``); "I'll ask again" only answers
   Remind me later (offered only while a re-offer is left).
 * Numbers only from settings. No line has a digit or a number word; every
@@ -69,7 +70,7 @@ class Line:
 REPLY_LABELS: dict[Reply, str] = {
     R.STILL_WORKING: "Still working",
     R.JUST_BROWSING: "Just browsing",
-    R.DONT_DISTURB: "Don't disturb",
+    R.DONT_DISTURB: "Quiet time",  # the Don't disturb reply (Reply.DONT_DISTURB)
     R.TAKE_BREAK: "Take a break",
     R.REMIND_LATER: "Remind me later",
     R.SKIP: "Skip",

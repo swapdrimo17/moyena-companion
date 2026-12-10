@@ -1,17 +1,19 @@
-"""Phase 5C.1 review: the speech bubble's "Mochi Cloud" look.
+"""Phase 5C.1 review: the speech bubble's "Mochi Cloud" look (v2).
 
 Offscreen Qt. Checks what can be checked without a Mac: each tone and theme
-keeps its message readable (WCAG contrast), the shadow is drawn once and
+keeps its message readable (WCAG contrast), the bundled Nunito ships and
+loads, the cloud is really puffy and holds its text and pills, every reply
+has its icon and all pills sit on one row, the glow is drawn once and
 cached, the entrance and exit stop by themselves and leave nothing running,
 dismissal is reported at once (the fade is visual only), and the size stays
-close to the old bubble's. Whether "SF Pro Rounded" (or the system's rounded
-face) is found, and how crisp it is on Retina, is a Mac check.
+within the agreed range. How crisp it is on Retina is a Mac check.
 """
 
 from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -20,19 +22,27 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
 from PySide6.QtCore import QAbstractAnimation, QEvent, QObject, QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QMouseEvent
+from PySide6.QtGui import QColor, QFontDatabase, QFontInfo, QMouseEvent, QPainterPath
 from PySide6.QtWidgets import QApplication, QWidget
 
 from moyena.app import create_qt_app
 from moyena.character.movement import Rect
+from moyena.dialogue.catalogue import REPLY_LABELS
 from moyena.dialogue.feedback import Reply
+from moyena.dialogue.placement import Side
 from moyena.state.schema import Topic
+from moyena.ui import bubble_art
 from moyena.ui.speech import Showing, tone_for
 from moyena.ui.speech_bubble import (
+    CHIP_HEIGHT,
+    DECORATIONS,
     ENTER_MS,
     EXIT_MS,
+    FONT_FILE,
     BubbleTone,
     SpeechBubble,
+    bundled_family,
+    font_data,
     palette_for,
     system_is_dark,
 )
@@ -40,10 +50,9 @@ from moyena.ui.speech_bubble import (
 AREA = Rect(0, 24, 1280, 720)
 ANCHOR = Rect(400, 500, 80, 70)
 CHECK_IN = [
-    (Reply.STILL_WORKING, "Still working"),
-    (Reply.JUST_BROWSING, "Just browsing"),
-    (Reply.DONT_DISTURB, "Don't disturb"),
+    (r, REPLY_LABELS[r]) for r in (Reply.STILL_WORKING, Reply.JUST_BROWSING, Reply.DONT_DISTURB)
 ]
+BREAK = [(r, REPLY_LABELS[r]) for r in (Reply.TAKE_BREAK, Reply.REMIND_LATER, Reply.SKIP)]
 LINE = "Psst… 25 minutes already. Still at it?"
 
 
@@ -162,10 +171,14 @@ def test_reply_labels_meet_wcag_aa_normal_and_hovered(tone: BubbleTone, dark: bo
     assert contrast(pal.primary_fill, pal.primary_hover) > 1.15
 
 
-def test_tones_differ_in_accent_and_mark_but_not_in_layout(qt: QApplication) -> None:
-    borders = {palette_for(t, False).border.name() for t in BubbleTone}
-    marks = {palette_for(t, False).mark.name() for t in BubbleTone}
-    assert len(borders) == len(marks) == len(BubbleTone)
+def test_tones_differ_in_illustration_and_pill_tint_but_not_in_layout(
+    qt: QApplication,
+) -> None:
+    assert len(set(DECORATIONS.values())) == len(BubbleTone)
+    for dark in (False, True):
+        check, rest = palette_for(BubbleTone.CHECK_IN, dark), palette_for(BubbleTone.BREAK, dark)
+        assert check.chip_fill != rest.chip_fill
+        assert check.primary_fill == rest.primary_fill  # the first reply always sage
     bubble = SpeechBubble(animate=False)
     sizes = set()
     for tone in BubbleTone:
@@ -312,25 +325,135 @@ def test_without_animation_it_hides_at_once(qt: QApplication) -> None:
 # -- shape and size ------------------------------------------------------------------------
 
 
-def test_the_tail_points_at_the_character_on_either_side(qt: QApplication) -> None:
-    bubble = SpeechBubble(animate=False)
-    for anchor in (ANCHOR, Rect(10, 30, 80, 70), Rect(1190, 640, 80, 70)):
-        bubble.present(LINE, CHECK_IN, anchor=anchor, areas=[AREA])
-        p = bubble.placement
-        assert p is not None
-        tip = bubble.tail_tip()
-        assert abs(tip.x() - p.tail_x) <= 1  # over the spot placement chose
-        if p.side.value == "above":
-            assert bubble.height() - 1 <= tip.y() <= bubble.height()
+def _top_edge(path: QPainterPath, width: float, height: float) -> list[float]:
+    """The cloud's top edge: for each x, the first y inside it (0.25 px steps)."""
+    edge = []
+    for x in range(2, int(width) - 2):
+        y = 0.0
+        while y < height and not path.contains(QPointF(x, y)):
+            y += 0.25
+        edge.append(y)
+    return edge
+
+
+def _bumps(edge: list[float], depth: float) -> int:
+    """Bumps along an edge: dips at least ``depth`` deep between two peaks."""
+    count, low, high = 0, edge[0], edge[0]
+    going_down = True  # towards a dip (y growing)
+    for y in edge:
+        if going_down:
+            low = max(low, y)
+            if y < low - depth:  # rose again after a deep enough dip
+                count += 1
+                going_down, high = False, y
         else:
-            assert 0 <= tip.y() <= 1
-        outline = bubble.outline()
-        body = bubble._body_rect()
+            high = min(high, y)
+            if y > high + depth:
+                going_down, low = True, y
+    return count
+
+
+def test_the_cloud_is_puffy_and_its_bumps_follow_the_width(qt: QApplication) -> None:
+    narrow = bubble_art.cloud_body(220, 90)
+    wide = bubble_art.cloud_body(400, 120)
+    narrow_bumps = _bumps(_top_edge(narrow, 220, 90), 3.0)
+    wide_bumps = _bumps(_top_edge(wide, 400, 120), 3.0)
+    # Clearly visible scallops (dips of 3 px and more at 1x) along the top,
+    # more of them on a wider bubble; not a rounded rectangle.
+    assert narrow_bumps >= 2
+    assert wide_bumps > narrow_bumps
+    # The bumps touch the box and stay inside it; the middle is solid.
+    box = wide.boundingRect()
+    assert box.left() >= -0.5 and box.top() >= -0.5
+    assert box.right() <= 400.5 and box.bottom() <= 120.5
+    assert box.width() > 396 and box.height() > 116
+    assert wide.contains(QRectF(60, 30, 280, 60))
+    # The same size always gives the same outline.
+    assert bubble_art.cloud_body(400, 120) == wide
+
+
+def _inside(outline: QPainterPath, rect: QRectF, radius: float) -> bool:
+    pill = QPainterPath()
+    pill.addRoundedRect(rect, radius, radius)
+    return outline.contains(pill)
+
+
+def test_the_tail_points_sideways_at_the_character(qt: QApplication) -> None:
+    bubble = SpeechBubble(animate=False)
+    narrow = Rect(0, 24, 470, 720)  # no room beside: above or below
+    cases = (
+        (Rect(900, 500, 80, 70), [AREA], Side.LEFT),  # right half: bubble on its left
+        (Rect(200, 500, 80, 70), [AREA], Side.RIGHT),  # left half: bubble on its right
+        (Rect(10, 30, 80, 70), [AREA], Side.RIGHT),  # top-left corner
+        (Rect(1190, 640, 80, 70), [AREA], Side.LEFT),  # bottom-right corner
+        (Rect(200, 500, 80, 70), [narrow], Side.ABOVE),
+        (Rect(200, 40, 80, 70), [narrow], Side.BELOW),
+    )
+    for anchor, areas, side in cases:
+        for replies in (CHECK_IN, []):
+            bubble.present(LINE, replies, anchor=anchor, areas=areas)
+            p = bubble.placement
+            assert p is not None and p.side is side, (anchor, p)
+            assert (bubble.width(), bubble.height()) == (p.size.width, p.size.height)
+            tip = bubble.tail_tip()
+            # On the window's edge facing the character, where placement chose.
+            assert abs(tip.x() - p.tail_x) <= 1 and abs(tip.y() - p.tail_y) <= 1
+            outline = bubble.outline()
+            glob = bubble.pos() + tip.toPoint()
+            if side.beside:
+                assert anchor.y <= glob.y() <= anchor.bottom  # level with the body
+                gap = anchor.x - glob.x() if side is Side.LEFT else glob.x() - anchor.right
+                assert 0 <= gap <= 4
+            else:
+                assert anchor.x <= glob.x() <= anchor.right
+            # The tail is part of the outline, right up to its tip.
+            inward = QPointF(
+                {Side.LEFT: -2.5, Side.RIGHT: 2.5}.get(side, 0.0),
+                {Side.ABOVE: -2.5, Side.BELOW: 2.5}.get(side, 0.0),
+            )
+            assert outline.contains(tip + inward)
+            body = bubble._body_rect()
+            for chip in bubble.chips:
+                r = chip.rect.translated(body.topLeft())
+                assert _inside(outline, r, CHIP_HEIGHT / 2), chip.label
+            text = bubble._text_rect.translated(body.topLeft())
+            assert outline.contains(text)
+            assert QRectF(bubble.rect()).contains(outline.boundingRect())
+    bubble.close()
+
+
+def test_all_options_sit_on_one_row_each_with_its_icon(qt: QApplication) -> None:
+    bubble = SpeechBubble(animate=False)
+    for replies in (CHECK_IN, BREAK):
+        bubble.present(LINE, replies, anchor=ANCHOR, areas=[AREA])
+        rows = {round(c.rect.top()) for c in bubble.chips}
+        assert len(rows) == 1
+        assert [c.primary for c in bubble.chips] == [True, False, False]
+        lefts = [c.rect.left() for c in bubble.chips]
+        assert lefts == sorted(lefts)
+        for a, b in zip(bubble.chips, bubble.chips[1:], strict=False):
+            assert a.rect.right() < b.rect.left()  # no overlap
+    for reply in Reply:
+        assert bubble_art.has_icon(reply), reply
+    assert REPLY_LABELS[Reply.DONT_DISTURB] == "Quiet time"
+    bubble.close()
+
+
+def test_the_illustration_keeps_clear_of_the_text(qt: QApplication) -> None:
+    bubble = SpeechBubble(animate=False)
+    for text, replies in (
+        (LINE, CHECK_IN),
+        ("Hehe, okay. I'll be right here.", []),
+        ("Hi!", []),
+        ("It's been a while. Still working, or just browsing?", CHECK_IN),
+    ):
+        bubble.present(text, replies, anchor=ANCHOR, areas=[AREA])
+        deco = bubble._deco
+        half = bubble_art.DECORATION / 2
+        box = QRectF(deco.x() - half, deco.y() - half, 2 * half, 2 * half)
+        assert not box.intersects(bubble._text_rect), text
         for chip in bubble.chips:
-            assert outline.contains(chip.rect.translated(body.topLeft()))
-        text = bubble._text_rect.translated(body.topLeft())
-        assert outline.contains(text)
-        assert QRectF(bubble.rect()).contains(outline.boundingRect())
+            assert not box.intersects(chip.rect)
     bubble.close()
 
 
@@ -339,6 +462,8 @@ def test_two_lines_break_where_the_sentence_ends(qt: QApplication) -> None:
     bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA])
     assert bubble.text == LINE  # the text itself is untouched
     assert bubble.display_text == "Psst… 25 minutes already.\nStill at it?"
+    bubble.present("Hehe, okay. I'll be right here.", anchor=ANCHOR, areas=[AREA])
+    assert bubble.display_text == "Hehe, okay.\nI'll be right here."  # a compact cloud
     bubble.present("Hi!", anchor=ANCHOR, areas=[AREA])
     assert bubble.display_text == "Hi!"
     long = "word " * 60
@@ -347,14 +472,50 @@ def test_two_lines_break_where_the_sentence_ends(qt: QApplication) -> None:
     bubble.close()
 
 
-def test_it_stays_about_as_small_as_before(qt: QApplication) -> None:
-    # Before the redesign: 224 x 122 for this check-in, 177 x 46 for a greeting.
+def test_its_size_at_1x(qt: QApplication) -> None:
+    # One row of three pills makes it wider than the first Mochi Cloud
+    # (224 x 122); greetings and acknowledgements stay compact.
     bubble = SpeechBubble(animate=False)
     bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA])
-    assert bubble.width() <= 250 and bubble.height() <= 136
+    body = bubble._body_rect()
+    assert 330 <= body.width() <= 400 and body.height() <= 135
+    assert bubble.width() <= 430 and bubble.height() <= 155
+    bubble.present("A little breather? It's been an hour.", BREAK, anchor=ANCHOR, areas=[AREA])
+    assert 330 <= bubble._body_rect().width() <= 390
     bubble.present("Hi again! Nice to see you.", anchor=ANCHOR, areas=[AREA])
-    assert bubble.width() <= 215 and bubble.height() <= 60
+    assert bubble.width() <= 250 and bubble.height() <= 120
     bubble.close()
+
+
+# -- the font ----------------------------------------------------------------------------------
+
+
+def test_nunito_ships_with_its_licence_and_loads(qt: QApplication) -> None:
+    data = font_data()
+    assert data is not None and len(data) > 100_000
+    assert data[:4] in (b"\x00\x01\x00\x00", b"true")  # a TrueType font
+    fonts = Path(__file__).parents[1] / "src" / "moyena" / "assets" / "fonts"
+    assert (fonts / FONT_FILE).is_file()
+    assert "SIL Open Font License" in (fonts / "OFL.txt").read_text(encoding="utf-8")
+    family = bundled_family()
+    assert family == "Nunito"
+    assert bundled_family() == family  # registered once per process
+    assert family in QFontDatabase.families()
+    bubble = SpeechBubble(animate=False)
+    assert bubble.font_family == "Nunito"
+    assert QFontInfo(bubble._chip_font).family() == "Nunito"
+    bubble.close()
+
+
+def test_the_package_build_includes_the_font() -> None:
+    # Hatch builds the wheel from src/moyena with every file in it, unless
+    # excluded or ignored by git; the macOS app spec collects it as data.
+    root = Path(__file__).parents[1]
+    pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'packages = ["src/moyena"]' in pyproject
+    assert "exclude" not in pyproject.split("[tool.hatch.build.targets.wheel]")[1].split("[")[0]
+    spec = (root / "packaging" / "macos" / "Moyena.spec").read_text(encoding="utf-8")
+    assert '"assets", "fonts"' in spec
 
 
 # -- the controller picks the tone -----------------------------------------------------------

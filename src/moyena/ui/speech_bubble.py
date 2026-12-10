@@ -2,8 +2,9 @@
 
 A separate frameless, translucent top-level window, so its size does not
 depend on the character's window and it can sit wherever there is room
-(``moyena.dialogue.placement``). Like the overlay it is a tool window that
-does not accept focus and is shown without activating
+(``moyena.dialogue.placement``: beside the character, level with its upper
+half, on the side facing the middle of the screen). Like the overlay it is a
+tool window that does not accept focus and is shown without activating
 (``WindowDoesNotAcceptFocus``, ``WA_ShowWithoutActivating``, ``NoFocus``):
 showing it, moving it or clicking it never makes Moyena the active app or
 takes the keyboard from the user's app. On macOS its NSWindow is also made a
@@ -13,27 +14,31 @@ on a Mac.
 
 Everything is painted here with ``QPainter.drawText``: there is no QLabel,
 no rich text, no link activation and no mnemonic, so ``<b>``, ``&`` or a URL
-are drawn as the characters they are. The replies are painted buttons
+are drawn as the characters they are. The replies are painted pills
 ("chips"), hit-tested on press.
 
-Look ("Mochi Cloud", Phase 5C.1 review): a warm ivory body with a soft,
-slightly irregular cloud outline, a thin tinted border, a small curved tail
-towards Moyena, rounded medium-weight type and compact pastel pills. Each
-``BubbleTone`` (greeting, check-in, break offer, acknowledgement) has its own
-accent and one tiny decorative mark; the layout is the same for all. A dark
-variant follows the system's colour scheme. The body is near-opaque, so the
-text keeps its contrast over any desktop.
+Look ("Mochi Cloud" v2, after the owner's reference art): a puffy
+marshmallow cloud (``moyena.ui.bubble_art``) in warm ivory with a soft warm
+glow and a glossy highlight along its top, a small curved tail out of its
+side towards Moyena, the message in Nunito (bundled, SIL Open Font License)
+in warm dark brown, and all the replies on one row as rounded pills with a
+small icon each: the first one filled sage green, the others pale mint. Each
+``BubbleTone`` (greeting, check-in, break offer, acknowledgement) has its
+own illustration in the top-right corner (sparkles, a sprout, a teacup, a
+heart) and pill tint; the layout is the same for all. A dark variant (warm
+charcoal, cream text) follows the system's colour scheme. The body is
+near-opaque, so the text keeps its contrast over any desktop.
 
-Cheap: no frame timer. The shadow, body, border and mark are painted once
-into a cached pixmap, redrawn only when the size, tail, tone, theme or pixel
-ratio changes; a paint is that pixmap plus the text and chips. It repaints
-only when its content changes or the pointer moves onto another chip. A
-short entrance (fade and a small scale from the tail, ``ENTER_MS``) and exit
-(``EXIT_MS``) run on one ``QVariantAnimation`` that stops itself; once
-settled nothing runs. One single-shot timer dismisses it after its timeout,
-if it has one. The exit is visual only: ``timed_out`` is emitted, and
-``shown`` turns False, at the moment the bubble is dismissed, and it takes
-no clicks while it fades.
+Cheap: no frame timer. The glow, body, highlight, border and illustration
+are painted once into a cached pixmap, redrawn only when the size, side,
+tail, tone, theme or pixel ratio changes; a paint is that pixmap plus the
+text and pills. It repaints only when its content changes or the pointer
+moves onto another pill. A short entrance (fade and a small scale from the
+tail, ``ENTER_MS``) and exit (``EXIT_MS``) run on one ``QVariantAnimation``
+that stops itself; once settled nothing runs. One single-shot timer
+dismisses it after its timeout, if it has one. The exit is visual only:
+``timed_out`` is emitted, and ``shown`` turns False, at the moment the
+bubble is dismissed, and it takes no clicks while it fades.
 """
 
 from __future__ import annotations
@@ -44,9 +49,11 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
+from importlib import resources
 
 from PySide6.QtCore import (
     QAbstractAnimation,
+    QByteArray,
     QEasingCurve,
     QPointF,
     QRectF,
@@ -72,61 +79,82 @@ from PySide6.QtGui import (
     QPalette,
     QPen,
     QPixmap,
+    QRadialGradient,
     QShowEvent,
-    QTransform,
 )
 from PySide6.QtWidgets import QWidget
 
 from moyena.character.movement import Rect, Size
 from moyena.dialogue.catalogue import plain_text
 from moyena.dialogue.feedback import Reply
-from moyena.dialogue.placement import Placement, Side, place_bubble
+from moyena.dialogue.placement import Placement, Side, place_bubble, window_size
+from moyena.ui.bubble_art import (
+    DECORATION,
+    ICON,
+    Decoration,
+    cloud_body,
+    has_icon,
+    paint_decoration,
+    paint_icon,
+    tail_path,
+)
 from moyena.ui.macos import float_above_all_spaces, make_non_activating
 from moyena.ui.overlay import _native_macos_window, window_flags
 
 log = logging.getLogger(__name__)
 
-# Geometry, in logical pixels.
-TAIL = 11  # tail height; also the room for the shadow on the tail's side
-SIDE = 7  # room for the shadow left and right of the body
-EDGE = 8  # room for the shadow (and the mark) on the side away from the tail
-RADIUS = 15.0
-PAD_X = 13.0
-PAD_TOP = 11.0
-PAD_BOTTOM = 11.0
-TEXT_WIDTH = 204.0  # wrap width for the line
-TEXT_PX = 13
-CHIP_PX = 12
-CHIP_HEIGHT = 22.0
-CHIP_PAD = 9.0
-CHIP_GAP = 5.0
-CHIP_TOP = 8.0  # between the text and the first row of chips
-WAVE = 60.0  # length of one puff of the cloud outline
-BUMP = 1.7  # how far a puff bulges out
-SHADOW_LAYERS = 6
-MARK_SCALE = 1.25
-SENTENCE_ENDS = frozenset(".?!\u2026")
+# Geometry, in logical pixels at 1x.
+GLOW = 10  # room for the glow around the body, on every side
+TAIL_OUT = 8  # extra room for the tail on its side (placement adds it)
+TIP_INSET = 1.0  # the tail's tip, from the window's edge
+PAD_X = 22.0  # the cloud's bumps and round ends need room around the content
+PAD_TOP = 24.0
+PAD_BOTTOM = 22.0
+TEXT_WIDTH = 236.0  # preferred line width; longer lines go to two
+TEXT_WIDTH_ALONE = 170.0  # the same without pills: a rounder, compact cloud
+TEXT_MAX = 300.0  # the widest a line may get (beside a long row of pills)
+TEXT_PX = 17
+TEXT_WEIGHT = 680  # Nunito's weight axis: between SemiBold and Bold
+CHIP_PX = 13
+CHIP_WEIGHT = 760
+CHIP_HEIGHT = 26.0
+CHIP_PAD = 9.5  # inside a pill, left and right
+ICON_GAP = 4.5  # between a pill's icon and its label
+CHIP_GAP = 5.0  # between pills
+CHIP_TOP = 10.0  # between the text and the pills
+DECO_ROOM = DECORATION + 6.0  # kept free right of the text for the illustration
+MIN_TEXT = 40.0
+SHADOW_LAYERS = 7
+SENTENCE_ENDS = frozenset(".?!…")
 
 # Motion: short, and only around a change. Nothing runs once settled.
 ENTER_MS = 190
 EXIT_MS = 150
 ENTER_SCALE = 0.92  # the bubble grows from the tail's tip
 
-# The system's rounded design first; none is bundled. On a Mac without "SF
-# Pro Rounded" installed, ".SF NS Rounded" is the system's own rounded face
-# (only reachable by that hidden name, if Qt resolves it); otherwise the
-# system font is used, at medium weight.
-ROUNDED_FAMILIES: tuple[str, ...] = ("SF Pro Rounded", "Nunito", "Varela Round", "Quicksand")
+# Nunito ships with Moyena (assets/fonts, SIL Open Font License). Should it
+# not load, the system's rounded design is used, else the system font.
+FONT_FILE = "Nunito-Variable.ttf"
+ROUNDED_FAMILIES: tuple[str, ...] = ("SF Pro Rounded", "Varela Round", "Quicksand")
 _HIDDEN_MAC_FAMILIES: tuple[str, ...] = (".SF NS Rounded",)
+_bundled: dict[str, str | None] = {}  # loaded once per process
 
 
 class BubbleTone(Enum):
-    """What the bubble is saying; picks the accent and the mark."""
+    """What the bubble is saying; picks the illustration and the pill tint."""
 
     GREETING = "greeting"
     CHECK_IN = "check_in"
     BREAK = "break"
     ACK = "ack"
+
+
+DECORATIONS = {
+    BubbleTone.GREETING: Decoration.SPARKLES,
+    BubbleTone.CHECK_IN: Decoration.SPROUT,
+    BubbleTone.BREAK: Decoration.TEACUP,
+    BubbleTone.ACK: Decoration.HEART,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,8 +163,9 @@ class BubblePalette:
     body_bottom: QColor
     border: QColor
     ink: QColor  # the message
-    shadow: QColor  # one layer of the stacked shadow
-    sheen: QColor  # the soft highlight inside the top edge
+    glow: QColor  # one layer of the stacked glow around the cloud
+    shadow: QColor  # one layer of the soft shadow under it
+    sheen: QColor  # the glossy highlight inside the top edge
     chip_fill: QColor
     chip_hover: QColor
     chip_edge: QColor
@@ -144,78 +173,64 @@ class BubblePalette:
     primary_fill: QColor  # the first reply
     primary_hover: QColor
     primary_ink: QColor
-    mark: QColor
-    mark_soft: QColor
 
 
 def _c(r: int, g: int, b: int, a: int = 255) -> QColor:
     return QColor(r, g, b, a)
 
 
-def _mix(a: QColor, b: QColor, t: float) -> QColor:
-    return QColor(
-        round(a.red() + (b.red() - a.red()) * t),
-        round(a.green() + (b.green() - a.green()) * t),
-        round(a.blue() + (b.blue() - a.blue()) * t),
-        round(a.alpha() + (b.alpha() - a.alpha()) * t),
-    )
-
-
-IVORY = _c(255, 251, 242, 250)
-MOCHI_NIGHT = _c(39, 44, 42, 248)
-_ACCENT = {  # pastel accent per tone (border, body tint, marks)
-    BubbleTone.GREETING: _c(236, 204, 110),
-    BubbleTone.CHECK_IN: _c(140, 208, 178),
-    BubbleTone.BREAK: _c(242, 176, 132),
-    BubbleTone.ACK: _c(238, 150, 168),
+IVORY = _c(255, 249, 236, 252)
+IVORY_WARM = _c(253, 240, 218, 252)
+CHARCOAL = _c(52, 46, 42, 250)
+CHARCOAL_LOW = _c(42, 37, 34, 250)
+# Pale pills per tone (fill, hover, edge, ink); greetings and
+# acknowledgements have no pills, but keep the check-in's.
+_PILLS_LIGHT = {
+    BubbleTone.CHECK_IN: (_c(226, 242, 224), _c(204, 230, 200), _c(196, 222, 190), _c(46, 88, 54)),
+    BubbleTone.BREAK: (_c(236, 241, 214), _c(218, 230, 190), _c(210, 222, 178), _c(62, 84, 40)),
 }
-_MARK = {
-    BubbleTone.GREETING: (_c(240, 186, 64), _c(126, 204, 172)),  # sparkle
-    BubbleTone.CHECK_IN: (_c(104, 180, 124), _c(146, 206, 150)),  # leaf sprout
-    BubbleTone.BREAK: (_c(234, 150, 104), _c(196, 170, 150)),  # teacup, steam
-    BubbleTone.ACK: (_c(234, 112, 138), _c(246, 178, 192)),  # heart
+_PILLS_DARK = {
+    BubbleTone.CHECK_IN: (_c(64, 80, 64), _c(80, 100, 80), _c(96, 120, 94), _c(230, 244, 226)),
+    BubbleTone.BREAK: (_c(78, 80, 58), _c(96, 100, 72), _c(116, 120, 86), _c(242, 240, 220)),
 }
 
 
 def palette_for(tone: BubbleTone, dark: bool) -> BubblePalette:
     """The colours of one tone, light or dark. The layout never changes."""
-    accent = _ACCENT[tone]
-    mark, mark_soft = _MARK[tone]
-    warm = tone is BubbleTone.BREAK
+    pills = _PILLS_DARK if dark else _PILLS_LIGHT
+    fill, hover, edge, ink = pills.get(tone, pills[BubbleTone.CHECK_IN])
     if not dark:
         return BubblePalette(
             body_top=IVORY,
-            body_bottom=_mix(IVORY, _c(accent.red(), accent.green(), accent.blue(), 250), 0.11),
-            border=_mix(_c(226, 214, 196), accent, 0.45),
-            ink=_c(54, 46, 40),
-            shadow=_c(70, 54, 36, 12),
-            sheen=_c(255, 255, 255, 170),
-            chip_fill=_c(253, 236, 222) if warm else _c(226, 244, 235),
-            chip_hover=_c(248, 214, 190) if warm else _c(198, 233, 216),
-            chip_edge=_c(236, 200, 172) if warm else _c(178, 218, 198),
-            chip_ink=_c(66, 50, 40) if warm else _c(36, 70, 56),
-            primary_fill=_c(46, 117, 86),
-            primary_hover=_c(34, 97, 70),
-            primary_ink=_c(255, 255, 250),
-            mark=mark,
-            mark_soft=mark_soft,
+            body_bottom=IVORY_WARM,
+            border=_c(226, 200, 164, 150),
+            ink=_c(74, 59, 50),
+            glow=_c(255, 226, 178, 20),
+            shadow=_c(120, 78, 36, 7),
+            sheen=_c(255, 255, 255, 210),
+            chip_fill=fill,
+            chip_hover=hover,
+            chip_edge=edge,
+            chip_ink=ink,
+            primary_fill=_c(78, 124, 80),
+            primary_hover=_c(62, 104, 66),
+            primary_ink=_c(255, 253, 244),
         )
     return BubblePalette(
-        body_top=MOCHI_NIGHT,
-        body_bottom=_mix(MOCHI_NIGHT, _c(accent.red(), accent.green(), accent.blue(), 248), 0.10),
-        border=_c(accent.red(), accent.green(), accent.blue(), 120),
-        ink=_c(247, 242, 232),
-        shadow=_c(0, 0, 0, 13),
-        sheen=_c(255, 255, 255, 26),
-        chip_fill=_c(78, 64, 56) if warm else _c(56, 72, 66),
-        chip_hover=_c(100, 80, 68) if warm else _c(72, 96, 86),
-        chip_edge=_c(accent.red(), accent.green(), accent.blue(), 90),
-        chip_ink=_c(250, 238, 226) if warm else _c(232, 244, 236),
-        primary_fill=_c(150, 214, 186),
-        primary_hover=_c(176, 230, 206),
-        primary_ink=_c(18, 46, 34),
-        mark=mark,
-        mark_soft=mark_soft,
+        body_top=CHARCOAL,
+        body_bottom=CHARCOAL_LOW,
+        border=_c(255, 232, 200, 46),
+        ink=_c(248, 238, 222),
+        glow=_c(255, 214, 160, 9),
+        shadow=_c(0, 0, 0, 16),
+        sheen=_c(255, 240, 220, 40),
+        chip_fill=fill,
+        chip_hover=hover,
+        chip_edge=edge,
+        chip_ink=ink,
+        primary_fill=_c(166, 212, 158),
+        primary_hover=_c(190, 228, 182),
+        primary_ink=_c(26, 52, 30),
     )
 
 
@@ -232,17 +247,52 @@ def system_is_dark() -> bool:
     return QGuiApplication.palette().color(QPalette.ColorRole.Window).lightness() < 128
 
 
-def rounded_font(px: int, weight: QFont.Weight) -> QFont:
-    """A rounded system face if there is one, else the default; never bundled."""
+def font_data() -> bytes | None:
+    """The bundled Nunito font file's bytes, or None if it is missing."""
+    try:
+        return (resources.files("moyena") / "assets" / "fonts" / FONT_FILE).read_bytes()
+    except OSError:
+        return None
+
+
+def bundled_family() -> str | None:
+    """Register the bundled Nunito with Qt (once per process) and return its
+    family name; None if it could not be loaded (then the fallbacks apply)."""
+    if "family" in _bundled:
+        return _bundled["family"]
+    if QGuiApplication.instance() is None:
+        return None  # Qt cannot load fonts yet; try again later
+    family: str | None = None
+    data = font_data()
+    if data is not None:
+        fid = QFontDatabase.addApplicationFontFromData(QByteArray(data))
+        families = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+        family = families[0] if families else None
+    if family is None:
+        log.warning("The bubble's font (%s) could not be loaded; using the system's", FONT_FILE)
+    _bundled["family"] = family
+    return family
+
+
+def bubble_font(px: int, weight: int) -> QFont:
+    """Nunito at ``px`` pixels and ``weight`` (its variable weight axis), or
+    a rounded system face, or the system font, at a similar weight."""
     font = QFont()
     default = font.family()
     installed = set(QFontDatabase.families())
     families = [f for f in ROUNDED_FAMILIES if f in installed]
     if sys.platform == "darwin":
         families[1:1] = _HIDDEN_MAC_FAMILIES
+    nunito = bundled_family()
+    if nunito is not None:
+        families.insert(0, nunito)
     font.setFamilies([*families, default])
     font.setPixelSize(px)
-    font.setWeight(weight)
+    # DemiBold, not Bold: a Bold request would make Qt embolden the variable
+    # font's default instance on top of the weight axis.
+    font.setWeight(QFont.Weight.DemiBold)
+    if nunito is not None:
+        font.setVariableAxis(QFont.Tag("wght"), float(weight))
     font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
     return font
 
@@ -260,198 +310,14 @@ class _Chip:
     primary: bool = False
 
 
-# -- the outline ------------------------------------------------------------------------
-
-# Bump lengths, relative: a fixed, slightly uneven rhythm (no randomness, so
-# the same bubble always has the same outline).
-_RHYTHM = (1.0, 0.84, 1.12, 0.93, 1.06, 0.88)
-
-
-def _bumps(path: QPainterPath, a: QPointF, b: QPointF, out: QPointF, phase: int) -> None:
-    """Gentle outward bumps along the straight edge from ``a`` to ``b``."""
-    length = math.hypot(b.x() - a.x(), b.y() - a.y())
-    if length < 1:
-        path.lineTo(b)
-        return
-    n = max(1, round(length / WAVE))
-    weights = [_RHYTHM[(phase + i) % len(_RHYTHM)] for i in range(n)]
-    dx, dy = b.x() - a.x(), b.y() - a.y()
-    total = sum(weights)
-    t = 0.0
-    for w in weights:
-        t0, t = t, t + w / total
-        # A cubic puff: its peak is BUMP out, its ends meet the next puff in
-        # a soft, shallow dip.
-        k, lift = (t - t0) * 0.22, BUMP * 4 / 3
-        c1, c2 = t0 + k, t - k
-        path.cubicTo(
-            QPointF(a.x() + dx * c1 + out.x() * lift, a.y() + dy * c1 + out.y() * lift),
-            QPointF(a.x() + dx * c2 + out.x() * lift, a.y() + dy * c2 + out.y() * lift),
-            QPointF(a.x() + dx * t, a.y() + dy * t),
-        )
-
-
-def cloud_path(width: float, height: float, tail_x: float | None, tip_x: float) -> QPainterPath:
-    """The body's outline with the tail on its bottom edge, body at (0, 0).
-    ``tail_x``: where the tail's base is centred (None: no tail); ``tip_x``:
-    where its tip points (towards the character)."""
-    w, h = width, height
-    r = min(RADIUS, h / 2 - 1, w / 2 - 1)
-    # Slightly different corners: soft, a little uneven, like a mochi.
-    rtl, rtr, rbr, rbl = r, r * 0.88, r, r * 0.82
-    path = QPainterPath()
-    path.moveTo(QPointF(rtl, 0))
-    _bumps(path, QPointF(rtl, 0), QPointF(w - rtr, 0), QPointF(0, -1), 0)
-    path.arcTo(QRectF(w - 2 * rtr, 0, 2 * rtr, 2 * rtr), 90, -90)
-    _bumps(path, QPointF(w, rtr), QPointF(w, h - rbr), QPointF(1, 0), 2)
-    path.arcTo(QRectF(w - 2 * rbr, h - 2 * rbr, 2 * rbr, 2 * rbr), 0, -90)
-    if tail_x is None:
-        _bumps(path, QPointF(w - rbr, h), QPointF(rbl, h), QPointF(0, 1), 3)
-    else:
-        half = 7.5
-        right, left = QPointF(tail_x + half, h), QPointF(tail_x - half, h)
-        tip = QPointF(tip_x, h + TAIL - 0.5)
-        _bumps(path, QPointF(w - rbr, h), right, QPointF(0, 1), 3)
-        # A small curved tail: concave sides, a softly rounded tip.
-        path.cubicTo(
-            QPointF(right.x() - 1.0, h + TAIL * 0.45),
-            QPointF(tip.x() + (tip.x() - tail_x) * 0.1 + 2.2, tip.y() - 2.6),
-            QPointF(tip.x() + 0.6, tip.y() - 0.2),
-        )
-        path.quadTo(QPointF(tip.x() - 0.2, tip.y() + 0.5), QPointF(tip.x() - 1.0, tip.y() - 0.6))
-        path.cubicTo(
-            QPointF(tip.x() - 2.8, tip.y() - 3.4),
-            QPointF(left.x() + 1.6, h + TAIL * 0.35),
-            left,
-        )
-        _bumps(path, left, QPointF(rbl, h), QPointF(0, 1), 1)
-    path.arcTo(QRectF(0, h - 2 * rbl, 2 * rbl, 2 * rbl), 270, -90)
-    _bumps(path, QPointF(0, h - rbl), QPointF(0, rtl), QPointF(-1, 0), 4)
-    path.arcTo(QRectF(0, 0, 2 * rtl, 2 * rtl), 180, -90)
-    path.closeSubpath()
-    return path
-
-
-# -- the marks --------------------------------------------------------------------------
-
-
-def _star(c: QPointF, s: float) -> QPainterPath:
-    p = QPainterPath()
-    k = s * 0.22
-    p.moveTo(c.x(), c.y() - s)
-    p.quadTo(c.x() + k, c.y() - k, c.x() + s, c.y())
-    p.quadTo(c.x() + k, c.y() + k, c.x(), c.y() + s)
-    p.quadTo(c.x() - k, c.y() + k, c.x() - s, c.y())
-    p.quadTo(c.x() - k, c.y() - k, c.x(), c.y() - s)
-    return p
-
-
-def _leaf(base: QPointF, angle: float, length: float, width: float) -> QPainterPath:
-    p = QPainterPath()
-    p.moveTo(0, 0)
-    p.quadTo(length * 0.45, -width, length, 0)
-    p.quadTo(length * 0.55, width * 0.8, 0, 0)
-    t = QTransform()
-    t.translate(base.x(), base.y())
-    t.rotate(angle)
-    return t.map(p)
-
-
-def _heart(c: QPointF, s: float) -> QPainterPath:
-    p = QPainterPath()
-    x, y = c.x(), c.y()
-    p.moveTo(x, y + s * 0.62)
-    p.cubicTo(x - s * 1.15, y - s * 0.05, x - s * 0.62, y - s * 0.98, x, y - s * 0.42)
-    p.cubicTo(x + s * 0.62, y - s * 0.98, x + s * 1.15, y - s * 0.05, x, y + s * 0.62)
-    return p
-
-
-def _sparkle(p: QPainter, at: QPointF, pal: BubblePalette) -> None:
-    p.setBrush(pal.mark)
-    p.drawPath(_star(at, 5.2))
-    p.setBrush(pal.mark_soft)
-    p.drawPath(_star(QPointF(at.x() - 7.5, at.y() + 3.5), 2.4))
-    p.drawEllipse(QPointF(at.x() + 5.5, at.y() + 5.0), 1.1, 1.1)
-
-
-def _sprout(p: QPainter, at: QPointF, pal: BubblePalette) -> None:
-    stem = QPen(pal.mark, 1.2)
-    stem.setCapStyle(Qt.PenCapStyle.RoundCap)
-    p.setPen(stem)
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    s = QPainterPath(QPointF(at.x(), at.y() + 5.5))
-    s.quadTo(at.x() - 0.4, at.y() + 2, at.x() + 0.2, at.y() - 0.5)
-    p.drawPath(s)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(pal.mark_soft)
-    p.drawPath(_leaf(QPointF(at.x() + 0.2, at.y() - 0.3), -38, 8.0, 3.2))
-    p.setBrush(pal.mark)
-    p.drawPath(_leaf(QPointF(at.x() + 0.1, at.y() + 0.4), -152, 6.4, 2.8))
-
-
-def _teacup(p: QPainter, at: QPointF, pal: BubblePalette) -> None:
-    x, y = at.x(), at.y() + 1.5
-    cup = QPainterPath()
-    cup.moveTo(x - 4.6, y - 1.6)
-    cup.lineTo(x + 4.6, y - 1.6)
-    cup.cubicTo(x + 4.6, y + 2.6, x + 2.6, y + 4.2, x, y + 4.2)
-    cup.cubicTo(x - 2.6, y + 4.2, x - 4.6, y + 2.6, x - 4.6, y - 1.6)
-    p.setBrush(pal.mark)
-    p.drawPath(cup)
-    p.setPen(QPen(pal.mark, 1.2))
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.drawEllipse(QPointF(x + 5.2, y + 0.6), 1.7, 1.6)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(pal.mark_soft)
-    p.drawRoundedRect(QRectF(x - 6.2, y + 4.4, 12.4, 1.6), 0.8, 0.8)
-    steam = QPen(pal.mark_soft, 1.0)
-    steam.setCapStyle(Qt.PenCapStyle.RoundCap)
-    p.setPen(steam)
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    for dx in (-1.6, 1.6):
-        s = QPainterPath(QPointF(x + dx, y - 3.0))
-        s.cubicTo(x + dx - 1.4, y - 4.6, x + dx + 1.4, y - 5.6, x + dx, y - 7.4)
-        p.drawPath(s)
-
-
-def _hearts(p: QPainter, at: QPointF, pal: BubblePalette) -> None:
-    p.setBrush(pal.mark)
-    p.drawPath(_heart(at, 4.6))
-    p.setBrush(pal.mark_soft)
-    p.drawPath(_heart(QPointF(at.x() - 7.0, at.y() + 4.0), 2.2))
-
-
-_MARKS = {
-    BubbleTone.GREETING: _sparkle,
-    BubbleTone.CHECK_IN: _sprout,
-    BubbleTone.BREAK: _teacup,
-    BubbleTone.ACK: _hearts,
-}
-
-
-def paint_mark(p: QPainter, tone: BubbleTone, at: QPointF, pal: BubblePalette) -> None:
-    """The tone's small decorative mark, centred near ``at`` (about 14 px):
-    a sparkle (greeting), a sprout (check-in), a teacup (break offer) or a
-    heart (acknowledgement)."""
-    p.save()
-    try:
-        p.translate(at)
-        p.scale(MARK_SCALE, MARK_SCALE)
-        p.translate(-at)
-        p.setPen(Qt.PenStyle.NoPen)
-        _MARKS[tone](p, at, pal)
-    finally:
-        p.restore()
-
-
 # -- the window ---------------------------------------------------------------------------
 
 
 class SpeechBubble(QWidget):
-    """Shows one plain-text line and, optionally, reply chips.
+    """Shows one plain-text line and, optionally, reply pills.
 
     Signals:
-        replied(Reply): a chip was clicked
+        replied(Reply): a pill was clicked
         closed(): the bubble's text was clicked (close it)
         timed_out(): it was dismissed by its own timeout (ignored, not a "no")
     """
@@ -470,15 +336,16 @@ class SpeechBubble(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setMouseTracking(True)  # hover on chips; repaints only on change
-        self._font = rounded_font(TEXT_PX, QFont.Weight.Medium)
-        self._chip_font = rounded_font(CHIP_PX, QFont.Weight.DemiBold)
+        self.setMouseTracking(True)  # hover on pills; repaints only on change
+        self._font = bubble_font(TEXT_PX, TEXT_WEIGHT)
+        self._chip_font = bubble_font(CHIP_PX, CHIP_WEIGHT)
         self.text = ""
         self.display_text = ""  # the text with its chosen line break
         self.tone = BubbleTone.CHECK_IN
         self.chips: tuple[_Chip, ...] = ()
         self._text_rect = QRectF()
-        self._body = QRectF()
+        self._body = QRectF()  # the cloud's box, in body coordinates
+        self._deco = QPointF()  # the illustration's centre, in body coordinates
         self.placement: Placement | None = None
         self._hover: int | None = None
         self._dark: bool | None = None  # None: follow the system
@@ -509,7 +376,7 @@ class SpeechBubble(QWidget):
         timeout: float | None = None,
         tone: BubbleTone = BubbleTone.CHECK_IN,
     ) -> None:
-        """Show ``text`` (plain) with reply chips beside ``anchor`` (the
+        """Show ``text`` (plain) with reply pills beside ``anchor`` (the
         character's body, global coordinates), in the look of ``tone``.
         ``timeout`` seconds later it hides by itself (None: it stays until
         told to hide)."""
@@ -559,107 +426,146 @@ class SpeechBubble(QWidget):
             self._leave()
             self.timed_out.emit()
 
-    def _wrap(self) -> QRectF:
-        """Choose the text's line breaks; returns its size. Two lines are
-        broken where a sentence ends if both halves fit (else as evenly as
-        they fit), rather than a long line and a lone word. One line, or more
-        than two, is left to Qt's word wrap at ``TEXT_WIDTH``.
-        ``display_text`` is ``text`` with the chosen break as a newline."""
+    def _wrap(self, preferred: float, widest: float) -> QRectF:
+        """Choose the text's line breaks; returns its size. A line that fits
+        ``preferred`` stays one line. Otherwise two lines, broken where a
+        sentence ends if both halves fit (else as evenly as they fit), first
+        within ``preferred``, then within ``widest``. Longer text is left to
+        Qt's word wrap at ``widest``. ``display_text`` is ``text`` with the
+        chosen break as a newline."""
         fm = QFontMetricsF(self._font)
         flags = int(Qt.TextFlag.TextWordWrap)
         self.display_text = self.text
-        wrapped = fm.boundingRect(QRectF(0, 0, TEXT_WIDTH, 10_000), flags, self.text)
-        two_lines = 1.5 * fm.lineSpacing() < wrapped.height() < 2.5 * fm.lineSpacing()
+        one = fm.boundingRect(QRectF(0, 0, 10_000, 10_000), flags, self.text)
+        if one.width() <= preferred:
+            return one
         words = self.text.split(" ")
-        if not two_lines or len(words) < 2:
-            return wrapped
-        options: list[tuple[bool, float, float, int]] = []
-        for i in range(1, len(words)):
-            first = fm.horizontalAdvance(" ".join(words[:i]))
-            second = fm.horizontalAdvance(" ".join(words[i:]))
-            if max(first, second) <= TEXT_WIDTH:
-                ends_sentence = words[i - 1][-1:] in SENTENCE_ENDS
-                options.append((not ends_sentence, abs(first - second), max(first, second), i))
-        if not options:
-            return wrapped
-        _, _, width, i = min(options)
-        self.display_text = " ".join(words[:i]) + "\n" + " ".join(words[i:])
-        return fm.boundingRect(QRectF(0, 0, width + 1, 10_000), flags, self.display_text)
+        for limit in (preferred, widest):
+            options: list[tuple[bool, float, float, int]] = []
+            for i in range(1, len(words)):
+                first = fm.horizontalAdvance(" ".join(words[:i]))
+                second = fm.horizontalAdvance(" ".join(words[i:]))
+                if max(first, second) <= limit:
+                    ends_sentence = words[i - 1][-1:] in SENTENCE_ENDS
+                    options.append((not ends_sentence, abs(first - second), max(first, second), i))
+            if options:
+                _, _, width, i = min(options)
+                self.display_text = " ".join(words[:i]) + "\n" + " ".join(words[i:])
+                return fm.boundingRect(QRectF(0, 0, width + 1, 10_000), flags, self.display_text)
+        return fm.boundingRect(QRectF(0, 0, widest, 10_000), flags, self.text)
 
     def _layout(self, replies: Sequence[tuple[Reply, str]]) -> None:
-        text = self._wrap()
-        width = max(text.width(), 64.0)
         cm = QFontMetricsF(self._chip_font)
-        rows: list[list[tuple[Reply, str, float]]] = [[]]
-        row_w = 0.0
+        pills: list[tuple[Reply, str, float]] = []
         for reply, label in replies:
-            w = float(math.ceil(cm.horizontalAdvance(label) + 2 * CHIP_PAD))
-            if rows[-1] and row_w + CHIP_GAP + w > max(TEXT_WIDTH, width):
-                rows.append([])
-                row_w = 0.0
-            row_w += (CHIP_GAP if rows[-1] else 0.0) + w
-            rows[-1].append((reply, label, w))
-            width = max(width, row_w)
+            icon = ICON + ICON_GAP if has_icon(reply) else 0.0
+            pills.append(
+                (reply, label, float(math.ceil(cm.horizontalAdvance(label) + icon + 2 * CHIP_PAD)))
+            )
+        row = sum(w for _, _, w in pills) + CHIP_GAP * max(0, len(pills) - 1)
+        preferred = TEXT_WIDTH if pills else TEXT_WIDTH_ALONE
+        text = self._wrap(preferred, max(TEXT_WIDTH, min(TEXT_MAX, row - DECO_ROOM)))
+        text_w = max(math.ceil(text.width()) + 1.0, MIN_TEXT)
+        width = max(text_w + DECO_ROOM, row)
         chips: list[_Chip] = []
         y = PAD_TOP + text.height()
-        for n, row in enumerate(r for r in rows if r):
-            y += CHIP_TOP if n == 0 else CHIP_GAP
+        if pills:
+            y += CHIP_TOP
             x = PAD_X
-            for reply, label, w in row:
+            for reply, label, w in pills:
                 chips.append(_Chip(reply, label, QRectF(x, y, w, CHIP_HEIGHT), not chips))
                 x += w + CHIP_GAP
             y += CHIP_HEIGHT
         self.chips = tuple(chips)
-        # Drawn at its own (balanced) width, even when the chips are wider.
-        self._text_rect = QRectF(PAD_X, PAD_TOP, math.ceil(text.width()) + 1, text.height())
+        self._text_rect = QRectF(PAD_X, PAD_TOP, text_w, text.height())
         self._body = QRectF(0, 0, math.ceil(width + 2 * PAD_X), math.ceil(y + PAD_BOTTOM))
-        self.setFixedSize(
-            round(self._body.width()) + 2 * SIDE,
-            round(self._body.height()) + EDGE + TAIL,
+        # The illustration: top right, level with the first line.
+        self._deco = QPointF(
+            PAD_X + width - DECORATION / 2 + 2.0, PAD_TOP + min(7.0, text.height() / 2 - 4.0)
         )
+        self._resize()
+
+    def body_size(self) -> Size:
+        """The cloud with its glow (the window without the tail's extra room)."""
+        return Size(
+            round(self._body.width()) + 2 * GLOW,
+            round(self._body.height()) + 2 * GLOW,
+        )
+
+    def _side(self) -> Side:
+        return self.placement.side if self.placement is not None else Side.RIGHT
+
+    def _resize(self) -> None:
+        size = window_size(self.body_size(), self._side(), TAIL_OUT)
+        if (self.width(), self.height()) != (size.width, size.height):
+            self.setFixedSize(size.width, size.height)
 
     # -- placement ----------------------------------------------------------------
 
     def follow(self, anchor: Rect, areas: Sequence[Rect]) -> None:
         """Re-place beside the character (it moved, rolled or was dropped).
-        A bubble on its way out stays where it is."""
+        It keeps its side while that still works. A bubble on its way out
+        stays where it is."""
         if self._exiting:
             return
-        size = Size(self.width(), self.height())
-        placement = place_bubble(anchor, size, areas)
-        changed = self.placement is None or (placement.side, placement.tail_x) != (
+        current = self.placement.side if self.placement is not None and self.isVisible() else None
+        placement = place_bubble(anchor, self.body_size(), areas, tail=TAIL_OUT, current=current)
+        changed = self.placement is None or (placement.side, placement.tail) != (
             self.placement.side,
-            self.placement.tail_x,
+            self.placement.tail,
         )
         self.placement = placement
+        self._resize()
         if (self.x(), self.y()) != (placement.position.x, placement.position.y):
             self.move(placement.position.x, placement.position.y)
         if changed:
             self.update()
 
-    def _below(self) -> bool:
-        return self.placement is not None and self.placement.side is Side.BELOW
-
     def _body_rect(self) -> QRectF:
-        """The body (without tail) in window coordinates."""
-        return self._body.translated(SIDE, TAIL if self._below() else EDGE)
-
-    def _tail(self) -> tuple[float, float]:
-        """(base centre, tip) of the tail, in body x coordinates."""
-        w = self._body.width()
-        p = self.placement
-        tip = (p.tail_x - SIDE) if p is not None else w / 2
-        tip = min(max(tip, 10.0), w - 10.0)
-        lean = 3.5 if tip > w / 2 else -3.5  # the tip leans out, towards Moyena
-        base = min(max(tip - lean, RADIUS + 8), w - RADIUS - 8)
-        return base, tip
+        """The cloud's box (without tail) in window coordinates."""
+        side = self._side()
+        dx = GLOW + (TAIL_OUT if side is Side.RIGHT else 0)
+        dy = GLOW + (TAIL_OUT if side is Side.BELOW else 0)
+        return self._body.translated(dx, dy)
 
     def tail_tip(self) -> QPointF:
         """Where the tail points, in window coordinates."""
+        p = self.placement
+        w, h = float(self.width()), float(self.height())
+        if p is None:
+            return QPointF(TIP_INSET, h * 0.58)
+        if p.side is Side.RIGHT:
+            return QPointF(TIP_INSET, p.tail)
+        if p.side is Side.LEFT:
+            return QPointF(w - TIP_INSET, p.tail)
+        if p.side is Side.ABOVE:
+            return QPointF(p.tail, h - TIP_INSET)
+        return QPointF(p.tail, TIP_INSET)
+
+    def _tail(self) -> QPainterPath:
+        """The tail, in window coordinates: from inside the body out to the
+        tip, leaning a little down (beside) or towards the middle."""
         body = self._body_rect()
-        _, tip = self._tail()
-        y = body.top() - TAIL + 0.5 if self._below() else body.bottom() + TAIL - 0.5
-        return QPointF(body.left() + tip, y)
+        tip = self.tail_tip()
+        side = self._side()
+        if side.beside:
+            out = -1.0 if side is Side.RIGHT else 1.0
+            edge = body.left() if side is Side.RIGHT else body.right()
+            direction = QPointF(out, 0.22)
+            depth = abs(tip.x() - edge) + 11.0
+        else:
+            lean = 0.25 if tip.x() > body.center().x() else -0.25
+            down = 1.0 if side is Side.ABOVE else -1.0
+            edge = body.bottom() if side is Side.ABOVE else body.top()
+            direction = QPointF(lean, down)
+            depth = abs(tip.y() - edge) + 11.0
+        return tail_path(tip, direction, depth)
+
+    def outline(self) -> QPainterPath:
+        """The bubble's outline (cloud and tail), in window coordinates."""
+        body = self._body_rect()
+        cloud = cloud_body(body.width(), body.height()).translated(body.topLeft())
+        return cloud.united(self._tail()).simplified()
 
     def set_window_mode(self, mode: str) -> None:
         self._mode = mode
@@ -756,10 +662,11 @@ class SpeechBubble(QWidget):
     # -- painting -------------------------------------------------------------------
 
     def _backdrop_for(self, dpr: float) -> QPixmap:
-        """Shadow, body, border and mark, drawn once per size, tail, tone,
-        theme and pixel ratio, and reused for every paint after that."""
-        base, tip = self._tail()
-        key = (self.size(), self._below(), base, tip, self.tone, self.dark, dpr)
+        """Glow, body, highlight, border and illustration, drawn once per
+        size, side, tail, tone, theme and pixel ratio, and reused for every
+        paint after that."""
+        tip = self.tail_tip()
+        key = (self.size(), self._side(), tip.x(), tip.y(), self.tone, self.dark, dpr)
         if self._backdrop is not None and key == self._backdrop_key:
             return self._backdrop
         pix = QPixmap(QSize(round(self.width() * dpr), round(self.height() * dpr)))
@@ -768,66 +675,69 @@ class SpeechBubble(QWidget):
         p = QPainter(pix)
         try:
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            self._paint_backdrop(p, base, tip)
+            self._paint_backdrop(p)
         finally:
             p.end()
         self._backdrop, self._backdrop_key = pix, key
         self.backdrop_renders += 1
         return pix
 
-    def outline(self) -> QPainterPath:
-        """The bubble's outline (body and tail), in window coordinates."""
-        body = self._body_rect()
-        base, tip = self._tail()
-        path = cloud_path(body.width(), body.height(), base, tip)
-        t = QTransform()
-        if self._below():  # mirrored: the tail on the top edge
-            t.translate(body.left(), body.top())
-            t.scale(1, -1)
-            t.translate(0, -body.height())
-        else:
-            t.translate(body.left(), body.top())
-        return t.map(path)
-
-    def _paint_backdrop(self, p: QPainter, base: float, tip: float) -> None:
+    def _paint_backdrop(self, p: QPainter) -> None:
         pal = self.palette_now()
         body = self._body_rect()
         path = self.outline()
-        # Soft shadow: stacked translucent strokes, wider ones fainter by
-        # overlap, slightly below. Never blurred per paint: drawn once here.
+        # A soft shadow a little below and a warm glow all around: stacked
+        # translucent strokes outside the outline, wider ones fainter by
+        # overlap. Never blurred per paint: drawn once here.
         outside = QPainterPath()
         outside.addRect(QRectF(self.rect()))
         outside = outside.subtracted(path)
         p.save()
         p.setClipPath(outside)
-        shadow = path.translated(0, 1.6)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        for i in range(SHADOW_LAYERS, 0, -1):
-            pen = QPen(pal.shadow, i * 1.6)
-            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            p.setPen(pen)
-            p.drawPath(shadow)
+        for color, offset in ((pal.shadow, 2.5), (pal.glow, 0.0)):
+            moved = path.translated(0, offset)
+            for i in range(SHADOW_LAYERS, 0, -1):
+                pen = QPen(color, i * 2.4)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                p.setPen(pen)
+                p.drawPath(moved)
         p.restore()
-        # The body: ivory (or night), a faint tint of the tone towards the bottom.
+        # The body: ivory (or charcoal), a little warmer towards the bottom.
         g = QLinearGradient(body.topLeft(), body.bottomLeft())
         g.setColorAt(0.0, pal.body_top)
         g.setColorAt(1.0, pal.body_bottom)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(g)
         p.drawPath(path)
-        # A soft highlight just inside the top edge.
+        # Glossy: a soft light across the top, and a bright line just inside
+        # the upper edge.
         p.save()
-        p.setClipRect(QRectF(body.left(), body.top(), body.width(), body.height() * 0.45))
-        p.setPen(QPen(pal.sheen, 1.2))
+        p.setClipPath(path)
+        shine = QRadialGradient(
+            QPointF(body.left() + body.width() * 0.32, body.top()), body.width() * 0.55
+        )
+        top = QColor(pal.sheen)
+        top.setAlpha(pal.sheen.alpha() // 3)
+        clear = QColor(pal.sheen)
+        clear.setAlpha(0)
+        shine.setColorAt(0.0, top)
+        shine.setColorAt(1.0, clear)
+        p.setBrush(shine)
+        p.drawRect(QRectF(body.left(), body.top(), body.width(), body.height() * 0.6))
+        fade = QLinearGradient(body.topLeft(), QPointF(body.left(), body.top() + body.height() / 2))
+        fade.setColorAt(0.0, pal.sheen)
+        fade.setColorAt(1.0, clear)
+        p.setPen(QPen(fade, 2.0))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(path.translated(0, 1.1))
+        p.drawPath(path.translated(0, 1.6))
         p.restore()
         border = QPen(pal.border, 1.0)
         border.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         p.setPen(border)
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(path)
-        paint_mark(p, self.tone, QPointF(body.right() - 21.0, body.top() + 1.0), pal)
+        paint_decoration(p, DECORATIONS[self.tone], self._deco + body.topLeft(), self.dark)
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
         painter = QPainter(self)
@@ -868,14 +778,23 @@ class SpeechBubble(QWidget):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(pal.primary_hover if hover else pal.primary_fill)
                 painter.drawRoundedRect(r, radius, radius)
-                painter.setPen(pal.primary_ink)
+                ink = pal.primary_ink
             else:
                 edge = pal.primary_fill if hover else pal.chip_edge
                 painter.setPen(QPen(edge, 1.0))
                 painter.setBrush(pal.chip_hover if hover else pal.chip_fill)
                 painter.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
-                painter.setPen(pal.chip_ink)
-            painter.drawText(r, int(Qt.AlignmentFlag.AlignCenter), chip.label)
+                ink = pal.chip_ink
+            label = r.adjusted(CHIP_PAD, 0, -CHIP_PAD, 0)
+            if has_icon(chip.reply):
+                paint_icon(
+                    painter, chip.reply, QPointF(label.left() + ICON / 2, r.center().y()), ink
+                )
+                label.setLeft(label.left() + ICON + ICON_GAP)
+            painter.setPen(ink)
+            painter.drawText(
+                label, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), chip.label
+            )
 
     # -- input -------------------------------------------------------------------------
 
