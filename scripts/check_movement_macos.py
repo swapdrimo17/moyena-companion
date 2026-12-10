@@ -34,7 +34,9 @@ per check and ``RESULT: PASS|FAIL`` at the end (exit code 0 or 1):
                quiet and calm rule ``explore`` out for the selector.
   focus        macOS only: the frontmost app (process id only) is the same
                before and after, and sampled during the trips; Moyena is never
-               the active app and its window never the key window.
+               the active app and its window never the key window. Reports
+               the launch focus guard's outcome (it starts as the app does,
+               through create_qt_app and MoyenaApp).
   expressions  With jelly_mochi (the default skin of a new config), each of the
                12 expressions is painted by the real renderer into an offscreen
                QImage at the screen's pixel ratio; each differs from neutral.
@@ -86,7 +88,7 @@ from moyena.character.utility import suppression
 from moyena.core.events import CharacterState
 from moyena.perception.schema import CameraState
 from moyena.state.activity import NullActivitySource
-from moyena.ui.macos import IS_MACOS, _objc
+from moyena.ui.macos import FOREGROUND_TRANSFORM_VAR, IS_MACOS, _objc
 from moyena.ui.overlay import OverlayWindow
 
 TRIP_TIMEOUT = 15.0  # s: the longest planned trip is about 9 s
@@ -659,7 +661,9 @@ def check_focus(app: MoyenaApp, before: int | None, watch: FocusWatch, res: Resu
     detail = (
         f"frontmost pid unchanged={kept}; now: app active={state['app active']}, "
         f"key window={state['key window']}; {watch.samples} samples during the run: "
-        f"frontmost changed {watch.changed}x, Moyena active {watch.active}x, key {watch.key}x"
+        f"frontmost changed {watch.changed}x, Moyena active {watch.active}x, key {watch.key}x; "
+        f"{FOREGROUND_TRANSFORM_VAR}={os.environ.get(FOREGROUND_TRANSFORM_VAR)!r}; "
+        f"launch guard: {app.focus_guard.outcome or 'no outcome yet'}"
     )
     if not ok:
         detail += " (did something else take focus while it ran?)"

@@ -85,6 +85,34 @@ confirm.
   `QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM=1` stopped the activation
   in 10 of 10 runs; before adopting it, check the menu bar icon, the context
   menu, the diagnostics panel and a Finder launch.
+
+  **Fixed, pending Mac verification** (branch `fix-launch-focus`).
+  `create_qt_app` (used by `moyena.__main__`, so the packaged app, and by both
+  Mac check scripts) sets the variable on macOS before QApplication exists,
+  unless the user set it. It skips Qt's switch to a Dock app and its launch
+  activation (`activateIgnoringOtherApps`, plus a second activation on
+  macOS 14+). `LaunchFocusGuard` stays as a fallback: it hands back, re-checks
+  by process id at 0.1 to 1 s, hands back at most 3 times and logs one
+  `Launch focus: ...` line. It stops at the first mouse press, menu opening or
+  diagnostics panel, so the user's own windows keep focus. Verify on the Mac,
+  hands off, with a terminal frontmost:
+
+      for i in $(seq 10); do uv run python scripts/check_overlay_macos.py | tail -1; done
+      uv run python scripts/check_movement_macos.py   # "focus" line PASS
+
+  PASS: 10 of 10 `PASS`. The focus block should read
+  `launch guard: no outcome yet, 0 hand-back(s)` (Qt never activated Moyena).
+  Then `uv run moyena --diagnostics` and check by hand, with
+  `~/Library/Logs/Moyena/moyena.log` open: typing in the terminal right after
+  launch stays there; the log shows
+  `Launch focus: Moyena did not become active at launch`; a menu bar icon
+  click opens the menu; a right-click on the character opens the menu;
+  Diagnostics opens in front with an active (not greyed) title bar. Build with
+  `scripts/build_macos_app.sh`, double-click `dist/Moyena.app` in Finder,
+  and repeat the menu and diagnostics checks (no Dock icon). To compare with
+  the old behaviour, set
+  `QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM=` (empty): the guard then
+  logs how many hand-backs it needed.
 - One unexplained +5.4 MB cleanup result in 6 Mac movement-check runs (the
   others went down 5 to 13 MB), measured with 10 to 15 GB of swap in use.
   Re-check on a quiet Mac.

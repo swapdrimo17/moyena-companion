@@ -14,7 +14,7 @@ from pathlib import Path
 from types import FrameType
 from typing import TypeVar
 
-from PySide6.QtCore import QPoint, QSocketNotifier, Qt, QTimer
+from PySide6.QtCore import QPoint, QSocketNotifier, QTimer
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
 
@@ -34,7 +34,13 @@ from moyena.state.events import HumanStateUpdated
 from moyena.state.policy import PolicyConfig
 from moyena.state.schema import ActivityState, ComputerState
 from moyena.ui.diagnostics import DiagnosticsPanel
-from moyena.ui.macos import IS_MACOS, LaunchFocusGuard, SwitchWatcher, make_accessory_app
+from moyena.ui.macos import (
+    IS_MACOS,
+    LaunchFocusGuard,
+    SwitchWatcher,
+    make_accessory_app,
+    prepare_qt_environment,
+)
 from moyena.ui.overlay import OverlayWindow
 from moyena.ui.perception_controller import (
     CameraFactory,
@@ -97,11 +103,11 @@ class MoyenaApp:
         qt_app.setQuitOnLastWindowClosed(False)
         qt_app.setApplicationName("Moyena")
         make_accessory_app()
-        # Qt activates Moyena in place of the app it was launched from (e.g. a
-        # terminal). Hand focus straight back the first time that happens.
-        self._focus_guard = LaunchFocusGuard()
-        if self._focus_guard.remember():
-            qt_app.applicationStateChanged.connect(self._on_app_state)
+        # create_qt_app stops Qt activating Moyena in place of the app it was
+        # launched from (e.g. a terminal). Should it happen anyway, hand focus
+        # back and check that it stuck, but only until the user acts.
+        self.focus_guard = LaunchFocusGuard()
+        self.focus_guard.start(qt_app)
 
         self.overlay = self._create_overlay()
         # Perception: camera -> observations -> presence -> character reactions.
@@ -139,6 +145,9 @@ class MoyenaApp:
         self.diagnostics: DiagnosticsPanel | None = None
 
         self.menu = self._build_menu()
+        # The menu bar or right-click menu opening is the user's; so is
+        # whatever they pick from it (diagnostics): focus is theirs to give.
+        self.menu.menu.aboutToShow.connect(self.focus_guard.user_acted)
         self.tray = Tray(character_icon(self.renderer), self.menu)
 
         self.overlay.clicked.connect(self._on_click)
@@ -252,11 +261,6 @@ class MoyenaApp:
         finally:
             self.lifecycle.stop()
         return code
-
-    def _on_app_state(self, state: Qt.ApplicationState) -> None:
-        if state is Qt.ApplicationState.ApplicationActive:
-            self.qt.applicationStateChanged.disconnect(self._on_app_state)
-            self._focus_guard.restore()
 
     def _close_overlay(self) -> None:
         self.overlay.shutdown()
@@ -431,13 +435,15 @@ class MoyenaApp:
             log.error("Camera release not confirmed at quit; the OS frees it on exit")
 
     def show_diagnostics(self) -> None:
+        self.focus_guard.user_acted()  # the panel may take focus: the user asked for it
         if self.diagnostics is None:
             self.diagnostics = DiagnosticsPanel(
                 self.bus, self.perception, self.model, lambda: self.presence.state, self.state
             )
             self.diagnostics.on_preview = self._sync_overlay  # re-time the overlay after a preview
         self.diagnostics.show()
-        self.diagnostics.raise_()
+        self.diagnostics.raise_()  # macOS: also activates Moyena (QCocoaWindow::raise)
+        self.diagnostics.activateWindow()
 
     def _close_diagnostics(self) -> None:
         if self.diagnostics is not None:
@@ -556,7 +562,10 @@ def _enum(kind: type[_E], value: str, default: _E) -> _E:
 
 
 def create_qt_app(argv: list[str] | None = None) -> QApplication:
+    """The one place Moyena's QApplication is made: the app, the packaged
+    .app (through ``moyena.__main__``) and the Mac check scripts."""
     existing = QApplication.instance()
     if isinstance(existing, QApplication):
         return existing
+    prepare_qt_environment()  # macOS: before QApplication, or Qt ignores it
     return QApplication(argv if argv is not None else sys.argv[:1])
