@@ -11,6 +11,7 @@ from moyena.character.movement import Point, Rect, Size
 from moyena.dialogue.placement import (
     END_INSET,
     GAP,
+    HYSTERESIS,
     LOOK_AT,
     MARGIN,
     SIDE_BAND,
@@ -247,6 +248,76 @@ def test_the_window_never_covers_the_characters_body() -> None:
         pl = place_bubble(anchor, body, [area], tail=TAIL + reach, reach=reach, current=current)
         assert not overlaps(pl, anchor), (area, anchor, body, current, pl)
         assert pl.size == window_size(body, pl.side, TAIL + reach)
+
+
+JITTER = (-3, 0, 3, 1, -2, 2, -1)  # the character shaking by up to 3 px
+
+
+def jitter_changes(start: Point, bubble: Size, area: Rect, *, along: str) -> list[Side]:
+    """The sides the bubble takes as the character shakes around ``start``,
+    each one placed knowing the last."""
+    side: Side | None = None
+    sides: list[Side] = []
+    for step in range(70):
+        d = JITTER[step % len(JITTER)] if step else 0
+        x, y = (start.x + d, start.y) if along == "x" else (start.x, max(area.y, start.y + d))
+        side = place_bubble(body_at(x, y), bubble, [area], tail=12, reach=5, current=side).side
+        if not sides or sides[-1] is not side:
+            sides.append(side)
+    return sides
+
+
+def test_jitter_at_the_edge_of_the_room_beside_does_not_flip_it() -> None:
+    # A check-in on an 800 x 600 screen, the character near the middle where
+    # the room beside it runs out: shaking by 3 px makes the bubble change
+    # side at most once, never back and forth between beside and above.
+    area = Rect(0, 0, 800, 600)
+    for width in (330, 340, 352, 360, 380):
+        bubble = Size(width, 169)
+        lone = [
+            place_bubble(body_at(x, 300), bubble, [area], tail=12, reach=5).side
+            for x in range(200, 600)
+        ]
+        edges = [200 + i for i in range(1, len(lone)) if lone[i] is not lone[i - 1]]
+        assert edges, width
+        for edge in edges:
+            for start in range(edge - 4, edge + 5):
+                sides = jitter_changes(Point(start, 300), bubble, area, along="x")
+                assert len(sides) <= 2, (width, start, sides)
+
+
+def test_jitter_at_the_top_of_the_screen_does_not_flip_it() -> None:
+    # Near the top the bubble beside the character is pushed down until its
+    # tail no longer reaches the body; shaking there does not flip it either.
+    area = Rect(0, 0, 800, 600)
+    for y0 in range(0, 60):
+        sides = jitter_changes(Point(380, y0), Size(340, 240), area, along="y")
+        assert len(sides) <= 2, (y0, sides)
+
+
+def test_from_above_or_below_it_goes_back_beside_once_there_is_clearly_room() -> None:
+    area = Rect(0, 0, 800, 600)
+    bubble = Size(360, 169)
+    x = next(
+        x
+        for x in range(200, 600)
+        if place_bubble(body_at(x, 300), bubble, [area], tail=12, reach=5).side is Side.ABOVE
+    )
+    above = place_bubble(body_at(x, 300), bubble, [area], tail=12, reach=5)
+    assert above.side is Side.ABOVE
+    # Just back inside the room beside it: not yet (no room to spare).
+    pl = place_bubble(body_at(x - 3, 300), bubble, [area], tail=12, reach=5, current=Side.ABOVE)
+    assert pl.side is Side.ABOVE
+    # Clearly in a roomy spot: beside again, never stuck above or below.
+    pl = place_bubble(
+        body_at(x - HYSTERESIS - 1, 300), bubble, [area], tail=12, reach=5, current=Side.ABOVE
+    )
+    assert pl.side is Side.RIGHT
+    for current in (Side.ABOVE, Side.BELOW):
+        pl = place_bubble(body_at(60, 300), bubble, [area], tail=12, reach=5, current=current)
+        assert pl.side is Side.RIGHT
+        pl = place_bubble(body_at(660, 300), bubble, [area], tail=12, reach=5, current=current)
+        assert pl.side is Side.LEFT
 
 
 def test_on_a_second_screen_it_uses_that_screen() -> None:

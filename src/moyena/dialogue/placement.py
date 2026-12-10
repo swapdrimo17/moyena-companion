@@ -18,7 +18,12 @@ body (Phase 5C.1 review, "Mochi Cloud" v2):
 * A bubble that is already beside the character keeps its side while that
   still works (``current``), so a character rolling past the middle of the
   screen does not make it jump across. Above and below are only a way out:
-  a bubble there goes back beside the character as soon as there is room.
+  a bubble there goes back beside the character once there is room. It
+  only moves to another side beside the character with some room to spare
+  there (``HYSTERESIS``), so a character jittering a few pixels at the edge
+  of that room does not make it flip back and forth (it goes above or below
+  meanwhile). Between above and below it keeps the one it has while that
+  fits.
 
 It always stays inside the available area of the screen the character is on
 (never under the menu bar or the Dock), and after it has been pushed inside,
@@ -58,6 +63,10 @@ SIDE_BAND = (0.34, 0.70)
 SIDE_AIM = 0.58
 LOOK_AT = 0.36  # the tail aims at this height of the character's body
 END_INSET = 40  # above or below: the tail keeps this far from either end
+# Back beside the character from above or below only with this much room
+# to spare, so a character jittering at the edge of the room does not make
+# the bubble flip back and forth.
+HYSTERESIS = 14
 
 
 class Side(Enum):
@@ -140,19 +149,21 @@ def _beside(
     *,
     tail: int,
     reach: int,
+    slack: int = 0,
     level: bool = True,
 ) -> Placement | None:
-    """The bubble left or right of the character, or None without room.
-    With ``level`` it is also None when, pushed inside the screen, the tail
-    can no longer point at the body."""
+    """The bubble left or right of the character, or None without room
+    (``slack`` more pixels of it, if asked). With ``level`` it is also None
+    when, pushed inside the screen, the tail can no longer point at the
+    body (with ``slack``, not even near either end of it)."""
     size = window_size(body, side, tail)
     if side is Side.RIGHT:
         x = anchor.right + GAP
-        if x + size.width > inner.right:
+        if x + size.width + slack > inner.right:
             return None
     else:
         x = anchor.x - GAP - size.width
-        if x < inner.x:
+        if x - slack < inner.x:
             return None
     if size.height > inner.height:
         return None
@@ -163,7 +174,8 @@ def _beside(
     hi = round(size.height * SIDE_BAND[1])
     tail_y = min(max(target - y, lo), hi)
     # Pushed inside the screen, the tail must still point at the body.
-    if level and not anchor.y <= y + tail_y <= anchor.bottom:
+    margin = min(slack, anchor.height // 4)
+    if level and not anchor.y + margin <= y + tail_y <= anchor.bottom - margin:
         return None
     return Placement(Point(x, y), side, size, tail_y, reach)
 
@@ -210,8 +222,8 @@ def place_bubble(
     whose body is ``anchor`` (global coordinates). ``areas`` are the screens'
     available areas; the one the character is on is used. ``current`` is the
     side the bubble is on now: left or right is kept while it still works;
-    above or below is not, so the bubble goes back beside the character once
-    there is room.
+    above or below goes back beside the character once there is room, and
+    another side beside it is only taken with room to spare (``HYSTERESIS``).
     ``reach`` (part of ``tail``) is the room past the tail's tip for its
     glow. The window never covers ``anchor``."""
     if not areas:
@@ -222,28 +234,34 @@ def place_bubble(
     facing = Side.LEFT if cx > area.x + area.width // 2 else Side.RIGHT
     other = Side.RIGHT if facing is Side.LEFT else Side.LEFT
     besides = [facing, other]
-    if current is not None and current.beside:
-        besides.remove(current)
-        besides.insert(0, current)
+    verticals = [Side.ABOVE, Side.BELOW]
+    if current is not None:
+        order = besides if current.beside else verticals
+        order.remove(current)
+        order.insert(0, current)
 
-    def beside(level: bool = True) -> Placement | None:
+    def beside(spare: bool, level: bool = True) -> Placement | None:
         for side in besides:
-            found = _beside(anchor, body, inner, side, tail=tail, reach=reach, level=level)
+            # Kept as it is; moved to only with room to spare.
+            slack = HYSTERESIS if spare and current not in (None, side) else 0
+            found = _beside(
+                anchor, body, inner, side, tail=tail, reach=reach, slack=slack, level=level
+            )
             if found is not None:
                 return found
         return None
 
-    found = beside()
+    found = beside(spare=True)
     if found is not None:
         return found
-    for side in (Side.ABOVE, Side.BELOW):
+    for side in verticals:
         if _vertical_fits(anchor, window_size(body, side, tail), inner, side):
             return _vertical(anchor, body, inner, side, tail=tail, reach=reach)
-    # Nothing fits as it should: beside with the tail not quite level with
-    # the body (still clear of the character and inside the screen), then
-    # above or below, wherever there is more room, reaching past the
-    # screen's edge.
-    found = beside(level=False)
+    # Nothing fits as it should: beside without the room to spare, then
+    # beside with the tail not quite level with the body (both still clear
+    # of the character and inside the screen), then above or below,
+    # wherever there is more room, reaching past the screen's edge.
+    found = beside(spare=False) or beside(spare=False, level=False)
     if found is not None:
         return found
     room_above = anchor.y - inner.y
