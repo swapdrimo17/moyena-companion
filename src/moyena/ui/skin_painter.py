@@ -556,7 +556,8 @@ def _mouth(
     open_ = _q(face.mouth_open)
     unit, lip = _mouth_shape(_q(face.mouth_curve), open_, _q(face.mouth_wave), _q(face.mouth_tilt))
     place = QTransform().translate(centre.x(), centre.y()).scale(w, w)
-    painter.setOpacity(min(1.0, vis * 2.0))
+    opacity = min(1.0, vis * 2.0)
+    painter.setOpacity(opacity)
     pen = QPen(art.colours["eye"], pen_w * 0.7)
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
@@ -569,6 +570,7 @@ def _mouth(
     if face.tongue > 0.02:
         _tongue(painter, art, place.map(lip), w=w, amount=face.tongue, pen_w=pen_w)
         # Redraw the lip over the tongue's root so it comes out of the mouth.
+        painter.setOpacity(opacity)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(place.map(unit))
@@ -581,9 +583,13 @@ def _tongue(
     """A tongue poking out below the lip at ``root``: a rounded U whose flat
     top hides under the lip line, with a soft centre groove. Only the
     rounded part is outlined, so it reads as coming out of the mouth rather
-    than as a separate blob."""
-    tw = w * 0.46
-    th = w * 0.40 * amount
+    than as a separate blob. Part way through a blend (``amount`` < 1) it
+    grows and fades in, instead of showing as a flat dark bar under the
+    lip."""
+    amount = min(amount, 1.0)
+    tw = w * 0.46 * (0.75 + 0.25 * amount)
+    th = w * 0.40 * (0.55 + 0.45 * amount)
+    painter.setOpacity(painter.opacity() * amount)
     left, right = root.x() - tw / 2.0, root.x() + tw / 2.0
     top = root.y() - th * 0.12  # tucked under the lip
     shape = QPainterPath(QPointF(left, top))
@@ -641,10 +647,13 @@ def draw_face(
     look: float = 0.0,
     closure: float = 0.0,
     height: float = 120.0,
+    width: float | None = None,
 ) -> None:
     """Draw ``face`` upright on ``body``. ``look`` (the pose's gaze, -1 to 1)
     adds to the face's own gaze and shifts the face a little that way;
-    ``closure`` (0-1) is the blink layer, applied over the expression."""
+    ``closure`` (0-1) is the blink layer, applied over the expression.
+    With ``width``, accent marks are kept inside the ``width`` x ``height``
+    window."""
     style = art.skin.face
     bw, bh = body.width(), body.height()
     look = _clamp(look)
@@ -683,6 +692,7 @@ def draw_face(
             body=body,
             height=height,
             tear_at=QPointF(left_eye.x(), left_eye.y() + eyes[0][1] + r * 0.6),
+            window=None if width is None else QRectF(0.0, 0.0, width, height),
         )
 
 
@@ -736,15 +746,34 @@ class _Anchor:
     w: float  # stroke width
     colours: dict[str, QColor]
     tear_at: QPointF | None
+    window: QRectF | None = None  # keep marks inside this, when given
+
+
+_MARK_MARGIN = 1.0  # px kept between a mark and the window edge
+
+
+def _keep_in(a: _Anchor, x: float, y: float, r: float) -> tuple[float, float]:
+    """Move a part of radius ``r`` at (x, y) inside the window's top, left
+    and right edges (the body never reaches the bottom)."""
+    if a.window is None:
+        return x, y
+    lo, hi = a.window.left() + _MARK_MARGIN + r, a.window.right() - _MARK_MARGIN - r
+    return min(max(x, lo), hi), max(y, a.window.top() + _MARK_MARGIN + r)
 
 
 def _sparkle(painter: QPainter, a: _Anchor) -> None:
     b, u = a.body, a.u
+    pen_w = max(1.0, a.w * 0.45)
     path = QPainterPath()
-    _star(path, b.right() - b.width() * 0.02, b.top() + b.height() * 0.04, u * 1.35, 0.3)
-    _star(path, b.left() + b.width() * 0.04, b.top() + b.height() * 0.14, u * 0.95, 0.3)
-    _star(path, b.right() + b.width() * 0.04, b.top() + b.height() * 0.3, u * 0.6, 0.3)
-    painter.setPen(_ink_pen(QColor(150, 90, 0, 200), max(1.0, a.w * 0.45)))
+    for x0, y0, size in (
+        (b.right() - b.width() * 0.02, b.top() + b.height() * 0.04, u * 1.35),
+        (b.left() + b.width() * 0.04, b.top() + b.height() * 0.14, u * 0.95),
+        (b.right() + b.width() * 0.04, b.top() + b.height() * 0.3, u * 0.6),
+    ):
+        # Each star on its own: they sit on both sides of a wide (crouching) body.
+        x, y = _keep_in(a, x0, y0, size + pen_w / 2.0)
+        _star(path, x, y, size, 0.3)
+    painter.setPen(_ink_pen(QColor(150, 90, 0, 200), pen_w))
     painter.setBrush(a.colours["sparkle"])
     painter.drawPath(path)
 
@@ -784,8 +813,8 @@ def _zz(painter: QPainter, a: _Anchor) -> None:
     b, u = a.body, a.u
     path = QPainterPath()
     for x, y, s in (
-        (b.right() - b.width() * 0.1, b.top() + b.height() * 0.02, u * 0.75),
-        (b.right() + b.width() * 0.04, b.top() - b.height() * 0.14, u * 0.5),
+        (b.right() - b.width() * 0.1, b.top() - b.height() * 0.05, u * 0.75),
+        (b.right() + b.width() * 0.02, b.top() - b.height() * 0.21, u * 0.5),
     ):
         path.moveTo(x - s, y - s)
         path.lineTo(x + s, y - s)
@@ -796,7 +825,7 @@ def _zz(painter: QPainter, a: _Anchor) -> None:
 
 def _anger(painter: QPainter, a: _Anchor) -> None:
     b = a.body
-    x, y, s = b.right() - b.width() * 0.18, b.top() + b.height() * 0.14, a.u * 0.62
+    x, y, s = b.right() - b.width() * 0.04, b.top() + b.height() * 0.06, a.u * 0.62
     path = QPainterPath()
     for dx, dy in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
         # four bent strokes pointing out of a centre: the "cross vein"
@@ -844,6 +873,32 @@ def _note(painter: QPainter, a: _Anchor) -> None:
     painter.drawEllipse(QPointF(x, y + s * 0.6), s * 0.95, s * 0.7)
 
 
+def _reach(
+    a: _Anchor, top: tuple[float, float, float], right: tuple[float, float, float]
+) -> tuple[float, float]:
+    """(top, right) of a mark beside the top-right of the head: offsets from
+    the body's top and right edges in (body size, mark unit, stroke width)."""
+    b = a.body
+    return (
+        b.top() + top[0] * b.height() + top[1] * a.u + top[2] * a.w,
+        b.right() + right[0] * b.width() + right[1] * a.u + right[2] * a.w,
+    )
+
+
+# How far each mark beside the top-right of the head reaches up and to the
+# right, halo included, from the numbers in its drawing function above. Used
+# to move the whole mark inside the window when the body is high (the click
+# hop) or wide (squashed while asleep or crouching). The sparkles place each star on its
+# own (see _sparkle); the other marks stay well inside.
+_REACH: dict[str, Callable[[_Anchor], tuple[float, float]]] = {
+    "exclaim": lambda a: _reach(a, (-0.02, -1.4, -1.375), (-0.02, 0.0, 1.375)),
+    "question": lambda a: _reach(a, (0.0, -1.44, -1.32), (-0.02, 0.7, 1.32)),
+    "dots": lambda a: _reach(a, (0.03, -2.42, -0.5), (-0.14, 2.62, 0.5)),
+    "zz": lambda a: _reach(a, (-0.21, -0.5, -1.1), (0.02, 0.5, 1.1)),
+    "anger": lambda a: _reach(a, (0.06, -0.71, -1.21), (-0.04, 0.71, 1.21)),
+    "note": lambda a: _reach(a, (0.02, -1.1, -1.1), (-0.02, 1.1, 1.1)),
+}
+
 _MARKS: dict[str, Callable[[QPainter, _Anchor], None]] = {
     "sparkle": _sparkle,
     "exclaim": _exclaim,
@@ -866,13 +921,24 @@ def draw_mark(
     body: QRectF,
     height: float,
     tear_at: QPointF | None = None,
+    window: QRectF | None = None,
 ) -> None:
-    """Draw an accent mark beside the head, at ``strength`` opacity."""
+    """Draw an accent mark beside the head, at ``strength`` opacity. With
+    ``window`` (the drawing area), a mark that would reach past its top or
+    right edge moves down or left just enough to stay whole."""
     draw = _MARKS.get(mark)
     if draw is None:
         return
     u = height * 0.055
+    anchor = _Anchor(body, u, max(1.4, u * 0.32), art.colours, tear_at, window)
     painter.save()
     painter.setOpacity(strength)
-    draw(painter, _Anchor(body, u, max(1.4, u * 0.32), art.colours, tear_at))
+    reach = _REACH.get(mark)
+    if window is not None and reach is not None:
+        top, right = reach(anchor)
+        dx = min(0.0, window.right() - _MARK_MARGIN - right)
+        dy = max(0.0, window.top() + _MARK_MARGIN - top)
+        if dx or dy:
+            painter.translate(dx, dy)
+    draw(painter, anchor)
     painter.restore()

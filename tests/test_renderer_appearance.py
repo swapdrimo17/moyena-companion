@@ -97,6 +97,36 @@ def test_blink_closes_the_eyes_over_any_expression(qt: None) -> None:
         assert differing_pixels(open_, shut) >= 15, e
 
 
+@pytest.mark.parametrize("skin", list(SKINS))
+def test_accent_marks_stay_inside_the_window(qt: None, skin: str) -> None:
+    """Marks beside the head stay whole in the window even where the body is
+    highest (the top of the click hop, when the "!" shows) or widest (the
+    crouch before a hop, with sparkles; asleep, with the z z): drawn into a
+    larger image, nothing may land outside the window's area."""
+    renderer = CharacterRenderer(SKINS[skin], seed=1)
+    pad = 24
+    background = QColor(236, 239, 244)
+    # rest, the top of the click hop, the crouch before a hop, asleep
+    poses = (REST, Pose(0.15, 0.94, "open"), Pose(0.0, 1.07, "open"), Pose(0.0, 1.04, "sleep"))
+    for e, pose in itertools.product(Expression, poses):
+        image = QImage(W + 2 * pad, H + 2 * pad, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(background)
+        painter = QPainter(image)
+        try:
+            painter.translate(pad, pad)
+            renderer.draw(painter, W, H, pose, FACES[e])
+        finally:
+            painter.end()
+        outside = [
+            (x - pad, y - pad)
+            for y in range(image.height())
+            for x in range(image.width())
+            if not (pad <= x < pad + W and pad <= y < pad + H)
+            and image.pixelColor(x, y) != background
+        ]
+        assert not outside, (e.value, pose, outside[:5])
+
+
 def _blink_peak(seed: int, step: float) -> float:
     blinker, t = Blinker(seed), 0.0
     while blinker.closure(t) < 0.95:
