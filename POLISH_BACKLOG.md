@@ -127,3 +127,29 @@ confirm.
 - Full-screen apps, modal dialogs and multiple displays were not checked by
   eye in floating mode. (Mac)
 - The scratch branch `p5-integration` on GitHub can be deleted.
+
+## Phase 5C.1 (proactive dialogue)
+
+From PHASE_05C_1_REPORT.
+
+- **The speech expression replaces the ambient face** for the few seconds a
+  greeting lingers. A blend back, or keeping ambient blinks, would read
+  softer.
+- **"Fewer" only stretches cooldowns.** The first check-in still comes at
+  the configured minute. A later threshold for "fewer" may match the word
+  better.
+- **The check-in pose** reuses the break offer's gentle sway with a smaller
+  amplitude. It could have its own lean toward the bubble.
+- **Long lines** wrap at 210 px; with large system fonts an 80-character
+  line may need a wider bubble. Not tried. (Mac)
+- **Bubble shadow and corners** on Retina with the translucent window are
+  unchecked; macOS may add its own shadow. (Mac)
+- **Activation is untestable offscreen.** The offscreen Qt platform
+  activates every shown window, so focus tests check flags, attributes and
+  the absence of activation calls. `scripts/check_bubble_macos.py` covers it
+  on a Mac. (Mac)
+- **Same-session repeats.** Lines never repeat back to back, but the same
+  line can return later in a long session. A longer memory per topic would
+  spread them out.
+- **Demo click ring** is drawn by the demo script only; the app has no click
+  feedback on chips beyond the hover state and the acknowledgement line.
