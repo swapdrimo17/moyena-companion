@@ -46,7 +46,8 @@ def _deliver(pol: BehaviourPolicy, request_id: int | None, now: float) -> None:
 
 
 def test_thousands_of_fatigue_episodes_keep_one_entry_and_offer_each_once() -> None:
-    pol = BehaviourPolicy(PolicyConfig(break_cooldown=0.0, session_reminder=False))
+    # Check-ins (Phase 5C.1) have their own switch; off here, as this is about breaks.
+    pol = BehaviourPolicy(PolicyConfig(break_cooldown=0.0, session_reminder=False, frequency="off"))
     offered: dict[float, int] = {}
     t = 0.0
     for _ in range(5000):
@@ -67,7 +68,8 @@ def test_thousands_of_fatigue_episodes_keep_one_entry_and_offer_each_once() -> N
 
 
 def test_an_old_episode_seen_again_is_never_offered_again() -> None:
-    pol = BehaviourPolicy(PolicyConfig(break_cooldown=0.0, session_reminder=False))
+    # Check-ins (Phase 5C.1) have their own switch; off here, as this is about breaks.
+    pol = BehaviourPolicy(PolicyConfig(break_cooldown=0.0, session_reminder=False, frequency="off"))
     d = pol.decide(_human(100.0, fatigue="elevated", fsince=0.0))
     assert d.kind is DecisionKind.SUGGEST_BREAK
     _deliver(pol, d.request_id, 100.0)
@@ -121,7 +123,8 @@ def test_many_sessions_each_offered_once_with_a_bounded_record() -> None:
 def test_an_undelivered_offer_still_holds_its_episode() -> None:
     """Spoken for means spoken for: an offer that expired unseen is not reissued
     for the same episode (Phase 4 behaviour, kept)."""
-    pol = BehaviourPolicy(PolicyConfig(break_cooldown=0.0, session_reminder=False))
+    # Check-ins (Phase 5C.1) have their own switch; off here, as this is about breaks.
+    pol = BehaviourPolicy(PolicyConfig(break_cooldown=0.0, session_reminder=False, frequency="off"))
     d = pol.decide(_human(100.0, fatigue="elevated", fsince=0.0))
     assert d.kind is DecisionKind.SUGGEST_BREAK and d.request_id is not None
     assert pol.acknowledge(d.request_id, OC.REJECTED, 100.0)

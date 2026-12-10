@@ -102,7 +102,14 @@ def status(pol: BehaviourPolicy, request_id: int) -> InteractionOutcome:
 
 def test_lifecycle_table_is_complete_and_terminal_states_accept_nothing() -> None:
     assert set(TRANSITIONS) == set(InteractionOutcome)
-    assert {OC.COMPLETED, OC.DISMISSED, OC.INTERRUPTED, OC.EXPIRED, OC.CANCELLED} == TERMINAL
+    assert {
+        OC.COMPLETED,
+        OC.DISMISSED,
+        OC.INTERRUPTED,
+        OC.EXPIRED,
+        OC.CANCELLED,
+        OC.ANSWERED,  # Phase 5C.1: an option clicked on the bubble
+    } == TERMINAL
     for outcome in TERMINAL:
         assert not TRANSITIONS[outcome]
     # Only the character reports these; REQUESTED and EXPIRED belong to the policy.
@@ -450,6 +457,9 @@ class FakeModel:
 
     def suggest_break(self) -> bool:
         return self._enter(CharacterState.SUGGESTING_BREAK)
+
+    def check_in(self) -> bool:
+        return self._enter(CharacterState.CHECKING_IN)
 
     def next_deadline(self) -> float | None:
         return self._deadline if self._state is not CharacterState.IDLE else None

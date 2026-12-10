@@ -25,7 +25,13 @@ from moyena.character.perception_reactions import PerceptionReactions
 from moyena.character.state import CharacterModel
 from moyena.character.state_reactions import StateReactions
 from moyena.core.event_bus import EventBus
-from moyena.core.events import AwarenessChanged, PausedChanged, QuitRequested, VisibilityChanged
+from moyena.core.events import (
+    AwarenessChanged,
+    CharacterState,
+    PausedChanged,
+    QuitRequested,
+    VisibilityChanged,
+)
 from moyena.core.lifecycle import Lifecycle
 from moyena.interpretation.presence import PresenceTracker
 from moyena.perception.schema import CameraState
@@ -517,8 +523,11 @@ class MoyenaApp:
             self.overlay.sync()
 
     def _on_click(self) -> None:
+        offer = self.model.state is CharacterState.SUGGESTING_BREAK
         if self.model.dismiss_suggestion():
-            self.state.dismiss()  # a click on a break offer means "not now"
+            if offer:
+                self.state.dismiss()  # a click on a break offer means "not now"
+            # Closing a check-in is no answer: its cooldown already runs.
             self.overlay.sync()
         elif self.model.click():
             self.overlay.sync()

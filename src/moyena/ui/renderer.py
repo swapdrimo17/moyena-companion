@@ -11,6 +11,11 @@ and blends on its own clock, and blinking is a third, independent layer on
 top. ``skin_painter`` is the QPainter backend that draws them. Everything is
 vector-drawn in logical pixels with antialiasing, so Qt renders it sharply at
 any device pixel ratio, including Retina.
+
+Phase 5C.1: words are no longer drawn here. The break offer's "break?" label
+became a separate speech-bubble window (``moyena.ui.speech_bubble``); while a
+bubble speaks, ``speech_expression`` overrides the state's expression with
+the one the line asks for (from the same 12; never during a drag or sleep).
 """
 
 from __future__ import annotations
@@ -51,7 +56,6 @@ __all__ = [
     "pose_for",
 ]
 
-OUTLINE = QColor(40, 70, 66)  # speech bubble
 CAMERA_ON = QColor(52, 199, 89)  # green: the camera is in use
 CAMERA_PROBLEM = QColor(255, 159, 10)  # amber: camera enabled but not working
 
@@ -63,6 +67,14 @@ BLEND_SECONDS = 0.15  # pose blend on every behaviour or state switch (120-200 m
 # both the pose and the expression blends finish.
 SETTLE_SECONDS = max(BLEND_SECONDS, EXPRESSION_BLEND_SECONDS)
 LID_SECONDS = 0.09  # eyes closed by a behaviour (doze, sleep) shut or open over this
+# States whose face is never replaced by a speech bubble's expression.
+_OWN_FACE = frozenset({CharacterState.DRAGGING, CharacterState.SLEEPING})
+# Offers that sway while they wait: period (s), depth, gaze. The check-in
+# (Phase 5C.1) sways less and glances towards its bubble.
+_OFFER_SWAY: dict[CharacterState, tuple[float, float, float]] = {
+    CharacterState.SUGGESTING_BREAK: (3.0, 0.02, 0.0),
+    CharacterState.CHECKING_IN: (3.6, 0.012, 0.2),
+}
 
 
 def pose_for(
@@ -85,10 +97,11 @@ def pose_for(
         p = reaction_progress
         bob = abs(math.sin(p * math.pi * 2.0)) * (1.0 - p)
         return Pose(bob * BOUNCE_FRACTION * 0.45, 1.0 - bob * 0.03, "happy")
-    if state is CharacterState.SUGGESTING_BREAK:
+    if state in _OFFER_SWAY:
         # A slow, calm sway: noticeable without being insistent.
-        sway = math.sin(t * 2.0 * math.pi / 3.0) * 0.02
-        return Pose(0.0, 1.0 + sway, "open")
+        period, depth, look = _OFFER_SWAY[state]
+        sway = math.sin(t * 2.0 * math.pi / period) * depth
+        return Pose(0.0, 1.0 + sway, "open", look=look)
     if state is CharacterState.REACTING:
         p = reaction_progress
         hop = math.sin(min(p * 2.0, 1.0) * math.pi)  # one hop in the first half
@@ -176,6 +189,8 @@ class CharacterRenderer:
         self._state_since = 0.0
         self.expression = Expression.NEUTRAL  # last expression drawn by the overlay
         self.closure = 0.0  # last eyelid closure drawn by the overlay (blink layer)
+        # Phase 5C.1: the expression a speech bubble's line asks for, while it shows.
+        self.speech_expression: Expression | None = None
 
     @property
     def skin(self) -> Skin:
@@ -222,6 +237,8 @@ class CharacterRenderer:
         since = t - self._state_since if live else 0.0
         behaviour = ambient.id if ambient is not None else None
         expression = expression_for(state, behaviour, reaction_progress, since)
+        if self.speech_expression is not None and state not in _OWN_FACE:
+            expression = self.speech_expression
         if live:
             face = self.expressions.face(expression, t)
             self.expression = expression
@@ -232,8 +249,6 @@ class CharacterRenderer:
         if live:
             self.closure = closure
         self.draw(painter, width, height, pose, face, closure=closure)
-        if state is CharacterState.SUGGESTING_BREAK:
-            self._bubble(painter, self._body(width, height, pose), height, "break?")
         self._badge(painter, width, height, awareness)
 
     def _closure(self, pose: Pose, ambient: AmbientView | None, t: float, live: bool) -> float:
@@ -292,21 +307,6 @@ class CharacterRenderer:
         draw_face(
             painter, art, body, face, look=pose.look, closure=closure, height=height, width=width
         )
-
-    def _bubble(self, painter: QPainter, body: QRectF, height: float, text: str) -> None:
-        """A small speech bubble above the character's head."""
-        font = QFont()
-        font.setPixelSize(max(8, int(height * 0.11)))
-        font.setBold(True)
-        painter.setFont(font)
-        w = body.width() * 0.62
-        h = height * 0.17
-        box = QRectF(body.center().x() - w / 2.0, max(1.0, body.top() - h * 1.15), w, h)
-        painter.setPen(QPen(OUTLINE, max(1.0, height / 80.0)))
-        painter.setBrush(QColor(255, 255, 255, 235))
-        painter.drawRoundedRect(box, h * 0.4, h * 0.4)
-        painter.setPen(OUTLINE)
-        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
     def _badge(self, painter: QPainter, width: float, height: float, awareness: Awareness) -> None:
         """Camera indicator in the top-right corner. Green whenever the camera is

@@ -8,6 +8,9 @@ States:
     GREETING  temporary acknowledgement when the user returns
     SUGGESTING_BREAK  optional break offer; a click dismisses it, and it ends
               by itself after ``suggestion_duration`` (that is not a dismissal)
+    CHECKING_IN  Phase 5C.1: a check-in bubble with options; like the break
+              offer, a click dismisses it, an option answers it, and it ends by
+              itself after ``check_in_duration`` (ignored is not a "no")
 
 Which state may follow which is decided by the transition table in
 ``moyena.character.transitions``; the methods here only name the trigger and
@@ -71,6 +74,7 @@ class CharacterModel:
         reaction_duration: float = 1.2,
         greeting_duration: float = 1.6,
         suggestion_duration: float = 45.0,
+        check_in_duration: float = 30.0,
         clock: Clock = time.monotonic,
         ambient: bool = False,
         personality: Personality | None = None,
@@ -86,6 +90,7 @@ class CharacterModel:
         self._reaction_started: float | None = None  # start of the current timed state
         self._greeting_duration = greeting_duration
         self._suggestion_duration = suggestion_duration
+        self._check_in_duration = check_in_duration
         self._awareness = Awareness.OFF
         self._revision = 0
         self.last_interruption = ""  # why the last timed state was cut off, for diagnostics
@@ -164,6 +169,8 @@ class CharacterModel:
             return self._greeting_duration
         if self._state is CharacterState.SUGGESTING_BREAK:
             return self._suggestion_duration
+        if self._state is CharacterState.CHECKING_IN:
+            return self._check_in_duration
         return self._reaction_duration
 
     def click(self) -> bool:
@@ -180,12 +187,24 @@ class CharacterModel:
         a greeting or sleep. True if it is now shown."""
         return self._fire(Trigger.SUGGEST_BREAK)
 
+    def check_in(self) -> bool:
+        """Phase 5C.1: show a check-in. Only from plain IDLE, like a break
+        offer. True if it is now shown."""
+        return self._fire(Trigger.CHECK_IN)
+
+    def answer(self) -> bool:
+        """Phase 5C.1: the user clicked an option on the check-in or break
+        offer. It ends ANSWERED and a short acknowledgement reaction plays.
+        True if an offer with options was showing."""
+        return self._fire(Trigger.ANSWER)
+
     def dismiss_suggestion(self) -> bool:
-        """The user dismissed the break offer. Returns True if one was showing."""
+        """The user dismissed the break offer or check-in. Returns True if one
+        was showing."""
         return self._fire(Trigger.DISMISS)
 
     def withdraw_suggestion(self) -> bool:
-        """The app withdraws the break offer (e.g. quiet mode turned on). Same
+        """The app withdraws the break offer or check-in (e.g. quiet mode turned on). Same
         guard as a dismissal, but the offer ends CANCELLED: the user did not
         say "not now", so no dismissal snooze follows. True if one was showing."""
         return self._fire(Trigger.DISMISS, ExitCause.CANCELLED)

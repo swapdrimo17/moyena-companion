@@ -14,6 +14,7 @@ Lifecycle (``TRANSITIONS`` is the authoritative table)::
 
     REQUESTED --> ACCEPTED --> DISPLAYED --> COMPLETED | INTERRUPTED
         |             |            |       | DISMISSED | CANCELLED
+        |             |            |       | ANSWERED (5C.1: an option clicked)
         |             |            |
         +-------------+--> REJECTED (character busy; still pending)
         |                       |
@@ -24,6 +25,11 @@ Lifecycle (``TRANSITIONS`` is the authoritative table)::
 An acknowledgement is applied only if the table allows it from the request's
 current status, which makes duplicates and late or stale acknowledgements
 harmless no-ops. Terminal requests accept nothing.
+
+Phase 5C.1: check-ins are a third kind. A request may carry a ``topic``, an
+opaque label from the issuer (the dialogue topic), so a retry speaks about the
+same thing. Ledger entries never hold the words shown or the user's answer
+text; ANSWERED's detail is the option id at most.
 
 No Qt, no clocks of its own (every call takes ``now``), bounded memory.
 """
@@ -40,6 +46,7 @@ from typing import Protocol
 class InteractionKind(Enum):
     GREET = "greet"
     SUGGEST_BREAK = "suggest_break"
+    CHECK_IN = "check_in"  # Phase 5C.1
 
 
 class InteractionOutcome(Enum):
@@ -52,6 +59,7 @@ class InteractionOutcome(Enum):
     REJECTED = "rejected"  # the character was busy; not shown (may be retried)
     EXPIRED = "expired"  # never shown: too late, or retry budget used up
     CANCELLED = "cancelled"  # withdrawn without the user acting
+    ANSWERED = "answered"  # Phase 5C.1: shown, and the user clicked one of its options
 
 
 _O = InteractionOutcome
@@ -60,12 +68,15 @@ TRANSITIONS: dict[InteractionOutcome, frozenset[InteractionOutcome]] = {
     _O.REQUESTED: frozenset({_O.ACCEPTED, _O.DISPLAYED, _O.REJECTED, _O.EXPIRED, _O.CANCELLED}),
     _O.ACCEPTED: frozenset({_O.DISPLAYED, _O.REJECTED, _O.EXPIRED, _O.CANCELLED}),
     _O.REJECTED: frozenset({_O.REQUESTED, _O.EXPIRED, _O.CANCELLED}),
-    _O.DISPLAYED: frozenset({_O.COMPLETED, _O.INTERRUPTED, _O.DISMISSED, _O.CANCELLED}),
+    _O.DISPLAYED: frozenset(
+        {_O.COMPLETED, _O.INTERRUPTED, _O.DISMISSED, _O.CANCELLED, _O.ANSWERED}
+    ),
     _O.COMPLETED: frozenset(),
     _O.DISMISSED: frozenset(),
     _O.INTERRUPTED: frozenset(),
     _O.EXPIRED: frozenset(),
     _O.CANCELLED: frozenset(),
+    _O.ANSWERED: frozenset(),
 }
 
 TERMINAL = frozenset(o for o, nxt in TRANSITIONS.items() if not nxt)
@@ -81,6 +92,7 @@ CHARACTER_OUTCOMES = frozenset(
         _O.INTERRUPTED,
         _O.REJECTED,
         _O.CANCELLED,
+        _O.ANSWERED,
     }
 )
 
@@ -99,6 +111,7 @@ class InteractionRequest:
     displayed_at: float | None = None
     ended_at: float | None = None
     detail: str = ""  # why it last changed (busy state, interruption, expiry reason)
+    topic: str = ""  # Phase 5C.1: what it is about, for the dialogue (opaque here)
 
     @property
     def delivered(self) -> bool:
@@ -194,6 +207,8 @@ class InteractionLedger:
         episode: tuple[str, float],
         now: float,
         ttl: float,
+        *,
+        topic: str = "",
     ) -> InteractionRequest:
         req = InteractionRequest(
             id=next(self._ids),
@@ -203,6 +218,7 @@ class InteractionLedger:
             created_at=now,
             expires_at=now + ttl,
             last_attempt_at=now,
+            topic=topic,
         )
         self._requests[req.id] = req
         self._note(req, _O.REQUESTED, now, "")

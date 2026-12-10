@@ -14,9 +14,15 @@ starts from a reaction, a drag or sleep even though nothing "outranks" it there
 by number alone.
 
 ``cause`` on a row says how the *current* state ends if the row is taken. It
-matters for the timed states (REACTING, GREETING, SUGGESTING_BREAK), whose exit
+matters for the timed states (REACTING, GREETING, SUGGESTING_BREAK,
+CHECKING_IN), whose exit
 cause interaction delivery tracking relies on. Untimed states (IDLE, SLEEPING,
 DRAGGING) always report ``ExitCause.NONE``.
+
+Phase 5C.1 adds CHECKING_IN (a proactive check-in bubble with options, from
+the behaviour policy) and two triggers: CHECK_IN, and ANSWER (the user clicked
+one of the bubble's options). An answer ends the check-in or break offer with
+cause ANSWERED and plays a short acknowledgement reaction.
 """
 
 from __future__ import annotations
@@ -36,7 +42,7 @@ class Mode(Enum):
     HELD = "held"  # being dragged
     ASLEEP = "asleep"  # app paused
     INTERACTING = "interacting"  # click reaction (later: conversation)
-    PROACTIVE = "proactive"  # greeting or break offer, from the behaviour policy
+    PROACTIVE = "proactive"  # greeting, break offer or check-in, from the behaviour policy
     AMBIENT = "ambient"  # default; ambient behaviours are chosen inside it
 
     @property
@@ -58,6 +64,7 @@ MODE_OF: dict[CharacterState, Mode] = {
     S.REACTING: Mode.INTERACTING,
     S.GREETING: Mode.PROACTIVE,
     S.SUGGESTING_BREAK: Mode.PROACTIVE,
+    S.CHECKING_IN: Mode.PROACTIVE,
     S.IDLE: Mode.AMBIENT,
 }
 
@@ -71,7 +78,9 @@ INTERRUPTIBLE_BY: dict[Mode, frozenset[Mode]] = {
 }
 
 # States that end by themselves at a deadline.
-TIMED: frozenset[CharacterState] = frozenset({S.REACTING, S.GREETING, S.SUGGESTING_BREAK})
+TIMED: frozenset[CharacterState] = frozenset(
+    {S.REACTING, S.GREETING, S.SUGGESTING_BREAK, S.CHECKING_IN}
+)
 # States the character rests in when nothing else is going on.
 RESTING: frozenset[CharacterState] = frozenset({S.IDLE, S.SLEEPING})
 
@@ -89,6 +98,8 @@ class Trigger(Enum):
     RESUME = "resume"
     AWARENESS_LOST = "awareness_lost"  # the camera no longer sees anyone to greet
     DEADLINE = "deadline"  # the timed state's deadline passed
+    CHECK_IN = "check_in"  # Phase 5C.1: the policy checks in (a bubble with options)
+    ANSWER = "answer"  # Phase 5C.1: the user clicked an option on the bubble
 
 
 class Target(Enum):
@@ -121,6 +132,8 @@ _REST = Target.REST
 _HELD_NO = "held: nothing interrupts a drag"
 _ASLEEP_NO = "asleep: paused, ignores everything but a drag or resume"
 _BUSY = "only from plain IDLE; never over a reaction, drag, sleep or another offer"
+_NO_OPTIONS = "no options showing"
+_ANSWERED = "user picked an option; a short acknowledgement follows"
 
 TABLE: dict[tuple[CharacterState, Trigger], Rule] = {
     # -- IDLE (Ambient) ------------------------------------------------------
@@ -134,6 +147,8 @@ TABLE: dict[tuple[CharacterState, Trigger], Rule] = {
     (S.IDLE, Trigger.RESUME): _no("already awake"),
     (S.IDLE, Trigger.AWARENESS_LOST): _no("not greeting"),
     (S.IDLE, Trigger.DEADLINE): _no("untimed"),
+    (S.IDLE, Trigger.CHECK_IN): Rule(S.CHECKING_IN, note="policy checks in"),
+    (S.IDLE, Trigger.ANSWER): _no(_NO_OPTIONS),
     # -- REACTING (Interacting) ----------------------------------------------
     (S.REACTING, Trigger.CLICK): Rule(S.REACTING, restart=True, note="clicked again"),
     (S.REACTING, Trigger.GREET): _no(_BUSY),
@@ -145,6 +160,8 @@ TABLE: dict[tuple[CharacterState, Trigger], Rule] = {
     (S.REACTING, Trigger.RESUME): _no("not paused; nothing to resume"),
     (S.REACTING, Trigger.AWARENESS_LOST): _no("not greeting"),
     (S.REACTING, Trigger.DEADLINE): Rule(_REST, C.COMPLETED, note="reaction finished"),
+    (S.REACTING, Trigger.CHECK_IN): _no(_BUSY),
+    (S.REACTING, Trigger.ANSWER): _no(_NO_OPTIONS),
     # -- GREETING (Proactive) ------------------------------------------------
     (S.GREETING, Trigger.CLICK): _cut(S.REACTING, "clicked during the greeting"),
     (S.GREETING, Trigger.GREET): _no("already greeting"),
@@ -156,6 +173,8 @@ TABLE: dict[tuple[CharacterState, Trigger], Rule] = {
     (S.GREETING, Trigger.RESUME): _no("not paused; nothing to resume"),
     (S.GREETING, Trigger.AWARENESS_LOST): Rule(_REST, C.CANCELLED, note="nobody left to greet"),
     (S.GREETING, Trigger.DEADLINE): Rule(_REST, C.COMPLETED, note="greeting finished"),
+    (S.GREETING, Trigger.CHECK_IN): _no(_BUSY),
+    (S.GREETING, Trigger.ANSWER): _no("a greeting has no options"),
     # -- SUGGESTING_BREAK (Proactive) ----------------------------------------
     # The app turns a click on the offer into DISMISS before click() is called;
     # this row only applies to a direct model.click().
@@ -169,6 +188,24 @@ TABLE: dict[tuple[CharacterState, Trigger], Rule] = {
     (S.SUGGESTING_BREAK, Trigger.RESUME): _no("not paused; nothing to resume"),
     (S.SUGGESTING_BREAK, Trigger.AWARENESS_LOST): _no("a break offer needs no viewer"),
     (S.SUGGESTING_BREAK, Trigger.DEADLINE): Rule(_REST, C.COMPLETED, note="offer timed out"),
+    (S.SUGGESTING_BREAK, Trigger.CHECK_IN): _no(_BUSY),
+    (S.SUGGESTING_BREAK, Trigger.ANSWER): Rule(S.REACTING, C.ANSWERED, note=_ANSWERED),
+    # -- CHECKING_IN (Proactive, Phase 5C.1) ---------------------------------
+    # As for the break offer, the app turns a click on the character or the
+    # bubble into DISMISS before click() is called.
+    (S.CHECKING_IN, Trigger.CLICK): _cut(S.REACTING, "clicked during the check-in"),
+    (S.CHECKING_IN, Trigger.GREET): _no(_BUSY),
+    (S.CHECKING_IN, Trigger.SUGGEST_BREAK): _no(_BUSY),
+    (S.CHECKING_IN, Trigger.DISMISS): Rule(_REST, C.DISMISSED, note="user closed the check-in"),
+    (S.CHECKING_IN, Trigger.DRAG_START): _cut(S.DRAGGING, "picked up mid-check-in"),
+    (S.CHECKING_IN, Trigger.DRAG_END): _no("not being dragged"),
+    (S.CHECKING_IN, Trigger.PAUSE): _cut(S.SLEEPING, "paused mid-check-in"),
+    (S.CHECKING_IN, Trigger.RESUME): _no("not paused; nothing to resume"),
+    (S.CHECKING_IN, Trigger.AWARENESS_LOST): _no("a check-in needs no viewer"),
+    # Ignored until its deadline: that is not a "no" and not a preference.
+    (S.CHECKING_IN, Trigger.DEADLINE): Rule(_REST, C.COMPLETED, note="check-in timed out"),
+    (S.CHECKING_IN, Trigger.CHECK_IN): _no("already checking in"),
+    (S.CHECKING_IN, Trigger.ANSWER): Rule(S.REACTING, C.ANSWERED, note=_ANSWERED),
     # -- DRAGGING (Held) -----------------------------------------------------
     (S.DRAGGING, Trigger.CLICK): _no(_HELD_NO),
     (S.DRAGGING, Trigger.GREET): _no(_HELD_NO),
@@ -183,6 +220,8 @@ TABLE: dict[tuple[CharacterState, Trigger], Rule] = {
     (S.DRAGGING, Trigger.RESUME): _no("held: awake on drop"),
     (S.DRAGGING, Trigger.AWARENESS_LOST): _no("not greeting"),
     (S.DRAGGING, Trigger.DEADLINE): _no("untimed"),
+    (S.DRAGGING, Trigger.CHECK_IN): _no(_HELD_NO),
+    (S.DRAGGING, Trigger.ANSWER): _no(_HELD_NO),
     # -- SLEEPING (Asleep) ---------------------------------------------------
     (S.SLEEPING, Trigger.CLICK): _no(_ASLEEP_NO),
     (S.SLEEPING, Trigger.GREET): _no(_ASLEEP_NO),
@@ -194,6 +233,8 @@ TABLE: dict[tuple[CharacterState, Trigger], Rule] = {
     (S.SLEEPING, Trigger.RESUME): Rule(_REST, note="resumed"),
     (S.SLEEPING, Trigger.AWARENESS_LOST): _no("not greeting"),
     (S.SLEEPING, Trigger.DEADLINE): _no("untimed"),
+    (S.SLEEPING, Trigger.CHECK_IN): _no(_ASLEEP_NO),
+    (S.SLEEPING, Trigger.ANSWER): _no(_ASLEEP_NO),
 }
 
 
