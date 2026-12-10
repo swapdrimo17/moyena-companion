@@ -133,7 +133,13 @@ def test_apple_unavailable_is_reported_cleanly(tmp_path: Path) -> None:
 
 
 def test_critical_pressure_stops_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Only the sampler during the run sees "critical". On macOS the start-up
+    # check (`snapshot()`) reads the pressure through `pressure_and_swap()` as
+    # well, and would refuse to start, so it is pinned to "normal" here: this
+    # test is about the mid-run stop, not the start-up refusal.
+    real_snapshot = sysmem.snapshot
     monkeypatch.setattr(sysmem, "pressure_and_swap", lambda: {"pressure_level": "critical"})
+    monkeypatch.setattr(sysmem, "snapshot", lambda: {**real_snapshot(), "pressure_level": "normal"})
     code, run_dir = run(
         tmp_path, "--provider", "fake", "--fake-token-delay", "0.05", "--cancel-trials", "0"
     )
