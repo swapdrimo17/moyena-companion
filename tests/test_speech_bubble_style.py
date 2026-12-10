@@ -26,6 +26,8 @@ from PySide6.QtWidgets import QApplication, QWidget
 from moyena.app import create_qt_app
 from moyena.character.movement import Rect
 from moyena.dialogue.feedback import Reply
+from moyena.state.schema import Topic
+from moyena.ui.speech import Showing, tone_for
 from moyena.ui.speech_bubble import (
     ENTER_MS,
     EXIT_MS,
@@ -353,3 +355,16 @@ def test_it_stays_about_as_small_as_before(qt: QApplication) -> None:
     bubble.present("Hi again! Nice to see you.", anchor=ANCHOR, areas=[AREA])
     assert bubble.width() <= 215 and bubble.height() <= 60
     bubble.close()
+
+
+# -- the controller picks the tone -----------------------------------------------------------
+
+
+def test_each_kind_of_line_has_its_tone() -> None:
+    assert tone_for(Showing.GREETING, Topic.GREET_RETURN) is BubbleTone.GREETING
+    assert tone_for(Showing.GREETING, None) is BubbleTone.GREETING
+    assert tone_for(Showing.ACK, Topic.BREAK_SESSION) is BubbleTone.ACK
+    for topic in (Topic.CHECK_IN_ACTIVE, Topic.CHECK_IN_RESUMED, None):
+        assert tone_for(Showing.OFFER, topic) is BubbleTone.CHECK_IN
+    for topic in (Topic.BREAK_SESSION, Topic.BREAK_FATIGUE, Topic.BREAK_REMINDER):
+        assert tone_for(Showing.OFFER, topic) is BubbleTone.BREAK
