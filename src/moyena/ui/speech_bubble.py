@@ -109,6 +109,7 @@ from moyena.ui.bubble_art import (
     has_icon,
     paint_decoration,
     paint_icon,
+    tail_base,
     tail_path,
 )
 from moyena.ui.macos import float_above_all_spaces, make_non_activating
@@ -120,6 +121,8 @@ log = logging.getLogger(__name__)
 GLOW = 12  # room for the glow and the drop shadow around the body, on every side
 TAIL_OUT = 8  # extra room for the tail on its side (placement adds it)
 TIP_INSET = 1.0  # the tail's tip, from the window's edge
+TAIL_INTO = 11.0  # the tail's base reaches at least this far into the cloud's box
+TAIL_DEEPER = 40.0  # and at most this much further, to sit inside the cloud
 PAD_X = 20.0  # the cloud's lobes and round ends need room around the content
 PAD_TOP = 32.0
 PAD_BOTTOM = 23.0
@@ -682,24 +685,35 @@ class SpeechBubble(QWidget):
             return QPointF(p.tail, h - TIP_INSET)
         return QPointF(p.tail, TIP_INSET)
 
-    def _tail(self) -> QPainterPath:
-        """The tail, in window coordinates: from inside the body out to the
-        tip, leaning a little down (beside) or towards the middle."""
+    def _tail_geometry(self, cloud: QPainterPath) -> tuple[QPointF, QPointF, float]:
+        """The tail's tip, direction and depth: from inside the body out to
+        the tip, leaning a little down (beside) or towards the middle. Its
+        base goes deep enough into the cloud (``cloud``, window coordinates)
+        that both of its corners are inside it, never in a dip between two
+        lobes or where a round end curves away, which would leave a notch
+        where the tail meets the body. Where going deeper is not enough (a
+        tail high on a small cloud), it leans less."""
         body = self._body_rect()
         tip = self.tail_tip()
         side = self._side()
         if side.beside:
             out = -1.0 if side is Side.RIGHT else 1.0
             edge = body.left() if side is Side.RIGHT else body.right()
-            direction = QPointF(out, 0.22)
-            depth = abs(tip.x() - edge) + 11.0
+            start = abs(tip.x() - edge) + TAIL_INTO
+            directions = [QPointF(out, lean) for lean in (0.22, 0.11, 0.0)]
         else:
             lean = 0.25 if tip.x() > body.center().x() else -0.25
             down = 1.0 if side is Side.ABOVE else -1.0
             edge = body.bottom() if side is Side.ABOVE else body.top()
-            direction = QPointF(lean, down)
-            depth = abs(tip.y() - edge) + 11.0
-        return tail_path(tip, direction, depth)
+            start = abs(tip.y() - edge) + TAIL_INTO
+            directions = [QPointF(lean * k, down) for k in (1.0, 0.5, 0.0)]
+        for direction in directions:
+            depth = start
+            while depth <= start + TAIL_DEEPER:
+                if all(cloud.contains(c) for c in tail_base(tip, direction, depth)):
+                    return tip, direction, depth
+                depth += 2.0
+        return tip, directions[0], start
 
     def outline(self) -> QPainterPath:
         """The bubble's outline (cloud and tail), in window coordinates.
@@ -709,7 +723,8 @@ class SpeechBubble(QWidget):
         key = (body.getRect(), self._side(), tip.x(), tip.y())
         if key != self._shape_key:
             cloud = cloud_body(body.width(), body.height()).translated(body.topLeft())
-            self._shape = cloud.united(self._tail()).simplified()
+            tail = tail_path(*self._tail_geometry(cloud))
+            self._shape = cloud.united(tail).simplified()
             self._shape_key = key
         return self._shape
 

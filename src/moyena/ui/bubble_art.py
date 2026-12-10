@@ -160,29 +160,44 @@ def cloud_body(width: float, height: float) -> QPainterPath:
     return path
 
 
+TAIL_HALF = 12.0  # half the width of the tail's base
+TAIL_BEND = 2.6  # the tail's tip curls this far to one side
+
+
+def _tail_frame(tip: QPointF, direction: QPointF, depth: float) -> QTransform:
+    """From the tail's own frame (x along the tail, 0 at the base, ``depth``
+    at the tip) to the window's."""
+    ux, uy = direction.x(), direction.y()
+    d = math.hypot(ux, uy) or 1.0
+    ux, uy = ux / d, uy / d
+    t = QTransform(ux, uy, -uy, ux, 0.0, 0.0)  # rotate x onto the direction
+    t *= QTransform.fromTranslate(
+        tip.x() - ux * depth + uy * TAIL_BEND, tip.y() - uy * depth - ux * TAIL_BEND
+    )
+    return t
+
+
+def tail_base(tip: QPointF, direction: QPointF, depth: float) -> tuple[QPointF, QPointF]:
+    """The two corners of the base of ``tail_path(tip, direction, depth)``."""
+    t = _tail_frame(tip, direction, depth)
+    return t.map(QPointF(0.0, -TAIL_HALF)), t.map(QPointF(0.0, TAIL_HALF))
+
+
 def tail_path(tip: QPointF, direction: QPointF, depth: float) -> QPainterPath:
     """A small curved tail whose tip is at ``tip``, pointing along
     ``direction`` (towards the character), its base ``depth`` back inside
     the body. Its sides are gently concave, its tip softly rounded, and it
     curls a little, like a drawn speech bubble's."""
-    ux, uy = direction.x(), direction.y()
-    d = math.hypot(ux, uy) or 1.0
-    ux, uy = ux / d, uy / d
     length = depth
-    half = 12.0  # half the width of its base
-    bend = 2.6  # the tip curls this far to one side
-    # Local frame: x along the tail (0 at the base, ``length`` at the tip).
+    half = TAIL_HALF
+    bend = TAIL_BEND
     p = QPainterPath()
     p.moveTo(0.0, -half)
     p.cubicTo(length * 0.50, -half * 1.0, length * 0.80, bend - 3.6, length - 1.0, bend - 0.8)
     p.quadTo(length + 0.5, bend + 0.2, length - 1.3, bend + 1.3)
     p.cubicTo(length * 0.70, bend + 4.6, length * 0.45, half * 0.95, 0.0, half)
     p.closeSubpath()
-    t = QTransform(ux, uy, -uy, ux, 0.0, 0.0)  # rotate x onto the direction
-    t *= QTransform.fromTranslate(
-        tip.x() - ux * length + uy * bend, tip.y() - uy * length - ux * bend
-    )
-    return t.map(p)
+    return _tail_frame(tip, direction, length).map(p)
 
 
 # -- pill icons ------------------------------------------------------------------------------

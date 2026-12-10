@@ -34,7 +34,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QWidget
 
 from moyena.app import create_qt_app
-from moyena.character.movement import Rect
+from moyena.character.movement import Point, Rect
 from moyena.dialogue.catalogue import (
     ACKNOWLEDGEMENTS,
     CATALOGUE,
@@ -43,7 +43,7 @@ from moyena.dialogue.catalogue import (
     render,
 )
 from moyena.dialogue.feedback import Reply
-from moyena.dialogue.placement import Side
+from moyena.dialogue.placement import END_INSET, SIDE_BAND, Placement, Side, window_size
 from moyena.state.schema import Topic
 from moyena.ui import bubble_art, overlay
 from moyena.ui.speech import Showing, tone_for
@@ -54,6 +54,7 @@ from moyena.ui.speech_bubble import (
     EXIT_MS,
     FONT_FILE,
     PILL_SHINE,
+    TAIL_OUT,
     BubbleTone,
     SpeechBubble,
     bundled_family,
@@ -462,6 +463,34 @@ def test_the_tail_points_sideways_at_the_character(qt: QApplication) -> None:
             text = bubble._text_rect.translated(body.topLeft())
             assert outline.contains(text)
             assert QRectF(bubble.rect()).contains(outline.boundingRect())
+    bubble.close()
+
+
+def test_the_tail_base_is_always_inside_the_cloud(qt: QApplication) -> None:
+    # Wherever placement may put the tail, on a small round cloud and a wide
+    # one, both corners of its base are inside the cloud: no notch between
+    # two lobes where the tail meets the body.
+    bubble = SpeechBubble(animate=False)
+    for text, replies in (("Hi!", []), ("Hi again! Nice to see you.", []), (LINE, CHECK_IN)):
+        bubble.present(text, replies, anchor=ANCHOR, areas=[AREA])
+        body_size = bubble.body_size()
+        for side in Side:
+            size = window_size(body_size, side, TAIL_OUT)
+            if side.beside:
+                lo, hi = (round(size.height * f) for f in SIDE_BAND)
+            else:
+                lo = min(END_INSET, size.width // 2)
+                hi = max(lo, size.width - END_INSET)
+            for tail in range(lo, hi + 1, 2):
+                bubble.placement = Placement(Point(0, 0), side, size, tail)
+                bubble._resize()
+                body = bubble._body_rect()
+                cloud = bubble_art.cloud_body(body.width(), body.height())
+                cloud.translate(body.topLeft())
+                tip, direction, depth = bubble._tail_geometry(cloud)
+                assert tip == bubble.tail_tip()
+                for corner in bubble_art.tail_base(tip, direction, depth):
+                    assert cloud.contains(corner), (text, side, tail, corner)
     bubble.close()
 
 
