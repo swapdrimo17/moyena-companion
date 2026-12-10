@@ -22,7 +22,8 @@ from typing import Any
 
 from llm_spike.sysmem import PRESSURE_RANK
 
-# Architecture section 15 (M3, 8 GB) and section 13's conditions.
+# Architecture sections 14 and 15 (M3, 8 GB). The JSON-validity and Apple limits come from
+# revision 2's section 13; revision 3 dropped them (Apple is deferred), so they are proposals.
 BUDGETS = {
     "ttft_warm_p50_s": 1.0,
     "ttft_warm_p95_s": 2.0,
@@ -49,7 +50,7 @@ SOURCES = {
     "ttft_warm_p95_s": "section 15",
     "cold_first_token_s": "section 15",
     "decode_tok_s": "section 15",
-    "schema_valid_with_grammar": "section 13 (98 %)",
+    "schema_valid_with_grammar": "proposed (revision 2, section 13: 98 %)",
     "cancel_stop_flag_max_ms": "section 15",
     "kill_to_exit_ms": "section 15",
     "model_load_s": "spike (load share of the cold budget)",
@@ -57,8 +58,8 @@ SOURCES = {
     "reasoning_leaks": "proposed (architect brief: leaks are failures)",
     "feedback_invented_grammar": "proposed (never invent buttons)",
     "grounding_violation_rate_heldout": "proposed",
-    "system_increase_mb": "section 13 (Apple)",
-    "ttft_streamed_p50_s": "section 13 (Apple)",
+    "system_increase_mb": "proposed (revision 2, section 13: Apple)",
+    "ttft_streamed_p50_s": "proposed (revision 2, section 13: Apple)",
 }
 MAX_EXAMPLES = 12
 
@@ -743,7 +744,7 @@ def _verdict_md(summaries: list[dict[str, Any]]) -> list[str]:
     lines = [
         "## 10. Verdict criteria",
         "",
-        "Budgets from CONVERSATION_ARCHITECTURE.md sections 13 to 15, and the spike's proposed "
+        "Budgets from CONVERSATION_ARCHITECTURE.md sections 14 and 15, and the spike's proposed "
         "criteria (marked proposed) for the architect to confirm.",
         "",
     ]
