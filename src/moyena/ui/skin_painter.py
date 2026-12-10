@@ -537,7 +537,7 @@ def _mouth_shape(
         for p in reversed(lowers):
             path.lineTo(p)
         path.closeSubpath()
-    return path, lowers[n * 2 // 3]
+    return path, lowers[n * 3 // 5]
 
 
 def _q(x: float) -> float:
@@ -567,13 +567,46 @@ def _mouth(
         painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.drawPath(place.map(unit))
     if face.tongue > 0.02:
-        tip = place.map(lip)
-        tw, th = w * 0.4, w * 0.48 * face.tongue
-        tongue = QRectF(tip.x() - tw / 2.0, tip.y() - th * 0.45, tw, th)
-        painter.setBrush(art.colours["tongue"])
-        painter.setPen(QPen(art.colours["eye"], pen_w * 0.5))
-        painter.drawRoundedRect(tongue, tw * 0.5, th * 0.5)
+        _tongue(painter, art, place.map(lip), w=w, amount=face.tongue, pen_w=pen_w)
+        # Redraw the lip over the tongue's root so it comes out of the mouth.
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(place.map(unit))
     painter.setOpacity(1.0)
+
+
+def _tongue(
+    painter: QPainter, art: SkinArt, root: QPointF, *, w: float, amount: float, pen_w: float
+) -> None:
+    """A tongue poking out below the lip at ``root``: a rounded U whose flat
+    top hides under the lip line, with a soft centre groove. Only the
+    rounded part is outlined, so it reads as coming out of the mouth rather
+    than as a separate blob."""
+    tw = w * 0.46
+    th = w * 0.40 * amount
+    left, right = root.x() - tw / 2.0, root.x() + tw / 2.0
+    top = root.y() - th * 0.12  # tucked under the lip
+    shape = QPainterPath(QPointF(left, top))
+    shape.lineTo(left, top + th * 0.45)
+    shape.cubicTo(left, top + th * 1.05, right, top + th * 1.05, right, top + th * 0.45)
+    shape.lineTo(right, top)
+    shape.closeSubpath()
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(art.colours["tongue"])
+    painter.drawPath(shape)
+    outline = QPainterPath(QPointF(left, top + th * 0.1))
+    outline.lineTo(left, top + th * 0.45)
+    outline.cubicTo(left, top + th * 1.05, right, top + th * 1.05, right, top + th * 0.45)
+    outline.lineTo(right, top + th * 0.1)
+    edge = QPen(art.colours["eye"], pen_w * 0.5)
+    edge.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(edge)
+    painter.drawPath(outline)
+    groove = QPen(art.colours["eye"], pen_w * 0.3)
+    groove.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(groove)
+    painter.drawLine(QPointF(root.x(), top + th * 0.2), QPointF(root.x(), top + th * 0.5))
 
 
 def _cheeks(painter: QPainter, art: SkinArt, body: QRectF, fcx: float, face: Face) -> None:
