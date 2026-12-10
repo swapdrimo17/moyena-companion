@@ -85,7 +85,7 @@ class DemoBubble(SpeechBubble):
     never waits in real time)."""
 
     def __init__(self, clock: VirtualClock) -> None:
-        super().__init__()
+        super().__init__(animate=False)  # the fades run in real time; the demo does not
         self._clock = clock
         self.due: float | None = None
 

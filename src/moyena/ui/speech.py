@@ -56,7 +56,7 @@ from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
 from moyena.ui import overlay as overlay_module
 from moyena.ui.overlay import OverlayWindow
 from moyena.ui.renderer import CharacterRenderer
-from moyena.ui.speech_bubble import SpeechBubble
+from moyena.ui.speech_bubble import BubbleTone, SpeechBubble
 
 log = logging.getLogger(__name__)
 
@@ -93,6 +93,18 @@ class Spoken:
 def _available_areas() -> Sequence[Rect]:
     # Looked up on each call, so a mock screen (the demo, tests) applies here too.
     return overlay_module.available_areas()
+
+
+_BREAK_TOPICS = frozenset({Topic.BREAK_SESSION, Topic.BREAK_FATIGUE, Topic.BREAK_REMINDER})
+
+
+def tone_for(showing: Showing, topic: Topic | None) -> BubbleTone:
+    """The bubble's look: greeting, check-in, break offer or acknowledgement."""
+    if showing is Showing.GREETING:
+        return BubbleTone.GREETING
+    if showing is Showing.ACK:
+        return BubbleTone.ACK
+    return BubbleTone.BREAK if topic in _BREAK_TOPICS else BubbleTone.CHECK_IN
 
 
 def linger(text: str) -> float:
@@ -201,6 +213,7 @@ class SpeechController(QObject):
             anchor=self.anchor(),
             areas=self._areas(),
             timeout=timeout,
+            tone=tone_for(spoken.showing, spoken.topic),
         )
         self._overlay.update()
 

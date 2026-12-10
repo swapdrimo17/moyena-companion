@@ -33,7 +33,7 @@ from moyena.state.events import BehaviourDecided
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
 from moyena.ui import macos, renderer
 from moyena.ui.speech import ACK_SECONDS, Showing
-from moyena.ui.speech_bubble import SpeechBubble
+from moyena.ui.speech_bubble import BubbleTone, SpeechBubble
 
 OC = InteractionOutcome
 AREA = Rect(0, 24, 1280, 720)
@@ -67,6 +67,14 @@ def click(widget: QWidget, at: QPointF) -> None:
             Qt.KeyboardModifier.NoModifier,
         )
         QApplication.sendEvent(widget, event)
+
+
+def assert_gone_once_faded(bubble: SpeechBubble) -> None:
+    """Dismissed: only the fade is left, then the window is hidden and
+    nothing keeps running."""
+    bubble.finish_motion()
+    assert not bubble.isVisible()
+    assert not bubble.animating and not bubble.timer_active
 
 
 # -- the window itself ----------------------------------------------------------------
@@ -250,6 +258,7 @@ def test_a_check_in_shows_words_options_and_its_expression(app: MoyenaApp) -> No
         "Don't disturb",
     ]
     assert app.speech.bubble.isVisible()
+    assert app.speech.bubble.tone is BubbleTone.CHECK_IN
     assert app.renderer.speech_expression is spoken.expression
 
 
@@ -263,6 +272,7 @@ def test_clicking_an_option_answers_acknowledges_and_applies_feedback(app: Moyen
     assert app.model.state is CharacterState.REACTING  # the acknowledgement
     spoken = app.speech.spoken
     assert spoken is not None and spoken.showing is Showing.ACK and spoken.replies == ()
+    assert bubble.tone is BubbleTone.ACK
     assert "an hour" in spoken.text
     assert bubble.timer_active and abs(bubble._timer.interval() - ACK_SECONDS * 1000) < 2
     policy = app.state.engine.policy
@@ -278,6 +288,7 @@ def test_remind_me_later_on_a_break_offer(app: MoyenaApp) -> None:
     assert app.model.state is CharacterState.SUGGESTING_BREAK
     labels = [c.label for c in app.speech.bubble.chips]
     assert labels == ["Take a break", "Remind me later", "Skip"]
+    assert app.speech.bubble.tone is BubbleTone.BREAK
     at = app.speech.bubble.chip_center(Reply.REMIND_LATER)
     assert at is not None
     click(app.speech.bubble, at)
@@ -290,7 +301,8 @@ def test_clicking_the_text_closes_a_check_in_without_a_break_snooze(app: MoyenaA
     rid = offer(app, DecisionKind.CHECK_IN, Topic.CHECK_IN_ACTIVE)
     click(app.speech.bubble, QPointF(14, 14))
     assert status(app, rid) is OC.DISMISSED
-    assert not app.speech.bubble.isVisible() and app.speech.spoken is None
+    assert not app.speech.bubble.shown and app.speech.spoken is None  # gone at once
+    assert_gone_once_faded(app.speech.bubble)
     assert app.renderer.speech_expression is None
     assert "dismissed" not in app.state.engine.policy.cooldowns(time.monotonic())
 
@@ -310,7 +322,8 @@ def test_an_ignored_offer_times_out_as_completed_not_as_a_no(app: MoyenaApp) -> 
     app.overlay.sync()
     assert app.model.state is CharacterState.IDLE
     assert status(app, rid) is OC.COMPLETED
-    assert not app.speech.bubble.isVisible()
+    assert not app.speech.bubble.shown
+    assert_gone_once_faded(app.speech.bubble)
     cd = app.state.engine.policy.cooldowns(time.monotonic())
     assert "dismissed" not in cd and "do_not_disturb" not in cd
 
@@ -330,7 +343,8 @@ def test_drag_pause_hide_quiet_and_off_take_the_bubble_down(app: MoyenaApp, what
         app.toggle_quiet()
     else:
         app.set_check_ins("off")
-    assert not app.speech.bubble.isVisible()
+    assert not app.speech.bubble.shown
+    assert_gone_once_faded(app.speech.bubble)
     assert app.renderer.speech_expression is None
     expected = OC.INTERRUPTED if what in ("drag", "pause") else OC.CANCELLED
     assert status(app, rid) is expected
@@ -343,6 +357,7 @@ def test_a_greeting_bubble_lingers_and_has_no_options(app: MoyenaApp) -> None:
     offer(app, DecisionKind.GREET, Topic.GREET_RESUMED)
     spoken = app.speech.spoken
     assert spoken is not None and spoken.showing is Showing.GREETING and spoken.replies == ()
+    assert app.speech.bubble.tone is BubbleTone.GREETING
     assert "welcome back" not in spoken.text.lower()
     assert app.speech.bubble.timer_active
     assert spoken.expression in (Expression.HAPPY, Expression.PLAYFUL)
