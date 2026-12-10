@@ -15,7 +15,10 @@ on a Mac.
 Everything is painted here with ``QPainter.drawText``: there is no QLabel,
 no rich text, no link activation and no mnemonic, so ``<b>``, ``&`` or a URL
 are drawn as the characters they are. The replies are painted pills
-("chips"), hit-tested on press.
+("chips"), hit-tested on press. A press elsewhere on the drawn cloud or
+its tail closes the bubble; a press on the transparent rest of the window
+(the glow around the cloud, the dips between its lobes, beside the tail) is
+ignored, so a near miss beside the character is nobody's answer.
 
 Look ("Mochi Cloud" v3, after the owner's reference art): a puffy
 marshmallow cloud (``moyena.ui.bubble_art``) in cream, brightest in the
@@ -421,6 +424,8 @@ class SpeechBubble(QWidget):
         self._backdrop: QPixmap | None = None
         self._backdrop_key: tuple[object, ...] | None = None
         self.backdrop_renders = 0  # how often the cached backdrop was redrawn
+        self._shape_key: tuple[object, ...] | None = None
+        self._shape = QPainterPath()  # the outline, for the current geometry
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._on_timeout)
@@ -697,10 +702,16 @@ class SpeechBubble(QWidget):
         return tail_path(tip, direction, depth)
 
     def outline(self) -> QPainterPath:
-        """The bubble's outline (cloud and tail), in window coordinates."""
+        """The bubble's outline (cloud and tail), in window coordinates.
+        Worked out once per size, side and tail position."""
         body = self._body_rect()
-        cloud = cloud_body(body.width(), body.height()).translated(body.topLeft())
-        return cloud.united(self._tail()).simplified()
+        tip = self.tail_tip()
+        key = (body.getRect(), self._side(), tip.x(), tip.y())
+        if key != self._shape_key:
+            cloud = cloud_body(body.width(), body.height()).translated(body.topLeft())
+            self._shape = cloud.united(self._tail()).simplified()
+            self._shape_key = key
+        return self._shape
 
     def set_window_mode(self, mode: str) -> None:
         self._mode = mode
@@ -1029,15 +1040,26 @@ class SpeechBubble(QWidget):
         if event.button() is not Qt.MouseButton.LeftButton:
             event.ignore()
             return
-        event.accept()
         if self._exiting:
+            event.accept()
             return  # already gone, as far as anyone is concerned
         p = event.position()
         index = self._chip_at(p.x(), p.y())
         if index is not None:
+            event.accept()
             self.replied.emit(self.chips[index].reply)
-        else:
+        elif self.outline().contains(p):
+            event.accept()
             self.closed.emit()
+        else:
+            # The transparent margin, a dip between lobes or beside the tail:
+            # not a click on the bubble. (No window mask: on a top-level
+            # window it would clip the soft glow along with the clicks.)
+            event.ignore()
+
+    def text_center(self) -> QPointF:
+        """The middle of the message, in window coordinates (tests, demo)."""
+        return self._text_rect.translated(self._body_rect().topLeft()).center()
 
     def chip_center(self, reply: Reply) -> QPointF | None:
         """Where the chip for ``reply`` is, in window coordinates (tests, demo)."""

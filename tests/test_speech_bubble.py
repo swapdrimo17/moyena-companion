@@ -151,7 +151,7 @@ def test_chips_and_text_clicks_and_the_timeout(qt: QApplication) -> None:
     at = bubble.chip_center(Reply.SKIP)
     assert at is not None
     click(bubble, at)
-    click(bubble, QPointF(14, 14))  # on the text
+    click(bubble, bubble.text_center())
     assert got == [Reply.SKIP, "closed"]
     bubble.present("Hello again!", anchor=Rect(400, 500, 80, 70), areas=[AREA], timeout=0.01)
     assert bubble.timer_active
@@ -161,6 +161,63 @@ def test_chips_and_text_clicks_and_the_timeout(qt: QApplication) -> None:
         time.sleep(0.005)
     assert not bubble.isVisible() and got[-1] == "timeout"
     assert not bubble.timer_active  # nothing runs while nothing shows
+    bubble.close()
+
+
+def press(widget: QWidget, at: QPointF) -> bool:
+    """A left press at ``at``; whether the widget took it."""
+    event = QMouseEvent(
+        QMouseEvent.Type.MouseButtonPress,
+        at,
+        QPointF(widget.mapToGlobal(at.toPoint())),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(widget, event)
+    return event.isAccepted()
+
+
+def test_only_a_click_on_the_drawn_cloud_closes_it(qt: QApplication) -> None:
+    # For a break offer, "closed" is the user's "not now": a near miss in the
+    # transparent part of the window, right beside the character, must not
+    # count as one.
+    bubble = SpeechBubble(animate=False)
+    got: list[Any] = []
+    bubble.replied.connect(got.append)
+    bubble.closed.connect(lambda: got.append("closed"))
+    replies = [(Reply.TAKE_BREAK, "Take a break"), (Reply.REMIND_LATER, "Remind me later")]
+    bubble.present("A little breather?", replies, anchor=Rect(300, 500, 80, 70), areas=[AREA])
+    p = bubble.placement
+    assert p is not None and p.side.value == "right"
+    outline = bubble.outline()
+    body = bubble._body_rect()
+    tip = bubble.tail_tip()
+    # The glow margin; a dip between two lobes along the top; the empty
+    # column beside the tail, above and below it.
+    dip = next(
+        QPointF(x, body.top() + 3)
+        for x in range(round(body.left()) + 30, round(body.right()) - 30)
+        if not outline.contains(QPointF(x, body.top() + 3))
+    )
+    misses = [
+        QPointF(3, 3),
+        QPointF(bubble.width() - 3, bubble.height() - 3),
+        QPointF(body.center().x(), body.bottom() + 6),
+        dip,
+        QPointF(tip.x() + 2, tip.y() - 30),
+        QPointF(tip.x() + 2, tip.y() + 30),
+    ]
+    for at in misses:
+        assert not outline.contains(at), at
+        assert not press(bubble, at), at  # ignored, not swallowed
+    assert got == []
+    assert press(bubble, bubble.text_center())
+    assert got == ["closed"]
+    # The tail and the cloud's edge are part of the bubble.
+    assert press(bubble, tip + QPointF(3, 0))
+    assert press(bubble, QPointF(body.center().x(), body.bottom() - 4))
+    assert got == ["closed"] * 3
     bubble.close()
 
 
@@ -327,7 +384,7 @@ def test_remind_me_later_on_a_break_offer(app: MoyenaApp) -> None:
 
 def test_clicking_the_text_closes_a_check_in_without_a_break_snooze(app: MoyenaApp) -> None:
     rid = offer(app, DecisionKind.CHECK_IN, Topic.CHECK_IN_ACTIVE)
-    click(app.speech.bubble, QPointF(14, 14))
+    click(app.speech.bubble, app.speech.bubble.text_center())
     assert status(app, rid) is OC.DISMISSED
     assert not app.speech.bubble.shown and app.speech.spoken is None  # gone at once
     assert_gone_once_faded(app.speech.bubble)
@@ -337,7 +394,7 @@ def test_clicking_the_text_closes_a_check_in_without_a_break_snooze(app: MoyenaA
 
 def test_clicking_the_text_of_a_break_offer_is_still_not_now(app: MoyenaApp) -> None:
     rid = offer(app, DecisionKind.SUGGEST_BREAK, Topic.BREAK_SESSION)
-    click(app.speech.bubble, QPointF(14, 14))
+    click(app.speech.bubble, app.speech.bubble.text_center())
     assert status(app, rid) is OC.DISMISSED
     assert "dismissed" in app.state.engine.policy.cooldowns(time.monotonic())
 

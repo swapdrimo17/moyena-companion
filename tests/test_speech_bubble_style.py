@@ -291,7 +291,7 @@ def test_a_dismissal_is_immediate_and_only_the_picture_fades(qt: QApplication) -
     assert bubble.isVisible() and bubble.animating  # the fade
     assert bubble._anim.duration() <= EXIT_MS
     click(bubble, at)  # a click during the fade is nobody's answer
-    click(bubble, QPointF(14, 14))
+    click(bubble, bubble.text_center())
     before = bubble.pos()
     bubble.follow(Rect(100, 500, 80, 70), [AREA])  # and it does not chase the character
     assert bubble.pos() == before
