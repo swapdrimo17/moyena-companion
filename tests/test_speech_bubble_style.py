@@ -21,7 +21,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
-from PySide6.QtCore import QAbstractAnimation, QEvent, QObject, QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QAbstractAnimation, QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -579,7 +579,7 @@ def test_the_tail_base_is_always_inside_the_cloud(qt: QApplication) -> None:
                 hi = max(lo, size.width - END_INSET)
             for tail in range(lo, hi + 1, 2):
                 bubble.placement = Placement(Point(0, 0), side, size, tail, TAIL_REACH)
-                bubble._resize()
+                bubble._set_geometry(QRect(0, 0, size.width, size.height))
                 body = bubble._body_rect()
                 cloud = bubble_art.cloud_body(body.width(), body.height())
                 cloud.translate(body.topLeft())

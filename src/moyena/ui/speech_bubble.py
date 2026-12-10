@@ -106,7 +106,7 @@ from PySide6.QtWidgets import QWidget
 from moyena.character.movement import Rect, Size
 from moyena.dialogue.catalogue import plain_text
 from moyena.dialogue.feedback import Reply
-from moyena.dialogue.placement import Placement, Side, place_bubble, window_size
+from moyena.dialogue.placement import Placement, Side, place_bubble
 from moyena.ui.bubble_art import (
     DECORATION,
     ICON,
@@ -157,6 +157,7 @@ PILL_SHINE = (103, 103)  # how much lighter a pill's top is (QColor.lighter): fi
 DECO_ROOM = DECORATION + 4.0  # kept free right of the text for the illustration
 DECO_GAP = 5.0  # between the last short line and the illustration below right
 MIN_TEXT = 40.0
+QWIDGETSIZE_MAX = (1 << 24) - 1  # Qt's limit for a widget's size
 SHADOW_LAYERS = 7
 SHADOW_DROP = 4.0  # the drop shadow sits this far below the cloud
 SENTENCE_ENDS = frozenset(".?!…")
@@ -629,7 +630,7 @@ class SpeechBubble(QWidget):
         self.chips = tuple(chips)
         self._text_rect = QRectF(PAD_X, PAD_TOP, text_w, text_h)
         self._body = QRectF(0, 0, math.ceil(width + 2 * PAD_X), math.ceil(y + PAD_BOTTOM))
-        self._resize()
+        # The window takes its new size in ``follow``, with its new place.
 
     def line_rects(self) -> list[QRectF]:
         """Each line of the message (its advance by the line pitch), in body
@@ -651,10 +652,20 @@ class SpeechBubble(QWidget):
     def _side(self) -> Side:
         return self.placement.side if self.placement is not None else Side.RIGHT
 
-    def _resize(self) -> None:
-        size = window_size(self.body_size(), self._side(), TAIL_OUT)
-        if (self.width(), self.height()) != (size.width, size.height):
-            self.setFixedSize(size.width, size.height)
+    def _set_geometry(self, rect: QRect) -> None:
+        """Size and place the window in one step. Resizing and moving one
+        after the other would show it, for a moment, at its new size in its
+        old place (a longer line on a bubble left of the character growing
+        over the character first)."""
+        if rect == self.geometry():
+            return
+        if rect.size() != self.size():
+            # Lift the fixed size first (that alone resizes nothing), so the
+            # new geometry is not clamped to the old size.
+            self.setMinimumSize(0, 0)
+            self.setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX)
+        self.setGeometry(rect)
+        self.setFixedSize(rect.size())  # its size already: only the limits
 
     # -- placement ----------------------------------------------------------------
 
@@ -673,9 +684,8 @@ class SpeechBubble(QWidget):
             self.placement.tail,
         )
         self.placement = placement
-        self._resize()
-        if (self.x(), self.y()) != (placement.position.x, placement.position.y):
-            self.move(placement.position.x, placement.position.y)
+        pos, size = placement.position, placement.size
+        self._set_geometry(QRect(pos.x, pos.y, size.width, size.height))
         if changed:
             self.update()
 

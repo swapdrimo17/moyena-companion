@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +19,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
-from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -245,6 +245,52 @@ def test_it_sits_beside_the_character_stays_on_screen_and_follows(qt: QApplicati
     assert bubble.placement is not None and bubble.placement.side.value == "below"
     assert bubble.placement.tip.y > 40 + 70
     assert bubble.y() >= 40 + 70 - TAIL_REACH
+    bubble.close()
+
+
+class GeometryLog(QObject):
+    """Where the window is, and how big, at each move and resize it gets."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list[QRect] = []
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802 (Qt API)
+        if event.type() in (QEvent.Type.Move, QEvent.Type.Resize) and isinstance(watched, QWidget):
+            self.seen.append(watched.geometry())
+        return False
+
+
+def test_size_and_position_change_in_one_step(qt: QApplication) -> None:
+    # Resizing and then moving (or the other way round) would show the
+    # bubble for a moment at its new size in the old place: on the left of
+    # the character, a longer line would first grow over the character.
+    bubble = SpeechBubble(animate=False)
+    log = GeometryLog()
+    bubble.installEventFilter(log)
+    anchor = Rect(1000, 500, 80, 70)
+    bubble.present("Hi!", anchor=anchor, areas=[AREA])
+    qt.processEvents()
+    assert bubble.placement is not None and bubble.placement.side.value == "left"
+    narrow = Rect(0, 24, 470, 720)
+    steps: list[Callable[[], None]] = [
+        lambda: bubble.present(
+            "Psst… 25 minutes already. Still at it?",
+            [(Reply.STILL_WORKING, "Still working"), (Reply.SKIP, "Skip")],
+            anchor=anchor,
+            areas=[AREA],
+        ),
+        lambda: bubble.follow(Rect(200, 500, 80, 70), [narrow]),  # no room beside: above
+        lambda: bubble.follow(Rect(100, 500, 80, 70), [AREA]),  # beside again
+    ]
+    for step in steps:
+        before = bubble.geometry()
+        log.seen.clear()
+        step()
+        qt.processEvents()
+        after = bubble.geometry()
+        assert after.size() != before.size() and after.topLeft() != before.topLeft()
+        assert log.seen and all(g == after for g in log.seen), (before, log.seen, after)
     bubble.close()
 
 
