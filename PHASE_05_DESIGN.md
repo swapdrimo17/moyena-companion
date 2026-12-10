@@ -10,7 +10,7 @@ Status: proposal, updated for the architect's Phase 5 brief.
 |---|---|---|
 | 5A | Appearance and expressions (sections 5.2, 5.3) | being built per the brief |
 | 5B | Movement (section 5.5) | being built per the brief |
-| 5C | Conversation: [CONVERSATION_ARCHITECTURE.md](CONVERSATION_ARCHITECTURE.md) | design only, awaiting architect review |
+| 5C | Proactive dialogue and conversation: [CONVERSATION_ARCHITECTURE.md](CONVERSATION_ARCHITECTURE.md) | design only (revision 3), awaiting architect review |
 | 5D | Voice (push-to-talk, spoken replies): [PUSH_TO_TALK_PROPOSAL.md](PUSH_TO_TALK_PROPOSAL.md) | proposal only, separate approval |
 
 ## 1. Where Phase 4 leaves us
@@ -62,7 +62,7 @@ Grow the INTERACTING mode, which is already reserved at priority 80:
 
 - Pet or poke: a long press or a double click, giving a different reaction from a click.
 - A small radial or context menu on the character itself: quiet, calm, pause, break now, and "what are you doing?". The last one shows the current behaviour in words, as a trust feature.
-- Short text bubbles with **fixed, local phrases** chosen by the same utility approach, for example a greeting variant or "back to it?" after a break. There is no generation and no network. *(These phrases become 5C's offline fallback, the `CannedProvider`.)*
+- Short text bubbles with **fixed, local phrases** chosen by the same utility approach, for example a greeting variant or "back to it?" after a break. There is no generation and no network. *(These phrases become 5C's predefined message catalogue, section 17 of the conversation design.)*
 
 ### 5.5 Movement (optional, behind a setting)
 
@@ -76,33 +76,15 @@ Rimo asked for this after the Phase 4 real-use hour: the ball rolling from the r
 
 `movement.py` already has the screen geometry this needs.
 
-### 5C Conversation (design only)
+### 5C Proactive dialogue and conversation (design only)
 
-The architect's brief added conversation to Phase 5 as a design. The full design is in [CONVERSATION_ARCHITECTURE.md](CONVERSATION_ARCHITECTURE.md). In short:
+The full design is in [CONVERSATION_ARCHITECTURE.md](CONVERSATION_ARCHITECTURE.md), revision 3. In short:
 
-- **Text chat.** A small focusable chat window, opened by the user. Replies appear in a plain-text speech bubble beside the character and stream in as they are generated. The user can stop a reply at any time. Drag, pause, hide or a new message cancels it.
-- **Structured replies as untrusted proposals.** Every reply is JSON with these fields:
-  - `expression`: one of the 12;
-  - `text`: 240 characters at most;
-  - `animation`: from a small allowlist, or none;
-  - `suggestion`: a closed list of app actions that do nothing until the user confirms, or none.
-
-  A validator, the transition table and the expression and behaviour rules each check the proposal. The model has no tools and can't touch the camera, privacy settings, modes, window position or anything outside the character.
-- **One new state, no new machine.** `CONVERSING` sits in the INTERACTING mode (priority 80), with rows in `transitions.TABLE`. Each turn is an `InteractionKind.REPLY` request in the existing ledger. Proactive greetings and break offers wait while a conversation is open.
-- **Providers.** One interface (streaming, cancel, timeouts) with four backends:
-  - canned local phrases;
-  - a local model in a child process;
-  - Apple's on-device Foundation Models;
-  - an opt-in OpenAI-compatible endpoint. It is off by default, needs per-endpoint consent, keeps its key in the Keychain, shows a visible indicator, and never takes over silently when local inference fails.
-- **Context.** Coarse, allowlisted words only: time of day, session length bucket, activity, the character's own state and a few user preferences. Nothing derived from the camera, no human-state estimates, no frames, landmarks, measurements, screen contents, app names, window titles or keystrokes.
-- **Local models on 8 GB, ranked:**
-  1. Apple Foundation Models, if available and within budget;
-  2. Qwen3.5-2B Q4_K_M (1.28 GB) on llama.cpp with the camera off, and Qwen3.5-0.8B (528 MB) with the camera on;
-  3. Llama 3.2 1B as the fallback.
-
-  Budgets: model ceiling 1.6 GB with the camera off (2.0 GB hard), 0.8 GB with it on (1.0 GB hard). First token 1.0 s or less (p50, warm). At least 15 tok/s. A memory-pressure gate refuses to load and falls back to canned replies. The camera is never switched off to make room.
-- **Logging.** No conversation text in logs at any level. History is in memory only: 6 turns, cleared on quit.
-- **Rollout.** Starts with a measurement spike on Rimo's Mac (5C.0), then UI and labelled predefined replies (5C.1), then the on-device provider (5C.2). The OpenAI-compatible endpoint (5C.3) and voice (Phase 5D) need separate approval.
+- **A proactive companion first, a chat window second.** Moyena speaks mainly through short, non-focus bubbles with expressions and animations, at moments the deterministic behaviour policy chooses: 25 and 60 minutes of continuous activity (configurable), a confirmed visual return, a resumed computer session, and extended inactivity. Bubbles may carry up to three answer buttons with fixed labels (for example Still working / Just browsing / Don't disturb). Messages say "active", never that the user is working or tired. An ignored bubble is not negative feedback.
+- **The policy decides, the model only words.** Whether and when Moyena speaks, which buttons appear and what they do are deterministic. A language model may only word a message the policy has authorised, or answer in the chat window. It never controls sensors, permissions, settings, movement or computer actions.
+- **Structured, validated proposals.** Every message has `text`, `expression`, an optional `animation` from an allowlist, and, for bubbles, `options` chosen only from the ids the policy supplied. A grounding pass rejects durations, habits or past interactions that are not in the context block. Proactive messages are validated whole before display and never streamed.
+- **Local Qwen only.** Qwen3.5-2B Q4_K_M with the camera off, Qwen3.5-0.8B with it on, in a child process with one model slot, a memory-pressure gate, lazy loading and bounded residency. If the model is unavailable, slow or refused memory, the predefined message is used. The camera is never turned off to make room. Apple Foundation Models and cloud providers are deferred.
+- **Rollout.** 5C.0 measurement spike; 5C.1 proactive bubbles with predefined messages and no language model; 5C.2 chat window and the local Qwen provider for both chat and bubbles. Persistent memory and habit learning follow as 6A to 6D, designed in MEMORY_AND_HABIT_LEARNING_DESIGN.md.
 
 **Voice** is the separate Phase 5D proposal, [PUSH_TO_TALK_PROPOSAL.md](PUSH_TO_TALK_PROPOSAL.md):
 
@@ -139,5 +121,5 @@ Building LLM integration, voice or microphone access, screen understanding, emot
 2. Whether the opt-in local behaviour log is acceptable.
 3. How often the character may roll across the screen, and whether it should be on by default (Rimo wants it; the Phase 4 hour said the current, still character does not distract).
 4. How long the real-use tuning period should be before tuning starts.
-5. Conversation (5C): the open questions in [CONVERSATION_ARCHITECTURE.md](CONVERSATION_ARCHITECTURE.md), section 23. The first ones to settle are provider order, camera-on behaviour and the suggestion list.
+5. Conversation (5C): the open questions in [CONVERSATION_ARCHITECTURE.md](CONVERSATION_ARCHITECTURE.md), section 23. The first ones to settle are proactive cold loads, the camera-on tier and the default bubble frequency.
 6. Voice (5D): whether it is wanted, and the approvals in [PUSH_TO_TALK_PROPOSAL.md](PUSH_TO_TALK_PROPOSAL.md), section 12.
