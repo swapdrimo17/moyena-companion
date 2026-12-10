@@ -128,7 +128,8 @@ class ControlMenu(QObject):
         on_end_do_not_disturb: Callable[[], None] | None,
     ) -> None:
         """A Check-ins submenu: what Moyena is doing about them now (a label),
-        how often (Off, Fewer, Normal), and ending "Don't disturb" early."""
+        how often (Off, Fewer, Normal), and ending "Quiet time" (the Don't
+        disturb reply) early."""
         self.check_in_actions: dict[str, QAction] = {}
         self.check_in_status_action: QAction | None = None
         self.end_dnd_action: QAction | None = None
@@ -155,7 +156,7 @@ class ControlMenu(QObject):
         self.check_in_actions["fewer"].setToolTip("Twice as long between proactive messages")
         if on_end_do_not_disturb is not None:
             menu.addSeparator()
-            self.end_dnd_action = QAction("End Don't Disturb", menu)
+            self.end_dnd_action = QAction("End Quiet Time", menu)
             self.end_dnd_action.triggered.connect(on_end_do_not_disturb)
             menu.addAction(self.end_dnd_action)
 

@@ -450,7 +450,7 @@ class MoyenaApp:
     def end_do_not_disturb(self) -> None:
         self.state.engine.policy.end_do_not_disturb()
         self._refresh_menu()
-        log.info("Don't disturb ended from the menu")
+        log.info("Quiet time (Don't disturb) ended from the menu")
 
     def check_in_status(self) -> str:
         """One line for the menu: what Moyena does about check-ins right now."""
@@ -460,7 +460,7 @@ class MoyenaApp:
         if self.state.quiet:
             return "Quiet Mode: no check-ins"
         if left > 0:
-            return f"Don't disturb: {math.ceil(left / 60)} min left"
+            return f"Quiet time: {math.ceil(left / 60)} min left"
         if level == "off":
             return "Check-ins: off"
         minutes = round(policy.config.check_in_after / 60)

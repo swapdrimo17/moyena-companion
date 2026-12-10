@@ -292,7 +292,7 @@ def test_clicking_an_option_answers_acknowledges_and_applies_feedback(app: Moyen
     policy = app.state.engine.policy
     assert policy.do_not_disturb_left(time.monotonic()) > 59 * 60
     assert not app.config.companion.quiet_mode  # nothing permanent
-    assert app.check_in_status().startswith("Don't disturb")
+    assert app.check_in_status() == "Quiet time: 60 min left"
     app.end_do_not_disturb()
     assert policy.do_not_disturb_left(time.monotonic()) == 0
 
@@ -410,6 +410,7 @@ def test_the_menu_shows_check_ins(app: MoyenaApp) -> None:
     assert app.state.engine.policy.config.frequency == "fewer"
     assert menu.check_in_status_action.text().endswith("(fewer)")
     assert menu.end_dnd_action is not None and not menu.end_dnd_action.isEnabled()
+    assert menu.end_dnd_action.text() == "End Quiet Time"
 
 
 def test_a_hello_after_a_quiet_stretch_ends_completed_once_read(app: MoyenaApp) -> None:
