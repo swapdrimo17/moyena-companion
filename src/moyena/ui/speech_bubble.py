@@ -706,7 +706,10 @@ class SpeechBubble(QWidget):
         self._mode = mode
         flags = bubble_flags(mode)
         if flags != self.windowFlags():
-            shown = self.isVisible()
+            # New flags hide the window (and hideEvent ends a running fade).
+            # Only a bubble that is really showing comes back; one on its way
+            # out stays gone.
+            shown = self.shown
             self.setWindowFlags(flags)
             if shown:
                 self.show()

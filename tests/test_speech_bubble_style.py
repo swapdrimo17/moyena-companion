@@ -45,7 +45,7 @@ from moyena.dialogue.catalogue import (
 from moyena.dialogue.feedback import Reply
 from moyena.dialogue.placement import Side
 from moyena.state.schema import Topic
-from moyena.ui import bubble_art
+from moyena.ui import bubble_art, overlay
 from moyena.ui.speech import Showing, tone_for
 from moyena.ui.speech_bubble import (
     CHIP_HEIGHT,
@@ -332,6 +332,28 @@ def test_closing_mid_animation_leaves_nothing_running(qt: QApplication) -> None:
     assert bubble.animating
     bubble.close()
     assert nothing_running(bubble)
+
+
+def test_a_window_mode_change_does_not_bring_a_fading_bubble_back(
+    qt: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(overlay, "IS_MACOS", True)  # the flags differ only on macOS
+    bubble = SpeechBubble()
+    bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA])
+    bubble.finish_motion()
+    bubble.dismiss()
+    assert bubble.isVisible() and not bubble.shown  # fading out
+    bubble.set_window_mode("floating")
+    qt.processEvents()
+    assert not bubble.isVisible() and not bubble.shown
+    assert nothing_running(bubble)
+    # A bubble that is showing is shown again with the new flags.
+    bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA])
+    bubble.finish_motion()
+    bubble.set_window_mode("always_visible")
+    qt.processEvents()
+    assert bubble.isVisible() and bubble.shown
+    bubble.close()
 
 
 def test_without_animation_it_hides_at_once(qt: QApplication) -> None:
