@@ -176,7 +176,7 @@ def click(reply: Reply | None) -> Action:
 
     def action(rig: Rig) -> None:
         bubble = rig.bubble
-        at = QPointF(16, 16) if reply is None else bubble.chip_center(reply)
+        at = bubble.text_center() if reply is None else bubble.chip_center(reply)
         if at is None or not bubble.isVisible():
             raise RuntimeError(f"nothing to click for {reply}")
         rig.clicks.append((QPointF(bubble.x() + at.x(), bubble.y() + at.y()), rig.clock.now))

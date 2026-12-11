@@ -49,7 +49,7 @@ from moyena.core.events import (
     PausedChanged,
     VisibilityChanged,
 )
-from moyena.dialogue.catalogue import REPLY_LABELS, Durations, LineChooser, render
+from moyena.dialogue.catalogue import REPLY_LABELS, Durations, LineChooser, lead_in, render
 from moyena.dialogue.feedback import Reply
 from moyena.state.policy import BehaviourPolicy
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
@@ -88,6 +88,11 @@ class Spoken:
     text: str
     expression: Expression
     replies: tuple[Reply, ...]
+    lead: str = ""  # the line's lead-in, from the catalogue (``Line.lead``)
+
+
+def _never() -> bool:
+    return False
 
 
 def _available_areas() -> Sequence[Rect]:
@@ -125,6 +130,8 @@ class SpeechController(QObject):
         on_dismiss: Callable[[], bool] | None = None,
         areas: Callable[[], Sequence[Rect]] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        calm: Callable[[], bool] = _never,
+        reduce_motion: Callable[[], bool] = _never,
     ) -> None:
         super().__init__()
         self._bus = bus
@@ -137,6 +144,11 @@ class SpeechController(QObject):
         self._on_dismiss = on_dismiss
         self._areas = areas or _available_areas
         self._clock = clock
+        # How the bubble moves: config.character.calm_mode, and the system's
+        # Reduce Motion setting (``moyena.ui.macos.reduce_motion_enabled``,
+        # kept current by the app).
+        self._calm = calm
+        self._reduce_motion = reduce_motion
         self.spoken: Spoken | None = None
         self.said = 0  # lines shown since start (diagnostics, demo)
         self._unsubscribe: list[Callable[[], None]] = []
@@ -182,19 +194,23 @@ class SpeechController(QObject):
             return
         line = self.chooser.choose(topic)
         text = render(line, self.durations())
+        lead = lead_in(line, text)
         rid = decision.request_id
         replies = line.replies
         if Reply.REMIND_LATER in replies and (rid is None or self._policy.reminders_left(rid) < 1):
             replies = tuple(r for r in replies if r is not Reply.REMIND_LATER)
         if decision.kind is DecisionKind.GREET:
             self._show(
-                Spoken(rid, Showing.GREETING, topic, text, line.expression, ()), linger(text)
+                Spoken(rid, Showing.GREETING, topic, text, line.expression, (), lead),
+                linger(text),
             )
         else:
             # An offer waits for an answer until the character's own deadline;
             # one that asks nothing (a hello) only needs reading time.
             timeout = None if replies else linger(text)
-            self._show(Spoken(rid, Showing.OFFER, topic, text, line.expression, replies), timeout)
+            self._show(
+                Spoken(rid, Showing.OFFER, topic, text, line.expression, replies, lead), timeout
+            )
         log.info(
             "Bubble #%s: %s (%s, %d option(s))",
             rid,
@@ -207,13 +223,21 @@ class SpeechController(QObject):
         self.spoken = spoken
         self.said += 1
         self._renderer.speech_expression = spoken.expression
+        if spoken.showing is not Showing.ACK:
+            # Moyena winds up as her words appear (she ignores it in quiet
+            # mode and under Reduce Motion). The two overlap by design.
+            self._renderer.reactions.wind_up()
+        self.bubble.calm = self._calm()
+        self.bubble.reduce_motion = self._reduce_motion()
         self.bubble.present(
             spoken.text,
             [(r, REPLY_LABELS[r]) for r in spoken.replies],
             anchor=self.anchor(),
             areas=self._areas(),
+            clear=self.click_area(),
             timeout=timeout,
             tone=tone_for(spoken.showing, spoken.topic),
+            lead=spoken.lead,
         )
         self._overlay.update()
 
@@ -238,9 +262,17 @@ class SpeechController(QObject):
             max(1, round(body.height())),
         )
 
+    def click_area(self) -> Rect:
+        """Where the character takes clicks (its body and the room it hops
+        into, ``CharacterRenderer.hit_rect``), in global coordinates, rounded
+        outwards. The bubble's window keeps clear of it."""
+        o = self._overlay
+        r = self._renderer.hit_rect(o.width(), o.height()).toAlignedRect()
+        return Rect(o.x() + r.x(), o.y() + r.y(), max(1, r.width()), max(1, r.height()))
+
     def follow(self) -> None:
         if self.bubble.isVisible():
-            self.bubble.follow(self.anchor(), self._areas())
+            self.bubble.follow(self.anchor(), self._areas(), self.click_area())
 
     def set_window_mode(self, mode: str) -> None:
         self.bubble.set_window_mode(mode)
@@ -257,6 +289,7 @@ class SpeechController(QObject):
         if not valid or not self._model.answer():
             self.hide("option no longer valid")
             return
+        self._renderer.reactions.answered(reply)  # her hop, nod or settle
         accepted = self._policy.feedback(spoken.request_id, reply, self._clock())
         log.info(
             "Bubble #%d answered: %s%s",
@@ -267,7 +300,15 @@ class SpeechController(QObject):
         ack = self.chooser.acknowledgement(reply)
         text = render(ack, self.durations())
         self._show(
-            Spoken(spoken.request_id, Showing.ACK, spoken.topic, text, ack.expression, ()),
+            Spoken(
+                spoken.request_id,
+                Showing.ACK,
+                spoken.topic,
+                text,
+                ack.expression,
+                (),
+                lead_in(ack, text),
+            ),
             ACK_SECONDS,
         )
         self._overlay.sync()  # the acknowledgement reaction

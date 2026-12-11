@@ -114,6 +114,8 @@ class OverlayWindow(QWidget):
     menu_requested = Signal(QPoint)
     position_changed = Signal()
 
+    _reacting = False  # Phase 5C.2: a reaction is drawn (set by ``sync``)
+
     def __init__(
         self,
         model: CharacterModel,
@@ -137,6 +139,8 @@ class OverlayWindow(QWidget):
         self._dragging = False
         self._watching_expose = False
         self._spaces_logged = False
+        # Phase 5C.2: a reaction raises the frame rate while it runs (no timer of its own).
+        renderer.reactions.on_change = self.sync
 
         self.setWindowTitle("Moyena")
         self.setWindowFlags(window_flags(window_mode))
@@ -238,6 +242,15 @@ class OverlayWindow(QWidget):
         state = self._model.update()
         self._update_motion(state)  # Phase 5B: start, settle or cancel a trip
         moving = self.locomotion.moving
+        # Phase 5C.2: no reaction while paused, hidden, held or asleep; one
+        # that was playing fades out within the settle frames below.
+        reactions = self._renderer.reactions
+        if not (self._animating and self.isVisible()) or state in (
+            CharacterState.DRAGGING,
+            CharacterState.SLEEPING,
+        ):
+            reactions.stop()
+        self._reacting = reactions.active()
         deadline = self._model.next_deadline()
         if deadline is not None:
             ms = max(0, int((deadline - time.monotonic()) * 1000) + 1)
@@ -268,6 +281,8 @@ class OverlayWindow(QWidget):
                 fast = True  # a hop moves as much as a click reaction
             if moving:
                 fast = True  # Phase 5B: the window itself moves each frame
+            if self._reacting:
+                fast = True  # Phase 5C.2: back to the state's own rate when it ends
             interval = self._active_interval if fast else self._idle_interval
             if not self._frame_timer.isActive() or self._frame_timer.interval() != interval:
                 self._frame_timer.start(interval)
@@ -340,6 +355,8 @@ class OverlayWindow(QWidget):
         if self.locomotion.moving:
             self._step_motion()  # Phase 5B
         self.update()
+        if self._reacting and not self._renderer.reactions.active():
+            self.sync()  # Phase 5C.2: the reaction ended; this frame draws its rest
 
     def _settle_frame(self) -> None:
         self.update()

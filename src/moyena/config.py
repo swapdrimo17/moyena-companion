@@ -411,7 +411,7 @@ def to_toml(config: Config) -> str:
         "# Check in after this many minutes of continuous computer activity (5 to 120).",
         "# Activity is input on the computer; it is not taken to mean you are working.",
         f"check_in_minutes = {c.check_in_minutes}",
-        '# How long "Don\'t disturb" on a bubble keeps Moyena quiet (10 to 480).',
+        '# How long "Quiet time" on a bubble keeps Moyena quiet (10 to 480).',
         "# It lasts for this session only and never changes a setting.",
         f"do_not_disturb_minutes = {c.do_not_disturb_minutes}",
         '# How soon "Remind me later" offers the break again (5 to 60).',

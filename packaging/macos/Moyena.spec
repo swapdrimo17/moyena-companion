@@ -14,12 +14,15 @@ ROOT = os.path.abspath(os.path.join(SPECPATH, "..", ".."))
 VERSION = os.environ.get("MOYENA_VERSION", "0.1.0")
 
 mp_datas, mp_binaries, mp_hidden = collect_all("mediapipe")
+# The speech bubble's fonts (Fraunces for the message, Nunito for the answers;
+# both SIL Open Font License, each with its licence): the whole fonts folder.
+fonts = (os.path.join(ROOT, "src", "moyena", "assets", "fonts"), "moyena/assets/fonts")
 
 a = Analysis(
     [os.path.join(SPECPATH, "launch.py")],
     pathex=[os.path.join(ROOT, "src")],
     binaries=mp_binaries,
-    datas=mp_datas,
+    datas=[*mp_datas, fonts],
     hiddenimports=mp_hidden,
     excludes=["tkinter", "matplotlib.tests", "numpy.tests", "PySide6.QtWebEngineCore"],
     noarchive=False,

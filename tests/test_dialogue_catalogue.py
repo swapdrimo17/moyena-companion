@@ -21,6 +21,7 @@ from moyena.dialogue.catalogue import (
     Line,
     LineChooser,
     duration_phrase,
+    lead_in,
     plain_text,
     render,
 )
@@ -282,6 +283,28 @@ def test_the_longest_settings_still_fit() -> None:
     }
     longest = max(len(render(x, LONGEST)) for _k, x in [*ALL_LINES, *ALL_ACKS])
     assert longest <= MAX_LINE
+
+
+@pytest.mark.parametrize(("key", "line"), [*ALL_LINES, *ALL_ACKS], ids=lambda x: str(x)[:40])
+def test_lead_ins_are_how_the_line_starts(key: object, line: Line) -> None:
+    """A lead-in is data, never guessed: a few plain words that start the
+    line exactly (before a space), with no placeholder."""
+    if not line.lead:
+        assert lead_in(line, render(line, Durations())) == ""
+        return
+    assert line.text.startswith(line.lead + " "), line
+    assert "{" not in line.lead and len(line.lead) <= 22 and len(line.lead.split()) <= 3
+    assert line.lead == plain_text(line.lead)
+    for durations in (Durations(), Durations(check_in=480, session=480, snooze=480, quiet=480)):
+        assert lead_in(line, render(line, durations)) == line.lead
+
+
+def test_some_lines_of_every_kind_have_a_lead_in() -> None:
+    for lines in [*CATALOGUE.values(), *ACKNOWLEDGEMENTS.values()]:
+        assert sum(1 for x in lines if x.lead) <= len(lines) // 2 + 1
+    for topic in CATALOGUE:
+        assert any(x.lead for x in CATALOGUE[topic]), topic
+    assert lead_in(Line("Hehe, okay.", Expression.HAPPY, lead="Hehe,"), "Okay.") == ""
 
 
 def test_duration_phrases() -> None:

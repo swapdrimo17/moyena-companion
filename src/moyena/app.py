@@ -31,6 +31,7 @@ from moyena.core.events import (
     CharacterState,
     PausedChanged,
     QuitRequested,
+    ReduceMotionChanged,
     VisibilityChanged,
 )
 from moyena.core.lifecycle import Lifecycle
@@ -43,10 +44,12 @@ from moyena.state.schema import ActivityState, ComputerState
 from moyena.ui.diagnostics import DiagnosticsPanel
 from moyena.ui.macos import (
     IS_MACOS,
+    DisplayOptionsWatcher,
     LaunchFocusGuard,
     SwitchWatcher,
     make_accessory_app,
     prepare_qt_environment,
+    reduce_motion_enabled,
 )
 from moyena.ui.overlay import OverlayWindow
 from moyena.ui.perception_controller import (
@@ -106,7 +109,7 @@ class MoyenaApp:
         self.bus = EventBus()
         self.lifecycle = Lifecycle(self.bus)
         self.model = self._create_model()
-        self.renderer = CharacterRenderer(skin_named(self.config.character.skin))  # Phase 5A
+        self.renderer = self._create_renderer()
 
         qt_app.setQuitOnLastWindowClosed(False)
         qt_app.setApplicationName("Moyena")
@@ -193,7 +196,14 @@ class MoyenaApp:
         )
         reactions.attach()
         speech = SpeechController(
-            self.bus, self.model, policy, self.overlay, self.renderer, on_dismiss=self.dismiss_offer
+            self.bus,
+            self.model,
+            policy,
+            self.overlay,
+            self.renderer,
+            on_dismiss=self.dismiss_offer,
+            calm=lambda: self.config.character.calm_mode,
+            reduce_motion=lambda: self._reduce_motion,
         )
         speech.attach()
         reactions.on_presented = speech.present
@@ -210,6 +220,18 @@ class MoyenaApp:
         model.set_preferences(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
         log.info("Character seed %d", model.seed)  # quote it in bug reports
         return model
+
+    def _create_renderer(self) -> CharacterRenderer:
+        # The system's Reduce Motion setting, read once here and again when
+        # it changes (``refresh_reduce_motion``); never per frame.
+        self._reduce_motion = reduce_motion_enabled()
+        renderer = CharacterRenderer(skin_named(self.config.character.skin))  # Phase 5A
+        renderer.set_motion_preferences(  # Phase 5C.2: Moyena's reactions
+            calm=self.config.character.calm_mode,
+            reduced=self._reduce_motion,
+            quiet=self.config.companion.quiet_mode,
+        )
+        return renderer
 
     def _create_overlay(self) -> OverlayWindow:
         overlay = OverlayWindow(
@@ -279,6 +301,7 @@ class MoyenaApp:
         self.overlay.set_animating(self.lifecycle.is_active)
         self._refresh_menu()
         self._watch_switches()
+        self._watch_display_options()
         log.info("Moyena started at (%d, %d)", self.overlay.x(), self.overlay.y())
 
     def run(self, on_started: Callable[[], None] | None = None) -> int:
@@ -355,12 +378,14 @@ class MoyenaApp:
             self.speech.hide("quiet mode")  # a greeting's words too
         if self.model.set_context(quiet=self.state.quiet):
             self.overlay.sync()
+        self.renderer.set_motion_preferences(quiet=self.state.quiet)
         self._save_preferences(quiet_mode=self.state.quiet)
 
     def toggle_calm(self) -> None:
         calm = not self.config.character.calm_mode
         if self.model.set_context(calm=calm):
             self.overlay.sync()
+        self.renderer.set_motion_preferences(calm=calm)
         self.menu.refresh_calm(calm)
         self.config = self.config.with_character(calm_mode=calm)
         self._save_config_now("calm mode")
@@ -450,7 +475,7 @@ class MoyenaApp:
     def end_do_not_disturb(self) -> None:
         self.state.engine.policy.end_do_not_disturb()
         self._refresh_menu()
-        log.info("Don't disturb ended from the menu")
+        log.info("Quiet time (Don't disturb) ended from the menu")
 
     def check_in_status(self) -> str:
         """One line for the menu: what Moyena does about check-ins right now."""
@@ -460,7 +485,7 @@ class MoyenaApp:
         if self.state.quiet:
             return "Quiet Mode: no check-ins"
         if left > 0:
-            return f"Don't disturb: {math.ceil(left / 60)} min left"
+            return f"Quiet time: {math.ceil(left / 60)} min left"
         if level == "off":
             return "Check-ins: off"
         minutes = round(policy.config.check_in_after / 60)
@@ -587,6 +612,36 @@ class MoyenaApp:
             self._arrival_retry.start()  # still mid-swipe: try again in a moment
         else:
             log.info("No arrival jump after a switch: %s", reason)
+
+    # -- Reduce Motion ---------------------------------------------------
+
+    @property
+    def reduce_motion(self) -> bool:
+        """The system's Reduce Motion setting (False off macOS). Moyena's
+        reactions then change the face only, with no body movement."""
+        return self._reduce_motion
+
+    def refresh_reduce_motion(self) -> bool:
+        """Read the setting again; on a change apply it and publish
+        ``ReduceMotionChanged``. True if it changed."""
+        enabled = reduce_motion_enabled()
+        if enabled == self._reduce_motion:
+            return False
+        self._reduce_motion = enabled
+        self.renderer.set_motion_preferences(reduced=enabled)
+        log.info("Reduce Motion %s", "on" if enabled else "off")
+        self.bus.publish(ReduceMotionChanged(enabled))
+        return True
+
+    def _watch_display_options(self) -> None:
+        """Re-read Reduce Motion when macOS says the accessibility display
+        options changed and, as a fallback, whenever Moyena becomes active
+        (its menu opens)."""
+        self.qt.applicationStateChanged.connect(lambda _s: self.refresh_reduce_motion())
+        self.display_options = DisplayOptionsWatcher(self.refresh_reduce_motion)
+        if QGuiApplication.platformName() == "cocoa" and not self.display_options.start():
+            log.warning("Not watching for Reduce Motion changes; read at start and on activation")
+        self.lifecycle.add_shutdown_hook("stop display options watcher", self.display_options.stop)
 
     # -- event handlers --------------------------------------------------
 

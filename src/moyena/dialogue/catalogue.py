@@ -19,9 +19,10 @@ Rules the lines keep (``tests/test_dialogue_catalogue.py`` checks them):
   A quiet computer is not proof that anyone left, so only a camera-confirmed
   return (``GREET_RETURN``) says "welcome back". No line says what the user
   is doing or how well.
-* Promises that hold. "I'll stay quiet" only answers Don't disturb (which
-  holds everything proactive for ``{quiet}``); "I'll ask again" only answers
-  Remind me later (offered only while a re-offer is left).
+* Promises that hold. "I'll stay quiet" only answers Don't disturb (shown
+  as "Quiet time" on the bubble; it holds everything proactive for
+  ``{quiet}``); "I'll ask again" only answers Remind me later (offered only
+  while a re-offer is left).
 * Numbers only from settings. No line has a digit or a number word; every
   duration is a placeholder the app fills from its own configuration, and a
   topic may use only the one it has: ``{minutes}`` (check-in threshold) for
@@ -33,6 +34,10 @@ Rules the lines keep (``tests/test_dialogue_catalogue.py`` checks them):
   two playful sounds ("psst", "hehe") per topic, no emoji.
 * Short: a line fits a small bubble (``MAX_LINE``, with the longest
   durations the settings allow), a label a small button.
+* Lead-ins are data. A line may mark its opening interjection (``lead``:
+  "Psst\u2026", "Hi again.", "Hehe,") for the bubble to set apart; it is
+  exactly how the text starts, a few words ending before a space, with no
+  placeholder. The bubble never guesses one from the text.
 * Plain text only. The bubble draws text literally; markup is not markup.
   The only character outside ASCII is the ellipsis.
 * No line is said twice in a row (``LineChooser``).
@@ -64,12 +69,15 @@ class Line:
     text: str  # may hold {minutes}, {duration}, {snooze} or {quiet} (see above)
     expression: Expression
     replies: tuple[Reply, ...] = ()
+    # The line's lead-in ("Psst\u2026", "Hehe,"), if it has one: exactly how
+    # the text starts, drawn in the bubble's accent (``lead_in``).
+    lead: str = ""
 
 
 REPLY_LABELS: dict[Reply, str] = {
     R.STILL_WORKING: "Still working",
     R.JUST_BROWSING: "Just browsing",
-    R.DONT_DISTURB: "Don't disturb",
+    R.DONT_DISTURB: "Quiet time",  # the Don't disturb reply (Reply.DONT_DISTURB)
     R.TAKE_BREAK: "Take a break",
     R.REMIND_LATER: "Remind me later",
     R.SKIP: "Skip",
@@ -88,37 +96,37 @@ CATALOGUE: dict[Topic, tuple[Line, ...]] = {
         Line("There you are!", E.EXCITED),
         Line("I saved your spot. Welcome back.", E.PLAYFUL),
         Line("Look who's here. Hi again.", E.PLAYFUL),
-        Line("Hello, hello. Good to see you.", E.HAPPY),
+        Line("Hello, hello. Good to see you.", E.HAPPY, lead="Hello, hello."),
         Line("Yay, company again.", E.EXCITED),
-        Line("Hi again. I was just daydreaming.", E.THINKING),
-        Line("Hi, hi. Missed you a little.", E.PLAYFUL),
+        Line("Hi again. I was just daydreaming.", E.THINKING, lead="Hi again."),
+        Line("Hi, hi. Missed you a little.", E.PLAYFUL, lead="Hi, hi."),
     ),
     # Unlocked or woke after a while. Nobody is said to have left, and the
     # camera may be off, so nothing is "seen".
     Topic.GREET_RESUMED: (
         Line("Hello again!", E.HAPPY),
-        Line("Oh, hi! Ready when you are.", E.HAPPY),
+        Line("Oh, hi! Ready when you are.", E.HAPPY, lead="Oh, hi!"),
         Line("Hi there.", E.PLAYFUL),
         Line("Oh, we're up and running. Hi!", E.SURPRISED),
-        Line("Hey, hey. Good to have company.", E.HAPPY),
+        Line("Hey, hey. Good to have company.", E.HAPPY, lead="Hey, hey."),
         Line("Lights on again. Hello.", E.PLAYFUL),
         Line("I had a little nap. Hello.", E.SLEEPY),
         Line("Right where we left off? Hi.", E.CURIOUS),
         Line("Hello, friend. I'm right here.", E.HAPPY),
-        Line("Ta-da, still here. Hi.", E.PLAYFUL),
+        Line("Ta-da, still here. Hi.", E.PLAYFUL, lead="Ta-da,"),
     ),
     # Active for ``check_in_after``. A question, never a statement of work.
     Topic.CHECK_IN_ACTIVE: (
-        Line("Psst\u2026 still at it?", E.CURIOUS, _CHECK),
+        Line("Psst\u2026 still at it?", E.CURIOUS, _CHECK, lead="Psst\u2026"),
         Line("How's it going over there?", E.HAPPY, _CHECK),
         Line("{minutes} already! Still working?", E.SURPRISED, _CHECK),
         Line("Just checking in. All good?", E.NEUTRAL, _CHECK),
         Line("It's been {minutes}. Still working, or just browsing?", E.CURIOUS, _CHECK),
-        Line("Knock knock. Still busy with something?", E.PLAYFUL, _CHECK),
+        Line("Knock knock. Still busy with something?", E.PLAYFUL, _CHECK, lead="Knock knock."),
         Line("That's {minutes} of clicks and keys. Still going?", E.PLAYFUL, _CHECK),
         Line("Quick hello after {minutes}. Still working?", E.HAPPY, _CHECK),
         Line("Sorry to pop in. Everything okay?", E.CURIOUS, _CHECK),
-        Line("Time check: {minutes} so far. Carrying on?", E.THINKING, _CHECK),
+        Line("Time check: {minutes} so far. Carrying on?", E.THINKING, _CHECK, lead="Time check:"),
     ),
     # Input again after a long quiet stretch. Reading looks the same, so no
     # "welcome back" and no "where were you". Rarer: fewer variants.
@@ -127,21 +135,23 @@ CATALOGUE: dict[Topic, tuple[Line, ...]] = {
         Line("Oh, hi. The computer was quiet for a bit.", E.PLAYFUL),
         Line("Hi. I kept your spot warm.", E.HAPPY),
         Line("Oh! Hello there.", E.SURPRISED),
-        Line("Hey, hi. I was just humming to myself.", E.PLAYFUL),
-        Line("Mm, I nearly dozed off. Hi!", E.SLEEPY),
-        Line("Hi again. I've been counting clouds.", E.THINKING),
-        Line("Hello, hello. I'm still here.", E.HAPPY),
+        Line("Hey, hi. I was just humming to myself.", E.PLAYFUL, lead="Hey, hi."),
+        Line("Mm, I nearly dozed off. Hi!", E.SLEEPY, lead="Mm,"),
+        Line("Hi again. I've been counting clouds.", E.THINKING, lead="Hi again."),
+        Line("Hello, hello. I'm still here.", E.HAPPY, lead="Hello, hello."),
     ),
     # Active for ``session_limit``: an offer, never a verdict on the user.
     Topic.BREAK_SESSION: (
-        Line("A little breather? It's been {duration}.", E.CURIOUS, _BREAK),
+        Line(
+            "A little breather? It's been {duration}.", E.CURIOUS, _BREAK, lead="A little breather?"
+        ),
         Line("How about a tiny stretch?", E.PLAYFUL, _BREAK),
         Line("Want to pause for a moment?", E.THINKING, _BREAK),
         Line("{duration} already! Want a little break?", E.SURPRISED, _BREAK),
         Line("That's {duration} of screen time. Break, maybe?", E.HAPPY, _BREAK),
         Line("Maybe stand up and wiggle a bit?", E.PLAYFUL, _BREAK),
         Line("{duration} went by. Fancy a short pause?", E.THINKING, _BREAK),
-        Line("Psst. Want to step away for a bit?", E.CURIOUS, _BREAK),
+        Line("Psst. Want to step away for a bit?", E.CURIOUS, _BREAK, lead="Psst."),
         Line("Good moment for a water refill?", E.HAPPY, _BREAK),
         Line("Shall we look out a window together?", E.CURIOUS, _BREAK),
     ),
@@ -154,17 +164,19 @@ CATALOGUE: dict[Topic, tuple[Line, ...]] = {
         Line("Pause for a sip of water?", E.HAPPY, _BREAK),
         Line("A tiny stretch, maybe?", E.PLAYFUL, _BREAK),
         Line("Shall we take a quiet moment?", E.THINKING, _BREAK),
-        Line("Psst. Break, anyone?", E.PLAYFUL, _BREAK),
+        Line("Psst. Break, anyone?", E.PLAYFUL, _BREAK, lead="Psst."),
     ),
     # The user asked to be reminded. When the reminder comes depends on the
     # policy, so no time is named. Rarer: fewer variants.
     Topic.BREAK_REMINDER: (
-        Line("Here's your reminder: a little break?", E.CURIOUS, _BREAK),
+        Line(
+            "Here's your reminder: a little break?", E.CURIOUS, _BREAK, lead="Here's your reminder:"
+        ),
         Line("Reminder time! Ready for a short break?", E.HAPPY, _BREAK),
         Line("As promised, I'm back. Break now?", E.PLAYFUL, _BREAK),
-        Line("Knock knock. It's your break reminder.", E.PLAYFUL, _BREAK),
+        Line("Knock knock. It's your break reminder.", E.PLAYFUL, _BREAK, lead="Knock knock."),
         Line("Okay, later is now. Little break?", E.HAPPY, _BREAK),
-        Line("Ding! That's the reminder you asked for.", E.EXCITED, _BREAK),
+        Line("Ding! That's the reminder you asked for.", E.EXCITED, _BREAK, lead="Ding!"),
         Line("You said later, so here I am. Break time?", E.CURIOUS, _BREAK),
     ),
 }
@@ -175,11 +187,11 @@ CATALOGUE: dict[Topic, tuple[Line, ...]] = {
 ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
     R.STILL_WORKING: (
         Line("Got it. Carry on!", E.HAPPY),
-        Line("Hehe, okay. I'll be right here.", E.PLAYFUL),
+        Line("Hehe, okay. I'll be right here.", E.PLAYFUL, lead="Hehe,"),
         Line("Gotcha. I'll keep you company.", E.HAPPY),
         Line("Alright, go get 'em.", E.EXCITED),
         Line("Okay. Good luck with it.", E.HAPPY),
-        Line("Cool cool. I'll just sit here.", E.PLAYFUL),
+        Line("Cool cool. I'll just sit here.", E.PLAYFUL, lead="Cool cool."),
         Line("Thanks for letting me know.", E.NEUTRAL),
         Line("Righto. Back to it, then.", E.HAPPY),
         Line("Understood. Cheering from the corner.", E.EXCITED),
@@ -188,7 +200,7 @@ ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
         Line("Enjoy!", E.PLAYFUL),
         Line("Have fun!", E.HAPPY),
         Line("Happy browsing.", E.HAPPY),
-        Line("Ooh, nice. Browse away.", E.EXCITED),
+        Line("Ooh, nice. Browse away.", E.EXCITED, lead="Ooh, nice."),
         Line("Okay, wander freely.", E.PLAYFUL),
         Line("Sounds nice. I'll hang out here.", E.HAPPY),
         Line("Fair enough. I'll be here.", E.NEUTRAL),
@@ -198,7 +210,7 @@ ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
     R.DONT_DISTURB: (
         Line("No worries. I'll stay quiet.", E.SLEEPY),
         Line("Okay, I'll stay quiet for {quiet}.", E.NEUTRAL),
-        Line("Shh. Quiet for {quiet}.", E.SLEEPY),
+        Line("Shh. Quiet for {quiet}.", E.SLEEPY, lead="Shh."),
         Line("Got it. Not a peep for {quiet}.", E.PLAYFUL),
         Line("Zipping my lips for {quiet}.", E.PLAYFUL),
         Line("Understood. I'll be very quiet.", E.NEUTRAL),
@@ -210,7 +222,7 @@ ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
         Line("Enjoy your break!", E.HAPPY),
         Line("Good idea. See you soon.", E.HAPPY),
         Line("Go stretch. I'll guard the desktop!", E.EXCITED),
-        Line("Yay, break time.", E.EXCITED),
+        Line("Yay, break time.", E.EXCITED, lead="Yay,"),
         Line("Take your time. I'll be here.", E.HAPPY),
         Line("Nice. The desktop's in good hands.", E.PLAYFUL),
         Line("Off you go. I'll hold the fort.", E.PLAYFUL),
@@ -221,7 +233,7 @@ ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
     R.REMIND_LATER: (
         Line("Sure, I'll ask again in {snooze}.", E.HAPPY),
         Line("Okay, in {snooze} then.", E.NEUTRAL),
-        Line("Deal! See you in {snooze}.", E.HAPPY),
+        Line("Deal! See you in {snooze}.", E.HAPPY, lead="Deal!"),
         Line("No problem. I'll check back in {snooze}.", E.HAPPY),
         Line("Got it. Back in {snooze}.", E.PLAYFUL),
         Line("Noted. Setting a little timer for {snooze}.", E.THINKING),
@@ -294,6 +306,13 @@ def plain_text(text: str, limit: int = 160) -> str:
     if len(text) > limit:
         text = text[: limit - 1].rstrip() + "\u2026"
     return text
+
+
+def lead_in(line: Line, text: str) -> str:
+    """The lead-in of ``line`` as it starts its rendered ``text`` (``render``),
+    or "" when it has none (or the text no longer starts with it)."""
+    lead = plain_text(line.lead)
+    return lead if lead and text.startswith(lead + " ") else ""
 
 
 def render(line: Line, durations: Durations) -> str:

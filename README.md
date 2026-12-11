@@ -146,3 +146,14 @@ License 2.0 according to its model card. It is downloaded by
 `scripts/fetch_model.py`, verified against a pinned SHA-256, and not stored in
 this repository. Only the landmark and transform outputs are used; the
 expression ("blendshape") output is switched off.
+
+## Bundled fonts
+
+The speech bubble's message uses Fraunces (variable: weight, optical size,
+SOFT and WONK, from the Google Fonts repository), copyright 2018 The
+Fraunces Project Authors, under the SIL Open Font License 1.1; the font file
+and its licence are in `src/moyena/assets/fonts/fraunces/`. Its answers use
+Nunito (variable weight), copyright 2014 The Nunito Project Authors, also
+under the SIL Open Font License 1.1, in `src/moyena/assets/fonts/`. Both ship
+with the package; if one cannot be loaded, the bubble falls back to a system
+serif (the message) or a rounded system font (the answers).
