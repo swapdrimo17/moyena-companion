@@ -14,7 +14,8 @@ ROOT = os.path.abspath(os.path.join(SPECPATH, "..", ".."))
 VERSION = os.environ.get("MOYENA_VERSION", "0.1.0")
 
 mp_datas, mp_binaries, mp_hidden = collect_all("mediapipe")
-# The speech bubble's font (Nunito, SIL Open Font License, with its licence).
+# The speech bubble's fonts (Fredoka, and Nunito as its fallback; both SIL Open
+# Font License, each with its licence): the whole fonts folder.
 fonts = (os.path.join(ROOT, "src", "moyena", "assets", "fonts"), "moyena/assets/fonts")
 
 a = Analysis(

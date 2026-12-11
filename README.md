@@ -147,10 +147,12 @@ License 2.0 according to its model card. It is downloaded by
 this repository. Only the landmark and transform outputs are used; the
 expression ("blendshape") output is switched off.
 
-## Bundled font
+## Bundled fonts
 
-The speech bubble's text uses Nunito (variable weight, from the Google Fonts
-repository), copyright 2014 The Nunito Project Authors, under the SIL Open
-Font License 1.1. The font file and its licence are in
-`src/moyena/assets/fonts/` and ship with the package; if the font cannot be
-loaded, the bubble falls back to a rounded system font.
+The speech bubble's text uses Fredoka (variable weight, from the Google Fonts
+repository), copyright 2016 The Fredoka Project Authors, under the SIL Open
+Font License 1.1; the font file and its licence are in
+`src/moyena/assets/fonts/fredoka/`. Nunito (variable weight), copyright 2014
+The Nunito Project Authors, also under the SIL Open Font License 1.1, is kept
+as its fallback, in `src/moyena/assets/fonts/`. Both ship with the package; if
+neither can be loaded, the bubble falls back to a rounded system font.
