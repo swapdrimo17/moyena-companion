@@ -37,14 +37,15 @@ uv run python scripts/fetch_model.py   # once: downloads and verifies the face m
 uv run moyena
 ```
 
-Right-click the character, or use the menu bar icon, for the camera, appearance, movement and quiet settings. Linux and Windows work for development; the always-on-top behaviour is tuned for macOS.
+Right-click the character, or use the menu bar icon, for the camera, appearance, movement and quiet settings. Linux works for development, and Windows does too without the camera; the always-on-top behaviour is tuned for macOS.
 
 ## Privacy
 
 - **The camera is off at every launch.** It turns on only when you choose *Turn Camera On*, and a green dot shows while it is in use.
-- **Frames never leave memory.** Camera frames are never saved, recorded or sent. Moyena does not identify people, estimate emotions or build a face profile. Measurements such as blink rate stay in memory and are forgotten when you turn the camera off. A log on your Mac (`~/Library/Logs/Moyena`) records state changes by category only, such as when you stepped away, never a measurement; it is never sent anywhere.
-- **One network caveat: MediaPipe.** Moyena's own code makes no network calls while it runs. The MediaPipe library it uses for face landmarks sends performance and usage metrics (not images) to Google, as [its own notice](https://pypi.org/project/mediapipe/) says. It is loaded only when you turn the camera on, so with the camera off nothing is sent. The one download at setup is the face model, verified against a pinned SHA-256.
-- **No microphone, screen recording or accessibility access.** Activity comes from one system idle-time number; keystrokes, documents, app names and browser history are never read.
+- **Frames never leave memory.** Camera frames are never saved, recorded or sent. Moyena does not identify people, estimate emotions or build a face profile. Measurements such as blink rate stay in memory and are forgotten when you turn the camera off. A log on your Mac (`~/Library/Logs/Moyena`) records events with their times, such as when you stepped away, switched app (not which one) or showed signs of tiredness. It holds no images and no eye, blink or head measurements, and Moyena never sends it. Delete the folder to clear it, or start with `--no-log-file`.
+- **Face tracking has no network access.** Google's MediaPipe library, which finds the face landmarks, tries to send performance and usage metrics (not images) to Google, as [its own notice](https://pypi.org/project/mediapipe/) says. Moyena therefore runs it in a separate process, and macOS refuses that process's own network connections (Apple's App Sandbox). In three camera sessions of 10 to 15 minutes, with the packaged app and the version run from source, MediaPipe's upload attempts were refused and no traffic was seen from Moyena or the face-tracking process, checked about once a second. This stops the library's own uploads; it is not a promise about code written to get around the sandbox. If the isolation cannot be set up, the camera stays off. [How it works](docs/architecture.md).
+- **Moyena itself sends nothing.** Its own code contacts no server. Setup downloads Python, the packages and the face model, which is checked against a pinned SHA-256.
+- **No microphone, screen recording or accessibility access.** Activity comes from how long the Mac has been idle, whether it is locked or asleep, and the fact that you switched app or desktop. Keystrokes, documents, app names and browser history are never read.
 - **The camera only nudges.** It can prompt a greeting or a break offer. Expressions and movement come from the character's own behaviour.
 
 ## How it works
