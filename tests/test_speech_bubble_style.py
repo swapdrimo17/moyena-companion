@@ -376,6 +376,64 @@ def test_a_bridge_sliding_along_the_side_relights_only_its_patch(qt: QApplicatio
     bubble.close()
 
 
+def _settled_bubble(qt: QApplication, anchor: Rect) -> tuple[SpeechBubble, PaintCounter]:
+    bubble = SpeechBubble(animate=False)
+    bubble.set_dark(False)
+    bubble.present(LINE, CHECK_IN, anchor=anchor, areas=[AREA], tone=BubbleTone.CHECK_IN)
+    for _ in range(5):
+        qt.processEvents()  # its first paint
+    counter = PaintCounter()
+    bubble.installEventFilter(counter)
+    return bubble, counter
+
+
+def test_following_the_character_only_moves_the_window(qt: QApplication) -> None:
+    # The bubble follows Moyena on every move of hers: a window that only
+    # moved (same size, side and bridge) is not repainted, and neither its
+    # jelly, its bridge nor its mask is worked out again.
+    bubble, counter = _settled_bubble(qt, Rect(300, 400, 80, 70))
+    first = bubble.placement
+    assert first is not None
+    renders = (bubble.backdrop_renders, bubble.bridge_renders, bubble.mask_builds)
+    mask, bridge = bubble.mask(), bubble.bridge()
+    for i in range(1, 241):
+        bubble.follow(Rect(300 + i, 400 + i % 7, 80, 70), [AREA])
+        qt.processEvents()
+        p = bubble.placement
+        assert p is not None and p.side is first.side and p.size == first.size
+        assert bubble.pos() == QPoint(first.position.x + i, first.position.y + i % 7)
+        assert bubble.bridge() == bridge
+    assert counter.paints == 0
+    assert (bubble.backdrop_renders, bubble.bridge_renders, bubble.mask_builds) == renders
+    assert bubble.mask() == mask
+    bubble.close()
+
+
+def test_a_bridge_sliding_along_the_edge_repaints_only_when_it_moves(qt: QApplication) -> None:
+    # Held at the top of the screen while Moyena bobs up and down, the
+    # window stays put and its bridge slides: a repaint (and a bridge patch
+    # and mask patch) on each step where the bridge moved, none otherwise.
+    bubble, counter = _settled_bubble(qt, Rect(200, 28, 80, 70))
+    renders = (bubble.backdrop_renders, bubble.bridge_renders, bubble.mask_builds)
+    moved = still = 0
+    for i in range(1, 241):
+        before, paints = bubble.bridge(), counter.paints
+        bubble.follow(Rect(200, 28 + i % 40, 80, 70), [AREA])
+        qt.processEvents()
+        if bubble.bridge() != before:
+            moved += 1
+            assert counter.paints == paints + 1, i
+        else:
+            still += 1
+            assert counter.paints == paints, i
+    assert moved >= 40 and still >= 40  # both kinds of step happened
+    assert counter.paints == moved
+    assert bubble.backdrop_renders == renders[0]  # the slab is never lit again
+    assert bubble.bridge_renders == renders[1] + moved
+    assert bubble.mask_builds == renders[2] + moved
+    bubble.close()
+
+
 def test_a_cold_bubble_is_built_quickly(qt: QApplication) -> None:
     # The slow part (lighting the jelly at 2x) is done once per bubble. A
     # generous bound for a slow test machine; the previews report the real

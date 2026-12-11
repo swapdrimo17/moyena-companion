@@ -42,7 +42,9 @@ of it by working out only the patch around the bridge again, so a bridge
 sliding along the edge (the bubble held at a screen edge while the
 character moves) is cheap. The mask is split the same way. A paint is that
 pixmap, the answer drops and the text. It repaints only when its content
-changes, the pointer moves onto another drop, or while a short motion runs
+changes (following the character, only when its size, side or bridge
+changed: a window that only moved is not repainted), the pointer moves onto
+another drop, or while a short motion runs
 (``moyena.ui.bubble_motion``): a spring entrance from the bead, a press and
 release of the chosen drop, a quick deflating exit. Each runs on one
 ``QVariantAnimation`` that stops itself; once settled nothing runs. One
@@ -598,8 +600,11 @@ class SpeechBubble(QWidget):
         self._orient(self._toward(placement))
         pos, size = placement.position, placement.size
         self._set_geometry(QRect(pos.x, pos.y, size.width, size.height))
-        self._update_mask()
-        self.update()
+        if self._update_mask():
+            # Only when what is drawn changed (its size, side or bridge): a
+            # window that only moved shows the same pixels, and the window
+            # system moves them without a paint.
+            self.update()
 
     @staticmethod
     def _toward(p: Placement) -> int:
@@ -704,15 +709,18 @@ class SpeechBubble(QWidget):
         inner = f.d[pad : pad + patch.height(), pad : pad + patch.width()]
         return region.united(_region(inner < 0.0).translated(patch.topLeft()))
 
-    def _update_mask(self) -> None:
+    def _update_mask(self) -> bool:
         """Make the window only as big as what it shows (``window_mask``),
-        whenever its size, side or bridge changes."""
+        whenever its size, side or bridge changes. All in window
+        coordinates, so a window that only moved keeps its mask. Returns
+        whether any of them changed (and so what is drawn)."""
         key = (self.size(), self._plan, self._origin().toTuple(), self.bridge())
         if key == self._mask_key:
-            return
+            return False
         self._settled_mask = self.window_mask()
         self._mask_key = key
         self.setMask(self._motion_mask() if self._moving() else self._settled_mask)
+        return True
 
     def window_mask(self) -> QRegion:
         """Where the window is, in window coordinates: the jelly, its bridge
