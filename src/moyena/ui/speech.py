@@ -145,9 +145,8 @@ class SpeechController(QObject):
         self._areas = areas or _available_areas
         self._clock = clock
         # How the bubble moves: config.character.calm_mode, and the system's
-        # Reduce Motion setting. TODO: wire ``reduce_motion`` to the macOS
-        # Reduce Motion reader (moyena.ui.macos, on the character-reactions
-        # branch); until then the app passes nothing and it is off.
+        # Reduce Motion setting (``moyena.ui.macos.reduce_motion_enabled``,
+        # kept current by the app).
         self._calm = calm
         self._reduce_motion = reduce_motion
         self.spoken: Spoken | None = None
@@ -224,6 +223,10 @@ class SpeechController(QObject):
         self.spoken = spoken
         self.said += 1
         self._renderer.speech_expression = spoken.expression
+        if spoken.showing is not Showing.ACK:
+            # Moyena winds up as her words appear (she ignores it in quiet
+            # mode and under Reduce Motion). The two overlap by design.
+            self._renderer.reactions.wind_up()
         self.bubble.calm = self._calm()
         self.bubble.reduce_motion = self._reduce_motion()
         self.bubble.present(
@@ -286,6 +289,7 @@ class SpeechController(QObject):
         if not valid or not self._model.answer():
             self.hide("option no longer valid")
             return
+        self._renderer.reactions.answered(reply)  # her hop, nod or settle
         accepted = self._policy.feedback(spoken.request_id, reply, self._clock())
         log.info(
             "Bubble #%d answered: %s%s",

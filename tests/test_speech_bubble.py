@@ -545,6 +545,18 @@ def test_a_click_the_policy_refuses_is_not_answered_or_acknowledged(app: MoyenaA
     assert app.speech.spoken is None or app.speech.spoken.showing is not Showing.ACK
 
 
+def test_moyena_winds_up_for_an_offer_and_reacts_to_the_answer(app: MoyenaApp) -> None:
+    reactions = app.renderer.reactions
+    reactions.set_preferences(calm=False, reduced=False, quiet=False)
+    offer(app, DecisionKind.SUGGEST_BREAK, Topic.BREAK_SESSION)
+    assert reactions.active()  # the wind-up, as the words appear
+    reactions.clear()
+    at = app.speech.bubble.chip_center(Reply.TAKE_BREAK)
+    assert at is not None
+    click(app.speech.bubble, at)
+    assert reactions.active()  # her happy hop for the answer
+
+
 def test_remind_me_later_on_a_break_offer(app: MoyenaApp) -> None:
     rid = offer(app, DecisionKind.SUGGEST_BREAK, Topic.BREAK_SESSION)
     assert app.model.state is CharacterState.SUGGESTING_BREAK

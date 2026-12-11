@@ -203,6 +203,7 @@ class MoyenaApp:
             self.renderer,
             on_dismiss=self.dismiss_offer,
             calm=lambda: self.config.character.calm_mode,
+            reduce_motion=lambda: self._reduce_motion,
         )
         speech.attach()
         reactions.on_presented = speech.present
