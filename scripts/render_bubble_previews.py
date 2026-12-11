@@ -2,6 +2,7 @@
 
 Usage:  QT_QPA_PLATFORM=offscreen uv run python scripts/render_bubble_previews.py OUT_DIR
             [--scale 1|2] [--skin jelly_mochi] [--motion] [--fps 60]
+            [--reference CONCEPT.png]
 
 Run once per device pixel ratio (``--scale 2`` sets ``QT_SCALE_FACTOR=2`` before
 Qt starts, as a Retina screen would): every pixel in the output is the size it
@@ -16,10 +17,12 @@ sits beside the bubble, which is placed by the real placement code with her
 real click area kept clear. Only Moyena's own windows are painted
 (``QWidget.grab()``), the bubble inside its window mask. Also: a hover and
 press sheet (the pointer on an answer; a pressed answer, squashed and
-glowing; the Reduce Motion press, colour only), a placement sheet (the
-bubble on all four sides), a contact sheet, and ``metrics.json`` (sizes,
-proportions against Moyena's body, the worst text contrast over each
-desktop, and the cold build and paint times).
+ringed in ink; the Reduce Motion press, colour only), a placement sheet
+(the bubble on all four sides), a contact sheet, a sheet with the approved
+concept above the bubble as built (``--reference``), and ``metrics.json``
+(sizes, proportions against Moyena's body, the worst text contrast over
+each desktop, the cold build and paint times, the cache's memory and how
+often following Moyena repaints).
 
 ``--motion`` instead records one clip per motion variant (normal, calm,
 reduced): the check-in's entrance, a press on its first answer, the
@@ -45,7 +48,16 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import QAbstractAnimation, QPoint, QPointF, QRectF, Qt, QVariantAnimation
+from PySide6.QtCore import (
+    QAbstractAnimation,
+    QEvent,
+    QObject,
+    QPoint,
+    QPointF,
+    QRectF,
+    Qt,
+    QVariantAnimation,
+)
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -65,11 +77,20 @@ from moyena.core.event_bus import EventBus
 from moyena.dialogue.catalogue import REPLY_LABELS
 from moyena.dialogue.feedback import Reply
 from moyena.ui import bubble_motion as bm
+from moyena.ui.bubble_art import (
+    HEAD_R,
+    HEAD_R_LEAST,
+    PIC_R,
+    page_shape,
+    paint_picture,
+    paper_for,
+    silhouette,
+)
 from moyena.ui.overlay import OverlayWindow
 from moyena.ui.renderer import CharacterRenderer
 from moyena.ui.speech_bubble import BubbleTone, SpeechBubble
 
-PANEL = (600, 230)  # logical pixels per background panel
+PANEL = (700, 230)  # logical pixels per background panel
 HEIGHT = 120  # the character's default window height (config.window.height)
 BACKGROUNDS = ("light desktop", "dark desktop", "busy desktop")
 
@@ -108,34 +129,34 @@ CASES = (
 )
 
 
+# Plain backdrops: (diagonal?, gradient stops).
+PLAIN_BACKDROPS = {
+    "light desktop": (True, ((0, (226, 232, 240)), (1, (203, 214, 228)))),
+    "warm desktop": (True, ((0, (250, 232, 214)), (1, (238, 214, 200)))),
+    # The approved concept's own backdrop, roughly.
+    "concept light": (False, ((0, (238, 230, 246)), (0.6, (246, 236, 226)), (1, (214, 230, 196)))),
+    "dark desktop": (True, ((0, (28, 32, 46)), (1, (14, 16, 24)))),
+}
+
+
 def paint_background(p: QPainter, kind: str, w: int, h: int, seed: int = 5) -> None:
     """A synthetic desktop: never a capture of a real one."""
-    if kind == "light desktop":
-        g = QLinearGradient(0, 0, w, h)
-        g.setColorAt(0, QColor(226, 232, 240))
-        g.setColorAt(1, QColor(203, 214, 228))
+    if kind in PLAIN_BACKDROPS:
+        diagonal, stops = PLAIN_BACKDROPS[kind]
+        g = QLinearGradient(0, 0, w if diagonal else 0, h)
+        for at, rgb in stops:
+            g.setColorAt(at, QColor(*rgb))
         p.fillRect(0, 0, w, h, g)
-        return
-    if kind == "warm desktop":  # soft peach
-        g = QLinearGradient(0, 0, w, h)
-        g.setColorAt(0, QColor(250, 232, 214))
-        g.setColorAt(1, QColor(238, 214, 200))
-        p.fillRect(0, 0, w, h, g)
-        rng = random.Random(seed)
-        p.setPen(Qt.PenStyle.NoPen)
-        for _ in range(14):
-            x, y, r = rng.uniform(0, w), rng.uniform(0, h), rng.uniform(20, 70)
-            rad = QRadialGradient(QPointF(x, y), r)
-            rad.setColorAt(0, QColor(255, 246, 232, 150))
-            rad.setColorAt(1, QColor(255, 246, 232, 0))
-            p.setBrush(rad)
-            p.drawEllipse(QPointF(x, y), r, r)
-        return
-    if kind == "dark desktop":
-        g = QLinearGradient(0, 0, w, h)
-        g.setColorAt(0, QColor(28, 32, 46))
-        g.setColorAt(1, QColor(14, 16, 24))
-        p.fillRect(0, 0, w, h, g)
+        if kind == "warm desktop":  # soft peach glows
+            rng = random.Random(seed)
+            p.setPen(Qt.PenStyle.NoPen)
+            for _ in range(14):
+                x, y, r = rng.uniform(0, w), rng.uniform(0, h), rng.uniform(20, 70)
+                rad = QRadialGradient(QPointF(x, y), r)
+                rad.setColorAt(0, QColor(255, 246, 232, 150))
+                rad.setColorAt(1, QColor(255, 246, 232, 0))
+                p.setBrush(rad)
+                p.drawEllipse(QPointF(x, y), r, r)
         return
     rng = random.Random(seed)
     g = QLinearGradient(0, 0, w, h)
@@ -308,8 +329,8 @@ PLACEMENTS = (
     # (label, screen size, where Moyena's window is)
     ("right half of the screen", (760, 260), (585, 124)),
     ("left half of the screen", (760, 260), (40, 124)),
-    ("narrow screen, no room beside", (300, 300), (100, 164)),
-    ("narrow screen, at its top", (300, 300), (100, 0)),
+    ("narrow screen, no room beside", (440, 300), (170, 164)),
+    ("narrow screen, at its top", (440, 300), (170, 0)),
 )
 
 
@@ -348,12 +369,89 @@ def press_sheet(stage: Stage, scale: float) -> QImage:
         b._pressed, b._press = None, bm.RELEASED
         rows.append(
             (
-                f"{theme}: pointer on the 2nd answer | 1st pressed (75 ms) | its release "
-                "(185 ms, glowing) | Reduce Motion press (colour only)",
+                f"{theme}: pointer on the 2nd answer | 1st pressed into the page (75 ms) | "
+                "its release (185 ms, inked ring) | Reduce Motion press (colour only)",
                 row(panels, scale),
             )
         )
-    return sheet(rows, scale, "Answer drops: hover, press, release")
+    return sheet(rows, scale, "Answers (bookplates): hover, press, release")
+
+
+def pictures_sheet(scale: float) -> QImage:
+    """Each kind's picture at the sizes it is drawn (single page, chapter
+    head, the smallest chapter head), on its page, at actual size; then the
+    same pixels four times bigger, to judge them."""
+    sizes = (PIC_R, HEAD_R, HEAD_R_LEAST)
+    cell = 44
+    w, h = cell * len(sizes) * len(BubbleTone) + 8, cell
+    rows: list[tuple[str, QImage]] = []
+    for dark in (False, True):
+        img = QImage(round(w * scale), round(h * scale), QImage.Format.Format_ARGB32)
+        img.setDevicePixelRatio(scale)
+        img.fill(paper_for(dark).page)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        x = 4.0
+        for tone in BubbleTone:
+            for r in sizes:
+                paint_picture(p, tone, (x + cell / 2, cell / 2, r), dark)
+                x += cell
+        p.end()
+        big = img.scaled(
+            img.width() * 4, img.height() * 4, mode=Qt.TransformationMode.FastTransformation
+        )
+        big.setDevicePixelRatio(scale)
+        rows.append((f"{'dark' if dark else 'light'} page: actual size", img))
+        rows.append(("the same pixels x4 (nearest)", big))
+    return sheet(rows, scale, "Pictures per kind at radius 16, 13.5 and 11 px")
+
+
+REFERENCE_SCENES = (
+    # (case, panel size, Moyena's window, backdrop, dark bubble)
+    (1, (560, 210), (34, 70), "concept light", False),
+    (0, (420, 210), (290, 70), "concept light", False),
+    (3, (420, 210), (40, 70), "dark desktop", True),
+    (2, (560, 210), (440, 70), "dark desktop", True),
+)
+
+
+def reference_sheet(stage: Stage, scale: float, concept: Path) -> QImage:
+    """The approved concept (an exploration's hero image) above the same
+    four scenes as the production bubble draws them, at the same size."""
+    panels = []
+    for index, (w, h), (x, y), bg, dark in REFERENCE_SCENES:
+        stage.scene(Rect(0, 0, w, h), Point(x, y))
+        stage.show(CASES[index], dark)
+        panels.append(stage.panel(bg, scale))
+    ours = _stack([row(panels[:2], scale, gap=0), row(panels[2:], scale, gap=0)], scale)
+    stage.scene(Rect(0, 0, *PANEL), Point(PANEL[0] - 175, PANEL[1] - HEIGHT - 16))
+    ref = QImage(str(concept))
+    ref.setDevicePixelRatio(2.0 if scale == 2 else 1.0)
+    if scale != 2:
+        ref = ref.scaled(
+            ref.width() // 2, ref.height() // 2, mode=Qt.TransformationMode.SmoothTransformation
+        )
+        ref.setDevicePixelRatio(1.0)
+    rows = [
+        ("Approved concept (exploration, synthetic scenes)", ref),
+        ("Production bubble, the same scenes", ours),
+    ]
+    return sheet(rows, scale, "Reference vs. ours, actual size")
+
+
+def _stack(images: list[QImage], scale: float) -> QImage:
+    w = max(round(i.width() / scale) for i in images)
+    h = sum(round(i.height() / scale) for i in images)
+    out = QImage(round(w * scale), round(h * scale), QImage.Format.Format_ARGB32)
+    out.setDevicePixelRatio(scale)
+    out.fill(QColor(250, 250, 250))
+    p = QPainter(out)
+    y = 0
+    for i in images:
+        p.drawImage(QPoint(0, y), i)
+        y += round(i.height() / scale)
+    p.end()
+    return out
 
 
 # -- measurements ------------------------------------------------------------------------
@@ -408,29 +506,77 @@ def contrast_rows(stage: Stage, scale: float) -> list[dict[str, Any]]:
 
 
 def proportions(stage: Stage) -> list[dict[str, Any]]:
-    """The bubble's jelly (no bridge) against Moyena's body at rest."""
+    """The bubble as drawn without its tail (the page, the page beneath it
+    and the bookmark) against Moyena's body at rest."""
     body = stage.anchor()
     out = []
     for case in CASES:
         stage.show(case, False)
         b = stage.bubble
-        region = b._fields().inside  # the art box's jelly: slab, drops, gesture
-        box = region.boundingRect()
-        rects = list(region)  # type: ignore[call-overload]
-        ink = sum(r.width() * r.height() for r in rects)
+        box = QRectF()
+        for path in silhouette(b._plan):
+            box = box.united(path.boundingRect())
+        page = b.page_rect()
         body_area = body.width * body.height
         out.append(
             {
                 "case": case.name,
-                "jelly": [box.width(), box.height()],
+                "drawn": [round(box.width(), 1), round(box.height(), 1)],
+                "page": [round(page.width(), 1), round(page.height(), 1)],
                 "window": [b.width(), b.height()],
                 "body": [body.width, body.height],
                 "w_ratio": round(box.width() / body.width, 2),
                 "h_ratio": round(box.height() / body.height, 2),
-                "box_area_ratio": round(box.width() * box.height() / body_area, 2),
-                "ink_area_ratio": round(ink / (body_area * 0.77), 2),
+                "page_h_ratio": round(page.height() / body.height, 2),
+                "area_ratio": round(box.width() * box.height() / body_area, 2),
             }
         )
+    return out
+
+
+class _Paints(QObject):
+    def __init__(self) -> None:
+        super().__init__()
+        self.paints = 0
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802 (Qt API)
+        if event.type() is QEvent.Type.Paint:
+            self.paints += 1
+        return False
+
+
+def follow_paints() -> dict[str, int]:
+    """How often following Moyena repaints the bubble: 200 pure moves (the
+    window only moves: none), and 200 steps held at the screen's top while
+    she bobs (only those where the tail slid)."""
+    area = Rect(0, 24, 1280, 720)
+    replies = CASES[1].replies
+    out: dict[str, int] = {}
+
+    def step(name: str, i: int) -> Rect:
+        if name == "pure_moves":
+            return Rect(300 + i, 400 + i % 7, 80, 70)
+        return Rect(200, 28 + i % 80, 80, 70)  # held against the top: the tail slides
+
+    for name in ("pure_moves", "held_at_top"):
+        start = step(name, 0)
+        b = SpeechBubble(animate=False)
+        b.set_dark(False)
+        b.present(CASES[1].text, replies, anchor=start, areas=[area], lead=CASES[1].lead)
+        for _ in range(5):
+            QApplication.processEvents()
+        counter = _Paints()
+        b.installEventFilter(counter)
+        tails = 0
+        for i in range(1, 201):
+            before = b.tail()
+            b.follow(step(name, i), [area])
+            QApplication.processEvents()
+            tails += b.tail() != before
+        out[f"{name}_steps"] = 200
+        out[f"{name}_paints"] = counter.paints
+        out[f"{name}_tail_changes"] = tails
+        b.close()
     return out
 
 
@@ -444,9 +590,10 @@ def _median_ms(fn: Callable[[], object], n: int) -> float:
 
 
 def costs(stage: Stage, scale: float) -> list[dict[str, Any]]:
-    """Cold: from ``present`` (layout, fields, mask) to the first full
-    paint (lit jelly, bridge, drops, text) of a new bubble. Warm: a paint
-    with everything cached."""
+    """Cold: from ``present`` (layout, shapes, mask) to the first full
+    paint (page, tail, answers, text) of a new bubble. Warm: a paint with
+    everything cached. Memory: the cached page image and the window-sized
+    backdrop."""
     from moyena.ui import speech_bubble  # noqa: PLC0415
 
     out = []
@@ -454,7 +601,8 @@ def costs(stage: Stage, scale: float) -> list[dict[str, Any]]:
         for theme in ("light", "dark"):
 
             def cold(c: Case = case, t: str = theme) -> None:
-                speech_bubble._art_fields.cache_clear()
+                speech_bubble._art_mask.cache_clear()
+                page_shape.cache_clear()
                 b = SpeechBubble(animate=False)
                 stage.show(c, t == "dark", b)
                 img = QImage(
@@ -490,13 +638,16 @@ def costs(stage: Stage, scale: float) -> list[dict[str, Any]]:
                     "cold_ms": cold_ms,
                     "paint_ms": _median_ms(warm, 30),
                     "window": [b.width(), b.height()],
+                    "page_kb": round(
+                        b.body_size().width * b.body_size().height * scale * scale * 4 / 1024, 1
+                    ),
                     "backdrop_kb": round(b.width() * b.height() * scale * scale * 4 / 1024, 1),
                 }
             )
     return out
 
 
-def render(out: Path, scale: float, skin: str) -> list[str]:
+def render(out: Path, scale: float, skin: str, concept: Path | None = None) -> list[str]:
     QApplication.instance() or QApplication(sys.argv[:1])
     out.mkdir(parents=True, exist_ok=True)
     stage = Stage(skin)
@@ -520,8 +671,15 @@ def render(out: Path, scale: float, skin: str) -> list[str]:
     path = out / f"placement{tag}.png"
     placement_sheet(stage, scale, tag).save(str(path))
     saved.append(str(path))
+    path = out / f"pictures{tag}.png"
+    pictures_sheet(scale).save(str(path))
+    saved.append(str(path))
+    if concept is not None and concept.is_file():
+        path = out / f"reference-vs-ours{tag}.png"
+        reference_sheet(stage, scale, concept).save(str(path))
+        saved.append(str(path))
     title = (
-        f"Speech bubble, Liquid jelly, actual size at {tag} "
+        f"Speech bubble, Illustrated storybook, actual size at {tag} "
         "(desktops: light, dark, busy; all synthetic; Moyena at her real size)"
     )
     path = out / f"contact-sheet{tag}.png"
@@ -538,6 +696,7 @@ def render(out: Path, scale: float, skin: str) -> list[str]:
         "contrast_min": worst,
         "contrast": contrast,
         "cost": costs(stage, scale),
+        "follow": follow_paints(),
     }
     path = out / f"metrics{tag}.json"
     path.write_text(json.dumps(metrics, indent=1), encoding="utf-8")
@@ -670,13 +829,14 @@ def main() -> int:
     ap.add_argument("--skin", default="jelly_mochi")
     ap.add_argument("--motion", action="store_true", help="record the motion clips instead")
     ap.add_argument("--fps", type=int, default=60)
+    ap.add_argument("--reference", type=Path, help="the approved concept, to compare with")
     args = ap.parse_args()
     if args.scale != 1 and "QT_SCALE_FACTOR" not in os.environ:
         os.environ["QT_SCALE_FACTOR"] = str(args.scale)
     if args.motion:
         paths = record_motion(args.out, float(args.scale), args.skin, args.fps)
     else:
-        paths = render(args.out, float(args.scale), args.skin)
+        paths = render(args.out, float(args.scale), args.skin, args.reference)
     for path in paths:
         print(path)
     return 0
