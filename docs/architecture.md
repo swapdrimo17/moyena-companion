@@ -1,28 +1,23 @@
-# Moyena architecture (Phases 1 and 2)
+# Moyena architecture
 
-## Layers
+<p align="center"><img src="media/architecture.svg" width="100%" alt="Camera to perception, interpretation and human state, then character and the desktop UI, all on a Qt-free core."></p>
 
-```
-            ┌──────────────────────── Qt (PySide6) ────────────────────────┐
-            │  app.py         wires everything, owns the event loop        │
-            │  ui/overlay.py  window, input, timers                        │
-            │  ui/renderer.py placeholder character drawing                │
-            │  ui/tray.py     shared control menu + menu bar icon          │
-            │  ui/macos.py    accessory-app policy (no Dock icon)          │
-            └───────────────────────────────┬──────────────────────────────┘
-                                            │ calls / subscribes
-            ┌──────────────────── Qt-free core ────────────────────────────┐
-            │  core/events.py     typed, immutable events                  │
-            │  core/event_bus.py  synchronous typed pub/sub                │
-            │  core/lifecycle.py  running / paused / hidden, shutdown hooks│
-            │  character/state.py behaviour state machine                  │
-            │  character/movement.py  screen-boundary geometry             │
-            │  config.py          TOML load/validate/atomic save           │
-            └──────────────────────────────────────────────────────────────┘
-```
+## Packages
 
-Everything under `core/`, `character/` and `config.py` imports no Qt, so it is
-unit-tested without a display and can be reused by future background components.
+| Package | Qt? | Responsibility |
+|---|---|---|
+| `core/` | no | typed immutable events, synchronous event bus, lifecycle (running, paused, hidden), single-instance guard |
+| `config.py` | no | TOML load, validation and atomic save |
+| `perception/` | no | camera capture, MediaPipe face landmarks, frame quality, reliability and temporal features (eyes, blinks, mouth, head pose) on two worker threads |
+| `interpretation/` | no | presence: here, away, just came back |
+| `state/` | no | aggregate computer activity (system idle time, lock, sleep), fatigue evidence against a personal baseline, the break-offer policy |
+| `character/` | no | behaviour state machine, personality and utility-based choice, ambient life, optional movement, reactions to state and presence |
+| `appearance/` | no | Qt-free skin and expression schema: twelve expressions, four skins, a separate blink layer |
+| `ui/` | yes | the overlay window, renderer and skin painter, menu bar and context menu, diagnostics, and the controllers that bring perception and state results onto the UI thread |
+| `app.py` | yes | wires everything and owns the event loop |
+
+Everything outside `ui/` and `app.py` imports no Qt, so it is unit-tested
+without a display and can be reused by background components.
 
 ## Event flow
 
@@ -34,7 +29,7 @@ event class. A failing handler is logged and does not stop the others.
 | `PausedChanged` | `Lifecycle.set_paused` | app: character sleeps, timers stop |
 | `VisibilityChanged` | `Lifecycle.set_visible` | app: window shown/hidden, timers stop |
 | `QuitRequested` | `Lifecycle.request_quit` (menu, SIGINT, SIGTERM) | app: `QApplication.quit()` |
-| `CharacterStateChanged` | `CharacterModel` | nothing yet; hook for later phases |
+| `CharacterStateChanged` | `CharacterModel` | nothing yet; hook for later features |
 
 Later background components (for example a sensor worker) must deliver results
 to the UI thread first, such as through a queued Qt signal, and then publish.
@@ -108,7 +103,7 @@ to `config.toml.corrupt` and defaults are used. Saving writes a temp file,
 fsyncs and renames it, so a crash cannot leave a half-written file. The
 writer is about 20 lines, which avoided adding a TOML-writing dependency.
 
-## Perception (Phase 2)
+## Perception
 
 Four layers with one-way dependencies. Only the bottom of the left column
 touches the camera or the model.
