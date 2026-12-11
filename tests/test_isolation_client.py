@@ -7,6 +7,7 @@ real sandbox or network namespace (it must work, and its failures must be contai
 
 from __future__ import annotations
 
+import os
 import statistics
 import subprocess
 import sys
@@ -16,10 +17,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from moyena.perception import landmarks
 from moyena.perception.isolation import (
     IsolatedWorkerLost,
     IsolationUnavailable,
-    client,
     protocol,
     selfcheck,
     worker,
@@ -191,12 +192,51 @@ def test_malformed_result_kills_the_worker(model: Path, tmp_path: Path) -> None:
 
 def test_hung_worker_detect_is_bounded(model: Path, tmp_path: Path) -> None:
     launcher = fake("forged-hang", tmp_path)
-    lm = IsolatedFaceLandmarker(model, launcher=launcher, detect_timeout=0.3)
+    lm = IsolatedFaceLandmarker(
+        model, launcher=launcher, detect_timeout=0.3, first_detect_timeout=0.3
+    )
     start = time.monotonic()
     with pytest.raises(IsolatedWorkerLost):
         lm.detect(FRAME, 0)
     assert time.monotonic() - start < 2.0
     assert process_gone(launcher.pid())
+
+
+def test_the_first_frame_has_a_longer_but_bounded_deadline(model: Path, tmp_path: Path) -> None:
+    launcher = fake("forged-slow-first", tmp_path)
+    lm = IsolatedFaceLandmarker(
+        model, launcher=launcher, detect_timeout=0.3, first_detect_timeout=3.0
+    )
+    lm.detect(FRAME, 0)  # 0.8 s: within the first frame's deadline
+    lm.detect(FRAME, 33)
+    start = time.monotonic()
+    with pytest.raises(IsolatedWorkerLost):
+        lm.detect(FRAME, 66)  # 0.8 s again: later frames get the usual deadline
+    assert time.monotonic() - start < 2.0
+    assert process_gone(launcher.pid())
+
+
+def test_mediapipe_is_warmed_up_on_a_blank_image_before_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[tuple[int, ...], int, int]] = []
+
+    class Recording:
+        @classmethod
+        def allow_in_isolated_worker(cls) -> None:
+            pass
+
+        def __init__(self, model: bytes) -> None:
+            pass
+
+        def detect(self, image: np.ndarray, timestamp_ms: int) -> object:
+            calls.append((image.shape, int(image.max()), timestamp_ms))
+            return None
+
+    monkeypatch.setattr(landmarks, "MediaPipeFaceLandmarker", Recording)
+    args = worker.parse_args(["--probe-port4", "0", "--probe-port6", "0"])
+    worker._make_extractor(args, b"model")
+    assert calls == [((480, 640, 3), 0, 0)]  # blank, and before any real timestamp
 
 
 def test_bad_frames_are_refused_without_killing_the_worker(model: Path, tmp_path: Path) -> None:
@@ -246,7 +286,7 @@ def test_a_reaped_worker_is_never_signalled(
     assert proc is not None
     proc.wait(5.0)  # reaped before the client cleans up
     signalled: list[int] = []
-    monkeypatch.setattr(client.os, "killpg", lambda pid, sig: signalled.append(pid))
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: signalled.append(pid))
     lm.close()
     assert signalled == []
     assert not lm.running
@@ -301,7 +341,11 @@ def test_inherited_socket_in_a_namespace_is_refused(model: Path, tmp_path: Path)
 @pytest.mark.parametrize(("spec", "timeout"), [("crash", 2.0), ("hang", 0.4)])
 def test_real_worker_crash_or_hang_is_contained(model: Path, spec: str, timeout: float) -> None:
     lm = IsolatedFaceLandmarker(
-        model, launcher=real_launcher(), test_extractor=spec, detect_timeout=timeout
+        model,
+        launcher=real_launcher(),
+        test_extractor=spec,
+        detect_timeout=timeout,
+        first_detect_timeout=timeout,
     )
     pid = lm.worker_pid
     assert pid is not None

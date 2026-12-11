@@ -159,6 +159,12 @@ def serve_forged(mode: str) -> None:
         answer_frames(reader, 1, bad=True)
     elif mode == "forged-hang":
         time.sleep(60)
+    elif mode == "forged-slow-first":
+        # Slow on the first frame (one-time setup), on time for the second, then
+        # as slow on the third.
+        for delay in (0.8, 0.0, 0.8):
+            time.sleep(delay)
+            answer_frames(reader, 1)
     elif mode == "forged-ignore-quit":
         # Ignores QUIT and SIGTERM and has a helper process in its group.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)

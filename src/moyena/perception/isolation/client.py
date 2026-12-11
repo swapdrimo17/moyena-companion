@@ -18,11 +18,13 @@ thread):
 Any failure kills the worker, reaps it, and raises IsolationUnavailable. There
 is no code path that runs MediaPipe in the app process instead.
 
-``detect`` is bounded (2 s by default) and ``close`` sends QUIT, waits 1 s
-for the worker to exit without reaping it, then kills the worker's process
-group (only while it is unreaped, so its pid cannot have been reused) and
-reaps it, so no zombie or helper outlives it. After any failure the instance is dead: every later call raises
-IsolatedWorkerLost. The engine then turns camera perception off.
+``detect`` is bounded: 2 s by default, 5 s for the first frame (the worker
+warms MediaPipe up on a blank image before READY, but a first frame of another
+size can still cost extra setup). ``close`` sends QUIT, waits 1 s for the
+worker to exit without reaping it, then kills the worker's process group (only
+while it is unreaped, so its pid cannot have been reused) and reaps it, so no
+zombie or helper outlives it. After any failure the instance is dead: every
+later call raises IsolatedWorkerLost. The engine then turns camera perception off.
 """
 
 from __future__ import annotations
@@ -137,6 +139,7 @@ class IsolatedFaceLandmarker:
         handshake_timeout: float = 10.0,
         ready_timeout: float = 15.0,
         detect_timeout: float = 2.0,
+        first_detect_timeout: float = 5.0,
         close_timeout: float = 1.0,
         test_extractor: str | None = None,
     ) -> None:
@@ -145,6 +148,8 @@ class IsolatedFaceLandmarker:
         if not model_path.is_file():
             raise ModelMissingError(f"Face landmarker model not found at {model_path}")
         self._detect_timeout = detect_timeout
+        self._first_detect_timeout = max(first_detect_timeout, detect_timeout)
+        self._detected_once = False
         self._close_timeout = close_timeout
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
@@ -262,13 +267,15 @@ class IsolatedFaceLandmarker:
                 raise ValueError(str(exc)) from None
             height, width = int(image_bgr.shape[0]), int(image_bgr.shape[1])
             began = time.monotonic()
-            deadline = began + self._detect_timeout
+            timeout = self._detect_timeout if self._detected_once else self._first_detect_timeout
+            deadline = began + timeout
             try:
                 protocol.write_message(self._to_worker, MessageType.FRAME, parts, deadline)
                 kind, payload = self._reader.read({MessageType.RESULT, MessageType.ERROR}, deadline)
                 if kind is MessageType.ERROR:
                     raise IsolatedWorkerLost(f"worker error: {protocol.decode_error(payload)}")
                 result = protocol.decode_result(payload, width, height)
+                self._detected_once = True
                 self._timings.append(time.monotonic() - began)
                 return result
             except IsolatedWorkerLost:
