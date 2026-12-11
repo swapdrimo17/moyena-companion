@@ -1,4 +1,4 @@
-# Candidate models for the Phase 5C.0 spike (CONVERSATION_ARCHITECTURE.md, sections 13 and 22).
+# Candidate models for the Phase 5C.0 spike (on-device conversation budgets).
 #
 # Every URL is pinned to a repository commit, not to "main", so the file behind
 # it cannot change. Size and SHA-256 are the Git LFS metadata that the Hugging

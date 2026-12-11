@@ -16,7 +16,7 @@ from llm_spike.schema import (
     reply_schema,
 )
 
-# Copied from CONVERSATION_ARCHITECTURE.md section 8.
+# Copied from the conversation design's reply schema.
 ARCHITECTURE_SCHEMA = {
     "type": "object",
     "properties": {

@@ -1,4 +1,4 @@
-"""The reply schema from CONVERSATION_ARCHITECTURE.md section 8, and a strict checker.
+"""The reply schema from Moyena's conversation design, and a strict checker.
 
 The lists are copied here on purpose: the spike must not import the app. A
 test compares EXPRESSIONS with the app's Expression enum by reading its source.

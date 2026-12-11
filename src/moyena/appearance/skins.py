@@ -2,7 +2,7 @@
 
 ``classic`` is the Phase 1-4 green pebble and stays the fallback (unknown
 ids, the renderer's default). Jelly Mochi is the preferred appearance that a
-new config starts with (Rimo, 9 December 2026). The other two are procedural
+new config starts with (the maintainer's choice, 9 December 2026). The other two are procedural
 prototypes, used only when chosen in the config or menu. All are drawn only
 from gradients, paths and seeded noise generated here: no downloaded or
 third-party artwork.
@@ -28,7 +28,7 @@ log = logging.getLogger(__name__)
 __all__ = ["DEFAULT_SKIN", "PREFERRED_SKIN", "SKINS", "skin_named"]
 
 DEFAULT_SKIN = "classic"  # the fallback: unknown ids and the renderer default
-# What a new config starts with. Rimo chose Jelly Mochi on 9 December 2026.
+# What a new config starts with. The maintainer chose Jelly Mochi on 9 December 2026.
 PREFERRED_SKIN = "jelly_mochi"
 
 _INK = Colour(40, 70, 66)
@@ -68,7 +68,7 @@ JELLY_MOCHI = Skin(
     id="jelly_mochi",
     name="Jelly Mochi",
     description="Glossy mint-green jelly with a soft, flat-bottomed mochi shape.",
-    approved=True,  # Rimo's preferred appearance, 9 December 2026
+    approved=True,  # the maintainer's preferred appearance, 9 December 2026
     shape=BodyShape(kind="mochi", width=0.84, height=0.64, bottom_flatten=0.35),
     texture=BodyTexture(
         kind="gloss", density=14, mark_size=0.035, opacity=0.35, seed=11
