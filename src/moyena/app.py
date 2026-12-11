@@ -218,7 +218,13 @@ class MoyenaApp:
         # The system's Reduce Motion setting, read once here and again when
         # it changes (``refresh_reduce_motion``); never per frame.
         self._reduce_motion = reduce_motion_enabled()
-        return CharacterRenderer(skin_named(self.config.character.skin))  # Phase 5A
+        renderer = CharacterRenderer(skin_named(self.config.character.skin))  # Phase 5A
+        renderer.set_motion_preferences(  # Phase 5C.2: Moyena's reactions
+            calm=self.config.character.calm_mode,
+            reduced=self._reduce_motion,
+            quiet=self.config.companion.quiet_mode,
+        )
+        return renderer
 
     def _create_overlay(self) -> OverlayWindow:
         overlay = OverlayWindow(
@@ -365,12 +371,14 @@ class MoyenaApp:
             self.speech.hide("quiet mode")  # a greeting's words too
         if self.model.set_context(quiet=self.state.quiet):
             self.overlay.sync()
+        self.renderer.set_motion_preferences(quiet=self.state.quiet)
         self._save_preferences(quiet_mode=self.state.quiet)
 
     def toggle_calm(self) -> None:
         calm = not self.config.character.calm_mode
         if self.model.set_context(calm=calm):
             self.overlay.sync()
+        self.renderer.set_motion_preferences(calm=calm)
         self.menu.refresh_calm(calm)
         self.config = self.config.with_character(calm_mode=calm)
         self._save_config_now("calm mode")
@@ -613,6 +621,7 @@ class MoyenaApp:
         if enabled == self._reduce_motion:
             return False
         self._reduce_motion = enabled
+        self.renderer.set_motion_preferences(reduced=enabled)
         log.info("Reduce Motion %s", "on" if enabled else "off")
         self.bus.publish(ReduceMotionChanged(enabled))
         return True
