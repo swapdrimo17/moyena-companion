@@ -6,6 +6,10 @@ log must be categorical. This runs a simulated session (baseline, fatigue,
 break offers, camera off) through the real state controller, character
 reactions and event bus, with logging set up at DEBUG by the app's own
 ``setup_logging`` into a temporary folder, and then reads the file back.
+
+The proactive dialogue (Phase 5C.1) is held to the same rule: the reasons of
+its check-ins and reminders, the speech bubble's log lines, and what an
+answer hands to the ``FeedbackSink``.
 """
 
 from __future__ import annotations
@@ -15,7 +19,9 @@ import os
 import re
 import sys
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
@@ -24,19 +30,30 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
 from moyena.__main__ import setup_logging
-from moyena.app import create_qt_app
+from moyena.app import MoyenaApp, create_qt_app
+from moyena.character.interactions import InteractionKind, InteractionOutcome
 from moyena.character.state_reactions import StateReactions
 from moyena.core.event_bus import EventBus
 from moyena.core.events import CharacterState
+from moyena.dialogue.feedback import FeedbackRecord, Reply
 from moyena.interpretation.presence import PresenceTracker
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
 from moyena.perception.schema import CameraState
 from moyena.state.activity import ActivitySample, SleepDetector
 from moyena.state.engine import HumanStateEngine
-from moyena.state.events import HumanStateUpdated
+from moyena.state.events import BehaviourDecided, HumanStateUpdated
 from moyena.state.evidence import _CAMERA_FIELDS, _Bucket
 from moyena.state.policy import BehaviourPolicy, PolicyConfig
-from moyena.state.schema import DecisionKind
+from moyena.state.schema import (
+    BehaviourDecision,
+    DecisionKind,
+    Estimate,
+    HumanState,
+    Reliability,
+    SensorReport,
+    SensorStatus,
+    Topic,
+)
 from moyena.state.simulation import Generator, Kind, Phase, drive
 from moyena.ui.state_controller import StateController
 from tests.conftest import FakeClock
@@ -279,3 +296,225 @@ def test_time_on_task_break_offers_work_with_the_camera_turned_off() -> None:
     offers = [o.decision for o in out if o.decision.proactive]
     assert [d.reason for d in offers] == ["active without a break"]
     assert offers[0].detail.startswith("active for 10 min")
+
+
+# -- Phase 5C.1: the proactive dialogue -------------------------------------------
+
+MINUTE = 60.0
+BLINKS = "24 blinks/min, baseline 15; 3 slow eye closures over 400 ms; EAR 0.187"
+
+
+class KeepingSink:
+    def __init__(self) -> None:
+        self.records: list[FeedbackRecord] = []
+
+    def record(self, feedback: FeedbackRecord) -> None:
+        self.records.append(feedback)
+
+
+def _human(now: float, *, activity: str = "active", tired_since: float | None = None) -> HumanState:
+    """The user at the desk; with ``tired_since``, fatigue evidence whose
+    facts carry measurements, as the estimator's do."""
+
+    def est(dim: str, state: str, since: float, evidence: tuple[str, ...] = ()) -> Estimate:
+        return Estimate(dim, state, evidence, 1.0, Reliability.HIGH, now, since)
+
+    sensors = SensorReport(SensorStatus.AVAILABLE, SensorStatus.AVAILABLE, SensorStatus.AVAILABLE)
+    tired = (
+        est("fatigue", "low", 0.0)
+        if tired_since is None
+        else est("fatigue", "elevated", tired_since, (BLINKS,))
+    )
+    presence = est("presence", "present" if activity == "active" else "unknown", 0.0)
+    return HumanState(
+        presence,
+        est("activity", activity, now),
+        tired,
+        sensors,
+        now,
+        est("computer", "available", 0.0),
+    )
+
+
+def _until(
+    pol: BehaviourPolicy, start: float, human: Callable[[float], HumanState]
+) -> BehaviourDecision:
+    """Decide every 10 s from ``start`` until something proactive is due."""
+    for i in range(1000):
+        d = pol.decide(human(start + 10.0 * i))
+        if d.proactive:
+            return d
+    raise AssertionError("nothing proactive was decided")
+
+
+def _check_in_active(pol: BehaviourPolicy) -> BehaviourDecision:
+    return _until(pol, 0.0, _human)
+
+
+def _check_in_retried(pol: BehaviourPolicy) -> BehaviourDecision:
+    first = _until(pol, 0.0, _human)
+    assert first.request_id is not None
+    pol.acknowledge(first.request_id, InteractionOutcome.REJECTED, first.timestamp, "busy")
+    return _until(pol, first.timestamp + 10.0, _human)
+
+
+def _check_in_resumed(pol: BehaviourPolicy) -> BehaviourDecision:
+    pol.decide(_human(0.0))
+    pol.decide(_human(10.0, activity="idle"))
+    return _until(pol, 10.0 + 16 * MINUTE, _human)
+
+
+def _fatigue_offer(pol: BehaviourPolicy) -> BehaviourDecision:
+    return _until(pol, 0.0, lambda t: _human(t, tired_since=0.0))
+
+
+def _fatigue_reminder(pol: BehaviourPolicy) -> BehaviourDecision:
+    first = _fatigue_offer(pol)
+    assert first.request_id is not None
+    pol.acknowledge(first.request_id, InteractionOutcome.DISPLAYED, first.timestamp)
+    assert pol.feedback(first.request_id, Reply.REMIND_LATER, first.timestamp)
+    return _until(pol, first.timestamp + 10.0, lambda t: _human(t, tired_since=0.0))
+
+
+DIALOGUE_DECISIONS = [
+    (_check_in_active, Topic.CHECK_IN_ACTIVE, "computer in continuous use"),
+    (_check_in_retried, Topic.CHECK_IN_ACTIVE, "computer in continuous use (attempt 2 of 3)"),
+    (_check_in_resumed, Topic.CHECK_IN_RESUMED, "input again after a long stretch without any"),
+    (_fatigue_offer, Topic.BREAK_FATIGUE, "fatigue evidence elevated"),
+    (
+        _fatigue_reminder,
+        Topic.BREAK_REMINDER,
+        "reminder the user asked for (fatigue evidence elevated)",
+    ),
+]
+
+
+@pytest.mark.parametrize(("make", "topic", "reason"), DIALOGUE_DECISIONS)
+def test_dialogue_reasons_are_categorical_and_the_numbers_stay_in_the_detail(
+    make: Callable[[BehaviourPolicy], BehaviourDecision], topic: Topic, reason: str
+) -> None:
+    pol = BehaviourPolicy()
+    d = make(pol)
+    assert (d.topic, d.reason) == (topic, reason)
+    assert MEASUREMENT.search(d.detail)  # the diagnostics keep the evidence
+    assert not MEASUREMENT.search(d.reason)
+    ledger = pol.interactions.snapshot()
+    kept = [r for req in (*ledger.open, *ledger.recent) for r in (req.reason, req.detail)]
+    kept += [entry.detail for entry in ledger.log]
+    assert kept and not any(MEASUREMENT.search(text) for text in kept)
+
+
+def test_an_answer_hands_the_sink_categories_only() -> None:
+    # A new field must be looked at here before a future sink can store it.
+    assert [f.name for f in fields(FeedbackRecord)] == [
+        "at",
+        "request_id",
+        "kind",
+        "topic",
+        "reply",
+    ]
+    sink = KeepingSink()
+    pol = BehaviourPolicy(feedback=sink)
+    d = _fatigue_reminder(pol)  # answers the first offer with "remind me later"
+    assert d.request_id is not None
+    pol.acknowledge(d.request_id, InteractionOutcome.DISPLAYED, d.timestamp)
+    assert pol.feedback(d.request_id, Reply.TAKE_BREAK, d.timestamp)
+    assert [(r.kind, r.topic, r.reply) for r in sink.records] == [
+        (InteractionKind.SUGGEST_BREAK, Topic.BREAK_FATIGUE.value, Reply.REMIND_LATER),
+        (InteractionKind.SUGGEST_BREAK, Topic.BREAK_REMINDER.value, Reply.TAKE_BREAK),
+    ]
+    assert not any(MEASUREMENT.search(repr(r)) for r in sink.records)
+
+
+def test_the_speech_bubble_logs_no_measurement_and_none_of_its_words(
+    log_file: Path, tmp_path: Path
+) -> None:
+    """Each dialogue decision through the real app: shown, answered, closed,
+    refused while busy, and dropped just before it would be shown."""
+    app = MoyenaApp(create_qt_app([]), tmp_path / "config.toml")
+    app.lifecycle.start()
+    said: list[str] = []
+    try:
+        app.overlay.place(None)
+        app.overlay.show()
+        policy = app.state.engine.policy
+
+        def publish(d: BehaviourDecision) -> None:
+            """``d`` under a request of the app's own policy, due now."""
+            now = time.monotonic()
+            assert d.topic is not None
+            kind = InteractionKind(d.kind.value)
+            episode = ("test", now)
+            req = policy.interactions.issue(kind, d.reason, episode, now, 60.0, topic=d.topic.value)
+            policy._last_state = None  # revalidation then checks the switches only
+            app.bus.publish(
+                BehaviourDecided(
+                    BehaviourDecision(
+                        d.kind,
+                        d.reason,
+                        now,
+                        detail=d.detail,
+                        request_id=req.id,
+                        attempt=1,
+                        topic=d.topic,
+                    )
+                )
+            )
+
+        for make, _topic, _reason in DIALOGUE_DECISIONS:
+            decision = make(BehaviourPolicy())
+            publish(decision)
+            spoken = app.speech.spoken
+            assert spoken is not None and spoken.topic is decision.topic
+            said.append(spoken.text)
+            publish(decision)  # busy now
+            if spoken.replies:
+                app.speech.bubble.replied.emit(spoken.replies[0])
+                assert app.speech.spoken is not None
+                said.append(app.speech.spoken.text)  # the acknowledgement
+            app.speech.hide("test over")
+            app.model._reaction_started = (app.model._reaction_started or 0.0) - 60.0
+            app.overlay.sync()
+            assert app.model.state is CharacterState.IDLE
+        policy.set_quiet(True)
+        publish(_check_in_active(BehaviourPolicy()))
+    finally:
+        app.lifecycle.stop()
+    text = _file_text(log_file)
+
+    for _make, topic, reason in DIALOGUE_DECISIONS:
+        assert f": {topic.value} (" in text
+        assert f"({reason})" in text
+    assert "answered: " in text and "hidden: " in text
+    assert "Character busy (" in text
+    assert "Not shown, check_in no longer fits: quiet mode" in text
+    assert [line for line in text.splitlines() if MEASUREMENT.search(line)] == []
+    assert said and not any(words in text for words in said)
+
+
+@pytest.mark.parametrize("state", [CameraState.DISABLED, CameraState.ISOLATION_UNAVAILABLE])
+def test_the_policy_keeps_no_measurement_once_the_camera_has_ended(state: CameraState) -> None:
+    """Revalidation keeps the last human state; after the camera ends the next
+    tick replaces it, and a fatigue reminder asked for earlier is dropped."""
+    eng = HumanStateEngine(
+        policy=BehaviourPolicy(PolicyConfig(break_request_ttl=3600.0)),
+        activity_available=True,
+        lock_available=True,
+    )
+    out = drive(eng, Generator([Phase(Kind.WORK, 900), Phase(Kind.FATIGUE, 900)])).outputs
+    offer = next(o.decision for o in out if o.decision.topic is Topic.BREAK_FATIGUE)
+    now = out[-1].state.timestamp
+    pol = eng.policy
+    assert offer.request_id is not None and out[-1].state.fatigue.state == "elevated"
+    pol.acknowledge(offer.request_id, InteractionOutcome.DISPLAYED, now)
+    assert pol.feedback(offer.request_id, Reply.REMIND_LATER, now)
+    assert "reminder" in pol.cooldowns(now)
+
+    eng.on_camera_state(state)
+    eng.on_activity(ActivitySample(now + 1.0, 0.0, False))
+    eng.tick(now + 1.0)
+    assert pol._last_state is not None
+    fatigue = pol._last_state.fatigue
+    assert fatigue.state == "insufficient"
+    assert not any(MEASUREMENT.search(fact) for fact in fatigue.evidence)
+    assert "reminder" not in pol.cooldowns(now + 1.0)
