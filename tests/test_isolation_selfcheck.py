@@ -144,6 +144,18 @@ def test_on_macos_being_offline_is_not_being_isolated(monkeypatch: pytest.Monkey
     assert not report.os_sandbox
 
 
+def _ipv6_sockets_work() -> bool:
+    try:
+        socket.socket(socket.AF_INET6, socket.SOCK_STREAM).close()
+    except OSError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(
+    not _ipv6_sockets_work(),
+    reason="this host cannot create IPv6 sockets, so IPv6 probes stay blocked",
+)
 def test_every_probe_really_tries_and_reports_a_way_out(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every attempt succeeds here, without leaving this process."""
     tried: list[object] = []
