@@ -36,6 +36,7 @@ from moyena.state.engine import HumanStateEngine
 from moyena.state.events import HumanStateUpdated
 from moyena.state.evidence import _CAMERA_FIELDS, _Bucket
 from moyena.state.policy import BehaviourPolicy, PolicyConfig
+from moyena.state.schema import DecisionKind
 from moyena.state.simulation import Generator, Kind, Phase, drive
 from moyena.ui.state_controller import StateController
 from tests.conftest import FakeClock
@@ -44,6 +45,7 @@ from tests.conftest import FakeClock
 MEASUREMENT = re.compile(
     r"\d\s*ms\b"  # blink durations
     r"|\d\s*/\s*min"  # blink rates
+    r"|\d\s*min\b"  # how long someone was away
     r"|\d\s*(°|deg)"  # head pose
     r"|\b\d+ (eye closures|slow eye closures|long mouth openings|blinks)\b"
     r"|eyes measurable \d"
@@ -208,6 +210,31 @@ def test_transitions_and_decisions_keep_details_for_the_diagnostics_only() -> No
     ledger = eng.policy.interactions.snapshot()
     reasons = [r.reason for r in (*ledger.open, *ledger.recent)]
     assert reasons and not any(MEASUREMENT.search(r) for r in reasons)
+
+
+def test_a_greeting_logs_the_return_but_not_how_long_the_user_was_away() -> None:
+    eng = HumanStateEngine(activity_available=True, lock_available=True)
+    phases = [Phase(Kind.WORK, 300), Phase(Kind.AWAY, 600), Phase(Kind.WORK, 60)]
+    out = drive(eng, Generator(phases)).outputs
+    greets = [o.decision for o in out if o.decision.kind is DecisionKind.GREET]
+    assert greets and all(d.reason.startswith("user back after being away") for d in greets)
+    assert any(re.fullmatch(r"gone for \d+\.\d min", d.detail) for d in greets)
+
+
+def test_every_way_the_camera_can_end_forgets_camera_data() -> None:
+    keeps = {
+        CameraState.ACTIVE,
+        CameraState.STARTING,
+        CameraState.AWAITING_PERMISSION,
+        CameraState.RECONNECTING,
+    }
+    for state in set(CameraState) - keeps:
+        eng = HumanStateEngine(activity_available=True, lock_available=True)
+        run = drive(eng, Generator([Phase(Kind.WORK, 120)]))
+        now = run.outputs[-1].state.timestamp
+        assert eng.baseline.snapshot(now).open_ear_samples > 0
+        eng.on_camera_state(state)
+        assert eng.baseline.snapshot(now).open_ear_samples == 0, state
 
 
 def test_turning_the_camera_off_forgets_camera_data_but_not_activity() -> None:

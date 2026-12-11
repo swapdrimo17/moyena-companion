@@ -23,6 +23,7 @@ from moyena.perception.isolation import protocol, selfcheck, worker
 from moyena.perception.isolation.protocol import MessageType
 
 OUT, IN = 1, 0
+STRAY = b"printed by native code"
 
 
 def forged_report(fds: tuple[int, ...] = (0, 1, 2)) -> selfcheck.Report:
@@ -65,7 +66,13 @@ def answer_frames(reader: protocol.MessageReader, frames: int, *, bad: bool = Fa
 
 def trace(mode: str, path: str, rest: list[str]) -> None:
     """The real worker, recording the order of its steps. ``trace-refused`` uses the
-    true self-check, which fails here; ``trace-isolated`` a forged passing one."""
+    true self-check, which fails here; every other mode a forged passing one, and:
+
+    ``trace-visited``        a connection reaches one of the worker's listeners;
+    ``trace-leftover``       a socket is still open when the model is due;
+    ``trace-core-limit``     records the core dump limit in force at loading;
+    ``trace-stray-output``   loading prints to stdout, as native code may;
+    ``trace-stuck``          loading never returns."""
 
     def note(step: str) -> None:
         with open(path, "a", encoding="ascii") as f:
@@ -75,10 +82,25 @@ def trace(mode: str, path: str, rest: list[str]) -> None:
 
     def check(*args: Any) -> Any:
         note("check")
-        return (forged_report(), []) if mode == "trace-isolated" else real_check(*args)
+        if mode == "trace-refused":
+            return real_check(*args)
+        listeners = []
+        if mode == "trace-visited":
+            listeners.append(socket.create_server(("127.0.0.1", 0)))
+            # Closed again at once, so it is not also a leftover socket.
+            socket.create_connection(listeners[0].getsockname(), timeout=1).close()
+        return forged_report(), listeners
 
     def load(*_args: Any) -> Any:
         note("load")
+        if mode == "trace-core-limit":
+            import resource  # noqa: PLC0415  (not on Windows)
+
+            note("core:{}:{}".format(*resource.getrlimit(resource.RLIMIT_CORE)))
+        elif mode == "trace-stray-output":
+            os.write(OUT, STRAY)
+        elif mode == "trace-stuck":
+            time.sleep(60)
         return worker._TestExtractor("faces:0")
 
     patched: Any = worker
@@ -86,7 +108,11 @@ def trace(mode: str, path: str, rest: list[str]) -> None:
     checks.run = check
     patched._make_extractor = load
     patched.lock_down = lambda: note("lock")  # the real one would stop note() too
-    sys.exit(worker.main(rest))
+    leftover = socket.socketpair() if mode == "trace-leftover" else ()
+    code = worker.main(rest)
+    for s in leftover:
+        s.close()
+    sys.exit(code)
 
 
 def forged_listener(name: str) -> None:

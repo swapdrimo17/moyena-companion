@@ -49,7 +49,7 @@ app = BUNDLE(
         "NSHighResolutionCapable": True,
         "NSCameraUsageDescription": (
             "Moyena can use the camera, only when you turn it on, to notice whether "
-            "you are at your desk. Video is processed on this Mac and never saved "
+            "you are at your desk and signs of tiredness such as long blinks. Video is processed on this Mac and never saved "
             "or sent anywhere."
         ),
     },

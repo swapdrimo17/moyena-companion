@@ -63,6 +63,7 @@ _CAMERA_OFF = frozenset(
         CameraState.RELEASE_UNCONFIRMED,
         CameraState.UNAVAILABLE,
         CameraState.PERMISSION_DENIED,
+        CameraState.ISOLATION_UNAVAILABLE,  # the face tracking died mid-session
     }
 )
 

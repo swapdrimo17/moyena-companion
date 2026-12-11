@@ -333,6 +333,7 @@ class BehaviourPolicy:
                 if older is not None:
                     self._close(older, InteractionOutcome.CANCELLED, now, "a newer return")
                 self._greeted_absence = episode  # spoken for, delivered or not
+                # How long is measured by the camera: for the diagnostics, not the log.
                 what = (
                     "away"
                     if trigger is GreetTrigger.VISUAL_RETURN
@@ -340,13 +341,20 @@ class BehaviourPolicy:
                 )
                 req = self.interactions.issue(
                     InteractionKind.GREET,
-                    f"user back after {gap / 60:.1f} min {what}",
+                    f"user back after being {what}",
                     ("greet", episode),
                     now,
                     self.config.greet_request_ttl,
                 )
                 self._greet_trigger = trigger
-                return self._request(DecisionKind.GREET, req, now, suppressed, trigger)
+                return self._request(
+                    DecisionKind.GREET,
+                    req,
+                    now,
+                    suppressed,
+                    trigger,
+                    detail=f"gone for {gap / 60:.1f} min",
+                )
         retry = self._retry(InteractionKind.GREET, now, blocked, suppressed)
         if retry is not None:
             return self._request(DecisionKind.GREET, retry, now, suppressed, self._greet_trigger)

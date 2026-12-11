@@ -7,10 +7,13 @@ real sandbox or network namespace (it must work, and its failures must be contai
 
 from __future__ import annotations
 
+import os
+import signal
 import statistics
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +33,7 @@ from moyena.perception.isolation.launcher import (
     select_launcher,
 )
 from moyena.perception.isolation.macos import MacAppSandboxLauncher
+from tests.fake_worker import STRAY
 from tests.isolation_helpers import (
     NoSandboxLauncher,
     ScriptLauncher,
@@ -43,6 +47,11 @@ from tests.isolation_helpers import (
 needs_isolation = pytest.mark.skipif(not isolation_works(), reason="cannot isolate here")
 needs_netns = pytest.mark.skipif(not netns_works(), reason="no network namespace isolation here")
 FRAME = np.zeros((480, 640, 3), dtype=np.uint8)
+PROBE_ARGS = ["--probe-port4", "1", "--probe-port6", "0"]
+START, QUIT = (
+    protocol.HEADER.pack(protocol.MAGIC, kind, 0)
+    for kind in (protocol.MessageType.START, protocol.MessageType.QUIT)
+)
 
 
 @pytest.fixture
@@ -56,13 +65,17 @@ def fake(mode: str, tmp_path: Path, **kwargs: bool) -> ScriptLauncher:
     return ScriptLauncher(mode, tmp_path / f"{mode}.pid", **kwargs)
 
 
-def wait_gone(pid: int, timeout: float = 5.0) -> bool:
+def wait_until(condition: Callable[[], bool], timeout: float = 5.0) -> bool:
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        if process_dead(pid):
+        if condition():
             return True
         time.sleep(0.02)
     return False
+
+
+def wait_gone(pid: int, timeout: float = 5.0) -> bool:
+    return wait_until(lambda: process_dead(pid), timeout)
 
 
 # -- refusing to start ---------------------------------------------------------
@@ -93,20 +106,15 @@ def test_bad_workers_are_refused_killed_and_reaped(
     assert process_gone(launcher.pid())  # killed and reaped: no zombie
 
 
-def drive_worker(mode: str, tmp_path: Path) -> tuple[int, list[str]]:
+def run_worker(mode: str, tmp_path: Path) -> subprocess.CompletedProcess[bytes]:
     """Run the real worker and send START whatever it reported, so that only its
     own refusal stands between a failed self-check and the model."""
-    argv, _ = fake(mode, tmp_path).command(["--probe-port4", "1", "--probe-port6", "0"])
-    done = subprocess.run(
-        argv,
-        input=b"".join(
-            protocol.HEADER.pack(protocol.MAGIC, kind, 0)
-            for kind in (protocol.MessageType.START, protocol.MessageType.QUIT)
-        ),
-        stdout=subprocess.PIPE,
-        timeout=30,
-        check=False,
-    )
+    argv, _ = fake(mode, tmp_path).command(PROBE_ARGS)
+    return subprocess.run(argv, input=START + QUIT, capture_output=True, timeout=30, check=False)
+
+
+def drive_worker(mode: str, tmp_path: Path) -> tuple[int, list[str]]:
+    done = run_worker(mode, tmp_path)
     return done.returncode, (tmp_path / f"{mode}.pid.trace").read_text("ascii").split()
 
 
@@ -114,8 +122,50 @@ def test_the_worker_checks_then_loads_then_locks_down(tmp_path: Path) -> None:
     assert drive_worker("trace-isolated", tmp_path) == (worker.EXIT_OK, ["check", "load", "lock"])
 
 
-def test_the_worker_itself_refuses_when_its_check_fails(tmp_path: Path) -> None:
-    assert drive_worker("trace-refused", tmp_path) == (worker.EXIT_NOT_ISOLATED, ["check"])
+@pytest.mark.parametrize("mode", ["trace-refused", "trace-visited", "trace-leftover"])
+def test_the_worker_itself_refuses_when_its_check_fails(mode: str, tmp_path: Path) -> None:
+    """Its self-check, a connection to its listener, or a socket left open."""
+    assert drive_worker(mode, tmp_path) == (worker.EXIT_NOT_ISOLATED, ["check"])
+
+
+def test_the_worker_cannot_dump_its_memory_to_disk(tmp_path: Path) -> None:
+    resource = pytest.importorskip("resource")
+    if resource.getrlimit(resource.RLIMIT_CORE)[1] == 0:
+        pytest.skip("core dumps are already forbidden here, so this would prove nothing")
+    _, steps = drive_worker("trace-core-limit", tmp_path)
+    assert "core:0:0" in steps
+
+
+def test_stray_output_stays_out_of_the_message_stream(tmp_path: Path) -> None:
+    done = run_worker("trace-stray-output", tmp_path)
+    assert done.returncode == worker.EXIT_OK
+    assert STRAY in done.stderr and STRAY not in done.stdout
+
+
+def test_a_stuck_worker_leaves_when_the_app_is_killed(tmp_path: Path) -> None:
+    """Stuck while loading, it never sees the end of its input: only its watch
+    on the app can end it."""
+    launcher = fake("trace-stuck", tmp_path)
+    trace = Path(f"{launcher.pidfile}.trace")
+    code = f"""
+import subprocess, time
+pipe = subprocess.PIPE
+worker = subprocess.Popen({launcher.command(PROBE_ARGS)[0]!r}, stdin=pipe, stdout=pipe)
+worker.stdin.write({START!r})
+worker.stdin.flush()
+time.sleep(60)
+"""
+    app = subprocess.Popen([sys.executable, "-c", code])
+    try:
+        assert wait_until(lambda: trace.exists() and "load" in trace.read_text("ascii"), 15)
+        assert not process_dead(launcher.pid())
+    finally:
+        app.kill()
+        app.wait()
+    gone = wait_gone(launcher.pid())
+    if not gone:
+        os.kill(launcher.pid(), signal.SIGKILL)  # leave nothing behind
+    assert gone
 
 
 def test_the_worker_gets_a_minimal_environment(
@@ -152,6 +202,16 @@ def test_no_launcher_means_no_perception(model: Path, monkeypatch: pytest.Monkey
     monkeypatch.setattr(client, "select_launcher", lambda: NoIsolationAvailable("none here"))
     with pytest.raises(IsolationUnavailable, match="none here"):
         IsolatedFaceLandmarker(model)
+
+
+def test_an_unavailable_launcher_is_never_asked_to_start(
+    model: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launcher = fake("exit-early", tmp_path)
+    monkeypatch.setattr(launcher, "available", lambda: False)
+    with pytest.raises(IsolationUnavailable, match="test-script is not available"):
+        IsolatedFaceLandmarker(model, launcher=launcher)
+    assert not launcher.pidfile.exists()
 
 
 def test_launcher_selection() -> None:

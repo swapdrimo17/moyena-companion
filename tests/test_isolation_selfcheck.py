@@ -140,6 +140,43 @@ def test_on_macos_being_offline_is_not_being_isolated(monkeypatch: pytest.Monkey
     assert not report.os_sandbox
 
 
+def test_every_probe_really_tries_and_reports_a_way_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every attempt succeeds here, without leaving this process."""
+    tried: list[object] = []
+
+    def succeed(_socket: socket.socket, *args: object) -> None:
+        tried.append(args[-1])  # the address
+
+    monkeypatch.setattr(socket.socket, "connect", succeed)
+    monkeypatch.setattr(socket.socket, "sendto", succeed)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda name, _port: tried.append(name))
+    report, listeners = selfcheck.run(1111, 2222)
+    for s in listeners:
+        s.close()
+    assert [p.name for p in report.probes if not p.blocked] == list(selfcheck.PROBE_NAMES)
+    assert tried == [
+        selfcheck.PUBLIC_TCP4,
+        selfcheck.PUBLIC_TCP6,
+        selfcheck.PUBLIC_UDP4,
+        selfcheck.PUBLIC_UDP6,
+        selfcheck.DNS_NAME,
+        ("127.0.0.1", 1111),
+        ("::1", 2222),
+    ]
+
+
+@pytest.mark.parametrize("code", [errno.ECONNREFUSED, errno.ECONNRESET, errno.EIO])
+def test_an_unexpected_error_is_not_blocked(code: int) -> None:
+    def fail_with(number: int) -> selfcheck.Probe:
+        def fail() -> None:
+            raise OSError(number, "x")
+
+        return selfcheck._attempt("x", fail, selfcheck.BLOCKED_ERRNOS)
+
+    assert fail_with(errno.EPERM).blocked
+    assert not fail_with(code).blocked
+
+
 def test_timeouts_never_count_as_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
     def hang() -> None:
         raise TimeoutError
