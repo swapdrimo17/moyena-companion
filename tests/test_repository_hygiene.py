@@ -70,7 +70,14 @@ APPROVED_PDFS: frozenset[str] = frozenset()
 # Only these Markdown files may sit in the repository root. Public
 # documentation goes under docs/.
 ROOT_MARKDOWN = frozenset(
-    {"README.md", "LICENSE.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "CODE_OF_CONDUCT.md"}
+    {
+        "README.md",
+        "LICENSE.md",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "CODE_OF_CONDUCT.md",
+    }
 )
 # Absolute home-folder paths. This file and the hook spell out the pattern only.
 HOME_PATH = re.compile(r"/Users/[A-Za-z0-9._-]+/|/home/(?!claude/)[a-z][A-Za-z0-9._-]*/")
@@ -138,7 +145,16 @@ def test_private_kinds_are_ignored(path: str) -> None:
     assert result.returncode == 0, path
 
 
-@pytest.mark.parametrize("path", ["README.md", "docs/architecture.md", "docs/media/banner@2x.png", "docs/media/moyena-demo.gif", "LICENSE"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "README.md",
+        "docs/architecture.md",
+        "docs/media/banner@2x.png",
+        "docs/media/moyena-demo.gif",
+        "LICENSE",
+    ],
+)
 def test_public_files_are_not_ignored(path: str) -> None:
     if shutil.which("git") is None or not (ROOT / ".git").exists():
         pytest.skip("not a git checkout")
@@ -160,7 +176,9 @@ def test_progress_summary_is_ignored() -> None:
 def test_no_absolute_home_paths_in_tracked_text() -> None:
     hits = []
     for f in tracked():
-        if f in ALLOWED_TO_MENTION or f.endswith((".png", ".gif", ".webp", ".lock", ".icns", ".ico")):
+        if f in ALLOWED_TO_MENTION or f.endswith(
+            (".png", ".gif", ".webp", ".lock", ".icns", ".ico")
+        ):
             continue
         try:
             text = (ROOT / f).read_text(encoding="utf-8")
