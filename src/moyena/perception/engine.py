@@ -245,7 +245,7 @@ class PerceptionEngine:
             ),
             threading.Thread(
                 target=run.worker,
-                args=(self._inference_loop, stop, buffer, ready),
+                args=(self._inference_loop, stop, buffer, released, ready),
                 name="moyena-inference",
                 daemon=True,
             ),
@@ -438,8 +438,24 @@ class PerceptionEngine:
 
     # -- inference thread -------------------------------------------------
 
+    def _fail(self, released: threading.Event, state: CameraState, detail: str) -> None:
+        """Report a session that ended by itself. The state says the camera is off,
+        so it waits (bounded) until the capture thread has let the camera go."""
+        self._emit(PerceptionObservation(ObservationStatus.CAMERA_UNAVAILABLE, self._clock()))
+        if not released.wait(self.config.join_timeout):
+            log.error("Camera release not confirmed after a perception failure")
+            self._set_state(
+                CameraState.RELEASE_UNCONFIRMED, "camera release not confirmed after a failure"
+            )
+            return  # stays so until the session is stopped and the camera checked again
+        self._set_state(state, detail)
+
     def _inference_loop(
-        self, stop: threading.Event, buffer: LatestFrameBuffer, extractor_ready: threading.Event
+        self,
+        stop: threading.Event,
+        buffer: LatestFrameBuffer,
+        released: threading.Event,
+        extractor_ready: threading.Event,
     ) -> None:
         pipeline: PerceptionPipeline | None = None
         rate = self.config.process_fps
@@ -465,13 +481,11 @@ class PerceptionEngine:
             # Never retried here and never replaced by an unisolated model.
             log.error("Camera perception off: %s", exc)
             stop.set()
-            self._emit(PerceptionObservation(ObservationStatus.CAMERA_UNAVAILABLE, self._clock()))
-            self._set_state(CameraState.ISOLATION_UNAVAILABLE, exc.user_message)
+            self._fail(released, CameraState.ISOLATION_UNAVAILABLE, exc.user_message)
         except Exception:
             log.exception("Inference thread failed")
             stop.set()  # without inference there is no reason to keep the camera on
-            self._emit(PerceptionObservation(ObservationStatus.CAMERA_UNAVAILABLE, self._clock()))
-            self._set_state(CameraState.UNAVAILABLE, "perception model error; see log")
+            self._fail(released, CameraState.UNAVAILABLE, "perception model error; see log")
         finally:
             if pipeline is not None:
                 pipeline.close()

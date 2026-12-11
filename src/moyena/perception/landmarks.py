@@ -11,7 +11,6 @@ imported only after that, inside the constructor.
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 from typing import Any, ClassVar, Protocol
 
 import numpy as np
@@ -55,14 +54,11 @@ class MediaPipeFaceLandmarker:
         app has confirmed it. Nothing else may call this."""
         cls._allowed = True
 
-    def __init__(self, model_path: Path, *, max_faces: int = 2) -> None:
+    def __init__(self, model: bytes, *, max_faces: int = 2) -> None:
         if not MediaPipeFaceLandmarker._allowed:
             raise MediaPipeOutsideWorkerError(
                 "MediaPipe runs only inside the network-isolated perception worker"
             )
-        if not model_path.is_file():
-            raise ModelMissingError(f"Face landmarker model not found at {model_path}")
-        import cv2  # noqa: PLC0415
         import mediapipe as mp  # noqa: PLC0415
         from mediapipe.tasks.python.core.base_options import BaseOptions  # noqa: PLC0415
         from mediapipe.tasks.python.vision import face_landmarker as fl  # noqa: PLC0415
@@ -70,12 +66,9 @@ class MediaPipeFaceLandmarker:
             VisionTaskRunningMode,
         )
 
-        self._cv2: Any = cv2
         self._mp: Any = mp
         options = fl.FaceLandmarkerOptions(
-            base_options=BaseOptions(
-                model_asset_path=str(model_path), delegate=BaseOptions.Delegate.CPU
-            ),
+            base_options=BaseOptions(model_asset_buffer=model, delegate=BaseOptions.Delegate.CPU),
             running_mode=VisionTaskRunningMode.VIDEO,
             # Two, not one: we must notice a second person to report MULTIPLE_FACES.
             num_faces=max_faces,
@@ -88,7 +81,7 @@ class MediaPipeFaceLandmarker:
     def detect(self, image_bgr: Frame, timestamp_ms: int) -> LandmarkResult:
         ts = max(timestamp_ms, self._last_ts + 1)
         self._last_ts = ts
-        rgb = self._cv2.cvtColor(image_bgr, self._cv2.COLOR_BGR2RGB)
+        rgb = np.ascontiguousarray(image_bgr[:, :, ::-1])
         image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
         result = self._landmarker.detect_for_video(image, ts)
         matrices = list(result.facial_transformation_matrixes or [])

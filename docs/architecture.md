@@ -187,21 +187,26 @@ MediaPipe's wheel uploads usage metrics and has no switch to stop it, so the
 app process never runs it. `perception/isolation/` runs it in a worker
 process instead; the inference thread holds an `IsolatedFaceLandmarker`,
 which talks to the worker over its stdin and stdout pipes with
-length-prefixed binary messages (frames in, landmarks out).
+length-prefixed binary messages (the model and frames in, landmarks out).
 
 1. A launcher starts the worker with the operating system's network
    restriction already in force: `unshare --user --net` on Linux (development
-   and CI). The macOS launcher is not written yet; until it is, macOS reports
-   no isolation and camera perception stays off.
+   and CI), Apple's App Sandbox without a network entitlement on macOS. The
+   sandbox is part of the helper app's code signature, so the kernel applies it
+   before the helper runs any code, and to anything the helper starts. The app
+   first checks that the signature is intact and grants exactly that.
 2. Before importing MediaPipe, the worker tries outgoing TCP and UDP over IPv4
    and IPv6, DNS, a connection to a listener the app opens on its own
    loopback, and listening for connections. It lists its open descriptors:
-   only stdin, stdout and stderr, and no sockets. It reports the outcome of
+   only stdin, stdout and stderr, and no sockets (a connection opened earlier
+   would survive the sandbox). On macOS it must be in a sandbox container, and
+   only a refusal counts: "no route" may just mean offline. It reports the outcome of
    every attempt in its handshake and exits if any got through.
 3. The app checks the handshake (the pid must be the process it started),
    that nothing reached its loopback listener, and that it cannot connect to
    any listener the worker managed to open. Only then does it tell the
-   worker to load the model.
+   worker to load the model. After loading, the worker gives up ordinary
+   file writes and, on macOS, starting processes, as a second line of defence.
 4. Every wait is bounded: handshake, model load, 2 s per frame, 1 s to quit
    before the worker's process group is killed and reaped.
 
@@ -213,6 +218,21 @@ back to MediaPipe in the app process: `MediaPipeFaceLandmarker` refuses to
 start outside the worker. The rest of the companion runs as with the camera
 off. `moyena --self-check` runs the whole sequence and prints each probe's
 outcome.
+
+On macOS the packaged app contains MediaPipe only inside
+`Contents/Helpers/MoyenaPerception.app`, whose single entitlement is the sandbox.
+From a source checkout, `isolation/macos.py` signs a copy of the environment's
+Python with the same sandbox plus read access to Python, the packages and Moyena's
+source. `scripts/watch_isolation.py` watches a running session from outside: open
+connections, traffic, and what macOS refused.
+
+What this does and does not prove. macOS refuses the worker every network
+connection of its own, which is what stops MediaPipe's metrics upload. The
+sandbox does not forbid asking macOS's own services for things: code written to
+abuse them could, for example, have the certificate service fetch an address, or
+leave data in the worker's container. MediaPipe has no code that we found doing
+so, but this is protection against a library's telemetry, not against a
+deliberately malicious one.
 
 ### Observation validity
 

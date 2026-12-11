@@ -85,10 +85,12 @@ def test_socket_descriptors_and_proxy_variables_fail_the_check(
 def test_a_report_missing_a_probe_is_not_isolated() -> None:
     blocked = tuple(selfcheck.Probe(n, True, "EPERM") for n in selfcheck.PROBE_NAMES)
     listeners = tuple(selfcheck.Listener(n, 0, "EPERM") for n in selfcheck.LISTENER_NAMES)
-    full = selfcheck.Report(blocked, listeners, (0, 1, 2), (), True, ())
+    full = selfcheck.Report(blocked, listeners, (0, 1, 2), (), True, (), True)
     assert full.isolated
-    partial = selfcheck.Report(blocked[:-1], listeners, (0, 1, 2), (), True, ())
+    partial = selfcheck.Report(blocked[:-1], listeners, (0, 1, 2), (), True, (), True)
     assert not partial.isolated
+    no_sandbox = selfcheck.Report(blocked, listeners, (0, 1, 2), (), True, (), False)
+    assert no_sandbox.failures() == ["not in an App Sandbox container"]
 
 
 def test_timeouts_never_count_as_blocked(monkeypatch: pytest.MonkeyPatch) -> None:

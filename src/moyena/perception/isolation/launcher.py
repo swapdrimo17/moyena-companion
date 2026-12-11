@@ -10,11 +10,13 @@ Contract for every launcher (the macOS one included):
 
 * ``available()`` is cheap (no process started) and says whether the mechanism
   exists on this machine. False means "do not try"; True is not a promise.
-* ``argv(worker_args)`` returns the full command. The process it starts must
+* ``command(worker_args)`` returns the full command and the environment variables
+  the worker needs besides PATH, or raises IsolationUnavailable. It may take a
+  moment (macOS checks the helper's signature). The process it starts must
   BE the worker (exec in place, no wrapper process left running): the app
   checks that the pid in the handshake is the pid it spawned. It must pass
   ``worker_args`` through unchanged and keep stdin and stdout as the app's
-  pipes. The worker must reach only the model file, read-only.
+  pipes. The worker needs no files of the user: the model comes over the pipe.
 * It must cut off outgoing and incoming network access, DNS, and the host's
   loopback, for the worker and anything it starts.
 """
@@ -23,23 +25,19 @@ from __future__ import annotations
 
 import shutil
 import sys
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
 from moyena.perception.isolation.errors import IsolationUnavailable
+from moyena.perception.isolation.macos import MacAppSandboxLauncher
 
 WORKER_MODULE = "moyena.perception.isolation.worker"
-# A frozen app has no ``-m``: __main__ hands this flag to the worker.
-FROZEN_WORKER_FLAG = "--perception-worker"
 
 
 def python_worker_command() -> list[str]:
     """The interpreter command that runs the worker (without its arguments).
     ``-I``: ignore PYTHON* variables, the user's site-packages and the current
     directory, so nothing outside the installed app is imported."""
-    if getattr(sys, "frozen", False):
-        return [sys.executable, FROZEN_WORKER_FLAG]
     return [sys.executable, "-I", "-m", WORKER_MODULE]
 
 
@@ -49,7 +47,7 @@ class WorkerLauncher(Protocol):
 
     def available(self) -> bool: ...
 
-    def argv(self, worker_args: Sequence[str]) -> list[str]: ...
+    def command(self, worker_args: list[str]) -> tuple[list[str], dict[str, str]]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,10 +77,10 @@ class LinuxNetnsLauncher:
     def available(self) -> bool:
         return sys.platform.startswith("linux") and self._unshare is not None
 
-    def argv(self, worker_args: Sequence[str]) -> list[str]:
+    def command(self, worker_args: list[str]) -> tuple[list[str], dict[str, str]]:
         if self._unshare is None:
             raise IsolationUnavailable("unshare not found")
-        return [
+        argv = [
             self._unshare,
             "--user",
             "--map-root-user",
@@ -91,24 +89,7 @@ class LinuxNetnsLauncher:
             *python_worker_command(),
             *worker_args,
         ]
-
-
-class MacAppSandboxLauncher:
-    """macOS: to be implemented (App Sandbox helper or sandbox-exec profile).
-
-    Until it is, it reports itself unavailable, so on macOS camera perception
-    stays off with a visible reason. It must satisfy the contract in this
-    module's docstring; the worker's self-check and the client's checks are
-    platform-independent and need no change.
-    """
-
-    name = "macos-app-sandbox"
-
-    def available(self) -> bool:
-        return False
-
-    def argv(self, worker_args: Sequence[str]) -> list[str]:
-        raise IsolationUnavailable("the macOS perception sandbox is not implemented yet")
+        return argv, {}
 
 
 def candidate_launchers() -> list[WorkerLauncher]:

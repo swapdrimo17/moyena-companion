@@ -1,5 +1,5 @@
 """Misbehaving stand-ins for the isolated worker, run as a script by the
-client tests: ``python fake_worker.py MODE PIDFILE --model ... --probe-port4 N
+client tests: ``python fake_worker.py MODE PIDFILE --probe-port4 N
 --probe-port6 N [...]``.
 
 ``forged-*`` modes send a handshake that claims perfect isolation without
@@ -31,6 +31,7 @@ def forged_report(fds: tuple[int, ...] = (0, 1, 2)) -> selfcheck.Report:
         socket_fds=(),
         pipes_ok=True,
         proxy_env=(),
+        os_sandbox=True,
     )
 
 

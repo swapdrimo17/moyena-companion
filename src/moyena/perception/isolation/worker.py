@@ -1,4 +1,4 @@
-"""The isolated perception process: ``python -I -m moyena.perception.isolation.worker``.
+"""The isolated perception process: ``python -m moyena.perception.isolation.worker``.
 
 The launcher has already applied the operating system's network restriction
 before this interpreter started. In order:
@@ -7,10 +7,11 @@ before this interpreter started. In order:
    standard library is loaded at this point.
 2. Send the handshake. If the self-check found any way out, exit (status 3)
    without importing MediaPipe.
-3. Wait for the app's START, which it sends only after checking the handshake
-   and its own probes. QUIT or end of input: exit.
+3. Wait for the app's START, which carries the model and is sent only after the
+   app checked the handshake and its own probes. QUIT or end of input: exit.
 4. Check that no connection reached the worker's listeners, close them, check
-   that no socket descriptor is open, then load MediaPipe and send READY.
+   that no socket descriptor is open, then load MediaPipe. Give up
+   ordinary file writes and (on macOS) starting processes, for good, and send READY.
 5. Answer each FRAME with a RESULT until QUIT or end of input (the app closed
    the pipe or died).
 
@@ -31,6 +32,7 @@ import contextlib
 import os
 import socket
 import sys
+import threading
 import time
 from typing import TYPE_CHECKING
 
@@ -59,7 +61,6 @@ class _Exit(Exception):  # noqa: N818 - control flow, not an error
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="moyena-perception-worker", add_help=False)
-    p.add_argument("--model", required=True)
     p.add_argument("--probe-port4", type=int, required=True)
     p.add_argument("--probe-port6", type=int, required=True)
     p.add_argument(TEST_EXTRACTOR_FLAG, dest="allow_test_extractor", action="store_true")
@@ -68,6 +69,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     inherited = selfcheck.open_fds()  # before this process opens anything
+    _forbid("RLIMIT_CORE")  # a crash must not write memory, so frames, to disk
+    threading.Thread(target=_exit_with_parent, args=(os.getppid(),), daemon=True).start()
     try:
         args = parse_args(argv)
     except SystemExit:
@@ -80,18 +83,43 @@ def main(argv: list[str] | None = None) -> int:
             s.close()
 
 
+def _forbid(limit: str) -> None:
+    import resource  # noqa: PLC0415  (not on Windows, where this module is still imported)
+
+    resource.setrlimit(getattr(resource, limit), (0, 0))
+
+
+def lock_down() -> None:
+    """After the model is loaded: no ordinary file writes and no new processes, for
+    good. A second line of defence behind the sandbox, not a complete one.
+    Linux counts threads as processes, so there only the first applies."""
+    _forbid("RLIMIT_FSIZE")
+    if sys.platform == "darwin":
+        _forbid("RLIMIT_NPROC")
+
+
+def _exit_with_parent(parent: int) -> None:
+    """End of input ends the worker when the app dies. This covers the one case
+    that misses: the app died while the worker was stuck in native code."""
+    while os.getppid() == parent:
+        time.sleep(1.0)
+    os._exit(EXIT_OK)
+
+
 def _run(args: argparse.Namespace, report: selfcheck.Report, listeners: list[socket.socket]) -> int:
     # Imported only now: numpy is not needed for the self-check.
     from moyena.perception.isolation import protocol as p  # noqa: PLC0415
 
     to_app = 1
     try:
-        reader = _handshake(report, listeners)
+        reader, model = _handshake(report, listeners)
         # Keep stray writes to stdout by native code out of the message stream.
         to_app = os.dup(1)
         os.dup2(2, 1)
         try:
-            extractor = _make_extractor(args)
+            extractor = _make_extractor(args, model)
+            del model
+            lock_down()
         except Exception as exc:
             raise _Exit(EXIT_MODEL, f"model failed to load: {type(exc).__name__}") from None
         try:
@@ -113,8 +141,11 @@ def _run(args: argparse.Namespace, report: selfcheck.Report, listeners: list[soc
     return EXIT_OK
 
 
-def _handshake(report: selfcheck.Report, listeners: list[socket.socket]) -> MessageReader:
-    """Send the report; continue only if isolated and the app says START."""
+def _handshake(
+    report: selfcheck.Report, listeners: list[socket.socket]
+) -> tuple[MessageReader, bytes]:
+    """Send the report; continue, with the model, only if isolated and the app
+    says START."""
     from moyena.perception.isolation import protocol as p  # noqa: PLC0415
 
     handshake = p.Handshake(p.PROTOCOL_VERSION, os.getpid(), report)
@@ -122,7 +153,7 @@ def _handshake(report: selfcheck.Report, listeners: list[socket.socket]) -> Mess
     if not report.isolated:
         raise _Exit(EXIT_NOT_ISOLATED)
     reader = p.MessageReader(0)
-    kind, _ = reader.read({p.MessageType.START, p.MessageType.QUIT})
+    kind, model = reader.read({p.MessageType.START, p.MessageType.QUIT})
     if kind is p.MessageType.QUIT:
         raise _Exit(EXIT_OK)
     # The app tried to connect to the listeners before it sent START.
@@ -133,7 +164,7 @@ def _handshake(report: selfcheck.Report, listeners: list[socket.socket]) -> Mess
     leftover = selfcheck.socket_fds(selfcheck.open_fds())
     if leftover:
         raise _Exit(EXIT_NOT_ISOLATED, f"socket descriptors open: {leftover}")
-    return reader
+    return reader, model
 
 
 def _serve(reader: MessageReader, to_app: int, extractor: LandmarkExtractor) -> None:
@@ -166,16 +197,14 @@ def test_extractor_spec(args: argparse.Namespace) -> str | None:
     return spec if args.allow_test_extractor and spec else None
 
 
-def _make_extractor(args: argparse.Namespace) -> LandmarkExtractor:
+def _make_extractor(args: argparse.Namespace, model: bytes) -> LandmarkExtractor:
     spec = test_extractor_spec(args)
     if spec is not None:
         return _TestExtractor(spec)
-    from pathlib import Path  # noqa: PLC0415
-
     from moyena.perception.landmarks import MediaPipeFaceLandmarker  # noqa: PLC0415
 
     MediaPipeFaceLandmarker.allow_in_isolated_worker()
-    return MediaPipeFaceLandmarker(Path(args.model))
+    return MediaPipeFaceLandmarker(model)
 
 
 class _TestExtractor:
@@ -208,4 +237,6 @@ class _TestExtractor:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    # Skip interpreter teardown: MediaPipe would try to flush its metrics there.
+    os._exit(code)

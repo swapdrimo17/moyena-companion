@@ -7,10 +7,14 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
 from pathlib import Path
 
-from moyena.perception.isolation.launcher import LinuxNetnsLauncher, python_worker_command
+from moyena.perception.isolation.launcher import (
+    LinuxNetnsLauncher,
+    WorkerLauncher,
+    python_worker_command,
+)
+from moyena.perception.isolation.macos import MacAppSandboxLauncher
 
 FAKE_WORKER = Path(__file__).with_name("fake_worker.py")
 
@@ -42,8 +46,8 @@ class NoSandboxLauncher:
     def available(self) -> bool:
         return True
 
-    def argv(self, worker_args: Sequence[str]) -> list[str]:
-        return [*python_worker_command(), *worker_args]
+    def command(self, worker_args: list[str]) -> tuple[list[str], dict[str, str]]:
+        return [*python_worker_command(), *worker_args], {}
 
 
 class ScriptLauncher:
@@ -60,13 +64,13 @@ class ScriptLauncher:
     def available(self) -> bool:
         return True
 
-    def argv(self, worker_args: Sequence[str]) -> list[str]:
+    def command(self, worker_args: list[str]) -> tuple[list[str], dict[str, str]]:
         cmd = [sys.executable, str(FAKE_WORKER), self.mode, str(self.pidfile), *worker_args]
         if self.netns:
             unshare = shutil.which("unshare")
             assert unshare is not None
-            return [unshare, "--user", "--map-root-user", "--net", "--", *cmd]
-        return cmd
+            return [unshare, "--user", "--map-root-user", "--net", "--", *cmd], {}
+        return cmd, {}
 
     def pid(self) -> int:
         return int(self.pidfile.read_text(encoding="ascii"))
@@ -93,5 +97,12 @@ def process_dead(pid: int) -> bool:
     return stat.rsplit(")", 1)[1].split()[0] in ("Z", "X")
 
 
-def netns_launcher() -> LinuxNetnsLauncher:
+def isolation_works() -> bool:
+    """True when this machine can really isolate the worker."""
+    return MacAppSandboxLauncher().available() or netns_works()
+
+
+def real_launcher() -> WorkerLauncher:
+    if sys.platform == "darwin":
+        return MacAppSandboxLauncher()
     return LinuxNetnsLauncher()

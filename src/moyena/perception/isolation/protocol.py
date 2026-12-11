@@ -11,7 +11,7 @@ payload::
 Payloads; every integer and float is little-endian:
 
     HANDSHAKE worker->app  UTF-8 JSON, at most 64 KiB: version, pid, self-check report
-    START     app->worker  empty: the app verified the handshake; load the model
+    START     app->worker  the model file's bytes: the app verified the handshake
     READY     worker->app  empty: the model is loaded
     FRAME     app->worker  int64 timestamp_ms, uint32 height, uint32 width,
                            then height*width*3 BGR bytes
@@ -58,6 +58,7 @@ LANDMARK_COUNT = 478  # MediaPipe Face Landmarker with iris points
 MAX_COORDINATE = 1.0e4  # landmarks are normalised; anything this large is garbage
 MAX_HANDSHAKE = 64 * 1024
 MAX_ERROR = 1024
+MAX_MODEL = 64 * 1024 * 1024
 MAX_TIMESTAMP = 2**62
 _CHUNK = 1 << 20
 
@@ -75,7 +76,7 @@ class MessageType(IntEnum):
 _FACE_BYTES = FACE_HEADER.size + LANDMARK_COUNT * 3 * 4 + 16 * 4
 MAX_PAYLOAD = {
     MessageType.HANDSHAKE: MAX_HANDSHAKE,
-    MessageType.START: 0,
+    MessageType.START: MAX_MODEL,
     MessageType.READY: 0,
     MessageType.FRAME: FRAME_HEADER.size + MAX_PIXELS * 3,
     MessageType.RESULT: RESULT_HEADER.size + MAX_FACES * _FACE_BYTES,

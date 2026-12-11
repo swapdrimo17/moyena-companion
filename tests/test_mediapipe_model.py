@@ -20,16 +20,14 @@ from moyena.perception.landmarks import (
     MediaPipeOutsideWorkerError,
     ModelMissingError,
 )
-from tests.isolation_helpers import netns_launcher, netns_works, process_gone
+from tests.isolation_helpers import isolation_works, process_gone, real_launcher
 
 MODEL = Path(os.environ.get("MOYENA_TEST_MODEL", str(default_model_path())))
 
 
-def test_mediapipe_refuses_to_run_in_the_app_process(tmp_path: Path) -> None:
-    model = tmp_path / "face_landmarker.task"
-    model.write_bytes(b"not a model")
+def test_mediapipe_refuses_to_run_in_the_app_process() -> None:
     with pytest.raises(MediaPipeOutsideWorkerError):
-        MediaPipeFaceLandmarker(model)
+        MediaPipeFaceLandmarker(b"not a model")
     assert "mediapipe" not in sys.modules
 
 
@@ -39,9 +37,9 @@ def test_missing_model_is_reported_before_any_process_starts(tmp_path: Path) -> 
 
 
 @pytest.mark.skipif(not MODEL.is_file(), reason="face landmarker model not installed")
-@pytest.mark.skipif(not netns_works(), reason="no network namespace isolation here")
+@pytest.mark.skipif(not isolation_works(), reason="cannot isolate here")
 def test_blank_frames_have_no_face_and_timestamps_may_repeat() -> None:
-    lm = IsolatedFaceLandmarker(MODEL, launcher=netns_launcher())
+    lm = IsolatedFaceLandmarker(MODEL, launcher=real_launcher())
     pid = lm.worker_pid
     assert pid is not None
     try:

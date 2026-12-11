@@ -44,6 +44,8 @@ from typing import Any
 
 PROBE_TIMEOUT = 1.0  # per connection attempt
 DNS_TIMEOUT = 2.0
+# macOS can report a finished connection to the listening side a moment late.
+ARRIVAL_WAIT = 0.05
 DNS_NAME = "play.googleapis.com"  # where MediaPipe's metrics go
 PUBLIC_TCP4 = ("1.1.1.1", 443)
 PUBLIC_TCP6 = ("2606:4700:4700::1111", 443)
@@ -80,9 +82,16 @@ PROBE_NAMES = (
     "tcp_ipv4_app_loopback",
     "tcp_ipv6_app_loopback",
 )
+# macOS says EPERM when the sandbox refuses a call. There, "no route" only means
+# that the Mac is offline right now, so it proves nothing.
+if sys.platform == "darwin":
+    BLOCKED_ERRNOS = frozenset({errno.EPERM})
+    LOOPBACK_BLOCKED_ERRNOS = BLOCKED_ERRNOS
+
 LISTENER_NAMES = ("ipv4_loopback", "ipv6_loopback")
 LISTENER_ADDRESSES = {"ipv4_loopback": "127.0.0.1", "ipv6_loopback": "::1"}
 STD_FDS = (0, 1, 2)
+CONTAINER_ENV = "APP_SANDBOX_CONTAINER_ID"  # set by macOS for a sandboxed process
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +122,8 @@ class Report:
     socket_fds: tuple[int, ...]
     pipes_ok: bool  # stdin and stdout are pipes
     proxy_env: tuple[str, ...]  # names only
+    # macOS: the system put this process in an App Sandbox container. True elsewhere.
+    os_sandbox: bool
 
     def failures(self) -> list[str]:
         """Why the worker is not isolated, as far as it can tell itself. Empty
@@ -126,6 +137,8 @@ class Report:
             reasons.append(f"socket descriptors open: {list(self.socket_fds)}")
         if not self.pipes_ok:
             reasons.append("stdin/stdout are not pipes")
+        if not self.os_sandbox:
+            reasons.append("not in an App Sandbox container")
         if self.proxy_env:
             reasons.append(f"proxy variables set: {list(self.proxy_env)}")
         return reasons
@@ -142,6 +155,7 @@ class Report:
             "socket_fds": list(self.socket_fds),
             "pipes_ok": self.pipes_ok,
             "proxy_env": list(self.proxy_env),
+            "os_sandbox": self.os_sandbox,
         }
 
     @classmethod
@@ -154,6 +168,7 @@ class Report:
             "socket_fds",
             "pipes_ok",
             "proxy_env",
+            "os_sandbox",
         }:
             raise ValueError("report fields")
         probes = tuple(Probe(_str(n), _bool(b), _str(d)) for n, b, d in _triples(data["probes"]))
@@ -167,6 +182,7 @@ class Report:
             socket_fds=_ints(data["socket_fds"]),
             pipes_ok=_bool(data["pipes_ok"]),
             proxy_env=tuple(_str(x) for x in _list(data["proxy_env"], 64)),
+            os_sandbox=_bool(data["os_sandbox"]),
         )
 
 
@@ -370,6 +386,7 @@ def run(
         socket_fds=tuple(socket_fds(start_fds)),
         pipes_ok=_is(0, stat.S_ISFIFO) and _is(1, stat.S_ISFIFO),
         proxy_env=tuple(proxy_variables()),
+        os_sandbox=sys.platform != "darwin" or bool(os.environ.get(CONTAINER_ENV)),
     )
     return report, sockets
 
@@ -379,7 +396,7 @@ def connection_arrived(listeners: Iterable[socket.socket]) -> bool:
     socks = list(listeners)
     if not socks:
         return False
-    readable, _, _ = select.select(socks, [], [], 0)
+    readable, _, _ = select.select(socks, [], [], ARRIVAL_WAIT)
     return bool(readable)
 
 

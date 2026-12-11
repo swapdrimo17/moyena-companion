@@ -13,7 +13,6 @@ from types import TracebackType
 
 from moyena import __version__
 from moyena.config import default_config_path
-from moyena.perception.isolation.launcher import FROZEN_WORKER_FLAG
 
 log = logging.getLogger("moyena")
 
@@ -124,13 +123,6 @@ def self_check() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     started = time.perf_counter()
-    raw = sys.argv[1:] if argv is None else argv
-    if raw[:1] == [FROZEN_WORKER_FLAG]:
-        # A frozen build has no ``python -m``; the launcher runs the app binary
-        # with this flag, already network-restricted. Nothing else runs first.
-        from moyena.perception.isolation.worker import main as worker_main  # noqa: PLC0415
-
-        return worker_main(raw[1:])
     args = parse_args(argv)
     if args.self_check:
         return self_check()

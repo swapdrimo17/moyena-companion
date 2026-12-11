@@ -11,8 +11,9 @@ import pytest
 from moyena.perception.camera import OpenOutcome
 from moyena.perception.engine import EngineConfig, PerceptionEngine
 from moyena.perception.events import PerceptionObservation
-from moyena.perception.schema import CameraState, ObservationStatus
-from tests.synthetic import FakeCamera, FakeExtractor
+from moyena.perception.isolation import IsolatedWorkerLost
+from moyena.perception.schema import CameraState, LandmarkResult, ObservationStatus
+from tests.synthetic import FakeCamera, FakeExtractor, make_face, result
 
 FAST = EngineConfig(
     failures_before_reconnect=3, reconnect_delays=(0.02, 0.04), join_timeout=2.0, take_timeout=0.05
@@ -196,6 +197,40 @@ def test_model_failure_reports_unavailable_and_releases_camera() -> None:
     assert ObservationStatus.CAMERA_UNAVAILABLE in sink.statuses()
     assert CameraState.UNAVAILABLE in sink.states
     assert not cam.is_open
+    engine.stop()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_failure_is_not_called_off_before_the_camera_is_released(fails: bool) -> None:
+    """The menu words UNAVAILABLE and ISOLATION_UNAVAILABLE as "off"."""
+    cam = FakeCamera()
+    cam.fail_release = fails
+    released_first: list[bool] = []
+
+    class Watching(Sink):
+        def camera_state(
+            self, previous: CameraState, current: CameraState, detail: str, init: float | None
+        ) -> None:
+            if current is CameraState.ISOLATION_UNAVAILABLE:
+                released_first.append(not cam.is_open)
+            super().camera_state(previous, current, detail, init)
+
+    def script(n: int) -> LandmarkResult:
+        if n >= 3:
+            raise IsolatedWorkerLost("test")
+        return result(make_face())
+
+    sink = Watching()
+    engine = track(
+        PerceptionEngine(lambda: cam, lambda: FakeExtractor(script), sink, config=SHORT), cam
+    )
+    engine.start()
+    wait_for(lambda: not engine.running)
+    if fails:
+        assert engine.state is CameraState.RELEASE_UNCONFIRMED
+        assert CameraState.ISOLATION_UNAVAILABLE not in sink.states
+    else:
+        assert released_first == [True]
     engine.stop()
 
 

@@ -52,6 +52,7 @@ def report() -> Report:
         socket_fds=(),
         pipes_ok=True,
         proxy_env=(),
+        os_sandbox=True,
     )
 
 

@@ -4,24 +4,20 @@
 # The MediaPipe face model is NOT bundled (we do not redistribute it). The app
 # looks for it in ~/Library/Application Support/Moyena/models/, where
 # scripts/fetch_model.py puts it after verifying its SHA-256.
+#
+# MediaPipe is NOT in this app: it is only in the sandboxed helper built by
+# MoyenaPerception.spec, which build_macos_app.sh puts in Contents/Helpers.
 # ruff: noqa
 import os
 import sys
 
-from PyInstaller.utils.hooks import collect_all
-
 ROOT = os.path.abspath(os.path.join(SPECPATH, "..", ".."))
 VERSION = os.environ.get("MOYENA_VERSION", "0.1.0")
-
-mp_datas, mp_binaries, mp_hidden = collect_all("mediapipe")
 
 a = Analysis(
     [os.path.join(SPECPATH, "launch.py")],
     pathex=[os.path.join(ROOT, "src")],
-    binaries=mp_binaries,
-    datas=mp_datas,
-    hiddenimports=mp_hidden,
-    excludes=["tkinter", "matplotlib.tests", "numpy.tests", "PySide6.QtWebEngineCore"],
+    excludes=["tkinter", "mediapipe", "matplotlib", "PySide6.QtWebEngineCore"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)
