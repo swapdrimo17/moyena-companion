@@ -9,19 +9,20 @@ window active, and that the macOS helper sets only window properties.
 from __future__ import annotations
 
 import os
-import random
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
+import random
+
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QMouseEvent, QRegion
 from PySide6.QtWidgets import QApplication, QWidget
 
 from moyena.app import MoyenaApp, create_qt_app
@@ -215,12 +216,95 @@ def test_only_a_click_on_the_drawn_cloud_closes_it(qt: QApplication) -> None:
         assert not outline.contains(at), at
         assert not press(bubble, at), at  # ignored, not swallowed
     assert got == []
+    # The window's corners and beside the tail are not even part of the
+    # window (its mask): there a click goes to whatever is below it.
+    mask = bubble.mask()
+    for at in misses[:2] + misses[4:]:
+        assert not mask.contains(at.toPoint()), at
+    for at in (bubble.text_center(), tip + QPointF(3, 0)):
+        assert mask.contains(at.toPoint())
     assert press(bubble, bubble.text_center())
     assert got == ["closed"]
     # The tail and the cloud's edge are part of the bubble.
     assert press(bubble, tip + QPointF(3, 0))
     assert press(bubble, QPointF(body.center().x(), body.bottom() - 4))
     assert got == ["closed"] * 3
+    bubble.close()
+
+
+def outline_region(bubble: SpeechBubble) -> QRegion:
+    """The bubble's drawn outline (cloud and tail), as whole pixels."""
+    poly = bubble.outline().toFillPolygon().toPolygon()
+    return QRegion(poly, Qt.FillRule.WindingFill)
+
+
+def test_the_window_is_only_the_cloud_and_its_glow(qt: QApplication) -> None:
+    # macOS gives a click on any pixel of a window to it, drawn or not. The
+    # bubble's window is masked to its cloud and tail grown by their glow:
+    # all of the outline is in it, the window's clear corners are not.
+    bubble = SpeechBubble(animate=False)
+    narrow = Rect(0, 24, 470, 720)
+    cases = (
+        (Rect(900, 500, 80, 70), AREA, "left"),
+        (Rect(200, 500, 80, 70), AREA, "right"),
+        (Rect(200, 500, 80, 70), narrow, "above"),
+        (Rect(200, 40, 80, 70), narrow, "below"),
+    )
+    replies = [(Reply.TAKE_BREAK, "Take a break"), (Reply.SKIP, "Skip")]
+    for anchor, area, side in cases:
+        for chips in (replies, []):
+            bubble.present("A little breather?", chips, anchor=anchor, areas=[area])
+            assert bubble.placement is not None and bubble.placement.side.value == side
+            mask = bubble.mask()
+            assert mask == bubble.window_mask()
+            assert outline_region(bubble).subtracted(mask).isEmpty()
+            assert QRegion(bubble.rect()).contains(mask.boundingRect())
+            w, h = bubble.width(), bubble.height()
+            for corner in (QPoint(0, 0), QPoint(w - 1, 0), QPoint(0, h - 1), QPoint(w - 1, h - 1)):
+                assert not mask.contains(corner), (side, corner)
+            # Clearly smaller than the window: the corners, the dips between
+            # the lobes and the room beside the tail are left out.
+            rects = cast(Iterable[QRect], mask)  # a QRegion iterates its rects
+            area_px = sum(r.width() * r.height() for r in rects)
+            assert area_px < 0.93 * w * h, (side, area_px, w * h)
+            for chip in bubble.chips:
+                at = bubble.chip_center(chip.reply)
+                assert at is not None and mask.contains(at.toPoint())
+    bubble.close()
+
+
+def test_the_mask_follows_the_side_and_the_tail(qt: QApplication) -> None:
+    bubble = SpeechBubble(animate=False)
+    bubble.present("Hi there!", anchor=Rect(200, 500, 80, 70), areas=[AREA])
+    assert bubble.placement is not None and bubble.placement.side.value == "right"
+    right = bubble.mask()
+    builds = bubble.mask_builds
+    # Moved without changing anything else: the same mask, not worked out again.
+    bubble.follow(Rect(230, 520, 80, 70), [AREA])
+    assert bubble.mask() == right and bubble.mask_builds == builds
+    # The other side: the tail, and so the mask, on the other edge.
+    bubble.follow(Rect(1190, 500, 80, 70), [AREA])  # no room right of it any more
+    assert bubble.placement is not None and bubble.placement.side.value == "left"
+    left = bubble.mask()
+    assert left != right and bubble.mask_builds == builds + 1
+    assert left == bubble.window_mask()
+    assert outline_region(bubble).subtracted(left).isEmpty()
+    assert not outline_region(bubble).subtracted(right).isEmpty()  # the old one would cut it
+    # Held at the screen's top while the character goes higher: the tail
+    # slides along the edge, and the mask with it.
+    bubble.follow(Rect(1190, 70, 80, 70), [AREA])
+    first = (bubble.placement, bubble.mask())
+    bubble.follow(Rect(1190, 60, 80, 70), [AREA])
+    assert bubble.placement is not None and first[0] is not None
+    assert bubble.placement.side is first[0].side
+    assert bubble.placement.tail != first[0].tail
+    assert bubble.mask() != first[1] and bubble.mask() == bubble.window_mask()
+    # A new line, a new size: a new mask.
+    bubble.present(
+        "A much longer line, to make the cloud wider.", anchor=Rect(900, 30, 80, 70), areas=[AREA]
+    )
+    assert bubble.mask() == bubble.window_mask()
+    assert outline_region(bubble).subtracted(bubble.mask()).isEmpty()
     bubble.close()
 
 
@@ -234,8 +318,8 @@ def character_hit_rect(window: QRect) -> QRect:
 def test_the_bubble_never_covers_where_the_character_takes_clicks(qt: QApplication) -> None:
     # On a Mac, the bubble above the character took the clicks on the band
     # above its body that it hops into (1286 px of its click area). In
-    # every placement, the window shares no pixel with the character's
-    # click area.
+    # every placement, neither the window nor its mask shares a pixel with
+    # the character's click area.
     bubble = SpeechBubble(animate=False)
     rng = random.Random(7)
     screens = (AREA, Rect(0, 24, 470, 720), Rect(0, 0, 800, 600), Rect(0, 0, 420, 260))
@@ -262,6 +346,7 @@ def test_the_bubble_never_covers_where_the_character_takes_clicks(qt: QApplicati
         assert p is not None
         sides.add(p.side)
         assert not bubble.geometry().intersects(hit), (area, hit, p)
+        assert not bubble.mask().translated(bubble.pos()).intersects(hit), (area, hit, p)
     assert len(sides) == 4  # every side was tried
     bubble.close()
 
@@ -580,6 +665,7 @@ def test_above_the_character_the_bubble_leaves_its_hop_room_free(app: MoyenaApp)
     assert bubble.y() + bubble.height() == click.y - GAP
     assert not bubble.geometry().intersects(hit)
     assert body.x <= p.tip.x <= body.right and p.tip.y < body.y
+    assert not bubble.mask().translated(bubble.pos()).intersects(hit)
 
 
 def test_the_menu_shows_check_ins(app: MoyenaApp) -> None:

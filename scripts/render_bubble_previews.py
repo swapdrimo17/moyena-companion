@@ -221,14 +221,25 @@ class Stage:
             p.drawPixmap(QPoint(self.overlay.x(), self.overlay.y()), self.overlay.grab())
             if hover is not None and not self.before:
                 self.bubble._hover = hover
-            p.drawPixmap(QPoint(self.bubble.x(), self.bubble.y()), self.bubble.grab())
+            draw_window(p, self.bubble)
             if hover is not None and not self.before:
                 self.bubble._hover = None
             for b in extra:
-                p.drawPixmap(QPoint(b.x(), b.y()), b.grab())
+                draw_window(p, b)
         finally:
             p.end()
         return image
+
+
+def draw_window(p: QPainter, window: SpeechBubble) -> None:
+    """The bubble's window as the screen shows it: only inside its mask
+    (``grab`` alone would include the faint glow past it)."""
+    p.save()
+    mask = window.mask()
+    if not mask.isEmpty():
+        p.setClipRegion(mask.translated(window.pos()))
+    p.drawPixmap(QPoint(window.x(), window.y()), window.grab())
+    p.restore()
 
 
 def row(images: list[QImage], scale: float, gap: int = 8) -> QImage:

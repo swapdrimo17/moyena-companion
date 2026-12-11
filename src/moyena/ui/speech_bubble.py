@@ -16,9 +16,18 @@ Everything is painted here with ``QPainter.drawText``: there is no QLabel,
 no rich text, no link activation and no mnemonic, so ``<b>``, ``&`` or a URL
 are drawn as the characters they are. The replies are painted pills
 ("chips"), hit-tested on press. A press elsewhere on the drawn cloud or
-its tail closes the bubble; a press on the transparent rest of the window
-(the glow around the cloud, the dips between its lobes, beside the tail) is
+its tail closes the bubble; a press on the faint glow around it is
 ignored, so a near miss beside the character is nobody's answer.
+
+The window is only where something shows: its mask (``window_mask``) is
+the cloud and tail grown by as far as their glow and drop shadow show
+(fainter than 8 of 255 past it). Its clear corners, the dips between the
+lobes and the room beside the tail are not part of it, so a click there
+goes to the window below (macOS would otherwise give the bubble a click
+on any pixel of its window, drawn or not). Whether it really does is a
+Mac check. The window also never covers where the character takes clicks:
+its body and the room above it that it hops into
+(``moyena.dialogue.placement``).
 
 Look ("Mochi Cloud" v3, after the owner's reference art): a puffy
 marshmallow cloud (``moyena.ui.bubble_art``) in cream, brightest in the
@@ -44,12 +53,13 @@ Cheap: no frame timer. The glow, body, highlight, border and illustration
 are painted once into a cached pixmap, redrawn only when the size, side,
 tone, theme or pixel ratio changes; the tail is added to a copy of it by
 redrawing just the patch around the tail, so a tail sliding along the edge
-(the bubble held at a screen edge while the character moves) is cheap. A
-paint is that pixmap plus the text and pills. It repaints only when its
-content changes or the pointer moves onto another pill. A short entrance
-(fade and a small scale from the tail, ``ENTER_MS``) and exit
-(``EXIT_MS``) run on one ``QVariantAnimation`` that stops itself; once
-settled nothing runs. One single-shot timer dismisses it after its
+(the bubble held at a screen edge while the character moves) is cheap. The
+mask is split the same way. A paint is that pixmap plus the text and
+pills. It repaints only when its content changes or the pointer moves
+onto another pill. A short entrance (fade and a small scale from the
+tail's root, which keeps every frame inside the mask, ``ENTER_MS``) and
+exit (``EXIT_MS``) run on one ``QVariantAnimation`` that stops itself;
+once settled nothing runs. One single-shot timer dismisses it after its
 timeout, if it has one. The exit is visual only: ``timed_out`` is emitted,
 and ``shown`` turns False, at the moment the bubble is dismissed, and it
 takes no clicks while it fades.
@@ -80,6 +90,7 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import (
+    QBitmap,
     QBrush,
     QColor,
     QFont,
@@ -98,6 +109,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QRadialGradient,
+    QRegion,
     QShowEvent,
     QTransform,
 )
@@ -164,13 +176,23 @@ MIN_TEXT = 40.0
 QWIDGETSIZE_MAX = (1 << 24) - 1  # Qt's limit for a widget's size
 SHADOW_LAYERS = 7
 SHADOW_DROP = 4.0  # the drop shadow sits this far below the cloud
+# The window's mask: the outline grown by as far as the glow shows, and
+# the outline moved down by SHADOW_DROP grown by as far as the drop shadow
+# shows. The widest glow stroke reaches 9.1 px past the outline (shadow:
+# 7.7), each layer alone 19 (shadow 11) of 255; drawn at GLOW_RES and
+# smoothed up it fades out over about one more pixel. Past these radii the
+# glow and shadow are fainter than MASK_ALPHA (measured: at most 5 at 1x,
+# 1 at 2x, light and dark), so the mask cuts off nothing that shows.
+MASK_GLOW = 10.5
+MASK_SHADOW = 9.5
+MASK_ALPHA = 8  # of 255
 SENTENCE_ENDS = frozenset(".?!…")
 BALANCED = 0.6  # two lines are about as long if the shorter is this much of the longer
 
 # Motion: short, and only around a change. Nothing runs once settled.
 ENTER_MS = 190
 EXIT_MS = 150
-ENTER_SCALE = 0.92  # the bubble grows from the tail's tip
+ENTER_SCALE = 0.92  # the bubble grows from the tail's root (``grow_from``)
 
 # Nunito ships with Moyena (assets/fonts, SIL Open Font License). Should it
 # not load, the system's rounded design is used, else the system font.
@@ -398,6 +420,30 @@ def _greedy(words: Sequence[str], limit: float, fm: QFontMetricsF) -> list[str]:
     return lines
 
 
+def _grown(path: QPainterPath, area: QRect) -> QRegion:
+    """The logical pixels of ``area`` whose centre lies within ``MASK_GLOW``
+    of ``path`` or within ``MASK_SHADOW`` of it moved down by
+    ``SHADOW_DROP``: drawn without antialiasing at 1x, as a region."""
+    if area.isEmpty():
+        return QRegion()
+    img = QImage(area.size(), QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    try:
+        p.translate(-area.left(), -area.top())
+        p.setBrush(Qt.GlobalColor.black)
+        for moved, grow in ((0.0, MASK_GLOW), (SHADOW_DROP, MASK_SHADOW)):
+            pen = QPen(Qt.GlobalColor.black, 2.0 * grow)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.drawPath(path.translated(0, moved))
+    finally:
+        p.end()
+    region = QRegion(QBitmap.fromImage(img.createAlphaMask()))
+    return region.translated(area.topLeft())
+
+
 # -- the window ---------------------------------------------------------------------------
 
 
@@ -447,6 +493,9 @@ class SpeechBubble(QWidget):
         self._shape_key: tuple[object, ...] | None = None
         # The cloud, the tail and their outline, for the current geometry.
         self._shape = (QPainterPath(), QPainterPath(), QPainterPath())
+        self._mask_key: tuple[object, ...] | None = None
+        self._cloud_mask: tuple[tuple[object, ...], QRegion] | None = None
+        self.mask_builds = 0  # how often the window's mask was worked out
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._on_timeout)
@@ -699,6 +748,7 @@ class SpeechBubble(QWidget):
         self.placement = placement
         pos, size = placement.position, placement.size
         self._set_geometry(QRect(pos.x, pos.y, size.width, size.height))
+        self._update_mask()
         if changed:
             self.update()
 
@@ -717,6 +767,25 @@ class SpeechBubble(QWidget):
         if p is None:
             return QPointF(TAIL_REACH, self.height() * 0.58)
         return QPointF(p.tail_x, p.tail_y)
+
+    def grow_from(self) -> QPointF:
+        """Where the entrance grows from and the exit shrinks to: the tail's
+        root, ``TAIL_INTO`` inside the cloud's box, level with the tip.
+        Shrunk towards a point inside the cloud, the cloud and its glow
+        stay inside the window's mask (``window_mask``, worked out for the
+        settled bubble) on every frame; shrunk towards the tip, outside the
+        cloud, the glow at its far edge would slip past the mask in the
+        dips between lobes."""
+        tip = self.tail_tip()
+        body = self._body_rect()
+        side = self._side()
+        if side is Side.RIGHT:
+            return QPointF(body.left() + TAIL_INTO, tip.y())
+        if side is Side.LEFT:
+            return QPointF(body.right() - TAIL_INTO, tip.y())
+        if side is Side.ABOVE:
+            return QPointF(tip.x(), body.bottom() - TAIL_INTO)
+        return QPointF(tip.x(), body.top() + TAIL_INTO)
 
     def _tail_geometry(self, cloud: QPainterPath) -> tuple[QPointF, QPointF, float]:
         """The tail's tip, direction and depth: from inside the body out to
@@ -764,6 +833,37 @@ class SpeechBubble(QWidget):
     def outline(self) -> QPainterPath:
         """The bubble's outline (cloud and tail), in window coordinates."""
         return self._shapes()[2]
+
+    def _update_mask(self) -> None:
+        """Make the window only as big as what it shows (``window_mask``),
+        whenever its size, side or tail changes."""
+        body = self._body_rect()
+        tip = self.tail_tip()
+        key = (self.size(), body.getRect(), self._side(), tip.x(), tip.y())
+        if key == self._mask_key:
+            return
+        self.setMask(self.window_mask())
+        self._mask_key = key
+
+    def window_mask(self) -> QRegion:
+        """Where the window is, in window coordinates: the cloud and tail
+        grown by as far as their glow shows (``MASK_GLOW``) and their drop
+        shadow (``MASK_SHADOW`` around the outline moved down by
+        ``SHADOW_DROP``). Past that the glow is fainter than ``MASK_ALPHA``,
+        so nothing visible is cut off; the window's clear corners, the dips
+        between the lobes and the room beside the tail are not part of the
+        window, and a click there goes to whatever is below it. Grown
+        outlines unite, so the cloud's part (the slow one) is kept per size
+        and side and only the tail's is worked out again when it moves.
+        Whole logical pixels: Qt scales the mask to the screen's pixels."""
+        cloud, tail, _ = self._shapes()
+        whole = self.rect()
+        key = (self.size(), self._body_rect().getRect(), self._side())
+        if self._cloud_mask is None or self._cloud_mask[0] != key:
+            self._cloud_mask = (key, _grown(cloud, whole))
+        patch = self.tail_patch()
+        self.mask_builds += 1
+        return self._cloud_mask[1].united(_grown(tail, patch)).intersected(QRegion(whole))
 
     def set_window_mode(self, mode: str) -> None:
         self._mode = mode
@@ -1077,10 +1177,10 @@ class SpeechBubble(QWidget):
                 painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
                 painter.setOpacity(max(0.0, self._progress))
                 s = ENTER_SCALE + (1.0 - ENTER_SCALE) * self._progress
-                tip = self.tail_tip()
-                painter.translate(tip)
+                origin = self.grow_from()
+                painter.translate(origin)
                 painter.scale(s, s)
-                painter.translate(-tip)
+                painter.translate(-origin)
             painter.drawPixmap(QPointF(0, 0), backdrop)
             self._paint_content(painter)
         finally:
@@ -1201,9 +1301,8 @@ class SpeechBubble(QWidget):
             event.accept()
             self.closed.emit()
         else:
-            # The transparent margin, a dip between lobes or beside the tail:
-            # not a click on the bubble. (No window mask: on a top-level
-            # window it would clip the soft glow along with the clicks.)
+            # The glow just around the outline (inside the window's mask):
+            # not a click on the bubble.
             event.ignore()
 
     def text_center(self) -> QPointF:

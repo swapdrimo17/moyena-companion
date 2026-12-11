@@ -21,16 +21,28 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
-from PySide6.QtCore import QAbstractAnimation, QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtCore import (
+    QAbstractAnimation,
+    QEvent,
+    QObject,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    Qt,
+    QTimer,
+)
 from PySide6.QtGui import (
     QColor,
     QFont,
     QFontDatabase,
     QFontInfo,
     QFontMetricsF,
+    QImage,
     QMouseEvent,
     QPainter,
     QPainterPath,
+    QRegion,
 )
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -54,6 +66,7 @@ from moyena.ui.speech_bubble import (
     ENTER_MS,
     EXIT_MS,
     FONT_FILE,
+    MASK_ALPHA,
     PILL_SHINE,
     TAIL_OUT,
     TAIL_REACH,
@@ -521,6 +534,56 @@ def test_the_tail_points_sideways_at_the_character(qt: QApplication) -> None:
             text = bubble._text_rect.translated(body.topLeft())
             assert outline.contains(text)
             assert QRectF(bubble.rect()).contains(outline.boundingRect())
+    bubble.close()
+
+
+def alpha_outside_mask(bubble: SpeechBubble, scale: float) -> int:
+    """The most opaque pixel the bubble paints outside its window's mask,
+    rendered at ``scale`` (the device pixel ratio) without the mask."""
+    w, h = bubble.width(), bubble.height()
+    img = QImage(round(w * scale), round(h * scale), QImage.Format.Format_ARGB32_Premultiplied)
+    img.setDevicePixelRatio(scale)
+    img.fill(Qt.GlobalColor.transparent)
+    flags = QWidget.RenderFlag.DrawChildren | QWidget.RenderFlag.IgnoreMask
+    bubble.render(img, QPoint(), QRegion(), flags)
+    p = QPainter(img)
+    try:
+        p.setClipRegion(bubble.mask())
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        p.fillRect(QRectF(0, 0, w, h), Qt.GlobalColor.black)
+    finally:
+        p.end()
+    alpha = img.convertToFormat(QImage.Format.Format_Alpha8)
+    bits, pitch = bytes(alpha.constBits()), alpha.bytesPerLine()
+    return max(max(bits[y * pitch : y * pitch + alpha.width()]) for y in range(alpha.height()))
+
+
+def test_the_window_mask_cuts_off_no_visible_glow(qt: QApplication) -> None:
+    # The mask is the outline grown by as far as the glow and the drop
+    # shadow show: outside it they are fainter than MASK_ALPHA (8 of 255),
+    # light and dark, at 1x and 2x, on every side, settled and on every
+    # frame of the entrance and exit (which shrink towards the tail's root,
+    # inside the mask).
+    bubble = SpeechBubble(animate=False)
+    narrow = Rect(0, 24, 470, 720)
+    cases = (
+        (Rect(900, 500, 80, 70), AREA),
+        (Rect(200, 500, 80, 70), AREA),
+        (Rect(200, 500, 80, 70), narrow),
+        (Rect(200, 40, 80, 70), narrow),
+    )
+    for dark in (False, True):
+        bubble.set_dark(dark)
+        for anchor, area in cases:
+            for replies, tone in ((CHECK_IN, BubbleTone.CHECK_IN), ([], BubbleTone.ACK)):
+                bubble.present(LINE, replies, anchor=anchor, areas=[area], tone=tone)
+                side = bubble.placement.side if bubble.placement else None
+                for scale in (1.0, 2.0):
+                    for progress in (1.0, 0.2, 0.5, 0.8):
+                        bubble._progress = progress
+                        worst = alpha_outside_mask(bubble, scale)
+                        assert worst <= MASK_ALPHA, (dark, side, tone, scale, progress, worst)
+                bubble._progress = 1.0
     bubble.close()
 
 
