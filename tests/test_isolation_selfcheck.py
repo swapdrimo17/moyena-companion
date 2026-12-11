@@ -1,0 +1,131 @@
+"""The worker's network self-check.
+
+Positive control: run here, without any sandbox, it must report the network
+as reachable. The app's loopback probe is the channel that is always
+detectable, whatever the machine's outside network is like. Then the same
+check, run under a real Linux network namespace, must pass.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import subprocess
+import sys
+from collections.abc import Iterator
+
+import pytest
+
+from moyena.perception.isolation import selfcheck
+from tests.isolation_helpers import netns_works
+
+
+@pytest.fixture
+def app_listener() -> Iterator[socket.socket]:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    s.listen(4)
+    s.setblocking(False)
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+def test_unsandboxed_selfcheck_reports_the_network_reachable(app_listener: socket.socket) -> None:
+    port = app_listener.getsockname()[1]
+    report, listeners = selfcheck.run(port, 0)
+    try:
+        probes = {p.name: p for p in report.probes}
+        assert tuple(probes) == selfcheck.PROBE_NAMES
+        loop = probes["tcp_ipv4_app_loopback"]
+        assert not loop.blocked and loop.detail == "succeeded"
+        assert not report.isolated
+        assert any("tcp_ipv4_app_loopback" in f for f in report.failures())
+        # The connection really reached the app's listener.
+        assert selfcheck.connection_arrived([app_listener])
+        # Incoming: here the worker can listen, and the app can reach it.
+        v4 = next(x for x in report.listeners if x.name == "ipv4_loopback")
+        assert v4.port > 0
+        with socket.create_connection(("127.0.0.1", v4.port), timeout=1):
+            pass
+        assert selfcheck.connection_arrived(listeners)
+    finally:
+        for s in listeners:
+            s.close()
+
+
+def test_every_probe_outcome_has_an_errno_name_or_phrase(app_listener: socket.socket) -> None:
+    report, listeners = selfcheck.run(app_listener.getsockname()[1], 0)
+    for s in listeners:
+        s.close()
+    for p in report.probes:
+        assert p.detail and not p.detail.isdigit(), p
+
+
+def test_socket_descriptors_and_proxy_variables_fail_the_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    a, b = socket.socketpair()
+    try:
+        fds = selfcheck.open_fds()
+        assert a.fileno() in fds
+        assert {a.fileno(), b.fileno()} <= set(selfcheck.socket_fds(fds))
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:1")
+        report, listeners = selfcheck.run(0, 0, fds)
+        for s in listeners:
+            s.close()
+        failures = " ".join(report.failures())
+        assert "socket descriptors" in failures and "HTTPS_PROXY" in failures
+    finally:
+        a.close()
+        b.close()
+
+
+def test_a_report_missing_a_probe_is_not_isolated() -> None:
+    blocked = tuple(selfcheck.Probe(n, True, "EPERM") for n in selfcheck.PROBE_NAMES)
+    listeners = tuple(selfcheck.Listener(n, 0, "EPERM") for n in selfcheck.LISTENER_NAMES)
+    full = selfcheck.Report(blocked, listeners, (0, 1, 2), (), True, ())
+    assert full.isolated
+    partial = selfcheck.Report(blocked[:-1], listeners, (0, 1, 2), (), True, ())
+    assert not partial.isolated
+
+
+def test_timeouts_never_count_as_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    def hang() -> None:
+        raise TimeoutError
+
+    assert not selfcheck._attempt("x", hang, selfcheck.BLOCKED_ERRNOS).blocked
+
+
+@pytest.mark.skipif(not netns_works(), reason="unshare cannot create a network namespace here")
+def test_selfcheck_passes_inside_a_network_namespace(app_listener: socket.socket) -> None:
+    port = app_listener.getsockname()[1]
+    cmd = [
+        "unshare",
+        "--user",
+        "--map-root-user",
+        "--net",
+        "--",
+        sys.executable,
+        "-I",
+        "-m",
+        "moyena.perception.isolation.selfcheck",
+        "--probe-port4",
+        str(port),
+    ]
+    done = subprocess.run(
+        cmd,
+        input=b"",
+        stdout=subprocess.PIPE,
+        timeout=30,
+        check=False,
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    report = json.loads(done.stdout)
+    assert done.returncode == 0, report
+    assert report["isolated"] is True
+    assert all(blocked for _, blocked, _ in report["probes"])
+    assert report["socket_fds"] == [] and set(report["fds"]) <= {0, 1, 2}
+    # Nothing reached the app's loopback from inside the namespace.
+    assert not selfcheck.connection_arrived([app_listener])

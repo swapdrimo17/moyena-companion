@@ -1,0 +1,259 @@
+"""IsolatedFaceLandmarker fails closed, and never leaves a process behind.
+
+Fake workers (tests/fake_worker.py) misbehave in every way the client must
+catch; the real worker is run without a sandbox (it must refuse) and inside a
+real network namespace (it must work, and its failures must be contained).
+"""
+
+from __future__ import annotations
+
+import statistics
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from moyena.perception.isolation import IsolatedWorkerLost, IsolationUnavailable, selfcheck, worker
+from moyena.perception.isolation.client import IsolatedFaceLandmarker
+from moyena.perception.isolation.launcher import (
+    LinuxNetnsLauncher,
+    MacAppSandboxLauncher,
+    NoIsolationAvailable,
+    select_launcher,
+)
+from tests.isolation_helpers import (
+    NoSandboxLauncher,
+    ScriptLauncher,
+    netns_launcher,
+    netns_works,
+    process_dead,
+    process_gone,
+)
+
+needs_netns = pytest.mark.skipif(not netns_works(), reason="no network namespace isolation here")
+FRAME = np.zeros((480, 640, 3), dtype=np.uint8)
+
+
+@pytest.fixture
+def model(tmp_path: Path) -> Path:
+    path = tmp_path / "face_landmarker.task"
+    path.write_bytes(b"model")  # the test extractor never reads it
+    return path
+
+
+def fake(mode: str, tmp_path: Path, **kwargs: bool) -> ScriptLauncher:
+    return ScriptLauncher(mode, tmp_path / f"{mode}.pid", **kwargs)
+
+
+def wait_gone(pid: int, timeout: float = 5.0) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if process_dead(pid):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+# -- refusing to start ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        ("garbage", "magic"),
+        ("oversize", "over the limit"),
+        ("exit-early", "end of stream"),
+        ("forged-connect", "reached the app's loopback"),
+        ("forged-extra-fd", "unexpected inherited descriptors [7]"),
+        ("forged-wrong-pid", "handshake from pid"),
+        ("forged-bad-version", "protocol version 99"),
+        ("forged-model-error", "model failed to load"),
+    ],
+)
+def test_bad_workers_are_refused_killed_and_reaped(
+    mode: str, reason: str, model: Path, tmp_path: Path
+) -> None:
+    launcher = fake(mode, tmp_path)
+    with pytest.raises(IsolationUnavailable) as caught:
+        IsolatedFaceLandmarker(model, launcher=launcher, handshake_timeout=5)
+    assert reason in str(caught.value)
+    assert process_gone(launcher.pid())  # killed and reaped: no zombie
+
+
+def test_a_silent_worker_times_out(model: Path, tmp_path: Path) -> None:
+    launcher = fake("silent", tmp_path)
+    start = time.monotonic()
+    with pytest.raises(IsolationUnavailable, match="deadline"):
+        IsolatedFaceLandmarker(model, launcher=launcher, handshake_timeout=0.5)
+    assert time.monotonic() - start < 3.0
+    assert process_gone(launcher.pid())
+
+
+def test_the_real_worker_refuses_to_run_unsandboxed(model: Path) -> None:
+    """Positive control end to end: no sandbox, so the worker's self-check
+    must find the network and the worker must not get as far as MediaPipe."""
+    with pytest.raises(IsolationUnavailable, match="not isolated") as caught:
+        IsolatedFaceLandmarker(model, launcher=NoSandboxLauncher(), test_extractor="faces:1")
+    assert "tcp_ipv4_app_loopback: succeeded" in str(caught.value)
+    assert "mediapipe" not in sys.modules
+
+
+def test_no_launcher_means_no_perception(model: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from moyena.perception.isolation import client  # noqa: PLC0415
+
+    monkeypatch.setattr(client, "select_launcher", lambda: NoIsolationAvailable("none here"))
+    with pytest.raises(IsolationUnavailable, match="none here"):
+        IsolatedFaceLandmarker(model)
+    with pytest.raises(IsolationUnavailable):
+        IsolatedFaceLandmarker(model, launcher=MacAppSandboxLauncher())
+
+
+def test_launcher_selection() -> None:
+    chosen = select_launcher()
+    if sys.platform == "darwin":
+        assert isinstance(chosen, NoIsolationAvailable)  # until the Mac launcher lands
+    elif sys.platform.startswith("linux") and LinuxNetnsLauncher().available():
+        assert isinstance(chosen, LinuxNetnsLauncher)
+    argv = LinuxNetnsLauncher("/usr/bin/unshare").argv(["--model", "m"])
+    assert argv[:5] == ["/usr/bin/unshare", "--user", "--map-root-user", "--net", "--"]
+    assert argv[-2:] == ["--model", "m"] and "-I" in argv
+
+
+# -- failures during a session -------------------------------------------------
+
+
+def test_crash_mid_session_is_contained(model: Path, tmp_path: Path) -> None:
+    launcher = fake("forged-crash-after-one", tmp_path)
+    lm = IsolatedFaceLandmarker(model, launcher=launcher)
+    assert lm.detect(FRAME, 0).faces == ()
+    with pytest.raises(IsolatedWorkerLost):
+        lm.detect(FRAME, 33)
+    assert not lm.running and process_gone(launcher.pid())
+    with pytest.raises(IsolatedWorkerLost):
+        lm.detect(FRAME, 66)  # dead for good, no restart
+    lm.close()
+
+
+def test_malformed_result_kills_the_worker(model: Path, tmp_path: Path) -> None:
+    launcher = fake("forged-bad-result", tmp_path)
+    lm = IsolatedFaceLandmarker(model, launcher=launcher)
+    with pytest.raises(IsolatedWorkerLost, match="over the limit"):
+        lm.detect(FRAME, 0)
+    assert process_gone(launcher.pid())
+
+
+def test_hung_worker_detect_is_bounded(model: Path, tmp_path: Path) -> None:
+    launcher = fake("forged-hang", tmp_path)
+    lm = IsolatedFaceLandmarker(model, launcher=launcher, detect_timeout=0.3)
+    start = time.monotonic()
+    with pytest.raises(IsolatedWorkerLost):
+        lm.detect(FRAME, 0)
+    assert time.monotonic() - start < 2.0
+    assert process_gone(launcher.pid())
+
+
+def test_bad_frames_are_refused_without_killing_the_worker(model: Path, tmp_path: Path) -> None:
+    lm = IsolatedFaceLandmarker(model, launcher=fake("forged-crash-after-one", tmp_path))
+    try:
+        with pytest.raises(ValueError):
+            lm.detect(np.zeros((480, 640), dtype=np.uint8), 0)
+        assert lm.running
+    finally:
+        lm.close()
+
+
+def test_close_kills_a_worker_that_ignores_quit_and_its_helpers(
+    model: Path, tmp_path: Path
+) -> None:
+    launcher = fake("forged-ignore-quit", tmp_path)
+    lm = IsolatedFaceLandmarker(model, launcher=launcher, close_timeout=0.3)
+    lm.detect(FRAME, 0)
+    helper = int(Path(f"{launcher.pidfile}.helper").read_text(encoding="ascii"))
+    start = time.monotonic()
+    lm.close()
+    assert time.monotonic() - start < 3.0
+    assert process_gone(launcher.pid())
+    assert wait_gone(helper)  # same process group: killed with it
+    lm.close()  # idempotent
+
+
+# -- the real worker in a real network namespace --------------------------------
+
+
+@needs_netns
+def test_real_worker_in_a_namespace_serves_frames(model: Path) -> None:
+    fds_before = selfcheck.open_fds()
+    lm = IsolatedFaceLandmarker(model, launcher=netns_launcher(), test_extractor="faces:1")
+    pid = lm.worker_pid
+    assert pid is not None and lm.handshake is not None
+    assert lm.handshake.report.isolated and lm.handshake.pid == pid
+    try:
+        result = lm.detect(FRAME, 0)
+        assert len(result.faces) == 1
+        assert result.faces[0].landmarks.shape == (478, 3)
+        assert result.faces[0].transform is not None
+    finally:
+        lm.close()
+    assert process_gone(pid)
+    assert selfcheck.open_fds() == fds_before  # pipes and probe sockets all closed
+
+
+def test_test_extractor_needs_the_flag_and_the_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = ["--model", "m", "--probe-port4", "1", "--probe-port6", "0"]
+    monkeypatch.delenv(worker.TEST_EXTRACTOR_ENV, raising=False)
+    assert (
+        worker.test_extractor_spec(worker.parse_args([*base, worker.TEST_EXTRACTOR_FLAG])) is None
+    )
+    monkeypatch.setenv(worker.TEST_EXTRACTOR_ENV, "faces:1")
+    assert worker.test_extractor_spec(worker.parse_args(base)) is None
+    flagged = worker.parse_args([*base, worker.TEST_EXTRACTOR_FLAG])
+    assert worker.test_extractor_spec(flagged) == "faces:1"
+
+
+@needs_netns
+def test_inherited_socket_in_a_namespace_is_refused(model: Path, tmp_path: Path) -> None:
+    launcher = fake("socket-then-worker", tmp_path, netns=True)
+    with pytest.raises(IsolationUnavailable, match="socket descriptors open") as caught:
+        IsolatedFaceLandmarker(model, launcher=launcher, test_extractor="faces:1")
+    # Only the descriptors fail: every network probe was blocked.
+    assert "tcp_ipv4" not in str(caught.value)
+    assert process_gone(launcher.pid())
+
+
+@needs_netns
+@pytest.mark.parametrize(("spec", "timeout"), [("crash", 2.0), ("hang", 0.4)])
+def test_real_worker_crash_or_hang_is_contained(model: Path, spec: str, timeout: float) -> None:
+    lm = IsolatedFaceLandmarker(
+        model, launcher=netns_launcher(), test_extractor=spec, detect_timeout=timeout
+    )
+    pid = lm.worker_pid
+    assert pid is not None
+    start = time.monotonic()
+    with pytest.raises(IsolatedWorkerLost):
+        lm.detect(FRAME, 0)
+    assert time.monotonic() - start < timeout + 1.0
+    assert not lm.running and process_gone(pid)
+
+
+@needs_netns
+def test_ipc_round_trip_latency_for_a_vga_frame(model: Path) -> None:
+    lm = IsolatedFaceLandmarker(model, launcher=netns_launcher(), test_extractor="faces:1")
+    frame = np.random.default_rng(0).integers(0, 255, (480, 640, 3), dtype=np.uint8)
+    try:
+        for i in range(10):
+            lm.detect(frame, i)
+        times = []
+        for i in range(10, 210):
+            t = time.perf_counter()
+            lm.detect(frame, i * 33)
+            times.append((time.perf_counter() - t) * 1000)
+    finally:
+        lm.close()
+    times.sort()
+    median, p95 = statistics.median(times), times[int(len(times) * 0.95)]
+    print(f"IPC round trip, 640x480 BGR, 1 face: median {median:.2f} ms, p95 {p95:.2f} ms")
+    assert median < 30.0  # generous: a frame budget at 30 fps is 33 ms
