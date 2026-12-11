@@ -25,6 +25,7 @@ from moyena.perception.isolation import (
     selfcheck,
     worker,
 )
+from moyena.perception.isolation import launcher as launcher_module
 from moyena.perception.isolation.client import IsolatedFaceLandmarker
 from moyena.perception.isolation.launcher import (
     LinuxNetnsLauncher,
@@ -162,9 +163,53 @@ def test_launcher_selection() -> None:
         assert isinstance(chosen, MacAppSandboxLauncher)
     elif sys.platform.startswith("linux") and LinuxNetnsLauncher().available():
         assert isinstance(chosen, LinuxNetnsLauncher)
-    argv = LinuxNetnsLauncher("/usr/bin/unshare").command(["--probe-port4", "1"])[0]
-    assert argv[:5] == ["/usr/bin/unshare", "--user", "--map-root-user", "--net", "--"]
+    launcher = LinuxNetnsLauncher("/usr/bin/unshare", "/usr/bin/mount")
+    argv = launcher.command(["--probe-port4", "1"])[0]
+    assert argv[:8] == [
+        "/usr/bin/unshare",
+        "--user",
+        "--map-root-user",
+        "--net",
+        "--mount",
+        "--propagation",
+        "private",
+        "--",
+    ]
     assert argv[-2:] == ["--probe-port4", "1"] and "-I" in argv
+
+
+def test_the_linux_launcher_hides_socket_folders_outermost_first(tmp_path: Path) -> None:
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    hidden = launcher_module.hidden_dirs({"XDG_RUNTIME_DIR": str(runtime)})
+    assert hidden == sorted(set(hidden), key=hidden.index)  # no duplicates
+    for i, folder in enumerate(hidden):  # none inside an earlier one
+        assert not any(launcher_module._within(folder, h) for h in hidden[:i])
+    if Path("/tmp").is_dir():
+        assert str(runtime) not in hidden  # inside /tmp, already covered
+    assert os.path.realpath("/var/run") in hidden or not Path("/var/run").is_dir()
+    assert launcher_module.hidden_dirs({"XDG_RUNTIME_DIR": "relative"}) == (
+        launcher_module.hidden_dirs({})
+    )
+
+
+def test_the_linux_launcher_refuses_a_python_it_would_hide(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(launcher_module, "hidden_dirs", lambda: ["/tmp"])
+    monkeypatch.setattr(launcher_module, "worker_needs", lambda: ["/tmp/venv"])
+    with pytest.raises(IsolationUnavailable, match="hidden from it"):
+        LinuxNetnsLauncher("/usr/bin/unshare", "/usr/bin/mount").command([])
+
+
+def test_the_linux_launcher_uses_absolute_programs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", "/nowhere")
+    launcher = LinuxNetnsLauncher()
+    if launcher.available():
+        argv = launcher.wrap(["/bin/true"])
+        assert argv[0] in launcher_module.UNSHARE_CANDIDATES
+        assert argv[8] == launcher_module.SHELL
+        assert argv[12] in launcher_module.MOUNT_CANDIDATES
 
 
 # -- failures during a session -------------------------------------------------

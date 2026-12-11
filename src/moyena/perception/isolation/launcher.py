@@ -17,15 +17,19 @@ Contract for every launcher (the macOS one included):
   checks that the pid in the handshake is the pid it spawned. It must pass
   ``worker_args`` through unchanged and keep stdin and stdout as the app's
   pipes. The worker needs no files of the user: the model comes over the pipe.
-* It must cut off outgoing and incoming network access, DNS, and the host's
-  loopback, for the worker and anything it starts.
+* It must cut off outgoing and incoming network access, DNS, the host's
+  loopback and the host's Unix-domain sockets (a session bus can start
+  processes elsewhere; a local resolver answers DNS), for the worker and
+  anything it starts.
 """
 
 from __future__ import annotations
 
-import shutil
+import os
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 from moyena.perception.isolation.errors import IsolationUnavailable
@@ -57,39 +61,122 @@ class NoIsolationAvailable:
     reason: str
 
 
-class LinuxNetnsLauncher:
-    """A new user and network namespace (``unshare --user --map-root-user
-    --net``). The namespace has only a loopback interface, which is down, and
-    no route anywhere. ``unshare`` execs the worker, so the pid is the
-    worker's. For development and CI on Linux; the app itself targets macOS.
+# Absolute paths: the launcher must not run whatever PATH happens to find.
+UNSHARE_CANDIDATES = ("/usr/bin/unshare", "/bin/unshare")
+MOUNT_CANDIDATES = ("/usr/bin/mount", "/bin/mount")
+SHELL = "/bin/sh"
+# Where Unix-domain sockets live: the D-Bus session and system buses (through
+# which systemd could start a process outside the namespace), nscd and
+# systemd-resolved (which resolve names), X11 and the like. Each is covered by
+# an empty, private tmpfs in the worker's mount namespace. XDG_RUNTIME_DIR is
+# added when it is set and somewhere else.
+HIDDEN_DIRS = ("/run", "/var/run", "/tmp", "/var/tmp", "/dev/shm")
+# Runs as the namespace's root: mounts a tmpfs on each directory between the
+# mount program and "--", then execs the rest in place (same pid). Any failed
+# mount ends it before the worker starts, so the app gets no handshake.
+MOUNT_SCRIPT = (
+    'm=$1; shift; while [ "$1" != -- ]; do '
+    '"$m" -t tmpfs -o nosuid,nodev,mode=1777 tmpfs "$1" || exit 70; shift; done; '
+    'shift; exec "$@"'
+)
 
-    Not covered by the namespace: Unix-domain sockets on the file system. The
-    worker gets none (it inherits no descriptors, and the self-check fails if
-    it does), and DNS through a local resolver socket is caught by the DNS
-    probe; a production Linux build would add a mount namespace or seccomp.
+
+def _first_existing(paths: tuple[str, ...]) -> str | None:
+    return next((p for p in paths if os.path.isfile(p) and os.access(p, os.X_OK)), None)
+
+
+def _within(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+
+
+def hidden_dirs(environ: Mapping[str, str] | None = None) -> list[str]:
+    """The existing directories to cover, resolved, outermost first, without
+    one inside another."""
+    environ = os.environ if environ is None else environ
+    candidates = list(HIDDEN_DIRS)
+    runtime = environ.get("XDG_RUNTIME_DIR", "")
+    if os.path.isabs(runtime):
+        candidates.append(runtime)
+    chosen: list[str] = []
+    for candidate in candidates:
+        if not os.path.isdir(candidate):
+            continue
+        real = os.path.realpath(candidate)
+        if not any(_within(real, h) for h in chosen):
+            chosen.append(real)
+    return chosen
+
+
+def worker_needs() -> list[str]:
+    """What the worker must still read: the interpreter, the environment and
+    this package. The model needs no file: it comes over the pipe."""
+    package = Path(__file__).resolve().parents[2]
+    return [
+        os.path.realpath(p)
+        for p in (sys.executable, sys.prefix, sys.base_prefix, str(package))
+        if p
+    ]
+
+
+class LinuxNetnsLauncher:
+    """A new user, network and mount namespace (``unshare --user
+    --map-root-user --net --mount``). The network namespace has only a
+    loopback interface, which is down, and no route anywhere. In the mount
+    namespace every directory in HIDDEN_DIRS is covered by an empty tmpfs, so
+    the worker cannot reach the host's Unix-domain sockets (D-Bus, nscd,
+    systemd-resolved, ...); abstract sockets belong to the network namespace
+    and are cut off with it. Other processes' ``/proc/PID/root`` is refused to
+    a process in another user namespace. ``unshare`` and the shell exec in
+    place, so the pid is the worker's. For development and CI on Linux; the
+    app itself targets macOS. The self-check verifies all of it.
     """
 
     name = "linux-netns"
 
-    def __init__(self, unshare: str | None = None) -> None:
-        self._unshare = unshare if unshare is not None else shutil.which("unshare")
+    def __init__(self, unshare: str | None = None, mount: str | None = None) -> None:
+        self._unshare = unshare if unshare is not None else _first_existing(UNSHARE_CANDIDATES)
+        self._mount = mount if mount is not None else _first_existing(MOUNT_CANDIDATES)
 
     def available(self) -> bool:
-        return sys.platform.startswith("linux") and self._unshare is not None
+        return (
+            sys.platform.startswith("linux")
+            and self._unshare is not None
+            and self._mount is not None
+            and os.path.isfile(SHELL)
+        )
 
-    def command(self, worker_args: list[str]) -> tuple[list[str], dict[str, str]]:
-        if self._unshare is None:
-            raise IsolationUnavailable("unshare not found")
-        argv = [
+    def wrap(self, argv: list[str]) -> list[str]:
+        """The command that runs ``argv`` (an absolute program) isolated, in place."""
+        if self._unshare is None or self._mount is None:
+            raise IsolationUnavailable("unshare or mount not found")
+        return [
             self._unshare,
             "--user",
             "--map-root-user",
             "--net",
+            "--mount",
+            "--propagation",
+            "private",
             "--",
-            *python_worker_command(),
-            *worker_args,
+            SHELL,
+            "-c",
+            MOUNT_SCRIPT,
+            "moyena-isolate",
+            self._mount,
+            *hidden_dirs(),
+            "--",
+            *argv,
         ]
-        return argv, {}
+
+    def command(self, worker_args: list[str]) -> tuple[list[str], dict[str, str]]:
+        hidden = hidden_dirs()
+        for needed in worker_needs():
+            for folder in hidden:
+                if _within(needed, folder):
+                    raise IsolationUnavailable(
+                        f"the worker's Python ({needed}) is under {folder}, which is hidden from it"
+                    )
+        return self.wrap([*python_worker_command(), *worker_args]), {}
 
 
 def candidate_launchers() -> list[WorkerLauncher]:

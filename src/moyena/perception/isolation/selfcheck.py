@@ -2,11 +2,13 @@
 
 The worker tries to use the network in every way MediaPipe's metrics upload,
 or anything else in the process, could: outgoing TCP and UDP over IPv4 and
-IPv6, DNS, the app's loopback interface, and listening for incoming
-connections. Every outgoing attempt must fail with an error that means "not
-allowed" or "no route". A success, a timeout (packets may have left) or an
-unexpected error means isolation is not proven, and the worker exits without
-importing MediaPipe.
+IPv6, DNS, the app's loopback interface, well-known local Unix-domain sockets
+(D-Bus, the systemd user manager, nscd, systemd-resolved, mDNSResponder), and
+listening for incoming connections. Every outgoing attempt must fail with an
+error that means "not allowed" or "no route" (for a local socket also "not
+there" or "nobody listening"). A success, a timeout (packets may have left)
+or an unexpected error means isolation is not proven, and the worker exits
+without importing MediaPipe.
 
 Listening is checked in two halves. Some sandboxes refuse ``bind``/``listen``
 (blocked here); a private network namespace allows it, but nothing outside can
@@ -30,7 +32,9 @@ when isolated; the incoming half needs the app and is not covered.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
+import functools
 import json
 import os
 import select
@@ -81,6 +85,31 @@ PROBE_NAMES = (
     "dns",
     "tcp_ipv4_app_loopback",
     "tcp_ipv6_app_loopback",
+    "unix_sockets",
+)
+
+# Well-known Unix-domain sockets that lead out of the sandbox: a D-Bus bus
+# (systemd can start a process anywhere through it), the systemd user
+# manager, and local resolvers (nscd, systemd-resolved, mDNSResponder).
+# Session buses are looked for under every /run/user/<uid>: inside a Linux
+# user namespace the worker's own uid is 0, not the user's.
+MDNS_SOCKET = "/var/run/mDNSResponder"
+UNIX_SOCKETS = (
+    "/run/dbus/system_bus_socket",
+    "/var/run/dbus/system_bus_socket",
+    "/run/nscd/socket",
+    "/var/run/nscd/socket",
+    "/run/systemd/resolve/io.systemd.Resolve",
+    MDNS_SOCKET,
+)
+SESSION_SOCKETS = ("bus", "systemd/private")
+USER_RUNTIME = "/run/user"
+MAX_RUNTIME_DIRS = 16
+# For these, "refused" or "not there" is what isolation looks like: the socket
+# is hidden (ENOENT, ENOTDIR), the sandbox denies it (EPERM, EACCES), or nothing
+# listens on it (ECONNREFUSED; a local socket has no remote host to answer).
+UNIX_BLOCKED_ERRNOS = frozenset(
+    {errno.ENOENT, errno.ENOTDIR, errno.EPERM, errno.EACCES, errno.ECONNREFUSED}
 )
 # macOS says EPERM when the sandbox refuses a call. There, "no route" only means
 # that the Mac is offline right now, so it proves nothing.
@@ -296,6 +325,35 @@ def _udp_send(family: socket.AddressFamily, address: tuple[str, int]) -> None:
         s.sendto(b"\0", address)
 
 
+def unix_socket_paths() -> list[str]:
+    paths = list(UNIX_SOCKETS)
+    runtime_dirs = {str(os.getuid())}
+    with contextlib.suppress(OSError):
+        runtime_dirs |= set(sorted(os.listdir(USER_RUNTIME))[:MAX_RUNTIME_DIRS])
+    for uid in sorted(runtime_dirs):
+        paths += [f"{USER_RUNTIME}/{uid}/{name}" for name in SESSION_SOCKETS]
+    return paths
+
+
+def _unix_connect(path: str) -> None:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(PROBE_TIMEOUT)
+        s.connect(path)
+
+
+def _unix_probe(paths: Iterable[str] | None = None) -> Probe:
+    """Blocked only if no well-known local socket accepts a connection."""
+    seen: set[str] = set()
+    for path in unix_socket_paths() if paths is None else paths:
+        outcome = _attempt(
+            "unix_sockets", functools.partial(_unix_connect, path), UNIX_BLOCKED_ERRNOS
+        )
+        if not outcome.blocked:
+            return Probe("unix_sockets", False, f"{path}: {outcome.detail}"[-200:])
+        seen.add(outcome.detail)
+    return Probe("unix_sockets", True, ", ".join(sorted(seen)) or "none to try")
+
+
 _EAI_NAMES = {
     getattr(socket, n): n for n in dir(socket) if n.startswith("EAI_") and n != "EAI_SYSTEM"
 }
@@ -371,6 +429,7 @@ def run(
             lambda: _tcp_connect(socket.AF_INET6, ("::1", app_port6 or app_port4)),
             LOOPBACK_BLOCKED_ERRNOS,
         ),
+        _unix_probe(),
     ]
     listeners: list[Listener] = []
     sockets: list[socket.socket] = []

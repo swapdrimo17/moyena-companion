@@ -11,16 +11,19 @@ from __future__ import annotations
 import dataclasses
 import errno
 import json
+import os
 import socket
 import subprocess
 import sys
 import time
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from moyena.perception.isolation import selfcheck
+from moyena.perception.isolation.launcher import LinuxNetnsLauncher
 from tests.isolation_helpers import netns_works
 
 
@@ -150,19 +153,16 @@ def test_timeouts_never_count_as_blocked(monkeypatch: pytest.MonkeyPatch) -> Non
 @pytest.mark.skipif(not netns_works(), reason="unshare cannot create a network namespace here")
 def test_selfcheck_passes_inside_a_network_namespace(app_listener: socket.socket) -> None:
     port = app_listener.getsockname()[1]
-    cmd = [
-        "unshare",
-        "--user",
-        "--map-root-user",
-        "--net",
-        "--",
-        sys.executable,
-        "-I",
-        "-m",
-        "moyena.perception.isolation.selfcheck",
-        "--probe-port4",
-        str(port),
-    ]
+    cmd = LinuxNetnsLauncher().wrap(
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "moyena.perception.isolation.selfcheck",
+            "--probe-port4",
+            str(port),
+        ]
+    )
     done = subprocess.run(
         cmd,
         input=b"",
@@ -178,3 +178,72 @@ def test_selfcheck_passes_inside_a_network_namespace(app_listener: socket.socket
     assert report["socket_fds"] == [] and set(report["fds"]) <= {0, 1, 2}
     # Nothing reached the app's loopback from inside the namespace.
     assert not selfcheck.connection_arrived([app_listener])
+
+
+# -- local sockets --------------------------------------------------------------
+
+
+def test_a_reachable_local_socket_fails_the_unix_probe(tmp_path: Path) -> None:
+    path = str(tmp_path / "bus")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(path)
+        server.listen(1)
+        probe = selfcheck._unix_probe([str(tmp_path / "missing"), path])
+    assert not probe.blocked and probe.detail == f"{path}: succeeded"
+
+
+def test_hidden_refused_or_dead_local_sockets_count_as_blocked(tmp_path: Path) -> None:
+    dead = str(tmp_path / "dead")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.bind(dead)  # a socket file nobody listens on: ECONNREFUSED
+    probe = selfcheck._unix_probe([str(tmp_path / "missing"), dead, f"{dead}/below"])
+    assert probe.blocked
+    assert probe.detail == "ECONNREFUSED, ENOENT, ENOTDIR"
+
+
+def test_the_unix_probe_looks_for_every_users_session_bus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In a user namespace the worker's uid is 0, not the user's."""
+    for uid in ("0", "1000"):
+        (tmp_path / uid).mkdir()
+    monkeypatch.setattr(selfcheck, "USER_RUNTIME", str(tmp_path))
+    paths = selfcheck.unix_socket_paths()
+    assert f"{tmp_path}/1000/bus" in paths and f"{tmp_path}/1000/systemd/private" in paths
+    assert "/run/dbus/system_bus_socket" in paths and selfcheck.MDNS_SOCKET in paths
+    assert selfcheck.PROBE_NAMES[-1] == "unix_sockets"
+
+
+@pytest.mark.skipif(not netns_works(), reason="unshare cannot create a network namespace here")
+def test_the_namespace_hides_the_hosts_local_sockets(tmp_path: Path) -> None:
+    """A socket the host listens on in /tmp is invisible, and so is the same
+    socket reached through the app's /proc/PID/root."""
+    path = str(tmp_path / "host.sock")
+    code = (
+        "import socket, sys\n"
+        "for p in sys.argv[1:]:\n"
+        "    s = socket.socket(socket.AF_UNIX)\n"
+        "    try:\n"
+        "        s.connect(p); print('connected')\n"
+        "    except OSError as e:\n"
+        "        print(e.errno)\n"
+    )
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(path)
+        server.listen(4)
+        via_proc = f"/proc/{os.getpid()}/root{path}"
+        done = subprocess.run(
+            LinuxNetnsLauncher().wrap([sys.executable, "-I", "-c", code, path, via_proc]),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            env={"PATH": os.defpath},
+        )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == [str(errno.ENOENT), str(errno.EACCES)]
+    # Outside the namespace the same socket is reachable: the test means something.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(path + "2")
+        server.listen(1)
+        assert not selfcheck._unix_probe([path + "2"]).blocked

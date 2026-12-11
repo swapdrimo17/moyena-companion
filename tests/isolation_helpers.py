@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from moyena.perception.isolation.errors import IsolationUnavailable
 from moyena.perception.isolation.launcher import (
     LinuxNetnsLauncher,
     WorkerLauncher,
@@ -21,18 +22,21 @@ FAKE_WORKER = Path(__file__).with_name("fake_worker.py")
 
 @functools.cache
 def netns_works() -> bool:
-    """True when ``unshare --user --map-root-user --net`` can run here."""
-    unshare = shutil.which("unshare")
-    if not sys.platform.startswith("linux") or unshare is None:
+    """True when the Linux launcher's namespaces (user, network and mount, with
+    the socket directories covered) can be set up here for this Python."""
+    launcher = LinuxNetnsLauncher()
+    if not launcher.available():
         return False
     try:
+        launcher.command([])  # refuses if this Python would be hidden from the worker
         done = subprocess.run(
-            [unshare, "--user", "--map-root-user", "--net", "true"],
+            launcher.wrap([sys.executable, "-I", "-c", "pass"]),
             capture_output=True,
             timeout=10,
             check=False,
+            env={"PATH": os.defpath},
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (IsolationUnavailable, OSError, subprocess.TimeoutExpired):
         return False
     return done.returncode == 0
 
