@@ -14,43 +14,44 @@ on a Mac.
 
 Everything is painted here with ``QPainter.drawText``: there is no QLabel,
 no rich text, no link activation and no mnemonic, so ``<b>``, ``&`` or a URL
-are drawn as the characters they are. The answers are painted jelly drops,
-hit-tested on press against the drop as it is drawn (pressed or not). A
-press elsewhere on the drawn jelly or its bridge closes the bubble; a press
-on the faint shadow around it is ignored, so a near miss beside the
-character is nobody's answer.
+are drawn as the characters they are (an apostrophe inside a word is drawn
+as a typographer's one, nothing else changes). The answers are painted
+bookplates, hit-tested on press against the plate as it is drawn (pressed
+or not). A press elsewhere on the drawn page or its tail closes the bubble;
+a press on the page peeking out beneath it is ignored, so a near miss
+beside the character is nobody's answer.
 
-The window is only where something shows: its mask (``window_mask``) is the
-jelly and its contact shadow as far as the shadow is visible (8 of 255).
-Its clear corners and the room beside the bridge are not part of it, so a
-click there goes to the window below (macOS would otherwise give the bubble
-a click on any pixel of its window, drawn or not). Whether it really does is
-a Mac check. The window also never covers where the character takes
-clicks: its body and the room above it that it hops into
-(``moyena.dialogue.placement``); the bridge's bead ends ``GAP`` short of it,
-nearly touching her outline.
+The window is only where something shows: its mask (``window_mask``) is
+the page, the page beneath it, the bookmark and the tail. Its clear corners
+and the room beside the tail are not part of it, so a click there goes to
+the window below (macOS would otherwise give the bubble a click on any
+pixel of its window, drawn or not). Whether it really does is a Mac check.
+The window also never covers where the character takes clicks: its body
+and the room above it that it hops into (``moyena.dialogue.placement``);
+the tail's tip ends ``GAP`` short of it, nearly touching her outline.
 
-Look ("Liquid jelly", ``moyena.ui.bubble_art``): a slab of Moyena's own
-translucent mint jelly, joined to her by a droplet bridge, the answers jelly
-drops hanging from its underside; a gesture of its own per kind
-(``BubbleTone``). The message is set in Fredoka (``moyena.ui.bubble_text``),
-with the catalogue's lead-in ("Psst…", "Hi again!") in the kind's own style.
+Look ("Illustrated storybook", ``moyena.ui.bubble_art``): a page from a
+small picture book, or an open book when the line has answers, with a
+curled tail pointing at Moyena; a picture and an ink of its own per kind
+(``BubbleTone``). The message is set in Fraunces (``moyena.ui.bubble_text``),
+with the catalogue's lead-in ("Psst…", "Hi again!") heavier, in the kind's
+ink; the answers in Nunito.
 
-Cheap: no frame timer. The lit jelly is worked out once into a cached image
-per size, side, kind, theme and pixel ratio; the bridge is added to a copy
-of it by working out only the patch around the bridge again, so a bridge
-sliding along the edge (the bubble held at a screen edge while the
-character moves) is cheap. The mask is split the same way. A paint is that
-pixmap, the answer drops and the text. It repaints only when its content
-changes (following the character, only when its size, side or bridge
-changed: a window that only moved is not repainted), the pointer moves onto
-another drop, or while a short motion runs
-(``moyena.ui.bubble_motion``): a spring entrance from the bead, a press and
-release of the chosen drop, a quick deflating exit. Each runs on one
+Cheap: no frame timer. The page is painted once into a cached image per
+plan (size, kind, side), theme and pixel ratio; the tail is added to a copy
+of it by painting again only the patch around the tail, so a tail sliding
+along the edge (the bubble held at a screen edge while the character moves)
+is cheap. The mask is split the same way. A paint is that pixmap, the
+answers and the text. It repaints only when its content changes (following
+the character, only when its size, side or tail changed: a window that only
+moved is not repainted), the pointer moves onto another answer, or while a
+short motion runs (``moyena.ui.bubble_motion``): a spring entrance out of
+the tail's tip that unfolds like paper, an answer pressed into the page and
+springing back, a quick exit folding back into the tail. Each runs on one
 ``QVariantAnimation`` that stops itself; once settled nothing runs. One
 single-shot timer dismisses it after its timeout, if it has one. The exit is
 visual only: ``timed_out`` is emitted, and ``shown`` turns False, at the
-moment the bubble is dismissed, and it takes no clicks while it fades.
+moment the bubble is dismissed, and it takes no clicks while it folds away.
 An answer is recorded on the press (``replied``); the acknowledgement that
 the app shows next replaces the question visually ``HANDOFF_MS`` later, so
 the press can be seen.
@@ -87,8 +88,10 @@ from PySide6.QtGui import (
     QImage,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QPaintEvent,
     QPalette,
+    QPen,
     QPixmap,
     QRegion,
     QShowEvent,
@@ -100,40 +103,37 @@ from moyena.dialogue.catalogue import plain_text
 from moyena.dialogue.feedback import Reply
 from moyena.dialogue.placement import Placement, Side, place_bubble
 from moyena.ui import bubble_motion as bm
-from moyena.ui import jelly_field as jf
 from moyena.ui.bubble_art import (
-    BEAD,
-    BRIDGE,
-    BRIDGE_DOWN,
-    DROP_PAD,
-    DROP_TILT,
-    GESTURES,
-    Bridge,
+    ICON,
+    ICON_GAP,
+    PLATE_PAD,
+    TAIL_DOWN,
+    TAIL_LEN,
     BubbleTone,
     Palette,
     Plan,
-    drop_path,
-    jelly_fields,
-    light_for,
-    paint_bead_shine,
-    paint_drop,
-    paint_gloss,
+    Tail,
+    page_shape,
+    paint_icon,
+    paint_page,
+    paint_plate,
     palette_for,
     plan,
-    top_lift,
-    with_bridge,
+    plate_path,
+    plate_width,
+    silhouette,
 )
-from moyena.ui.bubble_art import DARK as DARK_MATERIAL
-from moyena.ui.bubble_art import LIGHT as LIGHT_MATERIAL
 from moyena.ui.bubble_text import (
     FONT_FILE,
     Drawn,
     Lettering,
     TextLine,
-    bubble_font,
     bundled_family,
+    curly,
     draw_lines,
     font_data,
+    label_font,
+    message_font,
 )
 from moyena.ui.macos import float_above_all_spaces, make_non_activating
 from moyena.ui.overlay import _native_macos_window, window_flags
@@ -152,23 +152,25 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 # Text, logical px at 1x.
-TEXT_PX, TEXT_WEIGHT, TRACKING = 16.0, 600, 0.1
-LEADING = 21.0  # the message's line pitch
-DROP_PX, DROP_WEIGHT = 13.0, 500
-MAX_LINES = 2  # with answers; without, up to MAX_LINES_ALONE
+TEXT_PX, TEXT_WEIGHT, LEAD_WEIGHT = 17.0, 480, 680
+LEADING = 20.0  # the message's line pitch
+LABEL_PX, LABEL_WEIGHT = 13.0, 700
+SPREAD_TEXT = 206.0  # the message's measure on an open book's left page
+SINGLE_TEXT = 190.0  # ... on a single page
+MAX_LINES = 2  # with answers, if they fit; else up to MAX_LINES_ALONE
 MAX_LINES_ALONE = 3
 TEXT_WIDEST = 420.0  # the widest a line may get (only for text far too long)
 
 # Geometry, logical px.
-REACH = 1  # the bead's tip, in from the window's edge
-# The bead rests against her where her outline is widest (it nearly meets
-# her click area's edge there), a little below the middle of her body.
-LOOK = 0.55
-DROOP = 12.0  # how far below where it leaves the slab the bead may hang
-PATCH = 22  # how far the bridge changes the jelly around it (melt, light, shadow)
-SHADOW_FADE = 6.0  # the bead's shadow fades out this far from the window's edge
+REACH = 1  # the tail's tip, in from the window's edge
+# The tail points at her where her outline is widest, about level with her
+# mouth.
+LOOK = 0.52
+DROOP = 16.0  # how far below its root the tail's tip may curl
+CURL = 9.0  # the tip sits this far below the root when it can
+PATCH = 6  # around the tail: the part of the backdrop it changes
 MASK_ALPHA = 8  # of 255: the mask keeps everything at least this opaque
-MASK_SLACK = 0.75  # half a pixel's diagonal: a pixel is in if its centre is this close
+MASK_GROW = 1.6  # px around the drawn shapes: their ink and antialiasing
 QWIDGETSIZE_MAX = (1 << 24) - 1  # Qt's limit for a widget's size
 PEAK = bm.peak_size()  # the entrance's largest size (the spring's overshoot)
 
@@ -196,15 +198,6 @@ def system_is_dark() -> bool:
     return QGuiApplication.palette().color(QPalette.ColorRole.Window).lightness() < 128
 
 
-def _shadow_reach(m: jf.Material) -> float:
-    """How far past the outline (moved down) the shadow is at least
-    ``MASK_ALPHA`` opaque."""
-    return jf.SHADOW_SOFT * math.log(max(m.shadow_alpha * 255.0 / MASK_ALPHA, 1.0))
-
-
-SHADOW_REACH = max(_shadow_reach(LIGHT_MATERIAL), _shadow_reach(DARK_MATERIAL))
-
-
 @dataclass(frozen=True, slots=True)
 class _Chip:
     reply: Reply
@@ -215,17 +208,17 @@ class _Chip:
 
 @dataclass(frozen=True, slots=True)
 class _Content:
-    """One laid-out message: the plan (Moyena to the right), its lines and
-    answers, and the room its window needs around it."""
+    """One laid-out message: the plan, its lines and answers, and the room
+    its window needs around it."""
 
     tone: BubbleTone
     plan: Plan
     lines: tuple[TextLine, ...]
     replies: tuple[tuple[Reply, str], ...]
-    tail: int  # beside: room past the art box for the bridge
+    tail: int  # beside: room past the art box for the tail
     tail_vertical: int  # above or below
     room: int  # on the far side, for the entrance's overshoot
-    band: tuple[float, float]  # where the bead may sit along a side, of its height
+    band: tuple[float, float]  # where the tail's tip may sit along a side, of its height
     aim: float
 
 
@@ -239,11 +232,31 @@ class _Pending:
     clear: Rect | None
 
 
-@dataclass(frozen=True, slots=True)
-class _Fields:
-    fields: jf.Fields
-    mask: QRegion  # the art box's part of the window mask, art box coordinates
-    inside: QRegion  # its logical pixels inside the jelly
+def _raster(paths: Sequence[QPainterPath], rect: QRect, *, grow: float) -> np.ndarray:
+    """Which logical pixels of ``rect`` the filled ``paths`` cover: grown by
+    ``grow`` px and antialiased (every pixel they touch), or, with ``grow``
+    0, those whose centre is inside."""
+    w, h = max(rect.width(), 1), max(rect.height(), 1)
+    img = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    try:
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, grow > 0.0)
+        p.translate(-rect.x(), -rect.y())
+        p.setBrush(QColor(255, 255, 255))
+        if grow > 0.0:
+            pen = QPen(QColor(255, 255, 255), 2.0 * grow)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+        for path in paths:
+            p.drawPath(path)
+    finally:
+        p.end()
+    bpl = img.bytesPerLine()
+    buf = np.frombuffer(img.constBits(), dtype=np.uint8, count=bpl * h).reshape(h, bpl)
+    return np.asarray(buf[:, : w * 4].reshape(h, w, 4)[..., 3] > 0)
 
 
 def _region(keep: np.ndarray) -> QRegion:
@@ -256,32 +269,22 @@ def _region(keep: np.ndarray) -> QRegion:
     return QRegion(QBitmap.fromImage(img.createAlphaMask()))
 
 
-def _mask_cells(d: np.ndarray) -> np.ndarray:
-    """Logical pixels whose centre is within the jelly or its visible shadow."""
-    sh = np.empty_like(d)
-    sh[jf.SHADOW_DROP :] = d[: -jf.SHADOW_DROP]
-    sh[: jf.SHADOW_DROP] = d[:1]
-    return np.asarray((d < MASK_SLACK) | (sh < SHADOW_REACH + MASK_SLACK))
-
-
 @lru_cache(maxsize=16)
-def _art_fields(p: Plan) -> _Fields:
-    """The jelly's fields over a plan's art box (one per logical pixel,
-    whatever the pixel ratio, cached), its mask and its inside."""
-    grid = jf.Grid(0, 0, p.size[0], p.size[1], pad=jf.SHADOW_DROP + 1)
-    x, y = grid.points()
-    d, slab = jelly_fields(p, x, y)
-    pad = grid.pad
-    inner = d[pad : pad + grid.h, pad : pad + grid.w]
-    keep = _mask_cells(d)[pad : pad + grid.h, pad : pad + grid.w]
-    mask = _region(keep)
-    for bx, by, bw, _bh in p.drops:  # room for a pressed drop's halo
-        mask = mask.united(QRect(math.floor(bx) - 6, math.floor(by) - 6, round(bw) + 12, 44))
-    return _Fields(jf.Fields(grid, d, slab), mask, _region(inner < 0.0))
+def _art_mask(p: Plan) -> QRegion:
+    """The art box's part of the window mask (art box coordinates): every
+    logical pixel the page, the page beneath it and the bookmark touch."""
+    return _region(_raster(silhouette(p), QRect(0, 0, *p.size), grow=MASK_GROW))
+
+
+def _root_band(p: Plan) -> tuple[float, float]:
+    """Where the tail may leave the page's side (art box y): its lower
+    middle, clear of the corners."""
+    _, y, _, ph = p.page
+    return y + ph * 0.36, y + ph - max(15.0, ph * 0.26)
 
 
 class SpeechBubble(QWidget):
-    """Shows one plain-text line and, optionally, answer drops.
+    """Shows one plain-text line and, optionally, answers.
 
     Signals:
         replied(Reply): an answer was pressed
@@ -310,10 +313,11 @@ class SpeechBubble(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setMouseTracking(True)  # hover on drops; repaints only on change
-        self._font = bubble_font(TEXT_PX, TEXT_WEIGHT, TRACKING)
-        self._chip_font = bubble_font(DROP_PX, DROP_WEIGHT)
-        self._letterings: dict[BubbleTone, Lettering] = {}
+        self.setMouseTracking(True)  # hover on answers; repaints only on change
+        self._font = message_font(TEXT_PX, TEXT_WEIGHT)
+        self._lead_font = message_font(TEXT_PX, LEAD_WEIGHT)
+        self._chip_font = label_font(LABEL_PX, LABEL_WEIGHT, 0.1)
+        self._lettering = Lettering(self._font, self._lead_font, LEADING)
         self.animate = animate
         self.calm = calm  # config.character.calm_mode (set by the speech controller)
         self.reduce_motion = reduce_motion  # the system's Reduce Motion (likewise)
@@ -328,23 +332,23 @@ class SpeechBubble(QWidget):
         self.placement: Placement | None = None
         self._hover: int | None = None
         self._dark: bool | None = None  # None: follow the system
-        self._body_img: QImage | None = None  # the lit jelly without its bridge
+        self._body_img: QImage | None = None  # the page without its tail
         self._body_key: tuple[object, ...] | None = None
-        self._backdrop: QPixmap | None = None  # that, with the bridge added
+        self._backdrop: QPixmap | None = None  # that, with the tail added
         self._backdrop_key: tuple[object, ...] | None = None
-        self.backdrop_renders = 0  # how often the jelly was lit
-        self.bridge_renders = 0  # how often the bridge was added to it
+        self.backdrop_renders = 0  # how often the page was painted
+        self.tail_renders = 0  # how often the tail was added to it
         self.mask_builds = 0
         self._mask_key: tuple[object, ...] | None = None
         self._settled_mask = QRegion()
         self._timer = QTimer(self)  # the bubble's own timeout
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._on_timeout)
-        # Motion: the bubble (entrance, exit) and one pressed drop.
+        # Motion: the bubble (entrance, exit) and one pressed answer.
         self._motion = bm.Motion.NORMAL
         self._look = bm.SETTLED
         self._exiting = False  # on its way out (to hide)
-        self._swapping = False  # deflating to show the waiting acknowledgement
+        self._swapping = False  # folding away to show the waiting acknowledgement
         self._entering = False
         self._leave_from = bm.SETTLED
         self._enter_from: bm.Look | None = None
@@ -385,7 +389,7 @@ class SpeechBubble(QWidget):
         lead: str = "",
     ) -> None:
         """Show ``text`` (plain; its first ``lead`` characters are the
-        catalogue's lead-in) with answer drops beside ``anchor`` (the
+        catalogue's lead-in) with answers beside ``anchor`` (the
         character's body, global coordinates), in the look of ``tone``, its
         window clear of ``clear`` (where the character takes clicks; by
         default its body). ``timeout`` seconds later it hides by itself
@@ -446,17 +450,12 @@ class SpeechBubble(QWidget):
         self.chips = tuple(
             _Chip(reply, label, QRectF(*box), i == 0)
             for i, ((reply, label), box) in enumerate(
-                zip(self._content.replies, self._plan.drops, strict=True)
+                zip(self._content.replies, self._plan.answers, strict=True)
             )
         )
 
-    def lettering(self, tone: BubbleTone | None = None) -> Lettering:
-        tone = self._content.tone if tone is None else tone
-        if tone not in self._letterings:
-            g = GESTURES[tone]
-            lead = bubble_font(g.lead_px, g.lead_weight, 0.2)
-            self._letterings[tone] = Lettering(self._font, lead, LEADING)
-        return self._letterings[tone]
+    def lettering(self) -> Lettering:
+        return self._lettering
 
     def _compose(
         self,
@@ -465,48 +464,52 @@ class SpeechBubble(QWidget):
         replies: Sequence[tuple[Reply, str]],
         tone: BubbleTone,
     ) -> _Content:
-        g = GESTURES[tone]
-        lettering = self.lettering(tone)
+        lettering = self._lettering
+        text, lead = curly(text), curly(lead)
         cm = QFontMetricsF(self._chip_font)
-        widths = tuple(float(math.ceil(cm.horizontalAdvance(x) + 2 * DROP_PAD)) for _, x in replies)
+        plate_w = max((plate_width(cm.horizontalAdvance(x)) for _, x in replies), default=0.0)
+        # Beside answers, two lines (a little wider if that is all it
+        # takes), else three; alone, up to three. A text too long for any
+        # of those (never one from the catalogue) gets wider lines.
         if replies:
-            limit, most = g.text_max, MAX_LINES
+            tries = [(SPREAD_TEXT, MAX_LINES), (SPREAD_TEXT + 12.0, MAX_LINES)]
+            tries.append((SPREAD_TEXT, MAX_LINES_ALONE))
         else:
-            limit, most = g.text_alone, MAX_LINES_ALONE
-        while True:
-            lines = lettering.wrap(
-                text, lead, limit, most, own_line=g.lead_own_line, one_line_first=bool(replies)
-            )
-            if len(lines) <= most or limit >= TEXT_WIDEST:
+            tries = [(SINGLE_TEXT, MAX_LINES_ALONE)]
+        for limit, most in tries:
+            lines = lettering.wrap(text, lead, limit, most)
+            if len(lines) <= most and max(x.width for x in lines) <= limit:
+                break
+        while len(lines) > most or max(x.width for x in lines) > limit:
+            if limit >= TEXT_WIDEST:
                 break
             limit += 8.0
+            lines = lettering.wrap(text, lead, limit, most)
         text_w = max(math.ceil(max(line.width for line in lines)) + 1.0, 24.0)
         text_h = sum(line.height for line in lines)
-        p = plan(tone, (text_w, text_h), widths)
+        p = plan(tone, (text_w, text_h), plate_w, len(replies))
         aw, ah = p.size
-        sx, sy, sw, sh = p.slab
-        tail = max(0, math.ceil(sx + sw + BRIDGE + REACH - aw))
-        lowest = max([sy + sh + g.belly] + [y + h for _, y, _, h in p.drops])
-        highest = sy - float(top_lift(p, np.asarray([sx + sw / 2.0], np.float32))[0])
+        x, y, pw, ph = p.page
+        tail = max(0, math.ceil(x + pw + TAIL_LEN + REACH - aw))
         tail_vertical = max(
             0,
-            math.ceil(lowest + BRIDGE_DOWN + REACH - ah),
-            math.ceil(BRIDGE_DOWN + REACH - highest),
+            math.ceil(y + ph + TAIL_DOWN + REACH - ah),
+            math.ceil(TAIL_DOWN + REACH - y),
         )
         room = math.ceil((PEAK - 1.0) * (max(aw, ah) + max(tail, tail_vertical))) + 1
-        # Beside: the bead hangs a little below where the bridge leaves the
-        # slab, low on its side (never at a corner, never among the drops);
-        # pushed up by the screen's edge, the bridge may droop to reach the
-        # widest part of her (``LOOK``).
-        lo, hi = sy + sh * 0.36, sy + sh - 10.0
-        aim = min(max(sy + sh - max(18.0, sh * 0.32) + 5.0, lo), hi)
-        band = (lo / ah, (hi + DROOP) / ah)
+        # Beside: the tail leaves the page's side in its lower middle (never
+        # at a corner, never by the dog-ear) and its tip curls a little
+        # lower; pushed up by the screen's edge, it may curl further down
+        # to reach her.
+        lo, hi = _root_band(p)
+        aim = min(max(y + ph * 0.56, lo), hi) + CURL
+        band = ((lo - 4.0) / ah, (hi + DROOP) / ah)
         return _Content(
             tone, p, tuple(lines), tuple(replies), tail, tail_vertical, room, band, aim / ah
         )
 
     def dismiss(self) -> None:
-        """Hide now (no signal). With animation on, it deflates first, but
+        """Hide now (no signal). With animation on, it folds away first, but
         takes no clicks and counts as gone (``shown`` is False) at once."""
         self._timer.stop()
         self._leave()
@@ -547,8 +550,8 @@ class SpeechBubble(QWidget):
             self.timed_out.emit()
 
     def body_size(self) -> Size:
-        """The art box: the jelly and its shadow, without the bridge's and
-        the motion's room."""
+        """The art box: the page, the page beneath and the bookmark, without
+        the tail's and the motion's room."""
         w, h = self._content.plan.size
         return Size(w, h)
 
@@ -601,7 +604,7 @@ class SpeechBubble(QWidget):
         pos, size = placement.position, placement.size
         self._set_geometry(QRect(pos.x, pos.y, size.width, size.height))
         if self._update_mask():
-            # Only when what is drawn changed (its size, side or bridge): a
+            # Only when what is drawn changed (its size, side or tail): a
             # window that only moved shows the same pixels, and the window
             # system moves them without a paint.
             self.update()
@@ -625,96 +628,75 @@ class SpeechBubble(QWidget):
         return QPointF(x, y)
 
     def tail_tip(self) -> QPointF:
-        """The bead's outer tip (towards Moyena), in window coordinates."""
+        """The tail's tip (towards Moyena), in window coordinates."""
         p = self.placement
         if p is None:
             return QPointF(self.width() - REACH, self.height() * 0.6)
         return QPointF(p.tail_x, p.tail_y)
 
-    def bridge(self) -> Bridge:
-        """The droplet bridge, in window coordinates: from inside the jelly
-        to the bead at the tip, hanging a little."""
+    def tail(self) -> Tail:
+        """The tail, in window coordinates: from the page's edge to its tip,
+        curling a little on the way."""
         tip = self.tail_tip()
         side = self._side()
         o = self._origin()
-        sx, sy, sw, sh = self._plan.slab
-        sx, sy = sx + o.x(), sy + o.y()
+        x, y, pw, ph = self._plan.page
+        x, y = x + o.x(), y + o.y()
         if side.beside:
-            rx, ry = BEAD
-            out = 1.0 if side is Side.LEFT else -1.0
-            bead = (tip.x() - out * rx, tip.y())
-            edge = sx + sw if side is Side.LEFT else sx
-            lo, hi = sy + sh * 0.36, sy + sh - 10.0
-            root = (edge - out * 6.0, min(max(tip.y() - 5.0, lo), hi))
-            return Bridge(root, bead, (rx, ry))
-        ry, rx = BEAD  # pressed onto her top (or her base): wider than tall
-        down = 1.0 if side is Side.ABOVE else -1.0
-        bead = (tip.x(), tip.y() - down * ry)
-        x = min(max(tip.x(), sx + 16.0), sx + sw - 16.0)
-        if side is Side.ABOVE:
-            drops = [QRectF(*d).translated(o) for d in self._plan.drops]
-            if drops:
-                near = min(drops, key=lambda r: abs(r.center().x() - tip.x()))
-                x = min(max(tip.x(), near.left() + 12.0), near.right() - 12.0)
-                return Bridge((x, near.bottom() - 5.0), bead, (rx, ry))
-            return Bridge((x, sy + sh - 5.0), bead, (rx, ry))
-        lift = float(top_lift(self._plan, np.asarray([x - o.x()], np.float32))[0])
-        return Bridge((x, sy - lift + 5.0), bead, (rx, ry))
+            lo, hi = _root_band(self._plan)
+            root_y = min(max(tip.y() - CURL, lo + o.y()), hi + o.y())
+            if side is Side.LEFT:
+                return Tail((x + pw, root_y), (tip.x(), tip.y()), (1.0, 0.0))
+            return Tail((x, root_y), (tip.x(), tip.y()), (-1.0, 0.0))
+        down = side is Side.ABOVE
+        # The root sits a little towards the page's middle, so the horn
+        # curls out to the tip; never at a corner, never on the bookmark.
+        toward_middle = 1.0 if tip.x() < x + pw / 2.0 else -1.0
+        lo, hi = x + 26.0, x + pw - 26.0
+        root_x = min(max(tip.x() + toward_middle * 8.0, lo), hi)
+        g = self._plan.gutter
+        if down and g is not None:
+            a, b = g + o.x() - 16.0, g + o.x() + 27.0
+            if a < root_x < b:
+                root_x = a if root_x - a < b - root_x and a >= lo else b
+        if down:
+            return Tail((root_x, y + ph), (tip.x(), tip.y()), (0.0, 1.0))
+        return Tail((root_x, y), (tip.x(), tip.y()), (0.0, -1.0))
 
     def grow_from(self) -> QPointF:
-        """Where the entrance grows from and the exit deflates to: the bead."""
-        bx, by = self.bridge().bead
-        return QPointF(bx, by)
+        """Where the entrance grows from and the exit folds back to: the
+        tail's tip."""
+        return self.tail_tip()
 
-    # -- the jelly's shape -------------------------------------------------------------
+    # -- the page's shape ----------------------------------------------------------------
 
-    def _fields(self) -> _Fields:
-        return _art_fields(self._plan)
-
-    def _patch_fields(self, patch: QRect) -> jf.Fields:
-        """The whole jelly with its bridge, over ``patch`` (window coordinates)."""
-        grid = jf.Grid(patch.x(), patch.y(), patch.width(), patch.height(), jf.SHADOW_DROP + 1)
-        x, y = grid.points()
+    def _tail_in_art(self) -> QPainterPath:
+        """The tail's path in the art box's coordinates."""
         o = self._origin()
-        d, slab = jelly_fields(self._plan, x - o.x(), y - o.y())
-        d = with_bridge(d, self.bridge(), x, y)
-        return jf.Fields(grid, d, slab)
+        return self.tail().path().translated(-o.x(), -o.y())
 
-    def bridge_patch(self) -> QRect:
-        """The part of the backdrop the bridge changes (whole logical px)."""
-        b = self.bridge().bounds().adjusted(-PATCH, -PATCH, PATCH, PATCH + jf.SHADOW_DROP)
+    def tail_patch(self) -> QRect:
+        """The part of the backdrop the tail changes (whole logical px)."""
+        b = self.tail().bounds().adjusted(-PATCH, -PATCH, PATCH, PATCH)
         return b.toAlignedRect().intersected(self.rect())
 
-    def field_at(self, at: QPointF) -> float:
-        """The jelly's signed distance at ``at`` (window coordinates; < 0
-        inside), as drawn, bridge included."""
-        f = self._fields().fields
-        o = self._origin()
-        d = jf.sample(f.d, f.grid, at.x() - o.x(), at.y() - o.y())
-        x = np.asarray([at.x()], np.float32)
-        y = np.asarray([at.y()], np.float32)
-        return float(with_bridge(np.asarray([d], np.float32), self.bridge(), x, y)[0])
-
     def contains(self, at: QPointF) -> bool:
-        """Whether ``at`` (window coordinates) is on the drawn jelly."""
-        return self.field_at(at) < 0.0
+        """Whether ``at`` (window coordinates) is on the drawn page or its tail."""
+        o = self._origin()
+        page = page_shape(self._plan).page
+        return page.contains(at - o) or self.tail().path().contains(at)
 
     def outline_region(self) -> QRegion:
-        """The logical pixels inside the jelly and its bridge (window coordinates)."""
-        o = self._origin().toPoint()
-        region = self._fields().inside.translated(o)
-        patch = self.bridge_patch()
-        f = self._patch_fields(patch)
-        pad = f.grid.pad
-        inner = f.d[pad : pad + patch.height(), pad : pad + patch.width()]
-        return region.united(_region(inner < 0.0).translated(patch.topLeft()))
+        """The logical pixels inside the page and its tail (window coordinates)."""
+        page = page_shape(self._plan).page.translated(self._origin())
+        return _region(_raster([page, self.tail().path()], self.rect(), grow=0.0))
 
     def _update_mask(self) -> bool:
         """Make the window only as big as what it shows (``window_mask``),
-        whenever its size, side or bridge changes. All in window
-        coordinates, so a window that only moved keeps its mask. Returns
-        whether any of them changed (and so what is drawn)."""
-        key = (self.size(), self._plan, self._origin().toTuple(), self.bridge())
+        whenever its size, side or tail changes. All in window coordinates,
+        so a window that only moved keeps its mask. Returns whether any of
+        them changed (and so what is drawn)."""
+        key = (self.size(), self._plan, self._origin().toTuple(), self.tail())
         if key == self._mask_key:
             return False
         self._settled_mask = self.window_mask()
@@ -723,31 +705,30 @@ class SpeechBubble(QWidget):
         return True
 
     def window_mask(self) -> QRegion:
-        """Where the window is, in window coordinates: the jelly, its bridge
-        and its drops, and around them as far as the contact shadow is at
-        least ``MASK_ALPHA`` opaque. The art box's part is kept per plan;
-        only the bridge's patch is worked out again when it moves. Whole
-        logical pixels: Qt scales the mask to the screen's pixels."""
-        o = self._origin().toPoint()
-        mask = self._fields().mask.translated(o)
-        patch = self.bridge_patch()
-        f = self._patch_fields(patch)
-        pad = f.grid.pad
-        keep = _mask_cells(f.d)[pad : pad + patch.height(), pad : pad + patch.width()]
+        """Where the window is, in window coordinates: every logical pixel
+        the page, the page beneath it, the bookmark and the tail touch. The
+        art box's part is kept per plan; only the tail's patch is worked out
+        again when it moves. Whole logical pixels: Qt scales the mask to the
+        screen's pixels."""
+        o = self._origin()
+        mask = _art_mask(self._plan).translated(o.toPoint())
+        patch = self.tail_patch()
+        paths = [x.translated(o) for x in silhouette(self._plan, self._tail_in_art())]
+        keep = _raster(paths, patch, grow=MASK_GROW)
         self.mask_builds += 1
         mask = mask.united(_region(keep).translated(patch.topLeft()))
         return mask.intersected(QRegion(self.rect()))
 
     def _motion_mask(self) -> QRegion:
-        """While the jelly grows out of the bead or deflates into it (at most
-        ``ENTER_MS``), the whole window: the shrunken, stretched and
-        overshooting frames cross the room beside the bridge and the far
-        side's room, which the settled mask leaves out. The window itself
-        never covers Moyena's click area."""
+        """While the page grows out of the tail or folds back into it (at
+        most ``ENTER_MS``), the whole window: the shrunken and overshooting
+        frames cross the room beside the tail and the far side's room,
+        which the settled mask leaves out. The window itself never covers
+        Moyena's click area."""
         return QRegion(self.rect())
 
     def _moving(self) -> bool:
-        """The jelly changes shape (not only its opacity) right now."""
+        """The page changes shape (not only its opacity) right now."""
         busy = self._entering or self._exiting or self._swapping
         return busy and self._motion is not bm.Motion.REDUCED
 
@@ -835,22 +816,22 @@ class SpeechBubble(QWidget):
             self.hide()
             return
         self._exiting = True
-        self._deflate()
+        self._fold()
 
-    def _deflate(self) -> None:
+    def _fold(self) -> None:
         self._entering = False
         self.setMask(self._motion_mask() if self._moving() else self._settled_mask)
         self._leave_from = self._look
         self._play(bm.leave_ms(self._motion, self._look))
 
     def _swap(self) -> None:
-        """The press has been seen: the question deflates, then the waiting
-        line comes out of the bead."""
+        """The press has been seen: the question folds away, then the
+        waiting line comes out of the tail."""
         if self._pending is None or not self.isVisible():
             return
         self._swapping = True
         self._hover = None
-        self._deflate()
+        self._fold()
 
     def _on_tick(self, value: object) -> None:
         u = float(value) if isinstance(value, (int, float)) else 1.0
@@ -907,21 +888,18 @@ class SpeechBubble(QWidget):
     # -- painting -------------------------------------------------------------------------
 
     def _body_for(self, dpr: float) -> QImage:
-        """The lit jelly without its bridge, for the art box, at ``dpr``:
-        the slow part, worked out once per plan (size, kind, side),
-        theme and pixel ratio."""
+        """The page without its tail, for the art box, at ``dpr``: painted
+        once per plan (size, kind, side), theme and pixel ratio."""
         key = (self._plan, self.dark, dpr)
         if self._body_img is not None and key == self._body_key:
             return self._body_img
-        dark = self.dark
-        material = DARK_MATERIAL if dark else LIGHT_MATERIAL
-        bgra = jf.shade(self._fields().fields, material, light_for(self._plan, dark), dpr)
-        h, w = bgra.shape[:2]
-        img = QImage(bgra.data, w, h, w * 4, QImage.Format.Format_ARGB32_Premultiplied).copy()
+        w, h = self._plan.size
+        img = QImage(round(w * dpr), round(h * dpr), QImage.Format.Format_ARGB32_Premultiplied)
         img.setDevicePixelRatio(dpr)
+        img.fill(Qt.GlobalColor.transparent)
         p = QPainter(img)
         try:
-            paint_gloss(p, self._plan, dark, QPointF(0, 0))
+            paint_page(p, self._plan, self.dark)
         finally:
             p.end()
         self._body_img, self._body_key = img, key
@@ -929,66 +907,36 @@ class SpeechBubble(QWidget):
         return img
 
     def _backdrop_for(self, dpr: float) -> QPixmap:
-        """The jelly and its bridge, reused for every paint: the art box's
-        cached image, and the bridge added by working out again only the
-        patch of jelly around it."""
+        """The page and its tail, reused for every paint: the art box's
+        cached image, and the tail added by painting again only the patch
+        of the page around it."""
         body = self._body_for(dpr)
-        bridge = self.bridge()
+        tail = self.tail()
         o = self._origin()
-        key = (self._body_key, self.size(), o.toTuple(), bridge, self._side())
+        key = (self._body_key, self.size(), o.toTuple(), tail, self._side())
         if self._backdrop is not None and key == self._backdrop_key:
             return self._backdrop
         pix = QPixmap(round(self.width() * dpr), round(self.height() * dpr))
         pix.setDevicePixelRatio(dpr)
         pix.fill(Qt.GlobalColor.transparent)
-        patch = self.bridge_patch()
-        dark = self.dark
-        material = DARK_MATERIAL if dark else LIGHT_MATERIAL
-        f = self._patch_fields(patch)
-        light = light_for(self._plan, dark)
-        light = jf.Light(
-            light.colour,
-            light.amount,
-            (light.centre[0] + o.x(), light.centre[1] + o.y()),
-            light.rx,
-            light.ry,
-        )
-        bgra = jf.shade(f, material, light, dpr, self._edge_fade(f.grid))
-        h, w = bgra.shape[:2]
-        piece = QImage(bgra.data, w, h, w * 4, QImage.Format.Format_ARGB32_Premultiplied).copy()
-        piece.setDevicePixelRatio(dpr)
+        patch = self.tail_patch()
         p = QPainter(pix)
         try:
             p.drawImage(o, body)
-            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-            p.drawImage(QPointF(patch.topLeft()), piece)
-            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
             p.setClipRect(patch)
-            paint_gloss(p, self._plan, dark, o)
-            p.setClipping(False)
-            paint_bead_shine(p, bridge, dark)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            p.fillRect(patch, Qt.GlobalColor.transparent)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            p.translate(o)
+            paint_page(p, self._plan, self.dark, self._tail_in_art())
         finally:
             p.end()
         self._backdrop, self._backdrop_key = pix, key
-        self.bridge_renders += 1
+        self.tail_renders += 1
         return pix
 
-    def _edge_fade(self, grid: jf.Grid) -> np.ndarray:
-        """What is left of the shadow over ``grid``: all of it, but for the
-        last ``SHADOW_FADE`` px before the window's edge facing Moyena (the
-        bead's shadow fades out instead of being cut off there)."""
-        x, y = grid.points()
-        w, h = float(self.width()), float(self.height())
-        dist = {
-            Side.LEFT: w - x,
-            Side.RIGHT: x,
-            Side.ABOVE: h - y,
-            Side.BELOW: y,
-        }[self._side()]
-        return np.asarray(np.clip(dist / SHADOW_FADE, 0.0, 1.0), dtype=np.float32)
-
     def chip_rect(self, index: int) -> QRectF:
-        """A drop as drawn now (pressed or not), in window coordinates."""
+        """An answer as drawn now (pressed or not), in window coordinates."""
         r = self.chips[index].rect.translated(self._origin())
         if index != self._pressed or self._press == bm.RELEASED:
             return r
@@ -1011,8 +959,9 @@ class SpeechBubble(QWidget):
             painter.end()
 
     def paint_into(self, painter: QPainter, dpr: float) -> None:
-        """One frame: the backdrop, the drops and the text, under the
-        motion's look (scaled and squashed about the bead)."""
+        """One frame: the backdrop, the answers and the text, under the
+        motion's look (scaled about the tail's tip, the width ahead of the
+        height while it unfolds)."""
         look = self._look
         backdrop = self._backdrop_for(dpr)
         if look.opacity <= 0.0:
@@ -1021,22 +970,18 @@ class SpeechBubble(QWidget):
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             painter.setOpacity(look.opacity)
             o = self.grow_from()
-            along = look.grow * look.squash
-            across = look.grow / look.squash
-            sx, sy = (along, across) if self._side().beside else (across, along)
             painter.translate(o)
-            painter.scale(sx, sy)
+            painter.scale(look.grow * look.squash, look.grow / look.squash)
             painter.translate(-o)
         painter.drawPixmap(QPointF(0, 0), backdrop)
         self._paint_content(painter, look)
 
     def _paint_content(self, painter: QPainter, look: bm.Look) -> None:
         pal = self.palette_now()
-        origin = self._origin()
         for i, chip in enumerate(self.chips):
             pressed = i == self._pressed
             press = self._press if pressed else bm.RELEASED
-            paint_drop(
+            paint_plate(
                 painter,
                 self.chip_rect(i),
                 pal,
@@ -1044,38 +989,43 @@ class SpeechBubble(QWidget):
                 hover=i == self._hover and not pressed,
                 tint=press.tint,
                 glow=press.glow,
-                tilt=DROP_TILT[i % len(DROP_TILT)],
+                depth=press.depth,
             )
         if not self._paint_text:
             return
         base = painter.opacity()
         painter.setOpacity(base * look.content)
         tx, ty, tw, _ = self._plan.text
-        lettering = self.lettering()
         draw_lines(
             painter,
-            lettering,
+            self._lettering,
             self.lines,
-            QPointF(tx, ty) + origin,
+            QPointF(tx, ty) + self._origin(),
             tw,
-            centred=GESTURES[self._content.tone].centred,
+            centred=self._plan.centred,
             ink=pal.ink,
             lead_ink=pal.lead,
         )
-        painter.setFont(self._chip_font)
-        fm = QFontMetricsF(self._chip_font)
         for i, chip in enumerate(self.chips):
-            r = self.chip_rect(i)
-            painter.setPen(self._label_ink(pal, chip, i))
-            base_y = r.center().y() + (fm.ascent() - fm.descent()) / 2.0 - 0.5
-            x = r.center().x() - fm.horizontalAdvance(chip.label) / 2.0
-            painter.drawText(QPointF(x, base_y), chip.label)
+            at, icon = self._label_at(i)
+            ink = self._label_ink(pal, chip)
+            paint_icon(painter, chip.reply, icon, ink if chip.primary else pal.accent)
+            painter.setFont(self._chip_font)
+            painter.setPen(ink)
+            painter.drawText(at, chip.label)
         painter.setOpacity(base)
 
-    def _label_ink(self, pal: Palette, chip: _Chip, index: int) -> QColor:
-        if chip.primary:
-            return pal.primary_ink
-        return pal.drop_hover_ink if index == self._hover else pal.drop_ink
+    def _label_at(self, index: int) -> tuple[QPointF, QPointF]:
+        """Where an answer's label starts (its baseline) and its icon's centre."""
+        r = self.chip_rect(index)
+        fm = QFontMetricsF(self._chip_font)
+        base_y = r.center().y() + (fm.ascent() - fm.descent()) / 2.0 - 0.5
+        icon = QPointF(r.left() + PLATE_PAD + ICON / 2.0, r.center().y())
+        return QPointF(r.left() + PLATE_PAD + ICON + ICON_GAP, base_y), icon
+
+    @staticmethod
+    def _label_ink(pal: Palette, chip: _Chip) -> QColor:
+        return pal.on_accent if chip.primary else pal.label
 
     def text_runs(self) -> list[Drawn]:
         """Every run of text as drawn when settled (tight boxes, window
@@ -1084,28 +1034,26 @@ class SpeechBubble(QWidget):
         tx, ty, tw, _ = self._plan.text
         runs = draw_lines(
             None,
-            self.lettering(),
+            self._lettering,
             self.lines,
             QPointF(tx, ty) + self._origin(),
             tw,
-            centred=GESTURES[self._content.tone].centred,
+            centred=self._plan.centred,
             ink=pal.ink,
             lead_ink=pal.lead,
         )
         fm = QFontMetricsF(self._chip_font)
         for i, chip in enumerate(self.chips):
-            r = self.chip_rect(i)
-            base_y = r.center().y() + (fm.ascent() - fm.descent()) / 2.0 - 0.5
-            x = r.center().x() - fm.horizontalAdvance(chip.label) / 2.0
-            tight = fm.tightBoundingRect(chip.label).translated(x, base_y)
-            runs.append(Drawn(tight, self._label_ink(pal, chip, i), chip.label))
+            at, _ = self._label_at(i)
+            tight = fm.tightBoundingRect(chip.label).translated(at)
+            runs.append(Drawn(tight, self._label_ink(pal, chip), chip.label))
         return runs
 
     # -- input ---------------------------------------------------------------------------
 
     def _chip_at(self, at: QPointF) -> int | None:
         for i in range(len(self.chips)):
-            if drop_path(self.chip_rect(i)).contains(at):
+            if plate_path(self.chip_rect(i)).contains(at):
                 return i
         return None
 
@@ -1139,13 +1087,14 @@ class SpeechBubble(QWidget):
             event.accept()
             self.closed.emit()
         else:
-            # The shadow just around the jelly (inside the window's mask):
-            # not a click on the bubble.
+            # The page peeking out beneath, or the clear room around it
+            # (inside the window's mask): not a click on the bubble.
             event.ignore()
 
     def _press_chip(self, index: int) -> None:
-        """The pressed drop squashes and springs back, glowing (or, with
-        Reduce Motion, only changes colour). The answer is the press."""
+        """The pressed answer goes into the page and springs back, ringed in
+        ink (or, with Reduce Motion, only changes colour). The answer is
+        the press."""
         self._pressed = index
         self._pressed_at = time.monotonic()
         self._hover = None
@@ -1167,15 +1116,15 @@ class SpeechBubble(QWidget):
         return QRectF(tx, ty, tw, th).translated(self._origin())
 
     def chip_center(self, reply: Reply) -> QPointF | None:
-        """Where the drop for ``reply`` is, in window coordinates (tests, demo)."""
+        """Where the answer for ``reply`` is, in window coordinates (tests, demo)."""
         for i, chip in enumerate(self.chips):
             if chip.reply is reply:
                 return self.chip_rect(i).center()
         return None
 
-    def slab_rect(self) -> QRectF:
-        """The slab's box (without drops, gesture or bridge), window coordinates."""
-        return QRectF(*self._plan.slab).translated(self._origin())
+    def page_rect(self) -> QRectF:
+        """The front page's box (without the tail), window coordinates."""
+        return QRectF(*self._plan.page).translated(self._origin())
 
     @property
     def message_font(self) -> QFont:

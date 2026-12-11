@@ -1,44 +1,37 @@
-"""The speech bubble's art ("Liquid jelly"): Moyena's own jelly, speaking.
+"""The speech bubble's art ("Illustrated storybook"): a page from Moyena's book.
 
-The bubble is a slab of the same translucent mint jelly as Moyena, as if it
-had oozed out of her. A droplet bridge joins it to her (a metaball neck
-that thins and swells into a bead resting against her side); the answers
-are jelly drops hanging from the slab's underside, each still joined to it
-by a gooey fillet. Every shape is a signed distance field
-(``moyena.ui.jelly_field``) melted together with a smooth minimum, then lit
-once into the bubble's cached backdrop the way her skin is lit: deep,
-see-through mint at the thin rim, a pale dense core, an opaque-enough plate
-under the text (94 %), a rim light along the lower edge, a specular band
-inside the upper left, a faint chromatic fringe, Moyena's own outline
-colour and line weight, a light mint contact shadow (14 % at most) and no
-glow.
+Moyena holds up a page from a small picture book. It is warm paper (a plum
+night page with gold ink in the dark theme) with an inked edge that is
+heavier on the shadow side, one dog-eared top corner (away from Moyena) and
+a second page peeking out below it instead of a drop shadow. There is no
+glow and no blur. A curled, tapering tail grows out of the page's edge and
+points at her (``Tail``, on whichever side she is).
 
-Each kind of bubble (``BubbleTone``) has its own gesture, not only a tint:
+When the line has answers, the page is an open book: a small chapter-head
+picture over the message on the left page, the answers stacked on the right
+page as bookplates (one line each, the first filled with the kind's ink),
+a soft shade into the spine and a ribbon bookmark hanging out of it. A line
+without answers is a single page with its picture beside the message.
 
-* greeting: a small, round, bouncy blob with two droplets splashing off it;
-  its lead-in ("Hi again!") big on a line of its own; peach light inside;
-* check-in: a low, settled slab with one swelling mass away from Moyena and
-  a calm underside, a little trail of rising air bubbles; a whispered
-  lead-in ("Psst…"); aqua light;
-* break offer: the most relaxed, melting slab, a slow drip off its far
-  lower corner; honey light and lead-in;
-* acknowledgement: a compact drop with a heart-shaped bead floating free
-  beside it; a berry lead-in ("Hehe,"); rose light.
+Each kind (``BubbleTone``) has its own picture and ink: a sunrise in amber
+for a greeting, an hourglass in jade (the character's own outline colour)
+for a check-in, a teacup in plum for a break offer, a crescent moon in rose
+for an acknowledgement. The pictures are drawn bold and simple (a few large
+shapes, one ink line) so they still read at 1x.
 
-Shapes are laid out for Moyena on the bubble's right (``Plan``); with her
-on the left the slab's lean, its gesture and the answers' overhang are
-mirrored (``Plan.oriented``), never the text or the answers' order. Nothing
-here is random: the same text, kind and side always give the same jelly.
+Shapes are laid out in an art box (``Plan``); the tail is drawn on top of
+it (``paint_page`` with a tail), so the page can be cached once and only the
+tail's patch drawn again when the tail moves. Nothing here is random: the
+same text, kind and side always give the same page.
 """
 
 from __future__ import annotations
 
 import math
-import random
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import lru_cache
 
-import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
@@ -46,17 +39,14 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
-    QTransform,
+    QRadialGradient,
 )
 
-from moyena.ui import jelly_field as jf
-from moyena.ui.jelly_field import Arr, Material
-
-RGB = tuple[float, float, float]
+from moyena.dialogue.feedback import Reply
 
 
 class BubbleTone(Enum):
-    """What the bubble is saying; picks its gesture and its accents."""
+    """What the bubble is saying; picks its picture and its ink."""
 
     GREETING = "greeting"
     CHECK_IN = "check_in"
@@ -64,628 +54,17 @@ class BubbleTone(Enum):
     ACK = "ack"
 
 
-# -- the material, light and dark --------------------------------------------------------
-
-LIGHT = Material(
-    edge=(92, 196, 160),
-    core=(206, 246, 228),
-    alpha_edge=0.66,
-    alpha_core=0.9,
-    plate=(240, 253, 247),
-    plate_alpha=0.94,
-    outline=(46, 124, 102),
-    outline_alpha=0.9,
-    rim=(236, 255, 248),
-    rim_amount=0.8,
-    spec=(255, 255, 255),
-    spec_amount=0.55,
-    shadow=(30, 120, 96),
-    shadow_alpha=0.14,
-)
-# Night jelly: a luminous teal glass with a light mint edge, not a dark hole
-# in a light desktop; its shadow is mint and faint, never black.
-DARK = Material(
-    edge=(112, 208, 176),
-    core=(62, 140, 124),
-    alpha_edge=0.78,
-    alpha_core=0.92,
-    plate=(34, 82, 78),
-    plate_alpha=0.94,
-    outline=(34, 110, 92),
-    outline_alpha=0.9,
-    rim=(196, 252, 230),
-    rim_amount=0.9,
-    spec=(236, 255, 248),
-    spec_amount=0.5,
-    shadow=(24, 104, 84),
-    shadow_alpha=0.12,
-)
-
-
-@dataclass(frozen=True, slots=True)
-class Palette:
-    """The colours drawn per paint (text and answer drops)."""
-
-    ink: QColor
-    lead: QColor  # the lead-in, per kind
-    primary_top: QColor
-    primary_bottom: QColor
-    primary_edge: QColor
-    primary_ink: QColor
-    primary_press: QColor  # Reduce Motion: a pressed drop only changes colour
-    drop_top: QColor
-    drop_bottom: QColor
-    drop_edge: QColor
-    drop_ink: QColor
-    drop_hover_ink: QColor
-    drop_press: QColor
-    hover_edge: QColor
-    hover_light: QColor
-    glow: QColor  # the chosen drop's halo
-    gloss: QColor  # the window reflection and the beads' shine
-    rim: QColor  # the drops' rim light
-
-
 def _c(r: int, g: int, b: int, a: int = 255) -> QColor:
     return QColor(r, g, b, a)
 
 
-_LEADS_LIGHT = {
-    BubbleTone.GREETING: _c(22, 96, 78),
-    BubbleTone.CHECK_IN: _c(30, 100, 84),
-    BubbleTone.BREAK: _c(140, 78, 8),
-    BubbleTone.ACK: _c(168, 44, 92),
-}
-_LEADS_DARK = {
-    BubbleTone.GREETING: _c(170, 246, 214),
-    BubbleTone.CHECK_IN: _c(168, 240, 212),
-    BubbleTone.BREAK: _c(255, 222, 160),
-    BubbleTone.ACK: _c(255, 204, 224),
-}
-
-
-def palette_for(tone: BubbleTone, dark: bool) -> Palette:
-    if not dark:
-        return Palette(
-            ink=_c(20, 56, 50),
-            lead=_LEADS_LIGHT[tone],
-            primary_top=_c(36, 122, 98),
-            primary_bottom=_c(18, 88, 70),
-            primary_edge=_c(20, 86, 70),
-            primary_ink=_c(255, 255, 255),
-            primary_press=_c(14, 70, 56),
-            drop_top=_c(246, 255, 250),
-            drop_bottom=_c(214, 244, 230),
-            drop_edge=_c(120, 196, 168),
-            drop_ink=_c(20, 56, 50),
-            drop_hover_ink=_c(14, 70, 58),
-            drop_press=_c(190, 232, 214),
-            hover_edge=_c(46, 124, 102),
-            hover_light=_c(255, 255, 255, 120),
-            glow=_c(120, 230, 190),
-            gloss=_c(255, 255, 255, 225),
-            rim=_c(240, 255, 248, 180),
-        )
-    return Palette(
-        ink=_c(232, 252, 243),
-        lead=_LEADS_DARK[tone],
-        primary_top=_c(132, 222, 188),
-        primary_bottom=_c(96, 194, 158),
-        primary_edge=_c(70, 160, 130),
-        primary_ink=_c(8, 38, 32),
-        primary_press=_c(160, 236, 206),
-        drop_top=_c(50, 108, 100),
-        drop_bottom=_c(36, 86, 80),
-        drop_edge=_c(120, 206, 176),
-        drop_ink=_c(232, 252, 243),
-        drop_hover_ink=_c(255, 255, 255),
-        drop_press=_c(56, 118, 108),
-        hover_edge=_c(170, 246, 216),
-        hover_light=_c(255, 255, 255, 60),
-        glow=_c(150, 246, 210),
-        gloss=_c(255, 255, 255, 160),
-        rim=_c(190, 250, 226, 150),
-    )
-
-
-# -- gestures --------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class Gesture:
-    """What makes one kind look unlike the others."""
-
-    glow: RGB  # its subsurface light
-    glow_amount: float
-    sag: float  # how much the lower half spreads sideways (settled jelly), px
-    belly: float  # how far the underside sinks in the middle, px
-    wobble: float  # low-frequency outline wobble, px (never scallops)
-    dome: float  # how far the top rises, as a fraction of the width
-    hero: float  # the one swelling mass on the top, away from Moyena: its rise, px
-    hero_at: float  # its middle, as a fraction of the width from the far side
-    hero_width: float  # its spread, as a fraction of the width
-    seed: int  # the wobble's fixed phases
-    lead_px: float
-    lead_weight: int
-    lead_own_line: bool
-    centred: bool  # the text centred (round blobs)
-    text_max: float  # widest line with answers
-    text_alone: float  # preferred line width without answers
-    min_size: tuple[float, float]  # the slab's smallest width and height
-
-
-GESTURES = {
-    BubbleTone.GREETING: Gesture(
-        glow=(255, 190, 160),
-        glow_amount=0.55,
-        sag=3.0,
-        belly=1.5,
-        wobble=1.6,
-        dome=0.05,
-        hero=3.0,
-        hero_at=0.35,
-        hero_width=0.28,
-        seed=3,
-        lead_px=20.0,
-        lead_weight=600,
-        lead_own_line=True,
-        centred=True,
-        text_max=300.0,
-        text_alone=150.0,
-        min_size=(118.0, 64.0),
-    ),
-    BubbleTone.CHECK_IN: Gesture(
-        glow=(120, 220, 255),
-        glow_amount=0.45,
-        sag=4.0,
-        belly=1.2,
-        wobble=1.1,
-        dome=0.03,
-        hero=5.0,
-        hero_at=0.2,
-        hero_width=0.24,
-        seed=7,
-        lead_px=13.5,
-        lead_weight=500,
-        lead_own_line=False,
-        centred=False,
-        text_max=300.0,
-        text_alone=170.0,
-        min_size=(118.0, 58.0),
-    ),
-    BubbleTone.BREAK: Gesture(
-        glow=(255, 206, 130),
-        glow_amount=0.55,
-        sag=7.0,
-        belly=2.5,
-        wobble=1.6,
-        dome=0.024,
-        hero=5.0,
-        hero_at=0.42,
-        hero_width=0.3,
-        seed=11,
-        lead_px=18.0,
-        lead_weight=600,
-        lead_own_line=True,
-        centred=False,
-        text_max=300.0,
-        text_alone=170.0,
-        min_size=(118.0, 58.0),
-    ),
-    BubbleTone.ACK: Gesture(
-        glow=(255, 160, 190),
-        glow_amount=0.5,
-        sag=3.0,
-        belly=1.5,
-        wobble=1.4,
-        dome=0.04,
-        hero=2.5,
-        hero_at=0.3,
-        hero_width=0.3,
-        seed=5,
-        lead_px=16.0,
-        lead_weight=600,
-        lead_own_line=False,
-        centred=False,
-        text_max=300.0,
-        text_alone=160.0,
-        min_size=(110.0, 56.0),
-    ),
-}
-
-# -- layout (logical px at 1x) ---------------------------------------------------------
-
-PAD_X, PAD_TOP, PAD_BOTTOM = 18.0, 15.0, 15.0
-DROP_ROOM = 6.0  # more slab under the text when answers hang below it
-DROP_H = 30.0
-DROP_PAD = 14.0  # inside a drop, left and right
-DROP_GAP = 8.0
-DROP_SINK = 11.0  # a drop's top is this far up inside the slab
-HANG = (0.0, 2.5, 1.0)  # each drop hangs a little lower or higher
-FAR_OVER = 14.0  # the outer drop may run off the far corner this far
-NEAR_OVER = 2.0  # ... and off the corner nearest Moyena only this far
-DRIP_ROOM = 34.0  # break offer: the far corner's room for the drip
-MARGIN = 10.0  # around everything, for the contact shadow
-SPLASH = ((-30.0, -12.0, 6.0), (-13.0, -20.0, 3.8))  # greeting: (dx, dy, r) from top-right
-HEART = (-6.0, -9.0, 15.0)  # acknowledgement: the heart bead from the top-right, its size
-DRIP = (2.6, 4.4, 12.0)  # break offer: radii at its root and tip, its length
-TOP_ROOM = {BubbleTone.GREETING: 26.0, BubbleTone.ACK: 19.0}
-BOTTOM_ROOM = {BubbleTone.BREAK: DRIP[2] + DRIP[1] + 1.0}
-
-Box = tuple[float, float, float, float]  # x, y, width, height
-
-
-@dataclass(frozen=True, slots=True)
-class Plan:
-    """A bubble's shapes in its art box (the window without the bridge's
-    and the motion's room). ``toward`` is where Moyena is: +1 to the right
-    (the layout as planned), -1 to the left (``oriented``)."""
-
-    tone: BubbleTone
-    size: tuple[int, int]  # the art box, whole logical px
-    slab: Box
-    drops: tuple[Box, ...]
-    text: Box  # the text block
-    toward: int = 1
-
-    def oriented(self, toward: int) -> Plan:
-        """Mirrored for Moyena on the other side: the slab's lean, its
-        gesture and the answers' overhang, never the text or the answers'
-        order."""
-        if toward == self.toward:
-            return self
-        w = self.size[0]
-        x, y, sw, sh = self.slab
-        slab = (w - x - sw, y, sw, sh)
-        drops = self.drops
-        if drops:
-            left = drops[0][0]
-            right = drops[-1][0] + drops[-1][2]
-            shift = (w - right) - left
-            drops = tuple((dx + shift, dy, dw, dh) for dx, dy, dw, dh in drops)
-        tx, ty, tw, th = self.text
-        text = (slab[0] + (tx - x), ty, tw, th)
-        return replace(self, slab=slab, drops=drops, text=text, toward=toward)
-
-
-def plan(tone: BubbleTone, text_size: tuple[float, float], drop_widths: tuple[float, ...]) -> Plan:
-    """Lay out a bubble (Moyena to its right): the slab around the text, the
-    answer drops in a row hanging from its underside (the outer one may run
-    off the far corner), the kind's gesture, and room for the shadow."""
-    g = GESTURES[tone]
-    text_w, text_h = text_size
-    n = len(drop_widths)
-    row_w = sum(drop_widths) + DROP_GAP * max(0, n - 1)
-    drip = tone is BubbleTone.BREAK and n > 0
-    lo = DRIP_ROOM if drip else -FAR_OVER  # the row's far end, from the slab's far edge
-    sw = max(text_w + 2 * PAD_X, g.min_size[0], row_w + lo - NEAR_OVER if n else 0.0)
-    sh = max(PAD_TOP + text_h + PAD_BOTTOM + (DROP_ROOM if n else 0.0), g.min_size[1])
-    # In slab coordinates (its top-left is 0, 0): everything's extent.
-    rise = g.dome * sw + g.hero + g.wobble
-    top = -max(rise, TOP_ROOM.get(tone, 0.0))
-    left = -(g.sag + g.wobble)
-    right = sw + g.sag + g.wobble
-    bottom = sh + g.belly + g.wobble + (BOTTOM_ROOM.get(tone, 0.0) if drip else 0.0)
-    drops: list[Box] = []
-    if n:
-        span = (lo, sw + NEAR_OVER)
-        x = span[0] + (span[1] - span[0] - row_w) / 2.0
-        for i, w in enumerate(drop_widths):
-            drops.append((x, sh - DROP_SINK + HANG[i % len(HANG)], w, DROP_H))
-            x += w + DROP_GAP
-        left = min(left, drops[0][0])
-        right = max(right, drops[-1][0] + drops[-1][2])
-        bottom = max(bottom, *(d[1] + d[3] for d in drops))
-    ox, oy = MARGIN - left, MARGIN - top
-    width = math.ceil(right - left + 2 * MARGIN)
-    height = math.ceil(bottom - top + 2 * MARGIN + jf.SHADOW_DROP)
-    tx = (sw - text_w) / 2.0 if g.centred else PAD_X
-    return Plan(
-        tone,
-        (width, height),
-        (ox, oy, sw, sh),
-        tuple((x + ox, y + oy, w, h) for x, y, w, h in drops),
-        (ox + tx, oy + PAD_TOP, text_w, text_h),
-    )
-
-
-# -- the jelly's fields --------------------------------------------------------------------
-
-
-def _wobble_phases(seed: int) -> tuple[float, float, float]:
-    rng = random.Random(seed)
-    return rng.uniform(0, 6.3), rng.uniform(0, 6.3), rng.uniform(0, 6.3)
-
-
-def top_lift(p: Plan, x: Arr) -> Arr:
-    """How far the slab's top edge rises above the slab's box at ``x`` (the
-    dome, and the one swelling mass away from Moyena), in the plan's own
-    coordinates (already mirrored for ``toward``)."""
-    g = GESTURES[p.tone]
-    sx, _, sw, _ = p.slab
-    xc = x if p.toward > 0 else 2 * sx + sw - x  # the planned side
-    hw = sw / 2.0
-    peak = sx + hw - 0.25 * hw  # the dome is highest a little away from her
-    u = np.clip(
-        np.where(xc < peak, (xc - peak) / (peak - sx), (xc - peak) / (sx + sw - peak)), -1.0, 1.0
-    )
-    arch = (1.0 - u * u) * g.dome * sw
-    hx = sx + g.hero_at * sw
-    hero = g.hero * np.exp(-(((xc - hx) / (g.hero_width * sw)) ** 2))
-    return np.asarray(arch + hero, dtype=np.float32)
-
-
-def slab_field(p: Plan, x: Arr, y: Arr) -> Arr:
-    """The slab alone: a soft pillow, not a box. Its top domes and swells
-    away from Moyena, its underside sinks a little and spreads sideways
-    (settled jelly), each corner has its own roundness (the far upper
-    one fully round, the others each a little tighter, so no two ends
-    match and it never reads as a capsule), and its outline
-    wobbles slowly (three long waves)."""
-    g = GESTURES[p.tone]
-    sx, sy, sw, sh = p.slab
-    cx, cy, hw, hh = sx + sw / 2.0, sy + sh / 2.0, sw / 2.0, sh / 2.0
-    xc = x if p.toward > 0 else 2 * cx - x
-    lift = top_lift(p, x)
-    u = np.clip((xc - cx) / hw, -1.0, 1.0)
-    upper = jf.smoothstep(0.0, 1.0, (cy - y) / (0.6 * hh))
-    lower = jf.smoothstep(0.0, 1.0, (y - cy) / (0.6 * hh))
-    yy = y + lift * upper - g.belly * (1.0 - u * u) * lower
-    down = np.clip((yy - cy) / hh, 0.0, 1.0)
-    rel = xc - cx
-    xs = cx + np.sign(rel) * np.maximum(np.abs(rel) - g.sag * down * down, 0.0)
-    big = min(hh, 30.0)
-    r = np.where(
-        xc < cx, np.where(yy < cy, big, big * 0.64), np.where(yy < cy, big * 0.8, big * 0.52)
-    ).astype(np.float32)
-    field = jf.round_box(xs, yy, (cx, cy, hw, hh), r)
-    a, b, c = _wobble_phases(g.seed)
-    th = np.arctan2((yy - cy) / hh, (xs - cx) / hw)
-    wob = 0.55 * np.sin(2 * th + a) + 0.35 * np.sin(3 * th + b) + 0.22 * np.sin(5 * th + c)
-    return np.asarray(field - g.wobble * wob, dtype=np.float32)
-
-
-def drop_field(box: Box, x: Arr, y: Arr) -> Arr:
-    bx, by, bw, bh = box
-    return jf.round_box(x, y, (bx + bw / 2.0, by + bh / 2.0, bw / 2.0, bh / 2.0), bh / 2.0)
-
-
-def _gesture_points(p: Plan) -> dict[str, tuple[float, float, float]]:
-    """The gesture's shapes: (x, y, size) in the plan's coordinates."""
-    sx, sy, sw, sh = p.slab
-    near = sx + sw if p.toward > 0 else sx
-    out: dict[str, tuple[float, float, float]] = {}
-    if p.tone is BubbleTone.GREETING:
-        for i, (dx, dy, r) in enumerate(SPLASH):
-            out[f"splash{i}"] = (near + dx * p.toward, sy + dy, r)
-    elif p.tone is BubbleTone.ACK:
-        dx, dy, s = HEART
-        out["heart"] = (near + dx * p.toward, sy + dy, s)
-    elif p.tone is BubbleTone.BREAK and p.drops:
-        far = sx if p.toward > 0 else sx + sw
-        out["drip"] = (far + DRIP_ROOM * 0.5 * p.toward, sy + sh, DRIP[2])
+def alpha(c: QColor, a: int) -> QColor:
+    out = QColor(c)
+    out.setAlpha(a)
     return out
 
 
-def jelly_fields(p: Plan, x: Arr, y: Arr) -> tuple[Arr, Arr]:
-    """(the whole jelly, the slab alone) at the sample points."""
-    slab = slab_field(p, x, y)
-    d = slab
-    for box in p.drops:
-        d = jf.smin(d, drop_field(box, x, y), 7.0)
-    for name, (gx, gy, s) in _gesture_points(p).items():
-        if name.startswith("splash"):
-            d = np.minimum(d, jf.circle(x, y, gx, gy, s))
-        elif name == "heart":
-            d = np.minimum(d, jf.heart(x, y, gx, gy, s))
-        elif name == "drip":
-            r0, r1, length = DRIP
-            drip = jf.capsule(x, y, (gx, gy - 4.0), (gx + 1.5 * p.toward, gy + length), r0, r1)
-            d = jf.smin(d, drip, 6.0)
-    return np.asarray(d, dtype=np.float32), slab
-
-
-def light_for(p: Plan, dark: bool) -> jf.Light:
-    """The kind's subsurface light, low in the slab and a little towards
-    Moyena; a touch less of it at night."""
-    g = GESTURES[p.tone]
-    sx, sy, sw, sh = p.slab
-    cx = sx + sw / 2.0 + 0.12 * sw * p.toward
-    rad = max(sw, sh) * 0.55
-    amount = g.glow_amount * (0.7 if dark else 1.0)
-    return jf.Light(g.glow, amount, (cx, sy + sh - 4.0), rad, rad * 0.6)
-
-
-# -- the bridge --------------------------------------------------------------------------
-
-BRIDGE = 18.0  # beside: from the slab's edge to the bead's tip
-BRIDGE_DOWN = 14.0  # above or below: from the lowest (highest) jelly to the bead's tip
-BEAD = (6.2, 7.8)  # the bead's radii: taller than wide, as if pressed against her side
-NECK = (6.0, 3.0)  # the neck's radius at its root and at the bead
-NECK_MELT, BEAD_MELT = 8.0, 5.0  # how softly they melt into the slab and the neck
-
-
-@dataclass(frozen=True, slots=True)
-class Bridge:
-    """The droplet bridge, in the coordinates it is drawn in: from ``root``
-    (inside the jelly) to a bead centred on ``bead`` with radii ``radii``."""
-
-    root: tuple[float, float]
-    bead: tuple[float, float]
-    radii: tuple[float, float]
-
-    def field(self, x: Arr, y: Arr) -> tuple[Arr, Arr]:
-        """(the neck, the bead)."""
-        bx, by = self.bead
-        rx, ry = self.radii
-        dx, dy = bx - self.root[0], by - self.root[1]
-        length = math.hypot(dx, dy) or 1.0
-        # The neck ends a little inside the bead.
-        end = (bx - dx / length * min(rx, ry) * 0.4, by - dy / length * min(rx, ry) * 0.4)
-        neck = jf.capsule(x, y, self.root, end, NECK[0], NECK[1])
-        return neck, jf.ellipse(x, y, bx, by, rx, ry)
-
-    def bounds(self) -> QRectF:
-        xs = (self.root[0], self.bead[0])
-        ys = (self.root[1], self.bead[1])
-        r = max(*self.radii, NECK[0])
-        return QRectF(
-            min(xs) - r, min(ys) - r, max(xs) - min(xs) + 2 * r, max(ys) - min(ys) + 2 * r
-        )
-
-
-def with_bridge(d: Arr, bridge: Bridge, x: Arr, y: Arr) -> Arr:
-    neck, bead = bridge.field(x, y)
-    return jf.smin(jf.smin(d, neck, NECK_MELT), bead, BEAD_MELT)
-
-
-# -- gloss: the crisp reflections, painted on top of the lit jelly ---------------------------
-
-
-def paint_gloss(p: QPainter, plan_: Plan, dark: bool, origin: QPointF) -> None:
-    """Crisp reflections (the skin's gloss shapes), the beads' shine and a
-    few suspended air bubbles, into the backdrop (``origin``: the art box's
-    top-left). The light always comes from the upper left."""
-    pal = palette_for(plan_.tone, dark)
-    p.save()
-    try:
-        p.translate(origin)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setPen(Qt.PenStyle.NoPen)
-        sx, sy, sw, sh = plan_.slab
-        # A curved window reflection along the top-left, following the edge.
-        w = min(64.0, sw * 0.3)
-        x0 = sx + 11.0
-        edge = float(top_lift(plan_, np.asarray([x0 + w * 0.5], dtype=np.float32))[0])
-        y0 = sy - edge + 5.5
-        refl = QPainterPath(QPointF(x0, y0 + 6.0))
-        refl.cubicTo(x0 + w * 0.2, y0 + 0.5, x0 + w * 0.7, y0 - 0.6, x0 + w, y0 + 0.6)
-        refl.cubicTo(x0 + w * 0.7, y0 + 2.4, x0 + w * 0.25, y0 + 3.4, x0 + 1.5, y0 + 8.0)
-        refl.closeSubpath()
-        p.setBrush(pal.gloss)
-        p.drawPath(refl)
-        p.drawEllipse(QPointF(x0 + w + 6.0, y0 + 0.6), 1.7, 1.7)
-        # Suspended air bubbles in the thin jelly along the edges.
-        rng = random.Random(GESTURES[plan_.tone].seed * 31)
-        ring = QPen(QColor(255, 255, 255, 110 if dark else 150), 0.8)
-        spots = [
-            (sx + sw - 7.0, sy + sh * 0.38, 1.6),
-            (sx + 6.5, sy + sh - 10.0, 1.2),
-            (sx + sw * 0.55, sy + sh - 4.2, 1.0),
-        ]
-        if plan_.tone is BubbleTone.CHECK_IN:  # a rising trail, like a slow timer
-            far = sx + 5.0 if plan_.toward < 0 else sx + sw - 5.0
-            for k in range(4):
-                spots.append((far - k * 0.6 * plan_.toward, sy + 26.0 - k * 5.2, 1.9 - k * 0.3))
-        for x, y, r0 in spots:
-            r = r0 * rng.uniform(0.85, 1.15)
-            p.setPen(ring)
-            p.setBrush(QColor(255, 255, 255, 40))
-            p.drawEllipse(QPointF(x, y), r, r)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(pal.gloss)
-        for name, (gx, gy, s) in _gesture_points(plan_).items():
-            if name.startswith("splash"):
-                p.drawEllipse(QPointF(gx - s * 0.35, gy - s * 0.35), s * 0.35, s * 0.3)
-            elif name == "heart":
-                p.drawEllipse(QPointF(gx - s * 0.27, gy - s * 0.27), 2.0, 1.3)
-    finally:
-        p.restore()
-
-
-def paint_bead_shine(p: QPainter, bridge: Bridge, dark: bool) -> None:
-    p.save()
-    try:
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(255, 255, 255, 160 if dark else 225))
-        bx, by = bridge.bead
-        rx, ry = bridge.radii
-        p.drawEllipse(QPointF(bx - rx * 0.35, by - ry * 0.42), 2.0, 1.4)
-    finally:
-        p.restore()
-
-
-# -- the answer drops: painted per paint, so they can be pressed ---------------------------
-
-
-def drop_path(rect: QRectF) -> QPainterPath:
-    path = QPainterPath()
-    r = rect.height() / 2.0
-    path.addRoundedRect(rect, r, r)
-    return path
-
-
-def paint_drop(
-    p: QPainter,
-    rect: QRectF,
-    pal: Palette,
-    *,
-    primary: bool,
-    hover: bool,
-    tint: float,
-    glow: float,
-    tilt: float,
-) -> None:
-    """One answer drop: its own jelly (deep jade for the first answer, pale
-    for the others), a rim light along its underside, a gloss sliver and its
-    outline. ``hover`` swells it with light; ``tint`` is the pressed colour
-    (Reduce Motion), ``glow`` the chosen drop's halo."""
-    path = drop_path(rect)
-    if glow > 0.0:
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        for width, alpha in ((7.0, 40), (4.5, 70), (2.2, 120)):
-            c = QColor(pal.glow)
-            c.setAlpha(round(alpha * glow))
-            p.setPen(QPen(c, width))
-            p.drawPath(path)
-    top = pal.primary_top if primary else pal.drop_top
-    bottom = pal.primary_bottom if primary else pal.drop_bottom
-    if tint > 0.0:
-        pressed = pal.primary_press if primary else pal.drop_press
-        top = _mix(top, pressed, tint)
-        bottom = _mix(bottom, pressed, tint)
-    fill = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-    fill.setColorAt(0.0, top)
-    fill.setColorAt(1.0, bottom)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(fill)
-    p.drawPath(path)
-    # Light passing through its lower edge.
-    rim = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-    clear = QColor(pal.rim)
-    clear.setAlpha(0)
-    rim.setColorAt(0.55, clear)
-    rim.setColorAt(1.0, pal.rim)
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(QPen(rim, 1.6))
-    inner = rect.adjusted(1.6, 1.4, -1.6, -1.6)
-    p.drawRoundedRect(inner, inner.height() / 2.0, inner.height() / 2.0)
-    if hover:
-        # Light pooling in its upper rim, above the label (never under it).
-        light = QLinearGradient(
-            rect.topLeft(), QPointF(rect.left(), rect.top() + 0.3 * rect.height())
-        )
-        light.setColorAt(0.0, pal.hover_light)
-        light.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(light)
-        p.drawPath(path)
-    # A small tilted gloss sliver at its top left.
-    sliver = QPainterPath()
-    sliver.addEllipse(QPointF(0.0, 0.0), 5.5, 1.8)
-    t = QTransform().translate(rect.left() + 10.0, rect.top() + 5.4).rotate(-12.0 + tilt)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(255, 255, 255, 150 if primary else 200))
-    p.drawPath(t.map(sliver))
-    edge = pal.primary_edge if primary else pal.drop_edge
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(QPen(pal.hover_edge if hover else edge, 1.6 if hover else 1.15))
-    half = 0.6
-    p.drawPath(drop_path(rect.adjusted(half, half, -half, -half)))
-
-
-def _mix(a: QColor, b: QColor, t: float) -> QColor:
+def mix(a: QColor, b: QColor, t: float) -> QColor:
     return QColor(
         round(a.red() + (b.red() - a.red()) * t),
         round(a.green() + (b.green() - a.green()) * t),
@@ -694,4 +73,718 @@ def _mix(a: QColor, b: QColor, t: float) -> QColor:
     )
 
 
-DROP_TILT = (0.6, -0.8, 0.3)  # a few tenths of a degree, so no two slivers match
+# -- paper and ink ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Paper:
+    page: QColor
+    page_edge: QColor  # the page darkens a little towards its edge
+    back: QColor  # the page underneath
+    rule: QColor  # the inked edge
+    ink: QColor  # the message
+    plate: QColor  # an answer's paper
+    on_accent: QColor  # a label on the kind's ink
+
+
+LIGHT = Paper(
+    page=_c(255, 249, 234),
+    page_edge=_c(247, 235, 210),
+    back=_c(236, 221, 192),
+    rule=_c(92, 64, 78),
+    ink=_c(52, 38, 50),
+    plate=_c(255, 253, 246),
+    on_accent=_c(255, 250, 238),
+)
+DARK = Paper(
+    page=_c(48, 41, 74),
+    page_edge=_c(38, 32, 60),
+    back=_c(30, 26, 47),
+    rule=_c(218, 182, 108),
+    ink=_c(248, 238, 216),
+    plate=_c(60, 52, 90),
+    on_accent=_c(34, 28, 52),
+)
+
+# The kind's ink: light theme, dark theme. The check-in's jade is taken from
+# Moyena's own outline, so the greens agree.
+INKS = {
+    BubbleTone.GREETING: (_c(146, 80, 14), _c(244, 198, 110)),
+    BubbleTone.CHECK_IN: (_c(34, 104, 86), _c(140, 218, 190)),
+    BubbleTone.BREAK: (_c(108, 68, 136), _c(212, 184, 240)),
+    BubbleTone.ACK: (_c(160, 56, 90), _c(246, 170, 194)),
+}
+RADIUS = {BubbleTone.GREETING: 15.0, BubbleTone.CHECK_IN: 9.0, BubbleTone.BREAK: 12.0}
+RADIUS_ACK = 18.0
+
+
+def paper_for(dark: bool) -> Paper:
+    return DARK if dark else LIGHT
+
+
+@dataclass(frozen=True, slots=True)
+class Palette:
+    """The colours drawn per paint (text and answers)."""
+
+    ink: QColor  # the message
+    lead: QColor  # the lead-in: the kind's ink
+    accent: QColor  # the kind's ink: the primary answer, the hover wash, the glow
+    on_accent: QColor  # the primary answer's label
+    primary_hover: QColor
+    primary_press: QColor  # Reduce Motion: a pressed answer only changes colour
+    plate: QColor
+    plate_hover: QColor
+    plate_press: QColor
+    plate_edge: QColor
+    label: QColor
+    rule: QColor  # the page's ink: an answer's paper edge
+
+
+def palette_for(tone: BubbleTone, dark: bool) -> Palette:
+    paper = paper_for(dark)
+    accent = INKS[tone][1 if dark else 0]
+    if dark:
+        return Palette(
+            ink=paper.ink,
+            lead=accent,
+            accent=accent,
+            on_accent=paper.on_accent,
+            primary_hover=accent.lighter(110),
+            primary_press=mix(accent, paper.page, 0.25),
+            plate=paper.plate,
+            plate_hover=mix(paper.plate, accent, 0.16),
+            plate_press=mix(paper.plate, accent, 0.3),
+            plate_edge=alpha(accent, 210),
+            label=paper.ink,
+            rule=paper.rule,
+        )
+    return Palette(
+        ink=paper.ink,
+        lead=accent,
+        accent=accent,
+        on_accent=paper.on_accent,
+        primary_hover=accent.lighter(112),
+        primary_press=accent.darker(125),
+        plate=paper.plate,
+        plate_hover=mix(paper.plate, accent, 0.1),
+        plate_press=mix(paper.plate, accent, 0.2),
+        plate_edge=alpha(accent, 200),
+        label=paper.ink,
+        rule=paper.rule,
+    )
+
+
+# -- layout (logical px at 1x) ---------------------------------------------------------------
+
+MARGIN_L, MARGIN_T, MARGIN_R, MARGIN_B = 3.0, 4.0, 5.0, 3.0
+BACK = (1.6, 3.0)  # the page underneath peeks out this far
+BOW = 1.4  # the page's sides are a little pillowed
+DOG_EAR = 11.0
+# A spread: the message on the left page, the answers on the right one.
+SPREAD_PAD_X, SPREAD_PAD_Y, INNER = 14.0, 9.0, 12.0
+HEAD_R, HEAD_GAP = 13.5, 3.0  # the chapter-head picture over the message
+HEAD_R_LEAST = 11.0
+PLATE_H, PLATE_GAP = 26.0, 4.0
+PLATE_PAD, ICON, ICON_GAP = 10.0, 13.0, 6.0
+RIBBON = 10.0  # how far the bookmark hangs below the page
+# A single page: the message, its picture beside it.
+SINGLE_PAD_X, SINGLE_PAD_Y = 17.0, 12.0
+PIC_R, PIC_GAP = 16.0, 12.0
+
+Box = tuple[float, float, float, float]  # x, y, width, height
+
+
+@dataclass(frozen=True, slots=True)
+class Plan:
+    """A bubble's shapes in its art box (the window without the tail's and
+    the motion's room). ``toward`` is where Moyena is: +1 to the right, -1
+    to the left. Only the dog-eared corner turns away from her; the text,
+    the picture and the answers never move."""
+
+    tone: BubbleTone
+    size: tuple[int, int]  # the art box, whole logical px
+    page: Box
+    gutter: float | None  # the spine of an open book
+    text: Box  # the text block
+    centred: bool
+    picture: tuple[float, float, float]  # centre x, y and radius
+    answers: tuple[Box, ...]
+    toward: int = 1
+
+    def oriented(self, toward: int) -> Plan:
+        return self if toward == self.toward else replace(self, toward=toward)
+
+    @property
+    def spread(self) -> bool:
+        return self.gutter is not None
+
+
+def plate_width(label_width: float) -> float:
+    return math.ceil(PLATE_PAD + ICON + ICON_GAP + label_width + PLATE_PAD + 2.0)
+
+
+def plan(tone: BubbleTone, text_size: tuple[float, float], plate_w: float, answers: int) -> Plan:
+    """Lay out a page (or, with answers, an open book) around the text."""
+    text_w, text_h = text_size
+    x0, y0 = MARGIN_L + BOW, MARGIN_T
+    gutter: float | None = None
+    boxes: list[Box] = []
+    if answers:
+        col_h = answers * PLATE_H + (answers - 1) * PLATE_GAP
+        # The chapter head is smaller over a long (three-line) message, so
+        # the left page is never taller than the answers' column.
+        head = min(HEAD_R, max(HEAD_R_LEAST, (col_h - HEAD_GAP - text_h) / 2.0))
+        left_w = max(text_w, 2 * head + 40.0)
+        left_h = 2 * head + HEAD_GAP + text_h
+        content_h = max(left_h, col_h)
+        pw = SPREAD_PAD_X + left_w + 2 * INNER + plate_w + SPREAD_PAD_X
+        ph = content_h + 2 * SPREAD_PAD_Y
+        lx = x0 + SPREAD_PAD_X
+        gutter = lx + left_w + INNER
+        top = y0 + SPREAD_PAD_Y + (content_h - left_h) / 2.0
+        picture = (lx + left_w / 2.0, top + head, head)
+        text = (lx + (left_w - text_w) / 2.0, top + 2 * head + HEAD_GAP, text_w, text_h)
+        by = y0 + SPREAD_PAD_Y + (content_h - col_h) / 2.0
+        rx = gutter + INNER
+        boxes = [(rx, by + i * (PLATE_H + PLATE_GAP), plate_w, PLATE_H) for i in range(answers)]
+        bottom = y0 + ph + max(RIBBON, BACK[1] + 1.0)
+        centred = True
+    else:
+        content_h = max(text_h, 2 * PIC_R)
+        pw = SINGLE_PAD_X + text_w + PIC_GAP + 2 * PIC_R + SINGLE_PAD_X - 2.0
+        ph = content_h + 2 * SINGLE_PAD_Y
+        text = (x0 + SINGLE_PAD_X, y0 + SINGLE_PAD_Y + (content_h - text_h) / 2.0, text_w, text_h)
+        picture = (x0 + pw - SINGLE_PAD_X - PIC_R + 2.0, y0 + ph / 2.0, PIC_R)
+        bottom = y0 + ph + BACK[1] + 1.0
+        centred = False
+    width = math.ceil(x0 + pw + BOW + BACK[0] + MARGIN_R)
+    height = math.ceil(bottom + MARGIN_B)
+    return Plan(
+        tone, (width, height), (x0, y0, pw, ph), gutter, text, centred, picture, tuple(boxes)
+    )
+
+
+def _radius(tone: BubbleTone) -> float:
+    return RADIUS.get(tone, RADIUS_ACK)
+
+
+# -- the page's shapes -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class PageShape:
+    page: QPainterPath  # the front page, dog-ear cut off
+    flap: QPainterPath  # the folded corner, lying on it
+    ribbon: QPainterPath | None
+
+
+@lru_cache(maxsize=32)
+def page_shape(p: Plan) -> PageShape:
+    """A rounded page with gently pillowed sides (an open book's top and
+    bottom edges curl into the spine) and its top corner away from Moyena
+    dog-eared. Built once per plan."""
+    x, y, w, h = p.page
+    r = min(_radius(p.tone), h / 2.0 - 1.0)
+    s = 1.0 if p.toward > 0 else -1.0
+    # The dog-eared corner is nearly square, so the fold has a corner to fold.
+    tl, tr = (2.0, r) if s > 0 else (r, 2.0)
+    br = bl = r
+    x0, y0, x1, y1 = x, y, x + w, y + h
+    k = 0.5523
+    path = QPainterPath(QPointF(x0 + tl, y0))
+    g = p.gutter
+    if g is None:
+        path.cubicTo(x0 + w * 0.35, y0 - BOW, x1 - w * 0.35, y0 - BOW, x1 - tr, y0)
+    else:
+        path.cubicTo(x0 + tl + 30, y0 - 2.2, g - 26, y0 - 1.8, g, y0 + 2.6)
+        path.cubicTo(g + 26, y0 - 1.8, x1 - tr - 30, y0 - 2.2, x1 - tr, y0)
+    path.cubicTo(x1 - tr + k * tr, y0, x1, y0 + tr - k * tr, x1, y0 + tr)
+    path.cubicTo(x1 + BOW, y0 + h * 0.35, x1 + BOW, y1 - h * 0.35, x1, y1 - br)
+    path.cubicTo(x1, y1 - br + k * br, x1 - br + k * br, y1, x1 - br, y1)
+    if g is None:
+        path.cubicTo(x1 - w * 0.35, y1 + BOW, x0 + w * 0.35, y1 + BOW, x0 + bl, y1)
+    else:
+        path.cubicTo(x1 - br - 30, y1 + 1.6, g + 26, y1 + 1.4, g, y1 - 1.4)
+        path.cubicTo(g - 26, y1 + 1.4, x0 + bl + 30, y1 + 1.6, x0 + bl, y1)
+    path.cubicTo(x0 + bl - k * bl, y1, x0, y1 - bl + k * bl, x0, y1 - bl)
+    path.cubicTo(x0 - BOW, y1 - h * 0.35, x0 - BOW, y0 + h * 0.35, x0, y0 + tl)
+    path.cubicTo(x0, y0 + tl - k * tl, x0 + tl - k * tl, y0, x0 + tl, y0)
+    path.closeSubpath()
+    page, flap = _dog_ear(path, x0 if s > 0 else x1, y0, s)
+    ribbon = None if g is None else _ribbon(g, y1)
+    return PageShape(page, flap, ribbon)
+
+
+def _dog_ear(
+    page: QPainterPath, cx: float, y0: float, s: float
+) -> tuple[QPainterPath, QPainterPath]:
+    """The page with its corner at (``cx``, ``y0``) folded over (``s``: +1
+    the left corner, -1 the right one), and the folded flap lying on it."""
+    d = DOG_EAR
+    cut = QPainterPath(QPointF(cx + s * d, y0 - 4))
+    cut.lineTo(cx - s * 4, y0 - 4)
+    cut.lineTo(cx - s * 4, y0 + d + 4)
+    cut.lineTo(cx, y0 + d)
+    cut.lineTo(cx + s * d, y0)
+    cut.closeSubpath()
+    flap = QPainterPath(QPointF(cx + s * d, y0))
+    flap.lineTo(cx, y0 + d)
+    flap.quadTo(QPointF(cx + s * d * 0.8, y0 + d * 0.96), QPointF(cx + s * d * 0.93, y0 + d * 0.93))
+    flap.quadTo(QPointF(cx + s * d * 0.98, y0 + d * 0.5), QPointF(cx + s * d, y0))
+    flap.closeSubpath()
+    return page.subtracted(cut).simplified(), flap
+
+
+def _ribbon(gutter: float, bottom: float) -> QPainterPath:
+    """A ribbon bookmark hanging out of the spine, its end cut in a V."""
+    rw, rx = 9.0, gutter + 2.0
+    top, end = bottom - 10.0, bottom + RIBBON
+    ribbon = QPainterPath(QPointF(rx, top))
+    ribbon.lineTo(rx + rw, top)
+    ribbon.lineTo(rx + rw, end)
+    ribbon.lineTo(rx + rw / 2.0, end - 3.6)
+    ribbon.lineTo(rx, end)
+    ribbon.closeSubpath()
+    return ribbon
+
+
+def silhouette(p: Plan, tail: QPainterPath | None = None) -> list[QPainterPath]:
+    """Everything drawn in the art box (and the tail, if given): what the
+    window's mask must keep."""
+    shape = page_shape(p)
+    out = [shape.page, shape.page.translated(*BACK)]
+    if shape.ribbon is not None:
+        out.append(shape.ribbon)
+    if tail is not None:
+        out.append(tail)
+    return out
+
+
+# -- the tail ---------------------------------------------------------------------------------
+
+TAIL_LEN = 19.0  # beside: from the page's edge to the tip
+TAIL_DOWN = 17.0  # above or below: from the page's edge to the tip
+TAIL_BASE = 10.0  # the horn's half-width where it leaves the page
+TIP_INK = 1.4  # the inked line's reach past the drawn point (pen and nib)
+
+
+@dataclass(frozen=True, slots=True)
+class Tail:
+    """A curled, tapering horn from ``root`` (on the page's edge) to
+    ``tip``; ``out`` is the unit direction out of that edge."""
+
+    root: tuple[float, float]
+    tip: tuple[float, float]
+    out: tuple[float, float]
+
+    def path(self) -> QPainterPath:
+        rx, ry = self.root
+        tx, ty = self.tip
+        ox, oy = self.out
+        ax, ay = -oy, ox  # across the edge, towards the side the tip curls to
+        d = (tx - rx) * ax + (ty - ry) * ay
+        if d < 0:
+            ax, ay, d = -ax, -ay, -d
+        # The drawn point stops short of the tip by the ink's own width, so
+        # the inked line ends at the tip.
+        length = (tx - rx) * ox + (ty - ry) * oy - TIP_INK
+
+        def at(u: float, v: float) -> QPointF:
+            return QPointF(rx + u * ox + v * ax, ry + u * oy + v * ay)
+
+        b = TAIL_BASE
+        path = QPainterPath(at(-7.0, -b - 4.0))
+        # The upper edge leaves the page in a soft fillet, then sweeps out
+        # and curls down onto the tip.
+        path.cubicTo(at(-1.5, -b - 0.6), at(0.5, -b + 0.6), at(3.0, -b + 1.0))
+        path.cubicTo(at(0.62 * length, -b + 1.6), at(length - 1.5, d - 7.0), at(length, d))
+        # The lower edge, back from the tip into the page.
+        path.cubicTo(at(length - 8.0, d - 1.8), at(0.3 * length, b - 0.4), at(2.0, b))
+        path.cubicTo(at(0.2, b + 0.4), at(-1.5, b + 1.4), at(-7.0, b + 4.0))
+        path.closeSubpath()
+        return path
+
+    def bounds(self) -> QRectF:
+        return self.path().boundingRect()
+
+
+# -- painting the page ------------------------------------------------------------------------
+
+
+def paint_page(p: QPainter, plan_: Plan, dark: bool, tail: QPainterPath | None = None) -> None:
+    """The page in art box coordinates: the bookmark, the page underneath,
+    the front page (and its tail, if given) with its inked edge, the
+    dog-ear, the spine and the picture. Painted once into the cache."""
+    paper = paper_for(dark)
+    accent = INKS[plan_.tone][1 if dark else 0]
+    shape = page_shape(plan_)
+    page = shape.page
+    front = page if tail is None else page.united(tail).simplified()
+    x, y, w, h = plan_.page
+    p.save()
+    try:
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if shape.ribbon is not None:
+            r = shape.ribbon.boundingRect()
+            satin = QLinearGradient(r.left(), 0, r.right(), 0)
+            satin.setColorAt(0.0, accent.darker(112))
+            satin.setColorAt(0.5, accent.lighter(115))
+            satin.setColorAt(1.0, accent.darker(118))
+            p.setPen(QPen(alpha(paper.rule, 170), 0.9))
+            p.setBrush(satin)
+            p.drawPath(shape.ribbon)
+        # The page underneath, peeking out along the bottom and the side.
+        p.setBrush(paper.back)
+        p.setPen(QPen(alpha(paper.rule, 120), 1.0))
+        p.drawPath(page.translated(*BACK))
+        grad = QRadialGradient(
+            QPointF(x + w * 0.4, y + h * 0.3), max(w * 0.7, h * 1.1), QPointF(x + w * 0.4, y)
+        )
+        grad.setColorAt(0.0, paper.page)
+        grad.setColorAt(0.75, paper.page)
+        grad.setColorAt(1.0, paper.page_edge)
+        p.setBrush(grad)
+        p.setPen(QPen(paper.rule, 1.25))
+        p.drawPath(front)
+        # A nib's weight: the line is heavier on the shadow side.
+        weight = front.translated(0.55, 0.9).subtracted(front)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(paper.rule)
+        p.drawPath(weight)
+        # The dog-ear, folded over.
+        fr = shape.flap.boundingRect()
+        fold = QLinearGradient(fr.topLeft(), fr.bottomRight())
+        fold.setColorAt(0.0, paper.back.darker(104) if not dark else paper.back.lighter(130))
+        fold.setColorAt(1.0, paper.page_edge)
+        p.setBrush(fold)
+        p.setPen(QPen(alpha(paper.rule, 210), 1.0))
+        p.drawPath(shape.flap)
+        if plan_.gutter is not None:
+            _paint_spine(p, plan_, page, dark)
+        paint_picture(p, plan_.tone, plan_.picture, dark)
+    finally:
+        p.restore()
+
+
+def _paint_spine(p: QPainter, plan_: Plan, page: QPainterPath, dark: bool) -> None:
+    """The fold between the two pages: a soft shade either side of a fine
+    line, as the paper curves into the binding."""
+    g = plan_.gutter
+    assert g is not None
+    paper = paper_for(dark)
+    _, y, _, h = plan_.page
+    shade = QLinearGradient(g - 18, 0, g + 18, 0)
+    base = QColor(0, 0, 0) if dark else QColor(paper.rule)
+    for at, a in ((0.0, 0), (0.4, 20), (0.5, 40), (0.6, 20), (1.0, 0)):
+        shade.setColorAt(at, alpha(base, round(a * (1.7 if dark else 1.0))))
+    p.save()
+    p.setClipPath(page, Qt.ClipOperation.IntersectClip)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(shade)
+    p.drawRect(QRectF(g - 18, y - 4, 36, h + 8))
+    p.setPen(QPen(alpha(paper.rule, 130), 0.9))
+    p.drawLine(QPointF(g, y + 3), QPointF(g, y + h - 2))
+    p.restore()
+
+
+# -- the pictures -----------------------------------------------------------------------------
+
+
+def _pen(c: QColor, w: float) -> QPen:
+    pen = QPen(c, w)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    return pen
+
+
+def paint_picture(
+    p: QPainter, tone: BubbleTone, at: tuple[float, float, float], dark: bool
+) -> None:
+    """The kind's picture in an inked ring: a few large flat shapes and one
+    ink line, drawn for its size (``at``: centre and radius)."""
+    cx, cy, r = at
+    paper = paper_for(dark)
+    disc = QPainterPath()
+    disc.addEllipse(QPointF(cx, cy), r, r)
+    p.save()
+    try:
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setClipPath(disc, Qt.ClipOperation.IntersectClip)
+        p.translate(cx, cy)
+        p.scale(r / 16.0, r / 16.0)  # every scene is drawn for a radius of 16
+        _SCENES[tone](p, dark)
+    finally:
+        p.restore()
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(paper.rule, 1.3))
+    p.drawEllipse(QPointF(cx, cy), r, r)
+    p.restore()
+
+
+def _sky(p: QPainter, top: QColor, bottom: QColor) -> None:
+    g = QLinearGradient(0, -16, 0, 16)
+    g.setColorAt(0.0, top)
+    g.setColorAt(1.0, bottom)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(g)
+    p.drawRect(QRectF(-17, -17, 34, 34))
+
+
+INK_LINE = _c(84, 52, 56)
+
+
+def _sunrise(p: QPainter, dark: bool) -> None:
+    """A big sun coming up over a hill, three rays."""
+    _sky(p, _c(255, 214, 160), _c(255, 238, 206))
+    p.setPen(_pen(_c(214, 120, 30), 2.0))
+    for deg in (-150, -90, -30):
+        t = math.radians(deg)
+        p.drawLine(
+            QPointF(11.0 * math.cos(t), 4.0 + 11.0 * math.sin(t)),
+            QPointF(14.5 * math.cos(t), 4.0 + 14.5 * math.sin(t)),
+        )
+    p.setPen(QPen(INK_LINE, 1.4))
+    p.setBrush(_c(250, 168, 56))
+    p.drawEllipse(QPointF(0.0, 4.0), 8.0, 8.0)
+    hill = QPainterPath(QPointF(-17, 6))
+    hill.cubicTo(QPointF(-6, 1), QPointF(6, 10), QPointF(17, 5))
+    hill.lineTo(17, 17)
+    hill.lineTo(-17, 17)
+    hill.closeSubpath()
+    p.setBrush(_c(132, 178, 96))
+    p.drawPath(hill)
+
+
+def _hourglass(p: QPainter, dark: bool) -> None:
+    """A tall hourglass, its sand running down."""
+    _sky(p, _c(212, 236, 226), _c(238, 246, 238))
+    glass = QPainterPath(QPointF(-7.5, -10.5))
+    glass.lineTo(7.5, -10.5)
+    glass.cubicTo(QPointF(7.5, -3.0), QPointF(1.6, -2.0), QPointF(1.6, 0.0))
+    glass.cubicTo(QPointF(1.6, 2.0), QPointF(7.5, 3.0), QPointF(7.5, 10.5))
+    glass.lineTo(-7.5, 10.5)
+    glass.cubicTo(QPointF(-7.5, 3.0), QPointF(-1.6, 2.0), QPointF(-1.6, 0.0))
+    glass.cubicTo(QPointF(-1.6, -2.0), QPointF(-7.5, -3.0), QPointF(-7.5, -10.5))
+    glass.closeSubpath()
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(_c(255, 255, 255, 190))
+    p.drawPath(glass)
+    sand = _c(236, 168, 70)
+    p.setBrush(sand)
+    top = QPainterPath(QPointF(-5.2, -5.0))
+    top.lineTo(5.2, -5.0)
+    top.quadTo(QPointF(1.0, -1.0), QPointF(0.0, 0.0))
+    top.quadTo(QPointF(-1.0, -1.0), QPointF(-5.2, -5.0))
+    p.drawPath(top)
+    pile = QPainterPath(QPointF(-7.2, 10.5))
+    pile.quadTo(QPointF(0.0, 1.5), QPointF(7.2, 10.5))
+    pile.closeSubpath()
+    p.drawPath(pile)
+    p.setPen(_pen(sand, 1.3))
+    p.drawLine(QPointF(0.0, 0.0), QPointF(0.0, 6.0))
+    p.setPen(QPen(INK_LINE, 1.4))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(glass)
+    p.setPen(QPen(INK_LINE, 1.0))
+    p.setBrush(_c(34, 104, 86))
+    p.drawRoundedRect(QRectF(-10.5, -14.0, 21.0, 4.0), 1.6, 1.6)
+    p.drawRoundedRect(QRectF(-10.5, 10.0, 21.0, 4.0), 1.6, 1.6)
+
+
+def _teacup(p: QPainter, dark: bool) -> None:
+    """A round teacup on its saucer, one curl of steam."""
+    _sky(p, _c(234, 224, 244), _c(246, 240, 248))
+    p.setPen(QPen(INK_LINE, 1.4))
+    p.setBrush(_c(222, 206, 236))
+    p.drawEllipse(QPointF(0.0, 10.5), 13.5, 3.2)
+    cup = QPainterPath(QPointF(-10.0, -1.0))
+    cup.lineTo(9.0, -1.0)
+    cup.cubicTo(QPointF(9.0, 6.5), QPointF(4.5, 10.0), QPointF(-0.5, 10.0))
+    cup.cubicTo(QPointF(-5.5, 10.0), QPointF(-10.0, 6.5), QPointF(-10.0, -1.0))
+    cup.closeSubpath()
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(QPointF(10.0, 3.0), 3.6, 3.4)
+    p.setBrush(_c(255, 253, 248))
+    p.drawPath(cup)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(_c(108, 68, 136))
+    p.drawRect(QRectF(-9.6, 2.0, 18.2, 3.2))
+    p.setPen(_pen(INK_LINE, 1.5))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    steam = QPainterPath(QPointF(-1.0, -4.0))
+    steam.cubicTo(QPointF(-4.5, -7.0), QPointF(3.0, -9.5), QPointF(-0.5, -13.5))
+    p.drawPath(steam)
+
+
+def _moon(p: QPainter, dark: bool) -> None:
+    """A big crescent moon and one star in a night sky."""
+    _sky(p, _c(62, 58, 118), _c(118, 86, 150))
+    moon = QPainterPath()
+    moon.addEllipse(QPointF(-2.0, 1.0), 10.0, 10.0)
+    bite = QPainterPath()
+    bite.addEllipse(QPointF(4.0, -3.5), 8.6, 8.6)
+    p.setPen(QPen(_c(196, 146, 70), 1.3))
+    p.setBrush(_c(255, 222, 140))
+    p.drawPath(moon.subtracted(bite))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(_c(255, 244, 210))
+    p.drawPath(_star(QPointF(7.5, 6.0), 3.8))
+    p.drawPath(_star(QPointF(-9.0, -9.0), 2.0))
+
+
+def _star(c: QPointF, s: float) -> QPainterPath:
+    path = QPainterPath(QPointF(c.x(), c.y() - s))
+    for dx, dy in ((s, 0.0), (0.0, s), (-s, 0.0), (0.0, -s)):
+        path.quadTo(c, QPointF(c.x() + dx, c.y() + dy))
+    path.closeSubpath()
+    return path
+
+
+_SCENES = {
+    BubbleTone.GREETING: _sunrise,
+    BubbleTone.CHECK_IN: _hourglass,
+    BubbleTone.BREAK: _teacup,
+    BubbleTone.ACK: _moon,
+}
+
+
+# -- the answers: bookplates, painted per paint so they can be pressed ---------------------------
+
+NOTCH = 4.0  # the bookplate's concave corners
+
+
+def plate_path(rect: QRectF) -> QPainterPath:
+    """A bookplate: a label with its corners notched in."""
+    x0, y0, x1, y1 = rect.left(), rect.top(), rect.right(), rect.bottom()
+    n = min(NOTCH, rect.height() / 4.0)
+    path = QPainterPath(QPointF(x0 + n, y0))
+    path.lineTo(x1 - n, y0)
+    path.quadTo(QPointF(x1 - n, y0 + n), QPointF(x1, y0 + n))
+    path.lineTo(x1, y1 - n)
+    path.quadTo(QPointF(x1 - n, y1 - n), QPointF(x1 - n, y1))
+    path.lineTo(x0 + n, y1)
+    path.quadTo(QPointF(x0 + n, y1 - n), QPointF(x0, y1 - n))
+    path.lineTo(x0, y0 + n)
+    path.quadTo(QPointF(x0 + n, y0 + n), QPointF(x0 + n, y0))
+    path.closeSubpath()
+    return path
+
+
+def paint_plate(
+    p: QPainter,
+    rect: QRectF,
+    pal: Palette,
+    *,
+    primary: bool,
+    hover: bool,
+    tint: float,
+    glow: float,
+    depth: float,
+) -> None:
+    """One answer: a bookplate stuck on the right page, the first filled
+    with the kind's ink and ruled inside, the others paper with an inked
+    edge. It stands a hair proud of the page (a thin edge below it) until
+    it is pressed into it (``depth`` 1). ``hover`` tints it, ``tint`` is the
+    pressed colour (Reduce Motion), ``glow`` the chosen answer's ink ring."""
+    path = plate_path(rect)
+    p.save()
+    try:
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if glow > 0.0:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for grow, width, a in ((3.2, 3.0, 60), (1.6, 1.6, 150)):
+                p.setPen(QPen(alpha(pal.accent, round(a * glow)), width))
+                p.drawPath(plate_path(rect.adjusted(-grow, -grow, grow, grow)))
+        lift = 1.3 * (1.0 - min(max(depth, 0.0), 1.0))
+        if lift > 0.05:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(alpha(pal.rule, 90))
+            p.drawPath(path.translated(0.0, lift))
+        if primary:
+            fill = pal.primary_hover if hover else pal.accent
+            if tint > 0.0:
+                fill = mix(fill, pal.primary_press, tint)
+            p.setBrush(fill)
+            p.setPen(QPen(pal.accent.darker(130), 1.0))
+            p.drawPath(path)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(alpha(pal.on_accent, 130), 0.8))
+            p.drawPath(plate_path(rect.adjusted(2.4, 2.4, -2.4, -2.4)))
+        else:
+            fill = pal.plate_hover if hover else pal.plate
+            if tint > 0.0:
+                fill = mix(fill, pal.plate_press, tint)
+            p.setBrush(fill)
+            p.setPen(QPen(pal.accent if hover else pal.plate_edge, 1.7 if hover else 1.15))
+            p.drawPath(path)
+    finally:
+        p.restore()
+
+
+# -- the answers' hand-inked icons --------------------------------------------------------------
+
+
+@lru_cache(maxsize=8)
+def icon_path(reply: Reply) -> QPainterPath:
+    """A small ink drawing for an answer, centred on (0, 0), about 13 px."""
+    path = QPainterPath()
+    if reply is Reply.STILL_WORKING:  # a pencil, writing
+        pts = [(-5.6, 3.0), (2.6, -5.2), (5.2, -2.6), (-3.0, 5.6)]
+        path.moveTo(*pts[0])
+        for q in pts[1:]:
+            path.lineTo(*q)
+        path.closeSubpath()
+        path.moveTo(-5.6, 3.0)
+        path.lineTo(-6.6, 6.6)
+        path.lineTo(-3.0, 5.6)
+        path.moveTo(0.9, -3.5)
+        path.lineTo(3.5, -0.9)
+    elif reply is Reply.JUST_BROWSING:  # a looking glass
+        path.addEllipse(QPointF(-1.2, -1.2), 4.0, 4.0)
+        path.moveTo(1.8, 1.8)
+        path.lineTo(5.6, 5.6)
+    elif reply is Reply.DONT_DISTURB:  # a sleepy crescent
+        path.moveTo(1.0, -6.0)
+        path.cubicTo(-5.5, -5.0, -6.5, 4.5, 0.5, 6.0)
+        path.cubicTo(3.5, 6.6, 5.6, 4.6, 6.0, 3.0)
+        path.cubicTo(1.0, 4.4, -2.8, -1.4, 1.0, -6.0)
+        path.closeSubpath()
+    elif reply is Reply.TAKE_BREAK:  # a teacup
+        path.moveTo(-6.0, -1.0)
+        path.lineTo(4.0, -1.0)
+        path.cubicTo(4.0, 4.0, 1.5, 5.6, -1.0, 5.6)
+        path.cubicTo(-3.5, 5.6, -6.0, 4.0, -6.0, -1.0)
+        path.moveTo(4.0, 0.6)
+        path.cubicTo(7.4, 0.2, 7.0, 4.2, 3.2, 3.6)
+        path.moveTo(-1.6, -3.4)
+        path.cubicTo(-3.4, -4.8, 0.2, -5.6, -1.4, -7.0)
+    elif reply is Reply.REMIND_LATER:  # a little bell
+        path.moveTo(-5.0, 3.6)
+        path.cubicTo(-3.6, 2.4, -4.4, -5.2, 0.0, -5.2)
+        path.cubicTo(4.4, -5.2, 3.6, 2.4, 5.0, 3.6)
+        path.closeSubpath()
+        path.moveTo(0.0, -5.2)
+        path.lineTo(0.0, -6.6)
+        path.moveTo(-1.6, 5.4)
+        path.quadTo(0.0, 7.0, 1.6, 5.4)
+    else:  # skip: a page turning onwards
+        path.moveTo(-6.0, 3.0)
+        path.cubicTo(-4.0, -3.4, 2.0, -3.8, 5.4, -0.4)
+        path.moveTo(5.6, -4.4)
+        path.lineTo(5.6, -0.2)
+        path.lineTo(1.6, -0.2)
+    return path
+
+
+def paint_icon(p: QPainter, reply: Reply, centre: QPointF, colour: QColor) -> None:
+    p.save()
+    try:
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.translate(centre)
+        p.setPen(_pen(colour, 1.45))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(icon_path(reply))
+    finally:
+        p.restore()

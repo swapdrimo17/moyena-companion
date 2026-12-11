@@ -149,10 +149,11 @@ expression ("blendshape") output is switched off.
 
 ## Bundled fonts
 
-The speech bubble's text uses Fredoka (variable weight, from the Google Fonts
-repository), copyright 2016 The Fredoka Project Authors, under the SIL Open
-Font License 1.1; the font file and its licence are in
-`src/moyena/assets/fonts/fredoka/`. Nunito (variable weight), copyright 2014
-The Nunito Project Authors, also under the SIL Open Font License 1.1, is kept
-as its fallback, in `src/moyena/assets/fonts/`. Both ship with the package; if
-neither can be loaded, the bubble falls back to a rounded system font.
+The speech bubble's message uses Fraunces (variable: weight, optical size,
+SOFT and WONK, from the Google Fonts repository), copyright 2018 The
+Fraunces Project Authors, under the SIL Open Font License 1.1; the font file
+and its licence are in `src/moyena/assets/fonts/fraunces/`. Its answers use
+Nunito (variable weight), copyright 2014 The Nunito Project Authors, also
+under the SIL Open Font License 1.1, in `src/moyena/assets/fonts/`. Both ship
+with the package; if one cannot be loaded, the bubble falls back to a system
+serif (the message) or a rounded system font (the answers).

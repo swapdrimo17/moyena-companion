@@ -182,10 +182,10 @@ def press(widget: QWidget, at: QPointF) -> bool:
     return event.isAccepted()
 
 
-def test_only_a_click_on_the_drawn_jelly_closes_it(qt: QApplication) -> None:
+def test_only_a_click_on_the_drawn_page_closes_it(qt: QApplication) -> None:
     # For a break offer, "closed" is the user's "not now": a near miss in the
-    # transparent part of the window, right beside the character, must not
-    # count as one.
+    # transparent part of the window, right beside the character, or on the
+    # page peeking out beneath, must not count as one.
     bubble = SpeechBubble(animate=False)
     got: list[Any] = []
     bubble.replied.connect(got.append)
@@ -194,48 +194,52 @@ def test_only_a_click_on_the_drawn_jelly_closes_it(qt: QApplication) -> None:
     bubble.present("A little breather?", replies, anchor=Rect(300, 500, 80, 70), areas=[AREA])
     p = bubble.placement
     assert p is not None and p.side.value == "right"
-    slab = bubble.slab_rect()
+    page = bubble.page_rect()
     tip = bubble.tail_tip()
-    bead = QPointF(*bubble.bridge().bead)
-    # The shadow margin; just off the slab's round upper corners; the empty
-    # column beside the bridge, above and below it.
+    root = QPointF(*bubble.tail().root)
+    in_tail = root + (tip - root) * 0.5
+    # The window's corners; the dog-eared corner (folded away, so off the
+    # page) and the far upper corner; beside the tail, above and below it;
+    # the page beneath, peeking out under the front page.
     misses = [
-        QPointF(3, 3),
-        QPointF(bubble.width() - 3, bubble.height() - 3),
-        QPointF(slab.left() + 2, slab.top() + 2),
-        QPointF(slab.right() - 2, slab.top() + 2),
+        QPointF(1, 1),
+        QPointF(bubble.width() - 1, bubble.height() - 1),
+        QPointF(page.right() - 1.5, page.top() + 1.5),
+        QPointF(page.left() + 1.5, page.top() + 1.5),
         QPointF(tip.x() + 1, tip.y() - 20),
         QPointF(tip.x() + 1, tip.y() + 20),
+        QPointF(page.center().x() - 40, page.bottom() + 2.5),
     ]
     for at in misses:
         assert not bubble.contains(at), at
         assert not press(bubble, at), at  # ignored, not swallowed
     assert got == []
-    # The window's corners and beside the bridge are not even part of the
+    # The window's corners and beside the tail are not even part of the
     # window (its mask): there a click goes to whatever is below it.
     mask = bubble.mask()
-    for at in misses[:2] + misses[4:]:
+    for at in misses[:2] + misses[4:6]:
         assert not mask.contains(at.toPoint()), at
-    for at in (bubble.text_center(), bead):
+    for at in (bubble.text_center(), in_tail):
         assert mask.contains(at.toPoint())
     assert press(bubble, bubble.text_center())
     assert got == ["closed"]
-    # The bridge's bead and the slab's edge are part of the bubble.
-    assert press(bubble, bead)
-    assert press(bubble, QPointF(slab.center().x(), slab.top() + 2))
+    # The tail and the page's edge are part of the bubble.
+    assert press(bubble, in_tail)
+    assert press(bubble, QPointF(page.center().x() - 40, page.top() + 2))
     assert got == ["closed"] * 3
     bubble.close()
 
 
 def outline_region(bubble: SpeechBubble) -> QRegion:
-    """The bubble's drawn jelly (slab, drops and bridge), as whole pixels."""
+    """The bubble's drawn page and tail, as whole pixels."""
     return bubble.outline_region()
 
 
-def test_the_window_is_only_the_cloud_and_its_glow(qt: QApplication) -> None:
+def test_the_window_is_only_the_page_and_its_tail(qt: QApplication) -> None:
     # macOS gives a click on any pixel of a window to it, drawn or not. The
-    # bubble's window is masked to its cloud and tail grown by their glow:
-    # all of the outline is in it, the window's clear corners are not.
+    # bubble's window is masked to what it draws (the page, the page beneath,
+    # the bookmark and the tail): all of the outline is in it, the window's
+    # clear corners are not.
     bubble = SpeechBubble(animate=False)
     narrow = Rect(0, 24, 470, 720)
     cases = (
@@ -256,8 +260,8 @@ def test_the_window_is_only_the_cloud_and_its_glow(qt: QApplication) -> None:
             w, h = bubble.width(), bubble.height()
             for corner in (QPoint(0, 0), QPoint(w - 1, 0), QPoint(0, h - 1), QPoint(w - 1, h - 1)):
                 assert not mask.contains(corner), (side, corner)
-            # Clearly smaller than the window: the corners, the dips between
-            # the lobes and the room beside the tail are left out.
+            # Clearly smaller than the window: the corners and the room beside
+            # the tail are left out.
             rects = cast(Iterable[QRect], mask)  # a QRegion iterates its rects
             area_px = sum(r.width() * r.height() for r in rects)
             assert area_px < 0.93 * w * h, (side, area_px, w * h)

@@ -1,15 +1,15 @@
-"""The speech bubble's "Liquid jelly" look and motion.
+"""The speech bubble's "Illustrated storybook" look and motion.
 
 Offscreen Qt. Checks what can be checked without a Mac: every line stays
 readable (WCAG AA) over light, dark and busy desktops in both themes, the
-jelly is lit once and cached (the bridge only patched), every catalogue
-line fits, the bubble stays in proportion to Moyena, its bridge ends just
-short of her click area on every side, the window's mask covers the jelly
-and its shadow (and the entrance's overshoot), the drops take clicks where
-they are drawn (pressed too), Fredoka ships and loads, lead-ins come from
-the catalogue's data, and every motion stops by itself within its limits
-(normal, calm, Reduce Motion), interrupted or not. How it looks on Retina
-and that the window never activates are Mac checks.
+page is painted once and cached (the tail only patched), every catalogue
+line fits, the bubble stays in proportion to Moyena, its tail ends just
+short of her click area on every side, the window's mask covers all that is
+drawn (and the entrance's overshoot), the answers take clicks where they
+are drawn (pressed too), Fraunces and Nunito ship and load, lead-ins come
+from the catalogue's data, and every motion stops by itself within its
+limits (normal, calm, Reduce Motion), interrupted or not. How it looks on
+Retina and that the window never activates are Mac checks.
 """
 
 from __future__ import annotations
@@ -62,8 +62,8 @@ from moyena.dialogue.placement import GAP, Side
 from moyena.state.schema import Topic
 from moyena.ui import bubble_art, overlay
 from moyena.ui import bubble_motion as bm
-from moyena.ui import jelly_field as jf
-from moyena.ui.bubble_art import drop_path
+from moyena.ui.bubble_art import page_shape, plate_path, silhouette
+from moyena.ui.bubble_text import curly
 from moyena.ui.renderer import CharacterRenderer
 from moyena.ui.speech import Showing, tone_for
 from moyena.ui.speech_bubble import (
@@ -235,7 +235,7 @@ def test_every_kind_of_text_meets_wcag_aa_over_any_desktop(qt: QApplication, dar
         for kind in ("light", "dark", "busy"):
             ratio, where = worst_contrast(bubble, kind)
             assert ratio >= 4.5, (tone, dark, kind, where, round(ratio, 2))
-        # A hovered drop keeps it too, and a pressed one (Reduce Motion's colour).
+        # A hovered answer keeps it too, and a pressed one (Reduce Motion's colour).
         for i in range(len(replies)):
             bubble._hover = i
             assert worst_contrast(bubble, "busy")[0] >= 4.5, (tone, dark, "hover", i)
@@ -246,28 +246,42 @@ def test_every_kind_of_text_meets_wcag_aa_over_any_desktop(qt: QApplication, dar
     bubble.close()
 
 
-def test_the_plate_is_dense_and_the_shadow_light() -> None:
-    for m in (bubble_art.LIGHT, bubble_art.DARK):
-        assert m.plate_alpha >= 0.94
-        assert m.shadow_alpha <= 0.14
-        assert m.alpha_edge < m.alpha_core  # see-through at the rim
-    # The dark jelly is a mid teal with a light mint rim, not a dark hole.
-    assert sum(bubble_art.DARK.plate) / 3 >= 55
-    assert sum(bubble_art.DARK.edge) / 3 >= 150
+def test_the_paper_is_opaque_and_inked_never_black_or_white() -> None:
+    for paper in (bubble_art.LIGHT, bubble_art.DARK):
+        for c in (paper.page, paper.back, paper.plate):
+            assert c.alpha() == 255  # wallpaper never shows through the text
+        for c in (paper.rule, paper.ink):
+            assert c.name() not in ("#000000", "#ffffff")
+    # The night page is a plum page with gold ink, not a dark hole.
+    dark = bubble_art.DARK
+    assert dark.page.lightness() >= 45 and dark.page.blue() > dark.page.green()
+    assert dark.rule.red() > dark.rule.blue() + 60
 
 
-def test_each_kind_has_its_own_gesture_and_accent(qt: QApplication) -> None:
-    gestures = set()
-    for tone in BubbleTone:
-        p = bubble_art.plan(tone, (180.0, 42.0), (110.0, 90.0) if tone is BubbleTone.BREAK else ())
-        gestures.add(frozenset(bubble_art._gesture_points(p)))
-    assert len(gestures) == len(BubbleTone)  # splash, heart, drip, none
+def test_each_kind_has_its_own_picture_and_ink(qt: QApplication) -> None:
     for dark in (False, True):
-        leads = {palette_for(t, dark).lead.name() for t in BubbleTone}
-        assert len(leads) >= 3
-    g = bubble_art.GESTURES
-    assert g[BubbleTone.CHECK_IN].sag < g[BubbleTone.BREAK].sag  # the break offer melts most
-    assert g[BubbleTone.GREETING].lead_own_line and not g[BubbleTone.CHECK_IN].lead_own_line
+        inks = {palette_for(t, dark).lead.name() for t in BubbleTone}
+        assert len(inks) == len(BubbleTone)
+    # The check-in's jade is Moyena's own outline colour, a shade deeper.
+    jade = bubble_art.INKS[BubbleTone.CHECK_IN][0]
+    assert abs(jade.hueF() - QColor(46, 124, 102).hueF()) < 0.02
+    # Every kind paints its own picture.
+    pictures = set()
+    for tone in BubbleTone:
+        img = QImage(40, 40, QImage.Format.Format_ARGB32)
+        img.fill(Qt.GlobalColor.white)
+        p = QPainter(img)
+        bubble_art.paint_picture(p, tone, (20.0, 20.0, 16.0), False)
+        p.end()
+        pictures.add(bytes(img.constBits()))
+    assert len(pictures) == len(BubbleTone)
+    # An open book for a line with answers, a single page without.
+    book = bubble_art.plan(BubbleTone.BREAK, (180.0, 40.0), 130.0, 3)
+    page = bubble_art.plan(BubbleTone.ACK, (180.0, 40.0), 0.0, 0)
+    assert book.spread and page_shape(book).ribbon is not None
+    assert not page.spread and page_shape(page).ribbon is None
+    # The pictures stay big enough to read at 1x.
+    assert book.picture[2] >= 11 and page.picture[2] >= 15
 
 
 def test_dark_follows_the_system_unless_forced(qt: QApplication) -> None:
@@ -297,7 +311,12 @@ def test_the_lead_in_is_styled_from_data_never_guessed(qt: QApplication) -> None
     assert all(r.colour != pal.lead for r in bubble.text_runs())
     bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA], lead="Hello")  # not how it starts
     assert bubble.lead == ""
-    # The greeting's lead-in gets a line of its own, bigger.
+    # The lead-in is the same size, heavier: a page's opening words.
+    assert bubble.lettering().lead_font.pixelSize() == bubble.message_font.pixelSize()
+    wght = QFont.Tag("wght")
+    assert bubble.lettering().lead_font.variableAxisValue(wght) > (
+        bubble.message_font.variableAxisValue(wght) + 120
+    )
     bubble.present(
         "Hi again! Nice to see you.",
         anchor=ANCHOR,
@@ -305,8 +324,10 @@ def test_the_lead_in_is_styled_from_data_never_guessed(qt: QApplication) -> None
         tone=BubbleTone.GREETING,
         lead="Hi again!",
     )
-    assert bubble.display_text == "Hi again!\nNice to see you."
-    assert bubble.lines[0].height > bubble.lines[1].height
+    assert bubble.display_text == "Hi again!\nNice to see you."  # broken at the sentence
+    # Apostrophes are drawn as a typographer's; the text itself is untouched.
+    bubble.present("It's been an hour.", anchor=ANCHOR, areas=[AREA], tone=BubbleTone.BREAK)
+    assert bubble.text == "It's been an hour." and "It\u2019s" in bubble.display_text
     # The controller passes the catalogue's own lead-in.
     line = next(x for x in CATALOGUE[Topic.CHECK_IN_ACTIVE] if x.lead)
     assert lead_in(line, render(line, Durations())) == line.lead
@@ -316,19 +337,19 @@ def test_the_lead_in_is_styled_from_data_never_guessed(qt: QApplication) -> None
 # -- the cached backdrop ---------------------------------------------------------------------
 
 
-def test_the_jelly_is_lit_once_and_reused(qt: QApplication) -> None:
+def test_the_page_is_painted_once_and_reused(qt: QApplication) -> None:
     bubble = SpeechBubble(animate=False)
     bubble.set_dark(False)
     bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA], tone=BubbleTone.CHECK_IN)
     bubble.grab()
-    assert (bubble.backdrop_renders, bubble.bridge_renders) == (1, 1)
+    assert (bubble.backdrop_renders, bubble.tail_renders) == (1, 1)
     for _ in range(3):
-        bubble.grab()  # repaints: the cached pixmap, then drops and text
+        bubble.grab()  # repaints: the cached pixmap, then answers and text
     bubble._hover = 1  # a hover repaint
     bubble.grab()
     bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA], tone=BubbleTone.CHECK_IN)
     bubble.grab()  # the same bubble again
-    assert (bubble.backdrop_renders, bubble.bridge_renders) == (1, 1)
+    assert (bubble.backdrop_renders, bubble.tail_renders) == (1, 1)
     bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA], tone=BubbleTone.BREAK)
     bubble.grab()
     assert bubble.backdrop_renders == 2  # another kind
@@ -341,25 +362,25 @@ def test_the_jelly_is_lit_once_and_reused(qt: QApplication) -> None:
     bubble.close()
 
 
-def test_a_bridge_sliding_along_the_side_relights_only_its_patch(qt: QApplication) -> None:
+def test_a_tail_sliding_along_the_side_repaints_only_its_patch(qt: QApplication) -> None:
     # Held at the top of the screen while Moyena moves up and down, the
-    # bubble stays put and only its bridge slides: the slab is not lit again
-    # for that, only the bridge's patch.
+    # bubble stays put and only its tail slides: the page is not painted
+    # again for that, only the tail's patch.
     bubble = SpeechBubble(animate=False)
     bubble.set_dark(False)
     bubble.present(LINE, CHECK_IN, anchor=Rect(200, 28, 80, 70), areas=[AREA])
     first = bubble.placement
     assert first is not None
     body = bubble._body_for(1.0)
-    bridges = set()
+    tails = set()
     for y in range(28, 60, 4):  # held at the screen's top
         bubble.follow(Rect(200, y, 80, 70), [AREA])
         bubble.grab()
         p = bubble.placement
         assert p is not None and p.side is first.side and p.position == first.position
-        bridges.add(bubble.bridge())
-        # Outside the patch, the backdrop is the cached slab, pixel for pixel.
-        patch = bubble.bridge_patch()
+        tails.add(bubble.tail())
+        # Outside the patch, the backdrop is the cached page, pixel for pixel.
+        patch = bubble.tail_patch()
         assert patch.width() < bubble.width() / 3
         img = bubble._backdrop_for(1.0).toImage()
         o = bubble._origin().toPoint()
@@ -370,9 +391,9 @@ def test_a_bridge_sliding_along_the_side_relights_only_its_patch(qt: QApplicatio
                 at = QPoint(xx, yy) - o
                 want = body.pixel(at) if body.rect().contains(at) else 0
                 assert img.pixel(xx, yy) == want, (xx, yy)
-    assert len(bridges) >= 4  # the bridge did slide
+    assert len(tails) >= 4  # the tail did slide
     assert bubble.backdrop_renders == 1
-    assert bubble.bridge_renders == len(bridges)
+    assert bubble.tail_renders == len(tails)
     bubble.close()
 
 
@@ -389,38 +410,38 @@ def _settled_bubble(qt: QApplication, anchor: Rect) -> tuple[SpeechBubble, Paint
 
 def test_following_the_character_only_moves_the_window(qt: QApplication) -> None:
     # The bubble follows Moyena on every move of hers: a window that only
-    # moved (same size, side and bridge) is not repainted, and neither its
-    # jelly, its bridge nor its mask is worked out again.
+    # moved (same size, side and tail) is not repainted, and neither its
+    # page, its tail nor its mask is worked out again.
     bubble, counter = _settled_bubble(qt, Rect(300, 400, 80, 70))
     first = bubble.placement
     assert first is not None
-    renders = (bubble.backdrop_renders, bubble.bridge_renders, bubble.mask_builds)
-    mask, bridge = bubble.mask(), bubble.bridge()
+    renders = (bubble.backdrop_renders, bubble.tail_renders, bubble.mask_builds)
+    mask, tail = bubble.mask(), bubble.tail()
     for i in range(1, 241):
         bubble.follow(Rect(300 + i, 400 + i % 7, 80, 70), [AREA])
         qt.processEvents()
         p = bubble.placement
         assert p is not None and p.side is first.side and p.size == first.size
         assert bubble.pos() == QPoint(first.position.x + i, first.position.y + i % 7)
-        assert bubble.bridge() == bridge
+        assert bubble.tail() == tail
     assert counter.paints == 0
-    assert (bubble.backdrop_renders, bubble.bridge_renders, bubble.mask_builds) == renders
+    assert (bubble.backdrop_renders, bubble.tail_renders, bubble.mask_builds) == renders
     assert bubble.mask() == mask
     bubble.close()
 
 
-def test_a_bridge_sliding_along_the_edge_repaints_only_when_it_moves(qt: QApplication) -> None:
+def test_a_tail_sliding_along_the_edge_repaints_only_when_it_moves(qt: QApplication) -> None:
     # Held at the top of the screen while Moyena bobs up and down, the
-    # window stays put and its bridge slides: a repaint (and a bridge patch
-    # and mask patch) on each step where the bridge moved, none otherwise.
+    # window stays put and its tail slides: a repaint (and a tail patch and
+    # mask patch) on each step where the tail moved, none otherwise.
     bubble, counter = _settled_bubble(qt, Rect(200, 28, 80, 70))
-    renders = (bubble.backdrop_renders, bubble.bridge_renders, bubble.mask_builds)
+    renders = (bubble.backdrop_renders, bubble.tail_renders, bubble.mask_builds)
     moved = still = 0
     for i in range(1, 241):
-        before, paints = bubble.bridge(), counter.paints
-        bubble.follow(Rect(200, 28 + i % 40, 80, 70), [AREA])
+        before, paints = bubble.tail(), counter.paints
+        bubble.follow(Rect(200, 28 + i % 80, 80, 70), [AREA])
         qt.processEvents()
-        if bubble.bridge() != before:
+        if bubble.tail() != before:
             moved += 1
             assert counter.paints == paints + 1, i
         else:
@@ -428,22 +449,23 @@ def test_a_bridge_sliding_along_the_edge_repaints_only_when_it_moves(qt: QApplic
             assert counter.paints == paints, i
     assert moved >= 40 and still >= 40  # both kinds of step happened
     assert counter.paints == moved
-    assert bubble.backdrop_renders == renders[0]  # the slab is never lit again
-    assert bubble.bridge_renders == renders[1] + moved
+    assert bubble.backdrop_renders == renders[0]  # the page is never painted again
+    assert bubble.tail_renders == renders[1] + moved
     assert bubble.mask_builds == renders[2] + moved
     bubble.close()
 
 
 def test_a_cold_bubble_is_built_quickly(qt: QApplication) -> None:
-    # The slow part (lighting the jelly at 2x) is done once per bubble. A
-    # generous bound for a slow test machine; the previews report the real
-    # cost (under 35 ms at 2x here).
+    # The slow part (the page's shapes and painting them at 2x) is done once
+    # per bubble. A generous bound for a slow test machine; the previews
+    # report the real cost.
     from moyena.ui import speech_bubble  # noqa: PLC0415
 
     bubble = SpeechBubble(animate=False)
     times = []
     for _ in range(3):
-        speech_bubble._art_fields.cache_clear()
+        speech_bubble._art_mask.cache_clear()
+        page_shape.cache_clear()
         bubble._body_img = None
         bubble._backdrop = None
         t0 = time.perf_counter()
@@ -498,6 +520,23 @@ def test_the_entrance_springs_and_is_readable_early() -> None:
     assert frames[-1] == bm.SETTLED and bm.enter_ms(bm.Motion.NORMAL) <= 400
 
 
+def test_the_page_unfolds_its_width_first() -> None:
+    # The width leads the height by about UNFOLD_MS and both arrive together.
+    lag = bm.UNFOLD_MS
+    for t in (20.0, 60.0, 120.0):
+        look = bm.enter(t, bm.Motion.NORMAL)
+        assert look.squash > 1.01, t  # wider than tall, relative to its rest
+    wide = [bm.enter(t, bm.Motion.NORMAL) for t in range(0, 361, 5)]
+    width = [x.grow * x.squash for x in wide]
+    height = [x.grow / x.squash for x in wide]
+    k = round(lag / 5)
+    for i in range(k, 50):
+        assert abs(height[i] - width[i - k]) < 0.08, i
+    assert wide[-1] == bm.SETTLED
+    # Folding away, the height goes first.
+    assert bm.leave(bm.EXIT_MS * 0.6, bm.Motion.NORMAL).squash > 1.05
+
+
 def test_calm_moves_less_and_never_overshoots() -> None:
     calm, normal = _frames(bm.Motion.CALM), _frames(bm.Motion.NORMAL)
     assert all(f.grow <= 1.0 + 1e-6 for f in calm)
@@ -524,14 +563,14 @@ def test_reduce_motion_only_fades_and_answers_only_change_colour() -> None:
     assert bm.press(bm.press_ms(reduced), reduced) == bm.RELEASED
 
 
-def test_the_press_squashes_springs_back_and_glows() -> None:
+def test_the_press_goes_into_the_page_springs_back_and_glows() -> None:
     normal = bm.Motion.NORMAL
     assert bm.press(bm.PRESS_MS, normal).depth == pytest.approx(1.0)
     assert bm.press(bm.PRESS_MS, normal).glow > 0.5
     pop = min(bm.press(t, normal).depth for t in range(75, 330))
     assert -0.1 < pop < 0.0  # a small pop past rest, then still
     held = [t for t in range(0, 500) if bm.press(t, normal).glow >= 0.99]
-    assert max(held) - min(held) >= 140  # the chosen drop's glow holds ~150 ms
+    assert max(held) - min(held) >= 140  # the chosen answer's ring holds ~150 ms
     assert bm.press_ms(normal) <= 450 and bm.press(bm.press_ms(normal), normal) == bm.RELEASED
     assert bm.EXIT_MS == 170 and bm.leave(bm.EXIT_MS, normal) == bm.GONE
 
@@ -756,7 +795,7 @@ def test_the_mask_cuts_off_nothing_visible_settled_or_moving(qt: QApplication) -
     bubble.close()
 
 
-def test_the_shadow_fades_out_before_the_window_edge_at_moyena(qt: QApplication) -> None:
+def test_nothing_is_cut_off_at_the_window_edge_at_moyena(qt: QApplication) -> None:
     bubble = SpeechBubble(animate=False)
     for dark in (False, True):
         bubble.set_dark(dark)
@@ -772,16 +811,16 @@ def test_the_shadow_fades_out_before_the_window_edge_at_moyena(qt: QApplication)
                 Side.ABOVE: [(x, h - 1) for x in range(w)],
                 Side.BELOW: [(x, 0) for x in range(w)],
             }[p.side]
-            # The bead nearly touches the edge; only its anti-aliasing and
-            # the faintest shadow reach it, never a cut-off line.
+            # The tail's tip nearly touches the edge; only its point reaches
+            # it, never a cut-off line.
             assert max(img.pixelColor(x, y).alpha() for x, y in edge) <= 40, (dark, p.side)
     bubble.close()
 
 
-# -- the bridge to Moyena --------------------------------------------------------------------
+# -- the tail to Moyena --------------------------------------------------------------------
 
 
-def test_the_bridge_ends_just_short_of_her_click_area_on_every_side(qt: QApplication) -> None:
+def test_the_tail_ends_just_short_of_her_click_area_on_every_side(qt: QApplication) -> None:
     renderer = CharacterRenderer()
     bubble = SpeechBubble(animate=False)
     seen = set()
@@ -802,26 +841,27 @@ def test_the_bridge_ends_just_short_of_her_click_area_on_every_side(qt: QApplica
             seen.add(p.side)
             outline = bubble.outline_region().translated(bubble.pos())
             assert not outline.intersects(hit) and not bubble.geometry().intersects(hit)
-            # The bead's outer edge: GAP + REACH from her click area.
-            bx, by = bubble.bridge().bead
-            rx, ry = bubble.bridge().radii
+            # The tip: GAP + REACH from her click area.
+            tip = bubble.tail_tip()
             g = bubble.pos()
             gap = {
-                Side.LEFT: hit.left() - (g.x() + bx + rx),
-                Side.RIGHT: (g.x() + bx - rx) - (hit.right() + 1),
-                Side.ABOVE: hit.top() - (g.y() + by + ry),
-                Side.BELOW: (g.y() + by - ry) - (hit.bottom() + 1),
+                Side.LEFT: hit.left() - (g.x() + tip.x()),
+                Side.RIGHT: (g.x() + tip.x()) - (hit.right() + 1),
+                Side.ABOVE: hit.top() - (g.y() + tip.y()),
+                Side.BELOW: (g.y() + tip.y()) - (hit.bottom() + 1),
             }[p.side]
             assert 0 < gap <= GAP + REACH + 0.5, (p.side, gap)
             if p.side.beside:
                 # Level with the widest part of her body, not her shoulder.
-                assert body.top() + 0.3 * body.height() <= g.y() + by <= body.bottom()
-            # The bead joins the jelly: the field is negative all along the bridge.
-            root = QPointF(*bubble.bridge().root)
-            bead = QPointF(bx, by)
-            for i in range(11):
-                at = root + (bead - root) * (i / 10)
-                assert bubble.contains(at), (p.side, i)
+                assert body.top() + 0.3 * body.height() <= g.y() + tip.y() <= body.bottom()
+            # The tail grows out of the page: it starts inside it and is
+            # drawn right up to its tip.
+            tail = bubble.tail()
+            root, out = QPointF(*tail.root), QPointF(*tail.out)
+            assert bubble.contains(root - out * 3.0)
+            near = [QPointF(dx, dy) for dx in (-2.5, -1.5, 0.0, 1.5, 2.5) for dy in (-2.5, 0, 2.5)]
+            assert any(tail.path().contains(tip + d) for d in near), p.side
+            assert tail.path().intersects(bubble.page_rect())
     assert seen == set(Side)
     bubble.close()
 
@@ -840,12 +880,16 @@ def _all_lines() -> list[tuple[Any, tuple[Reply, ...], BubbleTone]]:
 
 
 def test_every_catalogue_line_fits_and_stays_in_proportion(qt: QApplication) -> None:
-    # Two lines beside the answers; without answers up to three. The text
-    # sits on the dense plate (well inside the jelly), the answers in one
-    # row, and the jelly is never taller than 1.5x Moyena's body.
+    # Two lines beside the answers if they fit, else three, as without
+    # answers. The text
+    # sits well inside the page, clear of its picture and the answers, the
+    # answers in one column on the right page, and the bubble as drawn
+    # (page, the page beneath, the bookmark) is never taller than 1.5x
+    # Moyena's body.
     body_h = CharacterRenderer().body_rect(102, 120).height()
     bubble = SpeechBubble(animate=False)
     longest = Durations(check_in=117, session=173, snooze=59, quiet=479)
+    long_lines: list[str] = []
     for durations in (Durations(), longest):
         for line, replies, tone in _all_lines():
             text = render(line, durations)
@@ -857,19 +901,33 @@ def test_every_catalogue_line_fits_and_stays_in_proportion(qt: QApplication) -> 
                 tone=tone,
                 lead=lead_in(line, text),
             )
-            assert len(bubble.lines) <= (2 if replies else 3), text
-            assert bubble.display_text.replace("\n", " ") == bubble.text
+            assert len(bubble.lines) <= 3, text
+            if replies and len(bubble.lines) == 3:
+                long_lines.append(text)
+            assert bubble.display_text.replace("\n", " ") == curly(bubble.text)
+            page = page_shape(bubble._plan).page.translated(bubble._origin())
+            cx, cy, r = bubble._plan.picture
+            picture = QRectF(cx - r, cy - r, 2 * r, 2 * r).translated(bubble._origin())
+            plates = [bubble.chip_rect(i) for i in range(len(bubble.chips))]
             for run in bubble.text_runs()[: len(bubble.text_runs()) - len(bubble.chips)]:
-                r = run.rect
-                for corner in (r.topLeft(), r.topRight(), r.bottomLeft(), r.bottomRight()):
-                    assert bubble.field_at(corner) < -jf.PLATE[0], (text, run.text)
-            tops = [c.rect.top() for c in bubble.chips]
-            assert max(tops, default=0) - min(tops, default=0) <= 4  # one row, hanging unevenly
+                inner = run.rect.adjusted(-4, -4, 4, 4)
+                assert page.contains(inner), (text, run.text)
+                assert not inner.intersects(picture), (text, run.text)
+                assert not any(inner.intersects(x) for x in plates), (text, run.text)
+            lefts = {round(c.rect.left(), 3) for c in bubble.chips}
+            assert len(lefts) <= 1  # one column
             for a, b in zip(bubble.chips, bubble.chips[1:], strict=False):
-                assert a.rect.right() < b.rect.left()
-            jelly = bubble._fields().inside.boundingRect()
-            assert jelly.height() <= 1.5 * body_h, (text, jelly.height(), body_h)
+                assert a.rect.bottom() < b.rect.top()
+            for x in plates:
+                assert page.contains(x.adjusted(-3, -3, 3, 3))  # room for the ring
+            drawn = QRectF()
+            for path in silhouette(bubble._plan):
+                drawn = drawn.united(path.boundingRect())
+            assert drawn.height() <= 1.5 * body_h, (text, drawn.height(), body_h)
             assert bubble.width() <= 440, text
+    # Three lines beside answers only for the longest durations ("2 hours 53
+    # minutes").
+    assert all("hour" in x for x in long_lines), long_lines
     bubble.close()
 
 
@@ -880,59 +938,64 @@ def test_answers_keep_their_order_and_the_first_is_the_primary(qt: QApplication)
             bubble.present(LINE, replies, anchor=anchor, areas=[AREA])
             assert [c.reply for c in bubble.chips] == [r for r, _ in replies]
             assert [c.primary for c in bubble.chips] == [True, False, False]
-            lefts = [c.rect.left() for c in bubble.chips]
-            assert lefts == sorted(lefts)
+            tops = [c.rect.top() for c in bubble.chips]
+            assert tops == sorted(tops)
     assert REPLY_LABELS[Reply.DONT_DISTURB] == "Quiet time"
     bubble.close()
 
 
-def test_drops_take_clicks_where_they_are_drawn_pressed_too(qt: QApplication) -> None:
+def test_answers_take_clicks_where_they_are_drawn_pressed_too(qt: QApplication) -> None:
     bubble = SpeechBubble(animate=False)
     bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA])
     for i in range(len(bubble.chips)):
         r = bubble.chip_rect(i)
-        path = drop_path(r)
-        for dx in range(-3, round(r.width()) + 4, 3):
-            for dy in (-2, 1, r.height() / 2, r.height() - 1, r.height() + 2):
+        path = plate_path(r)
+        w, h = r.width(), r.height()
+        for dx in (-2, -0.5, 0.6, 1.5, w / 2, w - 1.5, w - 0.6, w + 2):
+            for dy in (-2, 0.6, 1.5, h / 2, h - 1.5, h - 0.6, h + 2):
                 at = QPointF(r.left() + dx, r.top() + dy)
                 assert (bubble._chip_at(at) == i) == path.contains(at), (i, at)
-    # Squashed at the bottom of a press: the hit area is the squashed drop.
+    # The notched corners are not part of the plate.
+    r = bubble.chip_rect(1)
+    assert bubble._chip_at(QPointF(r.left() + 0.8, r.top() + 0.8)) is None
+    # Pressed into the page: a little smaller and lower; the hit area is the
+    # plate as drawn.
     bubble._pressed, bubble._press = 1, bm.press(bm.PRESS_MS, bm.Motion.NORMAL)
     rest = bubble.chips[1].rect.translated(bubble._origin())
-    squashed = bubble.chip_rect(1)
-    assert squashed.height() < rest.height() and squashed.width() > rest.width()
-    top = QPointF(rest.center().x(), rest.top() + 0.6)
-    assert drop_path(rest).contains(top) and bubble._chip_at(top) is None
-    wide = QPointF(squashed.left() + 0.8, squashed.center().y())
-    assert not drop_path(rest).contains(wide) or bubble._chip_at(wide) == 1
-    assert bubble._chip_at(squashed.center()) == 1
+    pressed = bubble.chip_rect(1)
+    assert pressed.height() < rest.height() and pressed.width() < rest.width()
+    assert pressed.center().y() > rest.center().y()
+    edge = QPointF(rest.center().x(), rest.top() + 0.8)
+    assert plate_path(rest).contains(edge) and bubble._chip_at(edge) is None
+    assert bubble._chip_at(pressed.center()) == 1
     bubble.close()
 
 
 # -- type ---------------------------------------------------------------------------------------
 
 
-def test_fredoka_ships_with_its_licence_and_loads(qt: QApplication) -> None:
+def test_fraunces_and_nunito_ship_with_their_licences_and_load(qt: QApplication) -> None:
     data = font_data()
-    assert data is not None and len(data) > 50_000
+    assert data is not None and len(data) > 100_000
     assert data[:4] in (b"\x00\x01\x00\x00", b"true")  # a TrueType font
     fonts = Path(__file__).parents[1] / "src" / "moyena" / "assets" / "fonts"
     assert (fonts / FONT_FILE).is_file()
     licence = (fonts / FONT_FILE).parent / "OFL.txt"
     assert "SIL Open Font License" in licence.read_text(encoding="utf-8")
-    assert "Fredoka" in licence.read_text(encoding="utf-8")
-    # Nunito stays bundled as the fallback, with its own licence.
+    assert "Fraunces" in licence.read_text(encoding="utf-8")
+    # Nunito, for the answers, with its own licence.
     assert (fonts / "Nunito-Variable.ttf").is_file()
     assert "SIL Open Font License" in (fonts / "OFL.txt").read_text(encoding="utf-8")
+    assert not (fonts / "fredoka").exists()  # no longer used
     family = bundled_family()
-    assert family == "Fredoka"
+    assert family == "Fraunces"
     assert bundled_family() == family  # registered once per process
     assert family in QFontDatabase.families()
     bubble = SpeechBubble(animate=False)
-    assert bubble.font_family == "Fredoka"
-    assert QFontInfo(bubble.answer_font).family() == "Fredoka"
-    # Weights go through the variable axis on a DemiBold request, never Bold.
-    assert bubble.message_font.weight() == QFont.Weight.DemiBold
+    assert bubble.font_family == "Fraunces"
+    assert QFontInfo(bubble.answer_font).family() == "Nunito"
+    # Weights go through the variable axis on a Normal request, never Bold.
+    assert bubble.message_font.weight() == QFont.Weight.Normal
     assert bubble.message_font.pixelSize() >= 15
     assert bubble.message_font.pixelSize() >= bubble.answer_font.pixelSize() + 2
     bubble.close()
@@ -946,9 +1009,9 @@ def test_the_package_build_includes_the_fonts() -> None:
     assert 'packages = ["src/moyena"]' in pyproject
     assert "exclude" not in pyproject.split("[tool.hatch.build.targets.wheel]")[1].split("[")[0]
     spec = (root / "packaging" / "macos" / "Moyena.spec").read_text(encoding="utf-8")
-    assert '"assets", "fonts"' in spec
+    assert '"assets", "fonts"' in spec and "Fraunces" in spec
     readme = (root / "README.md").read_text(encoding="utf-8")
-    assert "Fredoka" in readme and "Nunito" in readme
+    assert "Fraunces" in readme and "Nunito" in readme and "Fredoka" not in readme
 
 
 # -- the controller picks the kind ------------------------------------------------------------
