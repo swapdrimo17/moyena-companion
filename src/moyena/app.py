@@ -193,7 +193,13 @@ class MoyenaApp:
         )
         reactions.attach()
         speech = SpeechController(
-            self.bus, self.model, policy, self.overlay, self.renderer, on_dismiss=self.dismiss_offer
+            self.bus,
+            self.model,
+            policy,
+            self.overlay,
+            self.renderer,
+            on_dismiss=self.dismiss_offer,
+            calm=lambda: self.config.character.calm_mode,
         )
         speech.attach()
         reactions.on_presented = speech.present
