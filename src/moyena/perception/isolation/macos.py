@@ -161,9 +161,11 @@ class MacAppSandboxLauncher:
     name = "macos-app-sandbox"
 
     def available(self) -> bool:
-        if sys.platform != "darwin" or not Path(CODESIGN).is_file():
-            return False
-        return not getattr(sys, "frozen", False) or packaged_helper().executable.is_file()
+        # One return (no early one) so strict mypy accepts it on every platform.
+        usable = False
+        if sys.platform == "darwin" and Path(CODESIGN).is_file():
+            usable = not getattr(sys, "frozen", False) or packaged_helper().executable.is_file()
+        return usable
 
     def command(self, worker_args: list[str]) -> tuple[list[str], dict[str, str]]:
         frozen = getattr(sys, "frozen", False)
