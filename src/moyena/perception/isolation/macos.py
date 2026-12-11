@@ -24,9 +24,11 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 from moyena.perception.isolation.errors import IsolationUnavailable
 
@@ -36,6 +38,7 @@ SANDBOX = "com.apple.security.app-sandbox"
 READ_ONLY = "com.apple.security.temporary-exception.files.absolute-path.read-only"
 CODESIGN = "/usr/bin/codesign"
 CODESIGN_TIMEOUT = 15.0
+LOCK_TIMEOUT = 15.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,11 +66,11 @@ def verify(helper: Helper) -> None:
     """Raise unless the helper is intact and has exactly the expected entitlements."""
     if not helper.executable.is_file():
         raise IsolationUnavailable("the perception helper is missing")
-    _codesign("--verify", "--strict", str(helper.app))
+    _codesign("--verify", "--deep", "--strict", str(helper.app))
     raw = _codesign("--display", "--entitlements", "-", "--xml", str(helper.app))
     try:
         granted = plistlib.loads(raw) if raw.strip() else {}
-    except (plistlib.InvalidFileException, ValueError) as exc:
+    except (plistlib.InvalidFileException, ValueError, ExpatError) as exc:
         raise IsolationUnavailable("the perception helper has unreadable entitlements") from exc
     if granted != dict(helper.entitlements):
         raise IsolationUnavailable("the perception helper has unexpected entitlements")
@@ -115,7 +118,15 @@ def development_helper() -> Helper:
         )
         folder.mkdir(exist_ok=True)
         with open(folder / "lock", "wb") as lock:  # one copy of Moyena builds at a time
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            deadline = time.monotonic() + LOCK_TIMEOUT
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.05)
             try:
                 verify(helper)
             except IsolationUnavailable:

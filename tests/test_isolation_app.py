@@ -216,6 +216,27 @@ def test_worker_lost_mid_session_turns_perception_off_and_releases_the_camera(
     controller.shutdown()
 
 
+def test_off_during_a_slow_start_gives_no_false_camera_warning(tmp_path: Path) -> None:
+    c = Counting()
+    controller = make_controller(tmp_path, c)
+    seen: list[CameraState] = []
+    controller.state_changed.connect(lambda: seen.append(controller.camera_state))
+    controller._retire_deadline.setInterval(100)
+
+    def slow() -> LandmarkExtractor:
+        time.sleep(0.6)
+        raise IsolationUnavailable("test: slow failure")
+
+    controller._extractor_factory = slow
+    controller.set_enabled(True)
+    settle(0.1)
+    controller.set_enabled(False)
+    pump(lambda: controller.camera_state is CameraState.DISABLED)
+    assert CameraState.RELEASE_UNCONFIRMED not in seen
+    assert c.camera.open_calls == 0
+    controller.shutdown()
+
+
 def test_setting_up_isolation_never_blocks_the_ui_thread(tmp_path: Path) -> None:
     c = Counting()
 

@@ -8,6 +8,7 @@ real sandbox or network namespace (it must work, and its failures must be contai
 from __future__ import annotations
 
 import statistics
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -15,7 +16,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from moyena.perception.isolation import IsolatedWorkerLost, IsolationUnavailable, selfcheck, worker
+from moyena.perception.isolation import (
+    IsolatedWorkerLost,
+    IsolationUnavailable,
+    protocol,
+    selfcheck,
+    worker,
+)
 from moyena.perception.isolation.client import IsolatedFaceLandmarker
 from moyena.perception.isolation.launcher import (
     LinuxNetnsLauncher,
@@ -72,6 +79,8 @@ def wait_gone(pid: int, timeout: float = 5.0) -> bool:
         ("forged-wrong-pid", "handshake from pid"),
         ("forged-bad-version", "protocol version 99"),
         ("forged-model-error", "model failed to load"),
+        ("forged-listener", "the app reached the worker's ipv4_loopback listener"),
+        ("forged-unknown-listener", "listener list incomplete"),
     ],
 )
 def test_bad_workers_are_refused_killed_and_reaped(
@@ -82,6 +91,41 @@ def test_bad_workers_are_refused_killed_and_reaped(
         IsolatedFaceLandmarker(model, launcher=launcher, handshake_timeout=5)
     assert reason in str(caught.value)
     assert process_gone(launcher.pid())  # killed and reaped: no zombie
+
+
+def drive_worker(mode: str, tmp_path: Path) -> tuple[int, list[str]]:
+    """Run the real worker and send START whatever it reported, so that only its
+    own refusal stands between a failed self-check and the model."""
+    argv, _ = fake(mode, tmp_path).command(["--probe-port4", "1", "--probe-port6", "0"])
+    done = subprocess.run(
+        argv,
+        input=b"".join(
+            protocol.HEADER.pack(protocol.MAGIC, kind, 0)
+            for kind in (protocol.MessageType.START, protocol.MessageType.QUIT)
+        ),
+        stdout=subprocess.PIPE,
+        timeout=30,
+        check=False,
+    )
+    return done.returncode, (tmp_path / f"{mode}.pid.trace").read_text("ascii").split()
+
+
+def test_the_worker_checks_then_loads_then_locks_down(tmp_path: Path) -> None:
+    assert drive_worker("trace-isolated", tmp_path) == (worker.EXIT_OK, ["check", "load", "lock"])
+
+
+def test_the_worker_itself_refuses_when_its_check_fails(tmp_path: Path) -> None:
+    assert drive_worker("trace-refused", tmp_path) == (worker.EXIT_NOT_ISOLATED, ["check"])
+
+
+def test_the_worker_gets_a_minimal_environment(
+    model: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MOYENA_TEST_SECRET", "x")
+    with pytest.raises(IsolationUnavailable):
+        IsolatedFaceLandmarker(model, launcher=fake("forged-environment", tmp_path))
+    names = set((tmp_path / "forged-environment.pid.env").read_text("utf-8").split())
+    assert names - {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"} == {"PATH"}  # the two: added by the OS
 
 
 def test_a_silent_worker_times_out(model: Path, tmp_path: Path) -> None:

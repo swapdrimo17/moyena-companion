@@ -10,12 +10,14 @@ always be able to kill and reap the process.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import signal
 import socket
 import subprocess
 import sys
 import time
+from typing import Any
 
 from moyena.perception.isolation import protocol, selfcheck, worker
 from moyena.perception.isolation.protocol import MessageType
@@ -61,7 +63,42 @@ def answer_frames(reader: protocol.MessageReader, frames: int, *, bad: bool = Fa
         protocol.write_message(OUT, MessageType.RESULT, [body])
 
 
-def main() -> None:
+def trace(mode: str, path: str, rest: list[str]) -> None:
+    """The real worker, recording the order of its steps. ``trace-refused`` uses the
+    true self-check, which fails here; ``trace-isolated`` a forged passing one."""
+
+    def note(step: str) -> None:
+        with open(path, "a", encoding="ascii") as f:
+            f.write(step + "\n")
+
+    real_check = selfcheck.run
+
+    def check(*args: Any) -> Any:
+        note("check")
+        return (forged_report(), []) if mode == "trace-isolated" else real_check(*args)
+
+    def load(*_args: Any) -> Any:
+        note("load")
+        return worker._TestExtractor("faces:0")
+
+    patched: Any = worker
+    checks: Any = selfcheck
+    checks.run = check
+    patched._make_extractor = load
+    patched.lock_down = lambda: note("lock")  # the real one would stop note() too
+    sys.exit(worker.main(rest))
+
+
+def forged_listener(name: str) -> None:
+    """Claims isolation but listens where the app can connect."""
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        report = forged_report()
+        listeners = (selfcheck.Listener(name, s.getsockname()[1], "x"), *report.listeners[1:])
+        send_handshake(dataclasses.replace(report, listeners=listeners))
+        time.sleep(60)
+
+
+def main() -> None:  # noqa: PLR0912 (one branch per way to misbehave)
     mode, pidfile, *rest = sys.argv[1:]
     with open(pidfile, "w", encoding="ascii") as f:
         f.write(str(os.getpid()))
@@ -73,6 +110,14 @@ def main() -> None:
         code = worker.main(rest)
         keep[0].close()
         sys.exit(code)
+    if mode.startswith("trace-"):
+        trace(mode, pidfile + ".trace", rest)
+    if mode == "forged-environment":
+        with open(pidfile + ".env", "w", encoding="utf-8") as f:
+            f.write("\n".join(os.environ))
+        sys.exit(1)
+    if mode in ("forged-listener", "forged-unknown-listener"):
+        forged_listener("surprise" if "unknown" in mode else "ipv4_loopback")
     if mode == "silent":
         time.sleep(60)
     elif mode == "garbage":

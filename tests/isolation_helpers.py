@@ -90,6 +90,11 @@ def process_dead(pid: int) -> bool:
     parent can reap (for grandchildren reparented to init)."""
     if process_gone(pid):
         return True
+    if sys.platform == "darwin":
+        state = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False
+        ).stdout.strip()
+        return not state or state.startswith("Z")
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
     except OSError:

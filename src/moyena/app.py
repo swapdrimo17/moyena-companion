@@ -28,6 +28,7 @@ from moyena.core.event_bus import EventBus
 from moyena.core.events import AwarenessChanged, PausedChanged, QuitRequested, VisibilityChanged
 from moyena.core.lifecycle import Lifecycle
 from moyena.interpretation.presence import PresenceTracker
+from moyena.perception.isolation.errors import WORKER_LOST_HELP
 from moyena.perception.schema import CameraState
 from moyena.state.activity import ActivitySource
 from moyena.state.events import HumanStateUpdated
@@ -428,6 +429,8 @@ class MoyenaApp:
         status = _CAMERA_STATUS[p.camera_state]
         if p.enabled and not p.running and p.camera_state is CameraState.DISABLED:
             status = "released while paused or hidden"
+        if p.camera_detail == WORKER_LOST_HELP:
+            status = "off (the isolated face tracking stopped)"
         self.menu.refresh_camera(enabled=p.enabled, status=status)
 
     def _stop_perception(self) -> None:

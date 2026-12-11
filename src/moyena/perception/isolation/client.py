@@ -168,6 +168,9 @@ class IsolatedFaceLandmarker:
         except (ProtocolError, OSError, ValueError) as exc:
             self._terminate()
             raise IsolationUnavailable(f"isolated worker failed to start: {exc}") from exc
+        except BaseException:  # whatever else goes wrong, never leave it running
+            self._terminate()
+            raise
         finally:
             probes.close()
         try:
@@ -232,7 +235,8 @@ class IsolatedFaceLandmarker:
         if probes.reached():
             problems.append("the worker reached the app's loopback")
         probes.close()  # before probing inward, so the app cannot reach itself
-        problems += _inbound_reachable(handshake)
+        if not problems:  # otherwise the report itself cannot be relied on
+            problems += _inbound_reachable(handshake)
         if problems:
             raise IsolationUnavailable("worker is not isolated: " + "; ".join(problems))
         protocol.write_message(self._to_worker, MessageType.START, [model], deadline)
@@ -307,8 +311,8 @@ class IsolatedFaceLandmarker:
         proc, self._proc = self._proc, None
         if proc is None:
             return
-        # The group id is the worker's pid (start_new_session). Until the worker
-        # is reaped its pid cannot be reused, so this only reaches its group.
+        # The group id is the worker's pid (start_new_session). After a polite quit
+        # the worker is already reaped, and this ends anything left in its group.
         with contextlib.suppress(OSError):
             os.killpg(proc.pid, signal.SIGKILL)
         self._close_pipes(proc)

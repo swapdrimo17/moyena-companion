@@ -269,6 +269,11 @@ class PerceptionEngine:
             run.notify_when_done(on_finished)
 
     @property
+    def camera_released(self) -> bool:
+        """True once the capture thread has let the camera go, or never opened it."""
+        return self._run.released.is_set()
+
+    @property
     def workers_finished(self) -> bool:
         """True once every worker of the current run has left its loop."""
         return not self._threads or self._run.done.is_set()

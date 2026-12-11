@@ -200,7 +200,7 @@ length-prefixed binary messages (the model and frames in, landmarks out).
    loopback, and listening for connections. It lists its open descriptors:
    only stdin, stdout and stderr, and no sockets (a connection opened earlier
    would survive the sandbox). On macOS it must be in a sandbox container, and
-   only a refusal counts: "no route" may just mean offline. It reports the outcome of
+   every connection attempt must be refused: "no route" may just mean offline. It reports the outcome of
    every attempt in its handshake and exits if any got through.
 3. The app checks the handshake (the pid must be the process it started),
    that nothing reached its loopback listener, and that it cannot connect to

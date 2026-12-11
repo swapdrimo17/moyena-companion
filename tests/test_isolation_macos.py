@@ -177,6 +177,21 @@ def test_a_changed_helper_is_refused(helper: Helper, tmp_path: Path, change: str
         verify(copy)
 
 
+def test_the_packaged_helper_is_only_sandboxed() -> None:
+    wanted = {SANDBOX: True}
+    plist = Path(__file__).parents[1] / "packaging/macos/perception.entitlements"
+    assert plistlib.loads(plist.read_bytes()) == wanted
+    assert dict(macos.packaged_helper().entitlements) == wanted
+
+
+def test_a_packaged_app_without_its_helper_has_no_isolation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "Moyena.app/Contents/MacOS/Moyena"))
+    assert not macos.MacAppSandboxLauncher().available()
+
+
 def test_the_launcher_starts_nothing_when_the_check_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

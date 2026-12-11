@@ -370,6 +370,11 @@ class PerceptionController(QObject):
         if engine.workers_finished:
             self._conclude_retirement()
             return
+        if engine.camera_released:
+            # Only the model is late, usually because it was still starting. The
+            # camera is off, so do not warn about it; _on_workers_done concludes.
+            log.info("Camera released; still waiting for face tracking to end")
+            return
         engine.finish_stop()  # keeps the late workers; reports RELEASE_UNCONFIRMED
         log.error(
             "Camera release not confirmed %.1f s after stop was requested", self._join_timeout

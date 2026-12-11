@@ -8,11 +8,15 @@ check, run under a real Linux network namespace, must pass.
 
 from __future__ import annotations
 
+import dataclasses
+import errno
 import json
 import socket
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
@@ -91,6 +95,49 @@ def test_a_report_missing_a_probe_is_not_isolated() -> None:
     assert not partial.isolated
     no_sandbox = selfcheck.Report(blocked, listeners, (0, 1, 2), (), True, (), False)
     assert no_sandbox.failures() == ["not in an App Sandbox container"]
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"pipes_ok": False}, "not pipes"),
+        ({"listeners": ()}, "listener list incomplete"),
+        ({"socket_fds": (5,)}, "socket descriptors"),
+        ({"proxy_env": ("HTTP_PROXY",)}, "proxy variables"),
+        ({"os_sandbox": False}, "App Sandbox"),
+    ],
+)
+def test_each_condition_alone_fails_the_report(change: dict[str, Any], reason: str) -> None:
+    good = selfcheck.Report(
+        tuple(selfcheck.Probe(n, True, "EPERM") for n in selfcheck.PROBE_NAMES),
+        tuple(selfcheck.Listener(n, 0, "EPERM") for n in selfcheck.LISTENER_NAMES),
+        (0, 1, 2),
+        (),
+        True,
+        (),
+        True,
+    )
+    assert good.isolated
+    failures = dataclasses.replace(good, **change).failures()
+    assert len(failures) == 1 and reason in failures[0]
+
+
+def test_an_answer_from_dns_is_not_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a: [])
+    assert not selfcheck._dns_probe().blocked
+    monkeypatch.setattr(selfcheck, "DNS_TIMEOUT", 0.05)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a: time.sleep(0.5))
+    assert not selfcheck._dns_probe().blocked
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS rules")
+def test_on_macos_being_offline_is_not_being_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert {errno.EPERM} == selfcheck.BLOCKED_ERRNOS == selfcheck.LOOPBACK_BLOCKED_ERRNOS
+    monkeypatch.delenv(selfcheck.CONTAINER_ENV, raising=False)
+    report, listeners = selfcheck.run(0, 0)
+    for s in listeners:
+        s.close()
+    assert not report.os_sandbox
 
 
 def test_timeouts_never_count_as_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
