@@ -14,6 +14,7 @@ pytest.importorskip("PySide6.QtWidgets")
 
 from moyena import app as app_module
 from moyena.app import MoyenaApp, create_qt_app
+from moyena.character.reactions import Motion
 from moyena.core.events import ReduceMotionChanged
 from moyena.ui import macos
 from tests.conftest import Recorder
@@ -178,3 +179,24 @@ def test_the_app_reads_it_at_start(tmp_path: Path, setting: dict[str, bool]) -> 
         assert a.reduce_motion is True
     finally:
         a.lifecycle.stop()
+
+
+def test_the_app_passes_calm_quiet_and_reduce_motion_to_the_reactions(
+    app: MoyenaApp, setting: dict[str, bool]
+) -> None:
+    reactions = app.renderer.reactions
+    assert reactions.motion is Motion.NORMAL and not reactions.quiet
+    app.toggle_calm()
+    assert reactions.motion is Motion.CALM
+    setting["on"] = True
+    app.refresh_reduce_motion()
+    assert reactions.motion is Motion.REDUCED
+    assert app.renderer.expressions.duration <= 0.12
+    setting["on"] = False
+    app.refresh_reduce_motion()
+    app.toggle_calm()
+    assert reactions.motion is Motion.NORMAL
+    app.toggle_quiet()
+    assert reactions.quiet and reactions.wind_up() == 0.0
+    app.toggle_quiet()
+    assert not reactions.quiet
