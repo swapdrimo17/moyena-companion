@@ -6,6 +6,15 @@ for f in $(git diff --cached --name-only --diff-filter=ACMR); do
   case "$f" in
     PROGRESS_SUMMARY.md|*.local.md|*.trace.json|*.private.json|measurements/*|private/*|recordings/*|*.task)
       echo "pre-commit: refusing to commit private file: $f" >&2; status=1 ;;
+    PHASE_*.md|*/PHASE_*.md|*_VERIFICATION.md|*_REVIEW_SUBMISSION.md|*_BACKLOG.md|internal/*|*/internal/*|*.internal.md)
+      echo "pre-commit: refusing to commit internal development document: $f" >&2; status=1 ;;
+    docs/phase*|*diagnostics-*.png|*/screenshots/*|*.log)
+      echo "pre-commit: refusing to commit raw or diagnostic output: $f" >&2; status=1 ;;
+    *.pdf|*.db|*.sqlite|*.sqlite3|*.db-wal|*.db-shm|*.gguf|*.safetensors|*.onnx|*.tflite|*.h5|*.pt|*.pth|*.mlmodel|*.mov|*.mp4|*.m4a|*.wav)
+      echo "pre-commit: refusing to commit PDF, database, model weights or recording: $f" >&2; status=1 ;;
+    */*.md|README.md|LICENSE.md|CHANGELOG.md|CONTRIBUTING.md|SECURITY.md|CODE_OF_CONDUCT.md) ;;
+    *.md)
+      echo "pre-commit: root Markdown is limited to README and community files; put docs in docs/: $f" >&2; status=1 ;;
   esac
 done
 # Absolute home-folder paths in added lines.

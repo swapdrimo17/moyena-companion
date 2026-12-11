@@ -1,8 +1,8 @@
 """The two reply contracts the spike checks, and a strict checker for both.
 
-- Chat reply (CONVERSATION_ARCHITECTURE.md section 8): expression, text,
+- Chat reply (from Moyena's conversation design): expression, text,
   animation, suggestion, all required, closed lists.
-- Proactive message (architect's spike brief, December 2026): text, expression
+- Proactive message (from the proactive-dialogue design): text, expression
   from the 12, an optional animation from the allowlist, and optional feedback
   buttons whose ids must come from the set provided with each event. The model
   never writes a button label and can never add a button that was not offered.

@@ -1,6 +1,6 @@
 """Phase 3 evaluation (B8): the human-state engine vs a fixed-threshold baseline.
 
-Usage:  uv run python scripts/evaluate_state.py [--seeds 5] [--out docs/phase3/evaluation]
+Usage:  uv run python scripts/evaluate_state.py [--seeds 5] [--out measurements/evaluation]
 
 Both methods receive exactly the same synthetic input streams
 (``moyena.state.simulation``). Everything here is SYNTHETIC: it shows how the
@@ -292,7 +292,7 @@ def mean(rows: list[dict[str, Any]]) -> dict[str, Any]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--seeds", type=int, default=5)
-    ap.add_argument("--out", type=Path, default=Path("docs/phase3/evaluation"))
+    ap.add_argument("--out", type=Path, default=Path("measurements/evaluation"))
     args = ap.parse_args()
     report: dict[str, Any] = {
         "kind": "synthetic evaluation (exploratory; not validated on people)",

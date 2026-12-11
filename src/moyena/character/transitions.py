@@ -6,8 +6,8 @@ the reason written down. Keeping refusals as explicit rows is what makes the
 table complete and reviewable: nothing is decided by an ``if`` hidden in a
 method, and tests iterate the table instead of trusting it.
 
-Modes group the public ``CharacterState`` values (the hierarchical layer of
-PHASE_04_DESIGN.md). Priorities say which mode may cut off which, but the rows
+Modes group the public ``CharacterState`` values into a hierarchical layer.
+Priorities say which mode may cut off which, but the rows
 are the authority, not the numbers: a click on a break offer is a dismissal
 (handled by the app before ``click()`` is ever called), and a greeting never
 starts from a reaction, a drag or sleep even though nothing "outranks" it there

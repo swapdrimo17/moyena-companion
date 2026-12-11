@@ -83,7 +83,7 @@ class CharacterSettings:
     calm_mode: bool = False  # breathing and blinking only
     hop_frequency: str = DEFAULT_HOP_FREQUENCY  # off, fewer, normal or more
     arrival_jump: bool = True  # jump once on an app or desktop switch (macOS)
-    # Phase 5A: appearance preset. "classic" until Rimo approves other artwork.
+    # Phase 5A: appearance preset. "classic" until the maintainer approves other artwork.
     skin: str = PREFERRED_SKIN
 
     @property

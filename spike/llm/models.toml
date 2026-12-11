@@ -1,4 +1,4 @@
-# Candidate models for the Phase 5C.0 spike (CONVERSATION_ARCHITECTURE.md, sections 13 and 22).
+# Candidate models for the Phase 5C.0 spike (on-device conversation budgets).
 #
 # Run order approved by the architect (December 2026): qwen3.5-0.8b-q4km, then
 # qwen3.5-2b-q4km; llama3.2-1b-q4km only as an optional comparison. Apple

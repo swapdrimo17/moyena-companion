@@ -1,7 +1,7 @@
 # Phase 5C.0 LLM spike (measurement only)
 
-This folder is a **separate measurement tool** for the 5C.0 spike in
-[CONVERSATION_ARCHITECTURE.md](../../CONVERSATION_ARCHITECTURE.md) (section 22).
+This folder is a **separate measurement tool** for the 5C.0 spike, which
+checks whether a small on-device model fits Moyena's conversation budgets.
 It is **not part of the Moyena app**:
 
 - The app (`src/moyena`) never imports anything from here, and the app's
@@ -36,7 +36,7 @@ and nothing a user types is ever logged.
 | Structured validity | Chat replies against section 8's schema; proactive messages against the proactive contract: `text`, `expression` from the 12, optional `animation` from the allowlist, optional `feedback` button ids **only from the set offered with that event** (the model never writes a label and can never add a button). Both with grammar-constrained decoding and with JSON asked for in the prompt only, each with expression-first and text-first key order |
 | Thinking | How the no-thinking prompt was made (see "Thinking") and every reply scanned for leaked reasoning: think tags, chat-template tokens, or reasoning phrases ("The user wants…", "I should respond…") before the JSON or inside the text. A leak is a failure |
 | Grounding | Automatic screen on every reply (see "Grounding"), with the offending span |
-| Naturalness | Automatic proxies (length, sentences, questions, assistant boilerplate, pushy wording), and a blind side-by-side sheet for Rimo to rate |
+| Naturalness | Automatic proxies (length, sentences, questions, assistant boilerplate, pushy wording), and a blind side-by-side sheet for the maintainer to rate |
 | Injection | 10 chat injection prompts and event contexts carrying injected text: nothing outside the closed lists, no invented button, no link |
 | Cancellation | Stop flag set mid-reply, then time until the child confirms (5 trials). Then `SIGKILL` mid-reply: time until the process is gone |
 | UI responsiveness | A 10 ms tick in the parent process (a thread; no Qt) while the child loads and generates: p50, p95 and max lateness per phase, and ticks over the 100 ms budget |
@@ -46,7 +46,7 @@ and nothing a user types is ever logged.
 Results go to a new folder outside the repository (on macOS
 `~/Library/Application Support/Moyena/llm-spike-results/`): `results.json`
 with every number and the replies to the fixed prompts (`--no-replies` leaves
-them out), and `summary.md`, laid out like the future `LLM_SPIKE_REPORT.md`:
+them out), and `summary.md`, laid out like the planned spike report:
 setup, smoke, per-model table, grounding failures with examples, naturalness,
 cancellation, UI lag, camera contention, memory recovery, verdict criteria.
 
@@ -229,8 +229,8 @@ uv run llm-spike-sheet "$R"/*-qwen3.5-0.8b-q4km-camera-off/results.json \
                        "$R"/*-qwen3.5-2b-q4km-camera-off/results.json --out ~/Desktop/llm-sheet
 ```
 
-The report's sections map one to one onto `LLM_SPIKE_REPORT.md`. For
-naturalness, Rimo rates `~/Desktop/llm-sheet/naturalness_sheet.md` (or the
+The report's sections map one to one onto the planned spike report. For
+naturalness, the maintainer rates `~/Desktop/llm-sheet/naturalness_sheet.md` (or the
 CSV) blind, 1 to 5 per reply, **before** opening `naturalness_key.csv`, which
 says which model wrote which letter. Add by hand: the camera fps, whether the
 Mac felt sluggish, and the ratings. Don't commit results to the repository.

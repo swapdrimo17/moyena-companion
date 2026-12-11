@@ -27,7 +27,8 @@ def main() -> int:
         rows = list(pool.map(ev.run_case, cases, chunksize=2))
     summary = ev.summarise_fatigue(rows)
     out = {"cases": len(rows), "seeds": "201-206", "summary": summary}
-    path = Path("docs/phase3_1/evaluation/phase31-fatigue-negatives-seeds201-206.json")
+    path = Path("measurements/evaluation/phase31-fatigue-negatives-seeds201-206.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(out, indent=2))
     for name, v in summary.items():
         print(name, v["false_alerts_per_h"], v["negative_hours"], flush=True)

@@ -229,7 +229,7 @@ def test_skin_config_defaults_round_trips_and_falls_back(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     path = tmp_path / "config.toml"
-    assert cfg.load(path).character.skin == "jelly_mochi"  # Rimo's preferred appearance
+    assert cfg.load(path).character.skin == "jelly_mochi"  # the maintainer's preferred appearance
     cfg.save(cfg.Config().with_character(skin="cosmic_bubble"), path)
     assert 'skin = "cosmic_bubble"' in path.read_text()
     assert cfg.load(path).character.skin == "cosmic_bubble"

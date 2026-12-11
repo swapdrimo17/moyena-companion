@@ -1,159 +1,86 @@
-# Moyena
+<p align="center">
+  <img src="docs/media/banner@2x.png" width="100%" alt="Moyena: a small friend for your desktop. It notices when you need a break, and keeps it to itself.">
+</p>
 
-A lightweight, privacy-first desktop companion: a small always-on-top
-character that sits on your desktop, reacts when clicked, can be dragged
-anywhere, and stays out of your way.
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#what-it-does">What it does</a> ·
+  <a href="#privacy">Privacy</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#roadmap">Roadmap</a>
+</p>
 
-Phase 2 adds optional webcam perception. With the camera turned on, Moyena
-notices when you arrive or leave and measures eye opening, blinks, mouth
-opening and head orientation, entirely on your Mac.
+<p align="center">
+  <img src="docs/media/moyena-demo.gif" width="760" alt="Moyena asks whether you are still working, offers three replies, then answers and fades away.">
+  <br><sub>The storybook speech bubble shown here is in final review and lands in the next release.</sub>
+</p>
 
-## Privacy
+Moyena is a little jelly character that lives on your Mac's desktop. It breathes, blinks, looks around and dozes off. It can tell when you have been at the screen for a long stretch and offer a break in a small speech bubble; with the camera turned on, it also notices when you look tired. All of it runs on your Mac.
 
-- The camera is **off at every launch**. It turns on only when you choose
-  **Turn Camera On** in Moyena's menu.
-- A **green dot** on the character shows whenever the camera is in use
-  (macOS also lights its camera indicator).
-- Pausing, hiding, turning the camera off or quitting **releases the camera**.
-- All processing is local. Frames are never saved, recorded or sent anywhere.
-  Moyena does not identify people, estimate emotions or keep any face profile.
-- The only network use is `scripts/fetch_model.py`, which you run once to
-  download the face model.
-- Moyena does not use the microphone, screen recording or accessibility APIs.
+## What it does
 
-## Requirements
+- **Lives on your desktop.** An always-on-top character you can drag anywhere. It reacts when clicked, stays over full-screen apps and every Space, and remembers where you put it.
+- **Has a face of its own.** Twelve expressions driven by what it is doing (curious, sleepy, playful, excited), never by reading yours. Four looks, with Jelly Mochi as the default.
+- **Notices, if you let it.** With the camera turned on, it tracks presence, eye opening, blinks and head pose using MediaPipe face landmarks, on-device.
+- **Offers a break.** From system idle time alone (no keystrokes, no window titles), it knows how long you have been at it. With the camera on, it also weighs signs of tiredness against your own baseline. It asks in a small speech bubble and takes "no" for an answer. A storybook bubble with one-tap replies is in final review.
+- **Stays out of the way.** Calm Mode, Quiet Mode, pause, hide. Optional short rolls along the screen are off by default and stop the moment you type.
 
-- macOS 14 or later (Apple Silicon or Intel), or Linux / Windows for development
-- [uv](https://docs.astral.sh/uv/) 0.11 or later
+## Quick start
 
-uv installs Python 3.11 and the pinned dependencies from `uv.lock` for you.
-
-## Run
+Requires macOS 14 or later and [uv](https://docs.astral.sh/uv/) 0.11+. uv installs Python 3.11 and the locked dependencies.
 
 ```sh
-cd moyena
-uv sync                                  # first time only
-uv run python scripts/fetch_model.py     # first time only: downloads the face model
+git clone https://github.com/swapdrimo17/moyena-companion.git
+cd moyena-companion
+uv sync
+uv run python scripts/fetch_model.py   # once: downloads and verifies the face model
 uv run moyena
 ```
 
-Options: `--reset-position`, `--log-level DEBUG`, `--config PATH`, `--no-log-file`,
-`--diagnostics` (adds **Perception Diagnostics…** to the menu).
+Right-click the character, or use the menu bar icon, for the camera, appearance, movement and quiet settings. Linux and Windows work for development; the always-on-top behaviour is tuned for macOS.
 
-If macOS asks for camera access, the request is for the app you launched Moyena
-from (for example Terminal). If you deny it, the menu shows
-"Camera: access denied"; allow it in System Settings > Privacy & Security >
-Camera and turn the camera on again.
-`uv run python -m moyena` also works.
+## Privacy
 
-## Use
+- **The camera is off at every launch.** It turns on only when you choose *Turn Camera On*, and a green dot shows while it is in use.
+- **Frames never leave memory.** Nothing is saved, recorded or sent. Moyena does not identify people, estimate emotions or build a face profile.
+- **No network at runtime.** The one download is the face model, verified against a pinned SHA-256.
+- **No microphone, screen recording or accessibility access.** Activity comes from one system idle-time number; keystrokes, documents, app names and browser history are never read.
+- **Its moods are its own.** Expressions and movement come from the character's behaviour, not from what the camera sees.
 
-- **Click** the character for a short reaction.
-- **Drag** it anywhere. The position is saved and restored on the next launch.
-- **Right-click** it, or use the menu bar icon, for Hide/Show, Pause/Resume and Quit.
-- **Turn Camera On/Off** from the menu. The status line above it says what the
-  camera is doing.
-- Paused: the character sleeps and does no animation work.
-- Hidden: the window is gone and no timers run. Show it again from the menu bar icon.
-- `Ctrl+C` in the terminal or `kill <pid>` (SIGTERM) shuts down cleanly.
-- Left alone, it breathes and blinks, and every 12 to 25 seconds it looks
-  around, does a few excited hops in place, stretches, fidgets or dozes off.
-  It stays where you put it, above other apps, on every desktop and over
-  full-screen apps, and only one copy runs at a time. On macOS it jumps once
-  when you switch app or desktop, except in Calm and Quiet Mode. These are the
-  character's own behaviours. They say nothing about you.
-- **Movement** (menu): **Stay Put** is the default. With **Explore a Little**
-  it now and then rolls a short way along its row and stops, looks round,
-  maybe hops, and often rolls back; never further than its range from where
-  you put it, never onto another display, never while you type, and not in
-  Calm or Quiet Mode, while paused or hidden. Pressing or dragging it stops it
-  at once. **Return to Resting Place** rolls it back to where you last put it.
-- **Calm Mode** (menu) keeps it to breathing and blinking. **Quiet Mode** also
-  turns off the livelier movements (hops, stretches, fidgets) and any break or welcome-back offers.
-- Its temperament is in the `[character]` table of the config file: `energy`,
-  `curiosity`, `sleepiness` and `restraint`, each from 0 to 1. The default is
-  calm, a little curious and very restrained.
-- Its face changes with what it is doing (excited when it hops, curious when
-  it looks around, sleepy when it dozes, playful when clicked). These are the
-  character's own expressions, never a reading of yours.
-- **Appearance** (menu), or `skin` in `[character]`: `classic` (the default),
-  or one of three prototype looks, `jelly_mochi`, `fluffy_puff` and
-  `cosmic_bubble`, whose artwork is not final yet.
-- With `--diagnostics`, the diagnostics window has a **Character** tab that
-  shows why it chose what it is doing, plus a developer preview that plays a
-  single animation.
+## How it works
 
-## Files it writes
+<p align="center">
+  <img src="docs/media/architecture.svg" width="100%" alt="Camera to perception to interpretation to human state, then character, dialogue and the desktop UI, all on a Qt-free core.">
+</p>
 
-| What | macOS | Linux |
-|---|---|---|
-| Settings (`config.toml`) | `~/Library/Application Support/Moyena/` | `~/.config/moyena/` |
-| Log (rotated, max ~1.5 MB) | `~/Library/Logs/Moyena/moyena.log` | `~/.config/moyena/moyena.log` |
-| Face model (3.8 MB, downloaded once) | `~/Library/Application Support/Moyena/models/` | `~/.local/share/moyena/models/` |
+The core (events, lifecycle, configuration) imports no Qt and is tested without a display. Perception runs on its own thread and hands results to the UI thread through queued signals. More detail in [docs/architecture.md](docs/architecture.md).
 
-Set `MOYENA_CONFIG` to use a different settings file. Edit settings while Moyena
-is not running, because it saves its position on exit.
+## Roadmap
 
-```toml
-[window]
-height = 120        # pixels, 48-400
-x = 1200            # saved automatically
-y = 700
-
-[animation]
-idle_fps = 24       # gentle breathing and blinking
-active_fps = 60     # during a reaction or drag
-reaction_seconds = 1.2
-
-[movement]
-mode = "stationary"  # or "explore": short rolls now and then
-frequency = "normal" # fewer, normal or more (at most 4, 10 or 20 trips an hour)
-range = 0.2          # how far from its resting place, as a share of the screen width (0.05-0.5)
-
-[perception]
-camera_index = 0    # which camera, if you have more than one
-capture_width = 640
-capture_height = 480
-capture_fps = 30
-model_path = ""     # empty: the default location above
-diagnostics = false # true offers the diagnostics panel in the menu
-```
-
-There is no setting that turns the camera on at launch, by design.
+- **Now:** proactive speech bubbles with reply buttons, in final review.
+- **Next:** local conversation with a small on-device model (Qwen). Being measured on real hardware; not shipped.
+- **Later:** private, on-device memory of your routines so suggestions fit your day. Designed; not built.
 
 ## Develop
 
 ```sh
-uv run pytest            # tests (Qt tests use the offscreen platform)
-uv run ruff check .      # lint
-uv run ruff format .     # format
-uv run mypy              # strict type check
-uv run python scripts/measure.py   # startup, CPU, memory, shutdown measurements
-uv run python scripts/benchmark_perception.py   # real-camera performance and cleanup
-uv run python scripts/manual_check.py           # guided manual camera scenarios
-uv run python scripts/check_overlay_macos.py    # macOS: character stays over all apps and Spaces
-uv run python scripts/benchmark_movement.py     # what autonomous movement costs (off, on, moving)
-uv run python scripts/record_movement_demo.py OUT.mp4   # offscreen movement demo
+uv run pytest        # tests; Qt tests use the offscreen platform
+uv run ruff check .  # lint
+uv run mypy          # strict type check
 ```
 
-See [docs/architecture.md](docs/architecture.md) for how the code is organised.
+## Credits
 
-## Third-party model
+- Face landmarks: Google MediaPipe Face Landmarker, Apache License 2.0. Downloaded at setup, not stored here.
+- Fonts for the speech bubble, both SIL Open Font License 1.1 and shipped with the package:
+  - Fraunces (variable: weight, optical size, SOFT and WONK; from the Google Fonts repository), copyright 2018 The Fraunces Project Authors, for the message. Font and licence in `src/moyena/assets/fonts/fraunces/`.
+  - Nunito (variable weight), copyright 2014 The Nunito Project Authors, for the answers. Font and licence in `src/moyena/assets/fonts/`.
+  - If either cannot be loaded, the bubble falls back to a system serif (the message) or a rounded system font (the answers).
 
-Face landmarks come from Google's MediaPipe Face Landmarker
-(`face_landmarker.task`, float16, version 1), released under the Apache
-License 2.0 according to its model card. It is downloaded by
-`scripts/fetch_model.py`, verified against a pinned SHA-256, and not stored in
-this repository. Only the landmark and transform outputs are used; the
-expression ("blendshape") output is switched off.
+## License
 
-## Bundled fonts
+Copyright 2026 Swapnanil Das. Licensed under the Apache License 2.0; see [LICENSE](LICENSE).
 
-The speech bubble's message uses Fraunces (variable: weight, optical size,
-SOFT and WONK, from the Google Fonts repository), copyright 2018 The
-Fraunces Project Authors, under the SIL Open Font License 1.1; the font file
-and its licence are in `src/moyena/assets/fonts/fraunces/`. Its answers use
-Nunito (variable weight), copyright 2014 The Nunito Project Authors, also
-under the SIL Open Font License 1.1, in `src/moyena/assets/fonts/`. Both ship
-with the package; if one cannot be loaded, the bubble falls back to a system
-serif (the message) or a rounded system font (the answers).
+---
+
+<p align="center"><sub>Made by <a href="https://github.com/swapdrimo17">Swapnanil Das</a>.</sub></p>

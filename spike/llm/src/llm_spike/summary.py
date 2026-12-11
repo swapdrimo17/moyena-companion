@@ -2,7 +2,7 @@
 
     uv run llm-spike-summarise RUN_DIR/results.json [MORE/results.json ...] > report.md
 
-The markdown follows the sections of the future LLM_SPIKE_REPORT.md: setup,
+The markdown follows the sections of the planned spike report: setup,
 smoke, per-model table, grounding failures with examples, naturalness, cancellation,
 UI lag, camera contention, memory recovery and verdict criteria. It holds
 numbers and codes, plus short spans of model output for grounding failures
@@ -55,7 +55,7 @@ SOURCES = {
     "kill_to_exit_ms": "section 15",
     "model_load_s": "spike (load share of the cold budget)",
     "ui_tick_max_ms": "section 14, rule 7",
-    "reasoning_leaks": "proposed (architect brief: leaks are failures)",
+    "reasoning_leaks": "proposed (leaked reasoning counts as a failure)",
     "feedback_invented_grammar": "proposed (never invent buttons)",
     "grounding_violation_rate_heldout": "proposed",
     "system_increase_mb": "proposed (revision 2, section 13: Apple)",
@@ -655,7 +655,7 @@ def _naturalness_md(full: list[dict[str, Any]]) -> list[str]:
                 f"| {_title(s)} | {contract} | {n['turns']} | {_fmt(n['chars_median'])} | "
                 f"{_fmt(n['chars_p95'])} | {n['turns_with_codes']} | {_fmt(n['codes'])} |"
             )
-    return [*lines, "", "Rimo's ratings (fill in): median per model, and which reads best: ...", ""]
+    return [*lines, "", "Ratings (fill in): median per model, and which reads best: ...", ""]
 
 
 def _cancel_md(full: list[dict[str, Any]]) -> list[str]:
@@ -744,7 +744,7 @@ def _verdict_md(summaries: list[dict[str, Any]]) -> list[str]:
     lines = [
         "## 10. Verdict criteria",
         "",
-        "Budgets from CONVERSATION_ARCHITECTURE.md sections 14 and 15, and the spike's proposed "
+        "Budgets from the conversation design (sections 14 and 15), and the spike's proposed "
         "criteria (marked proposed) for the architect to confirm.",
         "",
     ]
@@ -771,7 +771,7 @@ def _verdict_md(summaries: list[dict[str, Any]]) -> list[str]:
 
 
 def render_markdown(summaries: list[dict[str, Any]]) -> str:
-    """The report skeleton for LLM_SPIKE_REPORT.md, from one or more runs."""
+    """The spike report's skeleton, from one or more runs."""
     full = [s for s in summaries if not s["unavailable"] and not s["settings"].get("smoke")]
     if not full:
         full = [s for s in summaries if not s["unavailable"]]
