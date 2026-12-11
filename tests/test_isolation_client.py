@@ -19,6 +19,7 @@ import pytest
 from moyena.perception.isolation import (
     IsolatedWorkerLost,
     IsolationUnavailable,
+    client,
     protocol,
     selfcheck,
     worker,
@@ -221,6 +222,34 @@ def test_close_kills_a_worker_that_ignores_quit_and_its_helpers(
     assert process_gone(launcher.pid())
     assert wait_gone(helper)  # same process group: killed with it
     lm.close()  # idempotent
+
+
+def test_a_worker_that_quits_still_has_its_group_ended(model: Path, tmp_path: Path) -> None:
+    """The worker is waited for without being reaped, so its group can still be
+    signalled safely after it quit."""
+    launcher = fake("forged-quit-leaves-helper", tmp_path)
+    lm = IsolatedFaceLandmarker(model, launcher=launcher, close_timeout=2.0)
+    lm.detect(FRAME, 0)
+    helper = int(Path(f"{launcher.pidfile}.helper").read_text(encoding="ascii"))
+    lm.close()
+    assert process_gone(launcher.pid())
+    assert wait_gone(helper)
+
+
+def test_a_reaped_worker_is_never_signalled(
+    model: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once reaped, the worker's pid may belong to another process."""
+    lm = IsolatedFaceLandmarker(model, launcher=fake("forged-crash-after-one", tmp_path))
+    lm.detect(FRAME, 0)
+    proc = lm._proc
+    assert proc is not None
+    proc.wait(5.0)  # reaped before the client cleans up
+    signalled: list[int] = []
+    monkeypatch.setattr(client.os, "killpg", lambda pid, sig: signalled.append(pid))
+    lm.close()
+    assert signalled == []
+    assert not lm.running
 
 
 # -- the real worker, really isolated -------------------------------------------

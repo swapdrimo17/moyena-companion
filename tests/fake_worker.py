@@ -167,6 +167,14 @@ def serve_forged(mode: str) -> None:
             f.write(str(helper.pid))
         answer_frames(reader, 1)
         time.sleep(60)
+    elif mode == "forged-quit-leaves-helper":
+        # Quits at once when asked, leaving a helper process in its group.
+        helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        with open(sys.argv[2] + ".helper", "w", encoding="ascii") as f:
+            f.write(str(helper.pid))
+        answer_frames(reader, 1)
+        reader.read({MessageType.QUIT})
+        os._exit(0)
     time.sleep(60)
 
 

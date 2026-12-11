@@ -18,9 +18,10 @@ thread):
 Any failure kills the worker, reaps it, and raises IsolationUnavailable. There
 is no code path that runs MediaPipe in the app process instead.
 
-``detect`` is bounded (2 s by default) and ``close`` sends QUIT, waits 1 s,
-then kills the worker's process group and reaps it, so no zombie or helper
-outlives it. After any failure the instance is dead: every later call raises
+``detect`` is bounded (2 s by default) and ``close`` sends QUIT, waits 1 s
+for the worker to exit without reaping it, then kills the worker's process
+group (only while it is unreaped, so its pid cannot have been reused) and
+reaps it, so no zombie or helper outlives it. After any failure the instance is dead: every later call raises
 IsolatedWorkerLost. The engine then turns camera perception off.
 """
 
@@ -290,9 +291,7 @@ class IsolatedFaceLandmarker:
                     self._to_worker, MessageType.QUIT, (), time.monotonic() + 0.2
                 )
             self._close_pipes(proc)
-            try:
-                proc.wait(self._close_timeout)
-            except subprocess.TimeoutExpired:
+            if not _exited(proc, self._close_timeout):
                 log.warning("Isolated worker did not quit in time; killing it")
             self._terminate_locked()
 
@@ -311,10 +310,14 @@ class IsolatedFaceLandmarker:
         proc, self._proc = self._proc, None
         if proc is None:
             return
-        # The group id is the worker's pid (start_new_session). After a polite quit
-        # the worker is already reaped, and this ends anything left in its group.
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        # The group id is the worker's pid (start_new_session). Signalled only
+        # while the worker is not reaped: until then (running or a zombie) its pid
+        # cannot be reused, so this can only reach the worker's own group. After
+        # a polite quit the worker is a zombie here, and this ends anything left
+        # in its group.
+        if proc.returncode is None:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
         self._close_pipes(proc)
         try:
             proc.wait(2.0)
@@ -327,6 +330,24 @@ class IsolatedFaceLandmarker:
             if stream is not None:
                 with contextlib.suppress(OSError):
                     stream.close()
+
+
+def _exited(proc: subprocess.Popen[bytes], timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for the worker to exit, without reaping it
+    (``WNOWAIT``): it stays a zombie, so its pid and group id stay reserved for
+    the ``killpg`` that follows."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                return True
+        except ChildProcessError:
+            # Reaped elsewhere: poll() records that, so no killpg follows.
+            proc.poll()
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
 
 
 def describe(handshake: protocol.Handshake | None) -> Mapping[str, str]:
