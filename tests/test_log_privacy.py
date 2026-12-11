@@ -85,6 +85,9 @@ class Presenter:
     def suggest_break(self) -> bool:
         return self._show()
 
+    def check_in(self) -> bool:  # Phase 5C check-ins
+        return self._show()
+
     def next_deadline(self) -> float | None:
         return None
 
