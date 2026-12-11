@@ -184,6 +184,11 @@ class PerceptionEngine:
         # Workers that missed the stop deadline, with their run (for its done flag).
         self._lingering: list[tuple[threading.Thread, _Run]] = []
         self._captured = self._failures = self._reconnects = self._skipped = 0
+        # Set (to the user-facing reason) when isolation failed in this engine.
+        # Kept here, not only sent as a state change: the controller may drop that
+        # event (the session was already stopping) or the state may say
+        # RELEASE_UNCONFIRMED instead, and the failure must not be forgotten.
+        self.isolation_failure: str | None = None
 
     # -- control (any thread, normally the UI thread) --------------------
 
@@ -485,6 +490,7 @@ class PerceptionEngine:
         except IsolationUnavailable as exc:
             # Never retried here and never replaced by an unisolated model.
             log.error("Camera perception off: %s", exc)
+            self.isolation_failure = exc.user_message
             stop.set()
             self._fail(released, CameraState.ISOLATION_UNAVAILABLE, exc.user_message)
         except Exception:

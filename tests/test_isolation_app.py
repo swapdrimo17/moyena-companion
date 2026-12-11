@@ -23,6 +23,7 @@ from moyena.core.event_bus import EventBus
 from moyena.core.events import CharacterState
 from moyena.core.lifecycle import Lifecycle
 from moyena.interpretation.presence import Presence
+from moyena.perception.engine import EngineConfig
 from moyena.perception.isolation import IsolationUnavailable
 from moyena.perception.isolation import client as isolation_client
 from moyena.perception.isolation.errors import ISOLATION_HELP
@@ -125,6 +126,109 @@ def test_isolation_failure_is_not_retried_on_resume_only_on_user_toggle(tmp_path
     pump(lambda: c.extractor_calls == 2)
     pump(lambda: controller.camera_state is CameraState.ISOLATION_UNAVAILABLE)
     assert c.camera.open_calls == 0
+    controller.shutdown()
+
+
+class Gated(Counting):
+    """The extractor fails only when the test says so, so the test decides
+    what the controller is doing when the failure arrives."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.go = threading.Event()
+
+    def extractor(self) -> LandmarkExtractor:
+        self.extractor_calls += 1
+        self.entered.set()
+        assert self.go.wait(10.0)
+        raise IsolationUnavailable("test: no sandbox")
+
+
+def test_a_failure_racing_a_pause_is_not_lost(tmp_path: Path) -> None:
+    """The failure arrives after the pause: its state change belongs to a
+    stopped session and is dropped, but the engine kept it."""
+    c = Gated()
+    controller = make_controller(tmp_path, c)
+    lifecycle = controller._lifecycle
+    seen: list[CameraState] = []
+    controller.state_changed.connect(lambda: seen.append(controller.camera_state))
+    controller.set_enabled(True)
+    assert c.entered.wait(5.0)
+    lifecycle.set_paused(True)  # the session is stopping...
+    c.go.set()  # ...when isolation fails
+    pump(lambda: controller.release_confirmed and controller.camera_state is CameraState.DISABLED)
+    assert CameraState.ISOLATION_UNAVAILABLE not in seen  # the event itself was dropped
+    lifecycle.set_paused(False)
+    pump(lambda: controller.camera_state is CameraState.ISOLATION_UNAVAILABLE)
+    assert controller.camera_detail == ISOLATION_HELP
+    settle()
+    assert c.extractor_calls == 1 and c.camera.open_calls == 0  # not started again
+    controller.shutdown()
+
+
+def test_a_failure_racing_the_users_off_does_not_block_the_next_on(tmp_path: Path) -> None:
+    c = Gated()
+    controller = make_controller(tmp_path, c)
+    controller.set_enabled(True)
+    assert c.entered.wait(5.0)
+    controller.set_enabled(False)
+    c.go.set()
+    pump(lambda: controller.release_confirmed and controller.camera_state is CameraState.DISABLED)
+    controller.set_enabled(True)  # an explicit new choice may try once more
+    pump(lambda: c.extractor_calls == 2)
+    pump(lambda: controller.camera_state is CameraState.ISOLATION_UNAVAILABLE)
+    controller.shutdown()
+
+
+def test_a_failure_overtaken_by_release_unconfirmed_is_not_lost(tmp_path: Path) -> None:
+    """The worker is lost while the camera read is stuck: the engine reports
+    RELEASE_UNCONFIRMED, never ISOLATION_UNAVAILABLE. Once the camera is
+    released and the session concluded, the failure still keeps it off."""
+    from moyena.perception.isolation import IsolatedWorkerLost  # noqa: PLC0415
+    from tests.synthetic import FakeExtractor, make_face, result  # noqa: PLC0415
+
+    c = Counting()
+    stuck = c.camera
+
+    def script(n: int) -> LandmarkResult:
+        if n >= 3:
+            stuck.stuck.set()
+            assert stuck.blocked.wait(5.0)  # the capture thread now holds the camera
+            raise IsolatedWorkerLost("test: worker exited")
+        return result(make_face())
+
+    extractors: list[FakeExtractor] = []
+
+    def factory() -> LandmarkExtractor:
+        extractors.append(FakeExtractor(script))
+        return extractors[-1]
+
+    create_qt_app([])
+    bus = EventBus()
+    lifecycle = Lifecycle(bus)
+    lifecycle.start()
+    controller = PerceptionController(
+        bus,
+        lifecycle,
+        PerceptionSettings(),
+        tmp_path / "unused.task",
+        camera_factory=c.camera_factory,
+        extractor_factory=factory,
+        engine_config=EngineConfig(join_timeout=0.3),
+    )
+    seen: list[CameraState] = []
+    controller.state_changed.connect(lambda: seen.append(controller.camera_state))
+    controller.set_enabled(True)
+    pump(lambda: controller.camera_state is CameraState.RELEASE_UNCONFIRMED)
+    stuck.unstick.set()
+    lifecycle.set_paused(True)
+    pump(lambda: controller.release_confirmed and controller.camera_state is CameraState.DISABLED)
+    assert CameraState.ISOLATION_UNAVAILABLE not in seen
+    lifecycle.set_paused(False)
+    pump(lambda: controller.camera_state is CameraState.ISOLATION_UNAVAILABLE)
+    settle()
+    assert len(extractors) == 1 and c.camera.open_calls == 1  # not started again
     controller.shutdown()
 
 
