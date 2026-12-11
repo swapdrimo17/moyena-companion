@@ -128,11 +128,13 @@ class Placement:
         return self.tail > self.size.width // 2
 
 
-def window_size(body: Size, side: Side, tail: int = TAIL) -> Size:
-    """The bubble window for a body of ``body`` (glow included) on ``side``."""
+def window_size(body: Size, side: Side, tail: int = TAIL, room: int = 0) -> Size:
+    """The bubble window for a body of ``body`` (shadow included) on
+    ``side``: ``tail`` more on the side facing the character, ``room`` more
+    on the far side (for the entrance's overshoot)."""
     if side.beside:
-        return Size(body.width + tail, body.height)
-    return Size(body.width, body.height + tail)
+        return Size(body.width + tail + room, body.height)
+    return Size(body.width, body.height + tail + room)
 
 
 def _inner(area: Rect) -> Rect:
@@ -160,13 +162,17 @@ def _beside(
     reach: int,
     slack: int = 0,
     level: bool = True,
+    room: int = 0,
+    band: tuple[float, float] = SIDE_BAND,
+    aim: float = SIDE_AIM,
+    look: float = LOOK_AT,
 ) -> Placement | None:
     """The bubble left or right of the character (``clear`` of it), or None
     without room (``slack`` more pixels of it, if asked). With ``level`` it
     is also None when, pushed inside the screen, the tail can no longer
     point at the body (``anchor``; with ``slack``, not even near either end
     of it)."""
-    size = window_size(body, side, tail)
+    size = window_size(body, side, tail, room)
     if side is Side.RIGHT:
         x = clear.right + GAP
         if x + size.width + slack > inner.right:
@@ -177,11 +183,11 @@ def _beside(
             return None
     if size.height > inner.height:
         return None
-    target = anchor.y + round(anchor.height * LOOK_AT)
-    y = target - round(size.height * SIDE_AIM)
+    target = anchor.y + round(anchor.height * look)
+    y = target - round(size.height * aim)
     y = min(max(y, inner.y), inner.bottom - size.height)
-    lo = round(size.height * SIDE_BAND[0])
-    hi = round(size.height * SIDE_BAND[1])
+    lo = round(size.height * band[0])
+    hi = round(size.height * band[1])
     tail_y = min(max(target - y, lo), hi)
     # Pushed inside the screen, the tail must still point at the body.
     margin = min(slack, anchor.height // 4)
@@ -202,13 +208,21 @@ def _vertical_fits(clear: Rect, size: Size, inner: Rect, side: Side) -> bool:
 
 
 def _vertical(
-    anchor: Rect, clear: Rect, body: Size, inner: Rect, side: Side, *, tail: int, reach: int
+    anchor: Rect,
+    clear: Rect,
+    body: Size,
+    inner: Rect,
+    side: Side,
+    *,
+    tail: int,
+    reach: int,
+    room: int = 0,
 ) -> Placement:
     """The bubble above or below the character (``clear`` of it), pushed
     inside the screen sideways, its tail over or under the body
     (``anchor``). Where it does not fit above (below), it reaches past the
     screen's top (bottom) edge rather than over the character."""
-    size = window_size(body, side, tail)
+    size = window_size(body, side, tail, room)
     y = _vertical_y(clear, size, side)
     cx = anchor.x + anchor.width // 2
     # It grows towards the middle of the screen.
@@ -229,6 +243,11 @@ def place_bubble(
     reach: int = 0,
     current: Side | None = None,
     clear: Rect | None = None,
+    tail_vertical: int | None = None,
+    room: int = 0,
+    band: tuple[float, float] = SIDE_BAND,
+    aim: float = SIDE_AIM,
+    look: float = LOOK_AT,
 ) -> Placement:
     """Place a bubble whose body (glow included) is ``body`` for a character
     whose body is ``anchor`` (global coordinates). ``areas`` are the screens'
@@ -239,8 +258,14 @@ def place_bubble(
     ``reach`` (part of ``tail``) is the room past the tail's tip for its
     glow. ``clear`` is where the character takes clicks (its body and the
     room it hops into; ``anchor`` and ``clear`` together are used): the
-    window never covers it. The tail aims at ``anchor``."""
+    window never covers it. The tail aims at ``anchor``. ``tail_vertical``
+    is the tail's room above or below (by default ``tail``), ``room`` the
+    extra room on the far side, ``band`` and ``aim`` where along its side
+    the tail may leave a bubble beside the character (fractions of its
+    height), ``look`` the height of the body it aims at (a fraction of
+    ``anchor``'s height)."""
     clear = anchor if clear is None else _union(anchor, clear)
+    vtail = tail if tail_vertical is None else tail_vertical
     if not areas:
         areas = [Rect(anchor.x - 1000, anchor.y - 1000, 2000 + anchor.width, 2000)]
     area = area_for(Point(anchor.x, anchor.y), Size(anchor.width, anchor.height), areas)
@@ -269,6 +294,10 @@ def place_bubble(
                 reach=reach,
                 slack=slack,
                 level=level,
+                room=room,
+                band=band,
+                aim=aim,
+                look=look,
             )
             if found is not None:
                 return found
@@ -278,8 +307,8 @@ def place_bubble(
     if found is not None:
         return found
     for side in verticals:
-        if _vertical_fits(clear, window_size(body, side, tail), inner, side):
-            return _vertical(anchor, clear, body, inner, side, tail=tail, reach=reach)
+        if _vertical_fits(clear, window_size(body, side, vtail, room), inner, side):
+            return _vertical(anchor, clear, body, inner, side, tail=vtail, reach=reach, room=room)
     # Nothing fits as it should: beside without the room to spare, then
     # beside with the tail not quite level with the body (both still clear
     # of the character and inside the screen), then above or below,
@@ -290,4 +319,4 @@ def place_bubble(
     room_above = clear.y - inner.y
     room_below = inner.bottom - clear.bottom
     side = Side.ABOVE if room_above >= room_below else Side.BELOW
-    return _vertical(anchor, clear, body, inner, side, tail=tail, reach=reach)
+    return _vertical(anchor, clear, body, inner, side, tail=vtail, reach=reach, room=room)
