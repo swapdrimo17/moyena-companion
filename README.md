@@ -12,7 +12,6 @@
 
 <p align="center">
   <img src="docs/media/moyena-demo.gif" width="760" alt="Moyena asks whether you are still working, offers three replies, then answers and fades away.">
-  <br><sub>The storybook speech bubble shown here is in final review and lands in the next release.</sub>
 </p>
 
 Moyena is a little jelly character that lives on your Mac's desktop. It breathes, blinks, looks around and dozes off. It can tell when you have been at the screen for a long stretch and offer a break in a small speech bubble; with the camera turned on, it also notices when you look tired. All of it runs on your Mac.
@@ -20,14 +19,15 @@ Moyena is a little jelly character that lives on your Mac's desktop. It breathes
 ## What it does
 
 - **Lives on your desktop.** An always-on-top character you can drag anywhere. It reacts when clicked, stays over full-screen apps and every Space, and remembers where you put it.
-- **Has a face of its own.** Twelve expressions driven by what it is doing (curious, sleepy, playful, excited), never by reading yours. Four looks, with Jelly Mochi as the default.
+- **Has a face of its own.** Expressions come from what it is doing (curious, sleepy, playful, excited) and never mirror yours. Four looks, with Jelly Mochi as the default.
 - **Notices, if you let it.** With the camera turned on, it tracks presence, eye opening, blinks and head pose using MediaPipe face landmarks, on-device.
-- **Offers a break.** From system idle time alone (no keystrokes, no window titles), it knows how long you have been at it. With the camera on, it also weighs signs of tiredness against your own baseline. It asks in a small speech bubble and takes "no" for an answer. A storybook bubble with one-tap replies is in final review.
+- **Offers a break.** From system idle time alone (no keystrokes, no window titles), it knows how long you have been at it. With the camera on, it also weighs signs of tiredness against your own baseline. It asks in a storybook speech bubble with one-tap replies (take a break, remind me later, skip) and takes "no" for an answer.
+- **Checks in, gently.** After a long stretch of computer use, or when input resumes after a long quiet spell, it may check in through the same bubble. Check-ins can be made less frequent or turned off, and *Don't disturb* holds everything for a while.
 - **Stays out of the way.** Calm Mode, Quiet Mode, pause, hide. Optional short rolls along the screen are off by default and stop the moment you type.
 
 ## Quick start
 
-Requires macOS 14 or later and [uv](https://docs.astral.sh/uv/) 0.11+. uv installs Python 3.11 and the locked dependencies.
+Requires an Apple silicon Mac with macOS 15 or later, and [uv](https://docs.astral.sh/uv/) 0.11+. uv installs Python 3.11 and the locked dependencies.
 
 ```sh
 git clone https://github.com/swapdrimo17/moyena-companion.git
@@ -37,28 +37,32 @@ uv run python scripts/fetch_model.py   # once: downloads and verifies the face m
 uv run moyena
 ```
 
-Right-click the character, or use the menu bar icon, for the camera, appearance, movement and quiet settings. Linux and Windows work for development; the always-on-top behaviour is tuned for macOS.
+Right-click the character, or use the menu bar icon, for the camera, appearance, movement and quiet settings. Linux works for development, and Windows does too without the camera; the always-on-top behaviour is tuned for macOS.
 
 ## Privacy
 
 - **The camera is off at every launch.** It turns on only when you choose *Turn Camera On*, and a green dot shows while it is in use.
-- **Frames never leave memory.** Nothing is saved, recorded or sent. Moyena does not identify people, estimate emotions or build a face profile.
-- **No network at runtime.** The one download is the face model, verified against a pinned SHA-256.
-- **No microphone, screen recording or accessibility access.** Activity comes from one system idle-time number; keystrokes, documents, app names and browser history are never read.
-- **Its moods are its own.** Expressions and movement come from the character's behaviour, not from what the camera sees.
+- **Frames never leave memory.** Camera frames are never saved, recorded or sent. Moyena does not identify people, estimate emotions or build a face profile. Measurements such as blink rate stay in memory and are forgotten when you turn the camera off. A log on your Mac (`~/Library/Logs/Moyena`) records events with their times, such as when you stepped away, switched app (not which one) or showed signs of tiredness. It holds no images and no eye, blink or head measurements, and Moyena never sends it. Delete the folder to clear it, or start with `--no-log-file`.
+- **Face tracking has no network access.** Google's MediaPipe library, which finds the face landmarks, tries to send performance and usage metrics (not images) to Google, as [its own notice](https://pypi.org/project/mediapipe/) says. Moyena therefore runs it in a separate process, and macOS refuses that process's own network connections (Apple's App Sandbox). In three camera sessions of 10 to 15 minutes, with the packaged app and the version run from source, MediaPipe's upload attempts were refused and no traffic was seen from Moyena or the face-tracking process, checked about once a second. This stops the library's own uploads; it is not a promise about code written to get around the sandbox. If the isolation cannot be set up, the camera stays off. [How it works](docs/architecture.md).
+- **Moyena itself sends nothing.** Its own code contacts no server. Setup downloads Python, the packages and the face model, which is checked against a pinned SHA-256.
+- **No microphone, screen recording or accessibility access.** Activity comes from how long the Mac has been idle, whether it is locked or asleep, and the fact that you switched app or desktop. Keystrokes, documents, app names and browser history are never read.
+- **The camera only nudges.** It can prompt a greeting or a break offer. Expressions and movement come from the character's own behaviour.
 
 ## How it works
 
 <p align="center">
-  <img src="docs/media/architecture.svg" width="100%" alt="Camera to perception to interpretation to human state, then character, dialogue and the desktop UI, all on a Qt-free core.">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/architecture-dark.svg">
+    <img src="docs/media/architecture-light.svg" width="100%" alt="Moyena runtime: the capture thread fills a one-frame buffer; the inference thread runs frame quality, sends each frame over a pipe to MediaPipe in a separate App Sandbox helper process with no network access, then runs reliability and temporal stages; results cross to the Qt UI thread, where an event bus connects presence, the 1 s state controller and the character.">
+  </picture>
 </p>
 
-The core (events, lifecycle, configuration) imports no Qt and is tested without a display. Perception runs on its own thread and hands results to the UI thread through queued signals. More detail in [docs/architecture.md](docs/architecture.md).
+Events, lifecycle and configuration import no Qt and are tested without a display. Perception runs on two worker threads, capture and inference, and hands each result to the UI thread through a queued signal. MediaPipe itself runs in a separate helper process that the App Sandbox keeps off the network; frames go in and landmarks come out over pipes. Break offers also work with the camera off, from the system idle time alone. More detail in [docs/architecture.md](docs/architecture.md).
 
 ## Roadmap
 
-- **Now:** proactive speech bubbles with reply buttons, in final review.
-- **Next:** local conversation with a small on-device model (Qwen). Being measured on real hardware; not shipped.
+- **Done:** proactive speech bubbles with reply buttons, for break offers, reminders and check-ins.
+- **Next:** local conversation with a small on-device model (Qwen). A test harness is built; the model has not been run yet.
 - **Later:** private, on-device memory of your routines so suggestions fit your day. Designed; not built.
 
 ## Develop

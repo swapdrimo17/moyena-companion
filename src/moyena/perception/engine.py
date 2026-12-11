@@ -8,7 +8,10 @@ reconnecting and releasing it. The inference thread owns the landmark model and
 the pipeline's temporal state. Only one inference job can run at a time because
 there is only one inference thread, and it only ever holds one frame.
 
-The sink is called from the worker threads. The Qt bridge forwards to the UI
+The camera is opened only once the landmark extractor is ready: the capture
+thread waits for the inference thread to construct it. If that fails (no model,
+or the network-isolated perception process could not be set up), the camera is
+never opened. The sink is called from the worker threads. The Qt bridge forwards to the UI
 thread; nothing here touches Qt or the event bus.
 
 Stopping comes in two forms. ``request_stop()`` only signals the workers and
@@ -37,6 +40,7 @@ from typing import Protocol
 from moyena.perception.camera import CameraSource, OpenOutcome
 from moyena.perception.events import PerceptionObservation
 from moyena.perception.frame_buffer import LatestFrameBuffer, MissingFrame
+from moyena.perception.isolation.errors import IsolationUnavailable
 from moyena.perception.landmarks import LandmarkExtractor
 from moyena.perception.pipeline import PerceptionPipeline
 from moyena.perception.schema import CameraState, CapturedFrame, ObservationStatus
@@ -117,6 +121,7 @@ class _Run:
     def __init__(self, workers: int) -> None:
         self.stop = threading.Event()
         self.released = threading.Event()  # set once the capture thread let go
+        self.extractor_ready = threading.Event()  # the camera may open after this
         self.done = threading.Event()  # set when every worker has left its loop
         self.buffer = LatestFrameBuffer()
         self._lock = threading.Lock()
@@ -179,6 +184,11 @@ class PerceptionEngine:
         # Workers that missed the stop deadline, with their run (for its done flag).
         self._lingering: list[tuple[threading.Thread, _Run]] = []
         self._captured = self._failures = self._reconnects = self._skipped = 0
+        # Set (to the user-facing reason) when isolation failed in this engine.
+        # Kept here, not only sent as a state change: the controller may drop that
+        # event (the session was already stopping) or the state may say
+        # RELEASE_UNCONFIRMED instead, and the failure must not be forgotten.
+        self.isolation_failure: str | None = None
 
     # -- control (any thread, normally the UI thread) --------------------
 
@@ -230,17 +240,17 @@ class PerceptionEngine:
             return False
         run = self._run = _Run(2)
         self._captured = self._failures = self._reconnects = self._skipped = 0
-        stop, buffer, released = run.stop, run.buffer, run.released
+        stop, buffer, released, ready = run.stop, run.buffer, run.released, run.extractor_ready
         self._threads = [
             threading.Thread(
                 target=run.worker,
-                args=(self._capture_loop, stop, buffer, released),
+                args=(self._capture_loop, stop, buffer, released, ready),
                 name="moyena-capture",
                 daemon=True,
             ),
             threading.Thread(
                 target=run.worker,
-                args=(self._inference_loop, stop, buffer),
+                args=(self._inference_loop, stop, buffer, released, ready),
                 name="moyena-inference",
                 daemon=True,
             ),
@@ -262,6 +272,11 @@ class PerceptionEngine:
         run.buffer.close()
         if on_finished is not None:
             run.notify_when_done(on_finished)
+
+    @property
+    def camera_released(self) -> bool:
+        """True once the capture thread has let the camera go, or never opened it."""
+        return self._run.released.is_set()
 
     @property
     def workers_finished(self) -> bool:
@@ -337,12 +352,19 @@ class PerceptionEngine:
     # -- capture thread ---------------------------------------------------
 
     def _capture_loop(
-        self, stop: threading.Event, buffer: LatestFrameBuffer, released: threading.Event
+        self,
+        stop: threading.Event,
+        buffer: LatestFrameBuffer,
+        released: threading.Event,
+        extractor_ready: threading.Event,
     ) -> None:
         camera: CameraSource | None = None
         attempt = 0
         sequence = 0
         try:
+            while not extractor_ready.wait(0.05):
+                if stop.is_set():
+                    return  # no extractor: the camera is never opened
             camera = self._camera_factory()
             while not stop.is_set():
                 opened_at = self._clock()
@@ -426,12 +448,31 @@ class PerceptionEngine:
 
     # -- inference thread -------------------------------------------------
 
-    def _inference_loop(self, stop: threading.Event, buffer: LatestFrameBuffer) -> None:
+    def _fail(self, released: threading.Event, state: CameraState, detail: str) -> None:
+        """Report a session that ended by itself. The state says the camera is off,
+        so it waits (bounded) until the capture thread has let the camera go."""
+        self._emit(PerceptionObservation(ObservationStatus.CAMERA_UNAVAILABLE, self._clock()))
+        if not released.wait(self.config.join_timeout):
+            log.error("Camera release not confirmed after a perception failure")
+            self._set_state(
+                CameraState.RELEASE_UNCONFIRMED, "camera release not confirmed after a failure"
+            )
+            return  # stays so until the session is stopped and the camera checked again
+        self._set_state(state, detail)
+
+    def _inference_loop(
+        self,
+        stop: threading.Event,
+        buffer: LatestFrameBuffer,
+        released: threading.Event,
+        extractor_ready: threading.Event,
+    ) -> None:
         pipeline: PerceptionPipeline | None = None
         rate = self.config.process_fps
         cap = FrameRateCap(rate) if rate else None
         try:
             pipeline = PerceptionPipeline(self._extractor_factory(), clock=self._clock)
+            extractor_ready.set()
             while not stop.is_set():
                 taken = buffer.take(self.config.take_timeout)
                 if taken is None or stop.is_set():
@@ -446,11 +487,16 @@ class PerceptionEngine:
                         self._skipped += 1
                         continue
                     self._emit(pipeline.process(item))
+        except IsolationUnavailable as exc:
+            # Never retried here and never replaced by an unisolated model.
+            log.error("Camera perception off: %s", exc)
+            self.isolation_failure = exc.user_message
+            stop.set()
+            self._fail(released, CameraState.ISOLATION_UNAVAILABLE, exc.user_message)
         except Exception:
             log.exception("Inference thread failed")
-            self._emit(PerceptionObservation(ObservationStatus.CAMERA_UNAVAILABLE, self._clock()))
-            self._set_state(CameraState.UNAVAILABLE, "perception model error; see log")
             stop.set()  # without inference there is no reason to keep the camera on
+            self._fail(released, CameraState.UNAVAILABLE, "perception model error; see log")
         finally:
             if pipeline is not None:
                 pipeline.close()

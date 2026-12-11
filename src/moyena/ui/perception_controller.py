@@ -22,6 +22,14 @@ Rules enforced here:
 * If stopping cannot confirm that the camera was released (a worker missed its
   deadline), the state is RELEASE_UNCONFIRMED, not DISABLED, and the camera
   cannot be restarted until a reaper timer sees the old workers exit.
+* MediaPipe runs only in a network-isolated worker process
+  (``IsolatedFaceLandmarker``). If that cannot be set up or verified, the
+  state is ISOLATION_UNAVAILABLE and the camera is never opened. It is not
+  retried on resume or show, only when the user turns the camera off and on
+  again; the rest of the companion carries on without the camera. The engine
+  keeps the failure too, and it is read when the session is concluded, so a
+  failure whose state change was dropped (the session was already stopping) or
+  overtaken by RELEASE_UNCONFIRMED still keeps the camera off.
 """
 
 from __future__ import annotations
@@ -41,7 +49,8 @@ from moyena.core.lifecycle import Lifecycle
 from moyena.perception.camera import CameraSettings, CameraSource, OpenCVCamera
 from moyena.perception.engine import EngineConfig, EngineStats, PerceptionEngine
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
-from moyena.perception.landmarks import LandmarkExtractor, MediaPipeFaceLandmarker
+from moyena.perception.isolation.client import IsolatedFaceLandmarker
+from moyena.perception.landmarks import LandmarkExtractor
 from moyena.perception.macos_camera import (
     CameraAuthorization,
     camera_authorization,
@@ -117,7 +126,7 @@ class PerceptionController(QObject):
         self._camera_factory = camera_factory or (lambda: OpenCVCamera(cam))
         # The real model must exist before the camera is opened at all.
         self._needs_model_file = extractor_factory is None
-        self._extractor_factory = extractor_factory or (lambda: MediaPipeFaceLandmarker(model_path))
+        self._extractor_factory = extractor_factory or (lambda: IsolatedFaceLandmarker(model_path))
         # Fake cameras in tests need no OS permission unless a test supplies one.
         real_camera = camera_factory is None
         self._authorization: AuthorizationCheck = authorization or (
@@ -125,6 +134,12 @@ class PerceptionController(QObject):
         )
         self._request_access: AccessRequest = request_access or request_camera_access
         self._awaiting_permission = False
+        # Set when isolation failed; cleared only by the user turning the camera off.
+        self._isolation_failure: str | None = None
+        # Counts the user's "off" choices. A session's isolation failure counts
+        # only if the user has not turned the camera off since it started.
+        self._off_choices = 0
+        self._session_off_choices = 0
         self._enabled = False
         self._engine: PerceptionEngine | None = None
         self._generation = 0
@@ -152,6 +167,7 @@ class PerceptionController(QObject):
         # the camera. While set, no new session may start.
         self._retiring: PerceptionEngine | None = None
         self._retire_started = 0.0
+        self._session_started = 0.0
         self._join_timeout = (engine_config or EngineConfig()).join_timeout
         # Fires if the workers miss the stop deadline: RELEASE_UNCONFIRMED.
         self._retire_deadline = QTimer(self)
@@ -213,6 +229,9 @@ class PerceptionController(QObject):
         if enabled == self._enabled:
             return
         self._enabled = enabled
+        if not enabled:
+            self._isolation_failure = None  # the next explicit "on" may try again
+            self._off_choices += 1
         log.info("Perception %s by user", "enabled" if enabled else "disabled")
         self._reconcile()
 
@@ -258,6 +277,7 @@ class PerceptionController(QObject):
         if self._retiring is not None:
             # One session at a time. _conclude_retirement() reconciles again
             # once the old workers have exited and released the camera.
+            self._note_isolation_failure(self._retiring)
             log.info("Camera start deferred: the previous session is still stopping")
             return
         if self._needs_model_file and not self.model_available:
@@ -266,9 +286,13 @@ class PerceptionController(QObject):
                 CameraState.UNAVAILABLE, "face model not installed; run scripts/fetch_model.py"
             )
             return
+        if self._isolation_failure is not None:
+            self._report_unavailable(CameraState.ISOLATION_UNAVAILABLE, self._isolation_failure)
+            return
         if not self._camera_permitted():
             return
         self._generation += 1
+        self._session_off_choices = self._off_choices
         self._last_stats = None
         engine = PerceptionEngine(
             self._camera_factory,
@@ -277,6 +301,7 @@ class PerceptionController(QObject):
             config=self._engine_config,
         )
         self._engine = engine
+        self._session_started = time.monotonic()
         engine.start()
         self._watchdog.start()
 
@@ -357,6 +382,11 @@ class PerceptionController(QObject):
         if engine.workers_finished:
             self._conclude_retirement()
             return
+        if engine.camera_released:
+            # Only the model is late, usually because it was still starting. The
+            # camera is off, so do not warn about it; _on_workers_done concludes.
+            log.info("Camera released; still waiting for face tracking to end")
+            return
         engine.finish_stop()  # keeps the late workers; reports RELEASE_UNCONFIRMED
         log.error(
             "Camera release not confirmed %.1f s after stop was requested", self._join_timeout
@@ -373,10 +403,19 @@ class PerceptionController(QObject):
         )
         self._reaper.start()
 
+    def _note_isolation_failure(self, engine: PerceptionEngine) -> None:
+        """Keep the camera off after an isolation failure, even if its state
+        change never reached the UI thread, unless the user has turned the
+        camera off since that session started."""
+        failure = engine.isolation_failure
+        if failure is not None and self._session_off_choices == self._off_choices:
+            self._isolation_failure = failure
+
     def _conclude_retirement(self, final: bool = False) -> None:
         engine = self._retiring
         if engine is None:
             return
+        self._note_isolation_failure(engine)
         if self._camera_state is CameraState.RELEASE_UNCONFIRMED:
             clean = engine.reap()
             if clean:
@@ -402,6 +441,14 @@ class PerceptionController(QObject):
             return
         self._last_stop_ms = (time.monotonic() - self._retire_started) * 1000
         log.info("Perception stopped; camera released after %.0f ms", self._last_stop_ms)
+        if self._last_stats is not None:
+            log.info(
+                "Session of %.0f s: %d frames captured, %d processed, %d dropped",
+                self._retire_started - self._session_started,
+                self._last_stats.frames_captured,
+                self._last_stats.frames_processed,
+                self._last_stats.frames_dropped,
+            )
         self._retiring = None
         self._retire_deadline.stop()
         self._reaper.stop()
@@ -463,6 +510,8 @@ class PerceptionController(QObject):
         assert isinstance(event, CameraStateChanged)
         if event.current is CameraState.DISABLED:
             return  # only the controller itself declares the camera disabled
+        if event.current is CameraState.ISOLATION_UNAVAILABLE:
+            self._isolation_failure = event.detail
         self._set_camera_state(event)
         if event.current is not CameraState.ACTIVE:
             # Measurements from before the problem must not be reused.

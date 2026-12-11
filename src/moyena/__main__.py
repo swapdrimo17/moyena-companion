@@ -25,20 +25,28 @@ def _log_dir() -> Path:
     return path
 
 
+# The log file never records below INFO, whatever ``--log-level`` says: it
+# persists on disk, and DEBUG output is for a developer's terminal only.
+FILE_MIN_LEVEL = logging.INFO
+
+
 def setup_logging(level: str, log_file: Path | None) -> None:
+    numeric = getattr(logging, level.upper(), logging.INFO)
+    if not isinstance(numeric, int):
+        numeric = logging.INFO
     handlers: list[logging.Handler] = [logging.StreamHandler()]
     if log_file is not None:
         try:
             log_file.parent.mkdir(parents=True, exist_ok=True)
-            handlers.append(
-                logging.handlers.RotatingFileHandler(
-                    log_file, maxBytes=512_000, backupCount=2, encoding="utf-8"
-                )
+            file_handler = logging.handlers.RotatingFileHandler(
+                log_file, maxBytes=512_000, backupCount=2, encoding="utf-8"
             )
+            file_handler.setLevel(max(numeric, FILE_MIN_LEVEL))
+            handlers.append(file_handler)
         except OSError as exc:
             print(f"moyena: cannot open log file {log_file}: {exc}", file=sys.stderr)
     logging.basicConfig(
-        level=getattr(logging, level.upper(), logging.INFO),
+        level=numeric,
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
         handlers=handlers,
     )
@@ -81,12 +89,18 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 def self_check() -> int:
-    """Checks that a packaged build can run perception, without a camera.
-    Prints only versions, paths and timings."""
+    """Checks that a packaged build can run perception, without a camera: the
+    worker must start network-isolated, pass its self-check, load the model and
+    answer one blank image. Prints only versions, paths, probe outcomes and
+    timings."""
     import numpy as np  # noqa: PLC0415
 
     from moyena.config import PerceptionSettings, model_path  # noqa: PLC0415
-    from moyena.perception.landmarks import MediaPipeFaceLandmarker  # noqa: PLC0415
+    from moyena.perception.isolation import IsolationUnavailable  # noqa: PLC0415
+    from moyena.perception.isolation.client import (  # noqa: PLC0415
+        IsolatedFaceLandmarker,
+        describe,
+    )
 
     path = model_path(PerceptionSettings())
     frozen = getattr(sys, "frozen", False)
@@ -95,12 +109,22 @@ def self_check() -> int:
     if not path.is_file():
         return 2
     t0 = time.perf_counter()
-    extractor = MediaPipeFaceLandmarker(path)
+    try:
+        extractor = IsolatedFaceLandmarker(path)
+    except IsolationUnavailable as exc:
+        print(f"isolation: FAILED ({exc}); camera perception would stay off")
+        return 4
     t1 = time.perf_counter()
-    result = extractor.detect(np.zeros((480, 640, 3), dtype=np.uint8), 0)
+    print(f"isolation: {extractor.launcher_name}, worker pid {extractor.worker_pid}")
+    for name, outcome in describe(extractor.handshake).items():
+        print(f"  {name}: {outcome}")
+    try:
+        result = extractor.detect(np.zeros((480, 640, 3), dtype=np.uint8), 0)
+    finally:
+        extractor.close()
     t2 = time.perf_counter()
-    extractor.close()
-    print(f"model load {1000 * (t1 - t0):.0f} ms; first inference {1000 * (t2 - t1):.0f} ms")
+    print(f"worker start and model load {1000 * (t1 - t0):.0f} ms; ", end="")
+    print(f"first inference {1000 * (t2 - t1):.0f} ms")
     print(f"faces in blank image: {len(result.faces)} (expected 0)")
     return 0 if not result.faces else 1
 

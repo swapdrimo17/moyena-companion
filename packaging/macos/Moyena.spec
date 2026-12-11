@@ -4,16 +4,16 @@
 # The MediaPipe face model is NOT bundled (we do not redistribute it). The app
 # looks for it in ~/Library/Application Support/Moyena/models/, where
 # scripts/fetch_model.py puts it after verifying its SHA-256.
+#
+# MediaPipe is NOT in this app: it is only in the sandboxed helper built by
+# MoyenaPerception.spec, which build_macos_app.sh puts in Contents/Helpers.
 # ruff: noqa
 import os
 import sys
 
-from PyInstaller.utils.hooks import collect_all
-
 ROOT = os.path.abspath(os.path.join(SPECPATH, "..", ".."))
 VERSION = os.environ.get("MOYENA_VERSION", "0.1.0")
 
-mp_datas, mp_binaries, mp_hidden = collect_all("mediapipe")
 # The speech bubble's fonts (Fraunces for the message, Nunito for the answers;
 # both SIL Open Font License, each with its licence): the whole fonts folder.
 fonts = (os.path.join(ROOT, "src", "moyena", "assets", "fonts"), "moyena/assets/fonts")
@@ -21,10 +21,8 @@ fonts = (os.path.join(ROOT, "src", "moyena", "assets", "fonts"), "moyena/assets/
 a = Analysis(
     [os.path.join(SPECPATH, "launch.py")],
     pathex=[os.path.join(ROOT, "src")],
-    binaries=mp_binaries,
-    datas=[*mp_datas, fonts],
-    hiddenimports=mp_hidden,
-    excludes=["tkinter", "matplotlib.tests", "numpy.tests", "PySide6.QtWebEngineCore"],
+    datas=[fonts],
+    excludes=["tkinter", "mediapipe", "matplotlib", "PySide6.QtWebEngineCore"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)
@@ -56,7 +54,7 @@ app = BUNDLE(
         "NSHighResolutionCapable": True,
         "NSCameraUsageDescription": (
             "Moyena can use the camera, only when you turn it on, to notice whether "
-            "you are at your desk. Video is processed on this Mac and never saved "
+            "you are at your desk and signs of tiredness such as long blinks. Video is processed on this Mac and never saved "
             "or sent anywhere."
         ),
     },

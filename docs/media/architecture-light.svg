@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 870" width="920" height="870" role="img" aria-label="Moyena runtime: capture thread, a sandboxed MediaPipe helper process, inference thread, and the Qt UI thread with its event bus">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L9 5L0 9z" fill="#1a7f5a"/></marker><marker id="s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L9 5L0 9z" fill="#59636e"/></marker></defs>
+<g font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace">
+<rect x="0" y="210" width="920" height="116" fill="#f6f8fa"/>
+<path d="M0 100H920" stroke="#d0d7de"/>
+<path d="M0 210H920" stroke="#d0d7de"/>
+<path d="M0 326H920" stroke="#d0d7de"/>
+<path d="M0 786H920" stroke="#d0d7de"/>
+<text x="12" y="28" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">capture</text>
+<text x="12" y="46" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">thread</text>
+<text x="12" y="128" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">helper</text>
+<text x="12" y="146" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">process</text>
+<text x="12" y="238" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">inference</text>
+<text x="12" y="256" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">thread</text>
+<text x="12" y="354" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">UI thread</text>
+<text x="12" y="372" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">Qt main loop</text>
+<rect x="124" y="22" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="134" y="45" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">OpenCVCamera</text>
+<text x="134" y="65" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">read() 30 fps</text>
+<rect x="324" y="22" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="334" y="45" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">LatestFrameBuffer</text>
+<text x="334" y="65" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">1 slot, newest wins</text>
+<path d="M300 50H322" fill="none" stroke="#1a7f5a" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="124" y="246" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="134" y="269" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">frame_quality</text>
+<text x="134" y="289" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">covered: skip model</text>
+<rect x="324" y="246" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="334" y="269" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">isolated landmarks</text>
+<text x="334" y="289" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">pipe, 2 s deadline</text>
+<path d="M300 274H322" fill="none" stroke="#1a7f5a" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="524" y="246" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="534" y="269" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">reliability</text>
+<text x="534" y="289" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">features + gate</text>
+<path d="M500 274H522" fill="none" stroke="#1a7f5a" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="724" y="246" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="734" y="269" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">temporal</text>
+<text x="734" y="289" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">blinks, closures</text>
+<path d="M700 274H722" fill="none" stroke="#1a7f5a" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M340 78V108H212V244" fill="none" stroke="#1a7f5a" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="204" y="150" font-size="12" font-weight="400" fill="#59636e" text-anchor="end">take(): one</text>
+<text x="204" y="166" font-size="12" font-weight="400" fill="#59636e" text-anchor="end">frame at a time</text>
+<rect x="312" y="110" width="600" height="90" rx="6" fill="none" stroke="#1a7f5a" stroke-dasharray="6 4" stroke-opacity=".8"/>
+<rect x="324" y="118" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="334" y="141" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">MediaPipe</text>
+<text x="334" y="161" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">FaceLandmarker, VIDEO</text>
+<text x="520" y="134" font-size="12" font-weight="600" fill="#1f2328" text-anchor="start">MoyenaPerception: separate process</text>
+<text x="520" y="152" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">App Sandbox: no network, no DNS,</text>
+<text x="520" y="168" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">no camera; pipes only</text>
+<path d="M388 244V176" fill="none" stroke="#1a7f5a" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M436 174V244" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#s)"/>
+<text x="380" y="234" font-size="11.5" font-weight="400" fill="#59636e" text-anchor="end">frame</text>
+<text x="444" y="234" font-size="11.5" font-weight="400" fill="#59636e" text-anchor="start">landmarks</text>
+<rect x="324" y="342" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="334" y="365" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">MacActivitySource</text>
+<text x="334" y="385" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">idle time, lock</text>
+<rect x="124" y="434" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="134" y="457" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">HumanStateEngine</text>
+<text x="134" y="477" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">pure: tick(now)</text>
+<rect x="324" y="434" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="334" y="457" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">StateController</text>
+<text x="334" y="477" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">QTimer, 1 s tick</text>
+<rect x="524" y="434" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="534" y="457" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">PresenceTracker</text>
+<text x="534" y="477" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">here, away, back</text>
+<rect x="724" y="434" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="734" y="457" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">PerceptionController</text>
+<text x="734" y="477" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">newest only</text>
+<path d="M412 398V432" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#s)"/>
+<text x="422" y="416" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">poll</text>
+<path d="M324 462H302" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#s)"/>
+<path d="M812 302V432" fill="none" stroke="#1a7f5a" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#a)"/>
+<text x="802" y="360" font-size="12" font-weight="400" fill="#59636e" text-anchor="end">queued Qt signal</text>
+<rect x="180" y="538" width="720" height="28" rx="4" fill="#dafbe1" stroke="#1a7f5a" stroke-opacity=".6"/>
+<text x="192" y="557" font-size="13" font-weight="700" fill="#1a7f5a" text-anchor="start">EventBus</text>
+<text x="270" y="557" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">synchronous, typed events, UI thread only</text>
+<path d="M338 490V536" fill="none" stroke="#1a7f5a" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M484 538V492" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#s)"/>
+<text x="346" y="508" font-size="11.5" font-weight="400" fill="#59636e" text-anchor="start">BehaviourDecided</text>
+<text x="346" y="523" font-size="11.5" font-weight="400" fill="#59636e" text-anchor="start">HumanStateUpdated</text>
+<path d="M538 490V536" fill="none" stroke="#1a7f5a" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M684 538V492" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#s)"/>
+<text x="546" y="516" font-size="11.5" font-weight="400" fill="#59636e" text-anchor="start">PresenceChanged</text>
+<path d="M740 490V536" fill="none" stroke="#1a7f5a" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="748" y="508" font-size="11.5" font-weight="400" fill="#59636e" text-anchor="start">PerceptionObservation</text>
+<text x="748" y="523" font-size="11.5" font-weight="400" fill="#59636e" text-anchor="start">CameraStateChanged</text>
+<rect x="124" y="614" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="134" y="637" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">StateReactions</text>
+<text x="134" y="657" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">on_decision()</text>
+<rect x="324" y="614" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="334" y="637" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">CharacterModel</text>
+<text x="334" y="657" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">suggest_break()</text>
+<rect x="524" y="614" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="534" y="637" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">PerceptionReactions</text>
+<text x="534" y="657" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">greet, camera badge</text>
+<path d="M232 566V612" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#s)"/>
+<path d="M442 566V612" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#s)"/>
+<text x="450" y="592" font-size="11.5" font-weight="400" fill="#59636e" text-anchor="start">context</text>
+<path d="M642 566V612" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#s)"/>
+<path d="M300 642H322" fill="none" stroke="#1a7f5a" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M524 642H502" fill="none" stroke="#1a7f5a" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M146 614V492" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#s)"/>
+<text x="154" y="528" font-size="11.5" font-weight="400" fill="#59636e" text-anchor="start">ack</text>
+<rect x="324" y="706" width="176" height="56" rx="4" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="334" y="729" font-size="13" font-weight="600" fill="#1f2328" text-anchor="start">Overlay, Renderer</text>
+<text x="334" y="749" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">QPainter, 24/60 fps</text>
+<path d="M412 670V704" fill="none" stroke="#1a7f5a" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="12" y="802" width="896" height="34" rx="4" fill="none" stroke="#d0d7de"/>
+<text x="24" y="824" font-size="13" font-weight="700" fill="#1f2328" text-anchor="start">core/</text>
+<text x="76" y="824" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">Lifecycle · config.toml · EventBus.  Qt only in ui/, app.py, single_instance.</text>
+<path d="M12 854H40" fill="none" stroke="#1a7f5a" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="46" y="858" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">publish / data</text>
+<path d="M178 854H206" fill="none" stroke="#59636e" stroke-width="1.5" marker-end="url(#s)"/>
+<text x="212" y="858" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">subscribe / direct call</text>
+<path d="M412 854H440" fill="none" stroke="#1a7f5a" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#a)"/>
+<text x="446" y="858" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">crosses threads</text>
+</g></svg>

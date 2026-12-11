@@ -108,7 +108,9 @@ def test_check_in_at_25_minutes_then_the_break_offer_at_60() -> None:
     check, offer = found
     assert 25 * MIN <= check.timestamp < 25 * MIN + 10
     assert check.topic is Topic.CHECK_IN_ACTIVE
-    assert "active for 25 min" in check.reason and "work" not in check.reason
+    # Categorical in the reason (it is logged); the minutes only in the detail.
+    assert check.reason == "computer in continuous use"
+    assert "active for 25 min" in check.detail and "work" not in check.detail
     assert 60 * MIN <= offer.timestamp < 60 * MIN + 10
     assert offer.topic is Topic.BREAK_SESSION
 

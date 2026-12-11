@@ -78,7 +78,12 @@ class Estimate:
     timestamp: float  # monotonic time of this estimate
     since: float  # monotonic time the current state began
     abstain_reason: str | None = None  # set when the state is unknown/insufficient
-    transition_reason: str | None = None  # why the state last changed
+    # Why the state last changed, in categories only ("insufficient -> elevated
+    # (3 indicators)"): safe to log. Never holds a measurement.
+    transition_reason: str | None = None
+    # The same change with its facts and numbers, for the on-screen
+    # diagnostics only. Never logged.
+    transition_detail: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,13 +131,16 @@ class Topic(Enum):
 @dataclass(frozen=True, slots=True)
 class BehaviourDecision:
     kind: DecisionKind
-    reason: str
+    reason: str  # categorical ("fatigue evidence"): safe to log, never a measurement
     timestamp: float
     # Behaviours that were warranted but held back, and why.
     suppressed: tuple[str, ...] = ()
     # Seconds left on each cooldown that is currently running.
     cooldowns: dict[str, float] = field(default_factory=dict)
     trigger: GreetTrigger | None = None  # set on GREET
+    # The evidence behind ``reason``, with its numbers, for the on-screen
+    # diagnostics only. Never logged.
+    detail: str = ""
     # Proactive decisions are delivery requests (Phase 4): the id the character
     # acknowledges, and which attempt this is (> 1 when retried after "busy").
     request_id: int | None = None

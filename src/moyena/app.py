@@ -36,6 +36,7 @@ from moyena.core.events import (
 )
 from moyena.core.lifecycle import Lifecycle
 from moyena.interpretation.presence import PresenceTracker
+from moyena.perception.isolation.errors import WORKER_LOST_HELP
 from moyena.perception.schema import CameraState
 from moyena.state.activity import ActivitySource
 from moyena.state.events import HumanStateUpdated
@@ -83,6 +84,7 @@ _CAMERA_STATUS = {
     CameraState.RECONNECTING: "reconnecting",
     CameraState.UNAVAILABLE: "unavailable",
     CameraState.PERMISSION_DENIED: "access denied",
+    CameraState.ISOLATION_UNAVAILABLE: "off (privacy isolation could not be set up)",
     CameraState.STOPPING: "turning off",
     CameraState.RELEASE_UNCONFIRMED: "stopping; release not confirmed",
 }
@@ -533,6 +535,8 @@ class MoyenaApp:
         status = _CAMERA_STATUS[p.camera_state]
         if p.enabled and not p.running and p.camera_state is CameraState.DISABLED:
             status = "released while paused or hidden"
+        if p.camera_detail == WORKER_LOST_HELP:
+            status = "off (the isolated face tracking stopped)"
         self.menu.refresh_camera(enabled=p.enabled, status=status)
         policy = self.state.engine.policy
         self.menu.refresh_check_ins(

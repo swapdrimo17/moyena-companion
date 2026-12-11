@@ -41,6 +41,11 @@ An interruption after display is still a delivery and is never retried.
 Dismissal applies the dismiss snooze. Acknowledgements that do not fit the
 request's current status (duplicates, late, unknown ids) are ignored.
 
+Privacy: a decision's ``reason`` (and a request's) is categorical, such as
+"fatigue evidence elevated", and may be logged. The evidence behind it, with
+its measurements, goes only into ``decision.detail`` for the on-screen
+diagnostics, and is never stored in the interaction ledger.
+
 Phase 5C.1, proactive dialogue. The policy still decides whether and when;
 the dialogue catalogue only supplies the words for a request's ``topic``.
 * CHECK_IN (topic CHECK_IN_ACTIVE) once the computer has been in continuous
@@ -191,6 +196,8 @@ class BehaviourPolicy:
         self._reminders_used: tuple[tuple[str, float], int] | None = None  # (episode, count)
         # The inactive stretch that just ended: (start, length, ended at).
         self._resumed: tuple[float, float, float] | None = None
+        # The measured detail behind the open check-in, for the diagnostics only.
+        self._check_in_detail = ""
         self._answered: deque[int] = deque(maxlen=32)  # request ids given feedback
         for req in self.interactions.undelivered():
             self.interactions.record(req.id, InteractionOutcome.CANCELLED, req.created_at, "reset")
@@ -470,6 +477,7 @@ class BehaviourPolicy:
                 if older is not None:
                     self._close(older, InteractionOutcome.CANCELLED, now, "a newer return")
                 self._greeted_absence = episode  # spoken for, delivered or not
+                # How long is measured by the camera: for the diagnostics, not the log.
                 what = (
                     "away"
                     if trigger is GreetTrigger.VISUAL_RETURN
@@ -482,14 +490,21 @@ class BehaviourPolicy:
                 )
                 req = self.interactions.issue(
                     InteractionKind.GREET,
-                    f"user back after {gap / 60:.1f} min {what}",
+                    f"user back after being {what}",
                     ("greet", episode),
                     now,
                     self.config.greet_request_ttl,
                     topic=topic.value,
                 )
                 self._greet_trigger = trigger
-                return self._request(DecisionKind.GREET, req, now, suppressed, trigger)
+                return self._request(
+                    DecisionKind.GREET,
+                    req,
+                    now,
+                    suppressed,
+                    trigger,
+                    detail=f"gone for {gap / 60:.1f} min",
+                )
         retry = self._retry(InteractionKind.GREET, now, blocked, suppressed)
         if retry is not None:
             return self._request(DecisionKind.GREET, retry, now, suppressed, self._greet_trigger)
@@ -508,7 +523,10 @@ class BehaviourPolicy:
             if self._pending(InteractionKind.SUGGEST_BREAK) is not None:
                 retry = self._retry(InteractionKind.SUGGEST_BREAK, now, blocked, suppressed)
                 if retry is not None:
-                    return self._request(DecisionKind.SUGGEST_BREAK, retry, now, suppressed)
+                    detail = self._break_detail(s)
+                    return self._request(
+                        DecisionKind.SUGGEST_BREAK, retry, now, suppressed, detail=detail
+                    )
             elif rem is not None:
                 # The user asked for this one: no cooldown, but every other rule.
                 if now < rem.due:
@@ -529,7 +547,10 @@ class BehaviourPolicy:
                         self.config.break_request_ttl,
                         topic=Topic.BREAK_REMINDER.value,
                     )
-                    return self._request(DecisionKind.SUGGEST_BREAK, req, now, suppressed)
+                    detail = self._break_detail(s)
+                    return self._request(
+                        DecisionKind.SUGGEST_BREAK, req, now, suppressed, detail=detail
+                    )
             elif self._already_offered(episode_key):
                 suppressed.append("break: already suggested for this episode")
             elif blocked:
@@ -551,13 +572,18 @@ class BehaviourPolicy:
                     self.config.break_request_ttl,
                     topic=topic.value,
                 )
-                return self._request(DecisionKind.SUGGEST_BREAK, req, now, suppressed)
+                detail = self._break_detail(s)
+                return self._request(
+                    DecisionKind.SUGGEST_BREAK, req, now, suppressed, detail=detail
+                )
 
         # 4. Phase 5C.1: a check-in after sustained activity, or when input
         #    returns after a long quiet stretch.
         check = self._check_in(s, presence, blocked, cooldowns, suppressed)
         if check is not None:
-            return self._request(DecisionKind.CHECK_IN, check, now, suppressed)
+            return self._request(
+                DecisionKind.CHECK_IN, check, now, suppressed, detail=self._check_in_detail
+            )
         if s.fatigue.state == FatigueEvidence.INSUFFICIENT.value:
             why = "nothing to do (fatigue evidence insufficient)"
         else:
@@ -597,28 +623,40 @@ class BehaviourPolicy:
         good.sort(key=lambda x: x[0] is not GreetTrigger.VISUAL_RETURN)
         return good[0]
 
+    def _break_detail(self, s: HumanState) -> str:
+        """The evidence behind the current break reason, with its numbers.
+        For the on-screen diagnostics only: never logged, never stored."""
+        now = s.timestamp
+        _reason, episode = self._break_reason(s)
+        if episode is None:
+            return ""
+        if episode[0] == "fatigue":
+            f = s.fatigue
+            return f"fatigue evidence elevated for {(now - f.since) / 60:.0f} min: " + "; ".join(
+                f.evidence
+            )
+        return f"active for {self.session_seconds(now) / 60:.0f} min without a break"
+
     def _break_reason(self, s: HumanState) -> tuple[str | None, tuple[str, float] | None]:
+        """The categorical reason (safe to log) and episode key of a break
+        offer warranted now; ``_break_detail`` has the evidence."""
         c = self.config
         now = s.timestamp
         f = s.fatigue
         if f.state == FatigueEvidence.ELEVATED.value and now - f.since >= c.fatigue_min_duration:
-            return (
-                f"fatigue evidence elevated for {(now - f.since) / 60:.0f} min: "
-                + "; ".join(f.evidence),
-                ("fatigue", f.since),
-            )
+            return "fatigue evidence elevated", ("fatigue", f.since)
         session = self.session_seconds(now)
         if c.session_reminder and self._session_start is not None and session >= c.session_limit:
-            return (
-                f"active for {session / 60:.0f} min without a break",
-                ("session", self._session_start),
-            )
+            return "active without a break", ("session", self._session_start)
         return None, None
 
     # -- Phase 5C.1: check-ins ----------------------------------------------
 
-    def _check_in_candidate(self, s: HumanState) -> tuple[Topic, tuple[str, float], str] | None:
-        """The check-in warranted now, before any rule that may hold it back."""
+    def _check_in_candidate(
+        self, s: HumanState
+    ) -> tuple[Topic, tuple[str, float], str, str] | None:
+        """The check-in warranted now, before any rule that may hold it back:
+        its topic, episode, categorical reason and (diagnostics only) detail."""
         c = self.config
         now = s.timestamp
         if self._resumed is not None:
@@ -626,6 +664,7 @@ class BehaviourPolicy:
             return (
                 Topic.CHECK_IN_RESUMED,
                 ("resumed", start),
+                "input again after a long stretch without any",
                 f"input again after {gap / 60:.0f} min without any",
             )
         session = self.session_seconds(now)
@@ -634,6 +673,7 @@ class BehaviourPolicy:
             return (
                 Topic.CHECK_IN_ACTIVE,
                 ("check_in", self._session_start),
+                "computer in continuous use",
                 f"computer active for {session / 60:.0f} min",
             )
         return None
@@ -653,7 +693,7 @@ class BehaviourPolicy:
         found = self._check_in_candidate(s)
         if found is None:
             return None
-        topic, episode, reason = found
+        topic, episode, reason, detail = found
         if topic is Topic.CHECK_IN_RESUMED:
             self._resumed = None  # said or not, this return is handled now
         if self.config.frequency == "off":
@@ -670,6 +710,7 @@ class BehaviourPolicy:
             suppressed.append(f"{name}: computer not active")
         else:
             self._offered_until[episode[0]] = episode[1]  # spoken for
+            self._check_in_detail = detail  # shown with this request's retries too
             return self.interactions.issue(
                 InteractionKind.CHECK_IN,
                 reason,
@@ -792,11 +833,13 @@ class BehaviourPolicy:
         now: float,
         suppressed: list[str],
         trigger: GreetTrigger | None = None,
+        *,
+        detail: str = "",
     ) -> BehaviourDecision:
         reason = req.reason
         if req.attempts > 1:
             reason += f" (attempt {req.attempts} of {self.config.delivery_attempts})"
-        return self._out(kind, reason, now, suppressed, trigger, req)
+        return self._out(kind, reason, now, suppressed, trigger, req, detail=detail)
 
     def _out(  # noqa: PLR0917 (internal)
         self,
@@ -806,6 +849,8 @@ class BehaviourPolicy:
         suppressed: list[str],
         trigger: GreetTrigger | None = None,
         req: InteractionRequest | None = None,
+        *,
+        detail: str = "",
     ) -> BehaviourDecision:
         return BehaviourDecision(
             kind,
@@ -814,6 +859,7 @@ class BehaviourPolicy:
             tuple(suppressed),
             self.cooldowns(now),
             trigger,
+            detail=detail,
             request_id=None if req is None else req.id,
             attempt=0 if req is None else req.attempts,
             topic=Topic(req.topic) if req is not None and req.topic else None,

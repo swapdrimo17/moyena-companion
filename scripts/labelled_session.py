@@ -51,7 +51,7 @@ from moyena.interpretation.presence import PresenceChanged, PresenceTracker
 from moyena.perception.camera import CameraSettings, OpenCVCamera
 from moyena.perception.engine import PerceptionEngine
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
-from moyena.perception.landmarks import MediaPipeFaceLandmarker
+from moyena.perception.isolation.client import IsolatedFaceLandmarker
 from moyena.perception.schema import CameraState
 
 # (time offset in s, spoken word) cues; the label applies to the whole segment.
@@ -333,7 +333,7 @@ def main() -> int:  # noqa: PLR0915 (one linear interactive script)
 
     def make_engine(sink: Sink) -> PerceptionEngine:
         return PerceptionEngine(
-            lambda: OpenCVCamera(cam), lambda: MediaPipeFaceLandmarker(model), sink
+            lambda: OpenCVCamera(cam), lambda: IsolatedFaceLandmarker(model), sink
         )
 
     bus = EventBus()
