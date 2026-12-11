@@ -328,6 +328,9 @@ def test_the_lead_in_is_styled_from_data_never_guessed(qt: QApplication) -> None
     # Beside answers, the page takes a few px more to break at a sentence.
     bubble.present("Psst… 25 minutes already. Still at it?", CHECK_IN, anchor=ANCHOR, areas=[AREA])
     assert bubble.display_text == "Psst… 25 minutes already.\nStill at it?"
+    # No line ends on a small word that leans on the next.
+    bubble.present("Want to pause for a moment?", anchor=ANCHOR, areas=[AREA])
+    assert bubble.display_text == "Want to pause\nfor a moment?"
     # Apostrophes are drawn as a typographer's; the text itself is untouched.
     bubble.present("It's been an hour.", anchor=ANCHOR, areas=[AREA], tone=BubbleTone.BREAK)
     assert bubble.text == "It's been an hour." and "It\u2019s" in bubble.display_text

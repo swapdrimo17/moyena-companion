@@ -50,6 +50,11 @@ _bundled: dict[str, str | None] = {}  # file -> family, loaded once per process
 BOOK_AXES = {"opsz": 24.0, "SOFT": 100.0, "WONK": 1.0}
 
 CLAUSE_ENDS = ".?!…,:"
+SENTENCE_ENDS = ".?!…"
+# Small words that lean on the next one: a line should not end with them
+# ("for / a moment", "Good to / have company").
+_CLINGING = "a an the to for of and or in on at with by from your my our when so as"
+CLINGING = frozenset(_CLINGING.split())
 COMFORTABLE = 230.0  # px: a line longer than this reads slowly
 BRUTE_WORDS = 16  # more words than this: fill lines instead of trying every break
 
@@ -192,8 +197,13 @@ class Lettering:
 
     def _cost(self, lines: Sequence[Sequence[Token]], widths: Sequence[float]) -> float:
         longest = max(widths)
-        cost = sum((longest - w) ** 2 for w in widths[:-1]) * 0.02
-        cost += 140.0 * (len(lines) - 1)  # fewer lines, all else equal
+        # Lines should be even, except a whole short sentence on its own.
+        cost = 0.02 * sum(
+            (longest - w) ** 2
+            for line, w in zip(lines[:-1], widths, strict=False)
+            if line[-1][0][-1] not in SENTENCE_ENDS
+        )
+        cost += 200.0 * (len(lines) - 1)  # fewer lines, all else equal
         cost += max(0.0, longest - COMFORTABLE) * 3.0
         if len(lines) > 1:
             ends = [line[-1][0][-1] in CLAUSE_ENDS for line in lines[:-1]]
@@ -207,6 +217,8 @@ class Lettering:
                     cost -= 120.0 if word[-1] in ",:" else 260.0
                 if word.isdigit():  # keep "25 minutes" together
                     cost += 400.0
+                if word.lower() in CLINGING:
+                    cost += 200.0
         return cost
 
     def _best(
