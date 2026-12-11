@@ -3,7 +3,7 @@
 <p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="media/architecture-dark.svg">
-  <img src="media/architecture-light.svg" width="100%" alt="Moyena runtime by thread: the capture thread fills a one-frame buffer; the inference thread runs frame quality, MediaPipe landmarks, reliability and temporal stages; results cross to the Qt UI thread, where an event bus connects presence, the 1 s state controller and the character.">
+  <img src="media/architecture-light.svg" width="100%" alt="Moyena runtime: the capture thread fills a one-frame buffer; the inference thread runs frame quality, sends each frame over a pipe to MediaPipe in a separate App Sandbox helper process with no network access, then runs reliability and temporal stages; results cross to the Qt UI thread, where an event bus connects presence, the 1 s state controller and the character.">
 </picture>
 </p>
 
