@@ -506,8 +506,9 @@ class DiagnosticsPanel(QWidget):
 
     def _on_state(self, event: HumanStateUpdated) -> None:
         self._last_state = event.output
-        if event.output.transitions:
-            self._last_transition = " | ".join(event.output.transitions)
+        out = event.output
+        if out.transitions:
+            self._last_transition = " | ".join(out.transition_details or out.transitions)
 
     def _reset_baseline(self) -> None:
         if self._state is not None:
@@ -657,7 +658,7 @@ class DiagnosticsPanel(QWidget):
         self._set("fatigue_est", _estimate(st.fatigue))
         self._set("transition", self._last_transition)
         d = out.decision
-        self._set("decision", f"{d.kind.value}: {d.reason}")
+        self._set("decision", f"{d.kind.value}: {d.detail or d.reason}")
         self._set("suppressed", "; ".join(d.suppressed) or "nothing")
         self._set(
             "cooldowns", ", ".join(f"{k} {v:.0f} s" for k, v in d.cooldowns.items()) or "none"

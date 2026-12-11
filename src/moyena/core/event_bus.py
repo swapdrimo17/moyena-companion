@@ -1,9 +1,11 @@
 """Minimal synchronous, typed publish/subscribe bus.
 
 Dispatch is synchronous and happens on the caller's thread. A handler that
-raises is logged and does not stop delivery to other handlers. Background
-components added later should hand events to the UI thread (for example with a
-queued Qt signal) before publishing.
+raises is logged and does not stop delivery to other handlers. The log names
+the handler and the event's type, never the event's contents: perception and
+state events carry biometric measurements. Background components added later
+should hand events to the UI thread (for example with a queued Qt signal)
+before publishing.
 """
 
 from __future__ import annotations
@@ -42,7 +44,16 @@ class EventBus:
             try:
                 handler(event)
             except Exception:
-                log.exception("Event handler %r failed for %r", handler, event)
+                log.exception(
+                    "Event handler %s failed for %s", _name(handler), type(event).__name__
+                )
 
     def handler_count(self, event_type: type[Event]) -> int:
         return len(self._handlers.get(event_type, ()))
+
+
+def _name(handler: Callable[..., object]) -> str:
+    """A handler's qualified name. Not ``repr``: a bound method's repr would
+    include its object's, which may hold measurements."""
+    name = getattr(handler, "__qualname__", None)
+    return name if isinstance(name, str) else type(handler).__qualname__

@@ -3,6 +3,14 @@
 Single-threaded and clock-driven: the owner feeds observations and events as
 they arrive and calls ``tick()`` about once a second. No Qt, no event bus, no
 threads, so it can be replayed deterministically in tests and evaluations.
+
+Privacy: everything the camera contributed (the camera evidence windows and
+the personal baseline) is forgotten as soon as the camera is turned off, so
+no biometric measurement outlives the camera session. Computer-activity
+evidence (idle time) is kept, so time-on-task break offers work with the
+camera off. ``EngineOutput.transitions`` is categorical and safe to log;
+``transition_details`` holds the facts with their numbers for the on-screen
+diagnostics only.
 """
 
 from __future__ import annotations
@@ -35,13 +43,28 @@ class EngineOutput:
     evidence: EvidenceSnapshot
     baseline: BaselineSnapshot
     session_seconds: float
-    transitions: tuple[str, ...]  # dimension changes on this tick, with reasons
+    # Dimension changes on this tick, with categorical reasons only: safe to log.
+    transitions: tuple[str, ...]
+    # The same changes with their facts and numbers: on-screen diagnostics only.
+    transition_details: tuple[str, ...] = ()
 
 
 _CAMERA_SENSOR = {
     CameraState.ACTIVE: SensorStatus.AVAILABLE,
     CameraState.DISABLED: SensorStatus.DISABLED,
 }
+# The camera is off, or on its way off: camera-derived data is forgotten.
+# STARTING and AWAITING_PERMISSION never follow a session that could have
+# measured anything, and RECONNECTING is a short device glitch mid-session.
+_CAMERA_OFF = frozenset(
+    {
+        CameraState.DISABLED,
+        CameraState.STOPPING,
+        CameraState.RELEASE_UNCONFIRMED,
+        CameraState.UNAVAILABLE,
+        CameraState.PERMISSION_DENIED,
+    }
+)
 
 
 class HumanStateEngine:
@@ -84,6 +107,8 @@ class HumanStateEngine:
         self._camera_state = state
         if state is not CameraState.ACTIVE:
             self._obstructed = False
+        if state in _CAMERA_OFF:
+            self.forget_camera_data()
 
     def on_camera_presence(self, presence: Presence) -> None:
         self._camera_presence = presence
@@ -123,6 +148,12 @@ class HumanStateEngine:
     def reset_baseline(self) -> None:
         self.baseline.reset()
 
+    def forget_camera_data(self) -> None:
+        """Drop every camera-derived measurement held in memory: the camera
+        evidence windows and the personal baseline. Activity evidence stays."""
+        self.evidence.clear_camera()
+        self.baseline.reset()
+
     # -- output --------------------------------------------------------------
 
     def sensors(self) -> SensorReport:
@@ -159,9 +190,10 @@ class HumanStateEngine:
         )
         elevated = state.fatigue.state == "elevated"
         self.baseline.hold = "fatigue evidence elevated" if elevated else None
-        transitions = []
+        transitions, details = [], []
         if self._slept_note is not None:
-            transitions.append(self._slept_note)
+            transitions.append(self._slept_note)  # computer sleep, not a measurement
+            details.append(self._slept_note)
             self._slept_note = None
         prev = self._previous
         if prev is not None:
@@ -174,8 +206,9 @@ class HumanStateEngine:
                 pairs.append((prev.computer, state.computer))
             for old, new in pairs:
                 if old.state != new.state:
-                    why = new.transition_reason or f"{old.state} -> {new.state}"
-                    transitions.append(f"{new.dimension}: {why}")
+                    change = f"{old.state} -> {new.state}"
+                    transitions.append(f"{new.dimension}: {new.transition_reason or change}")
+                    details.append(f"{new.dimension}: {new.transition_detail or change}")
         self._previous = state
         decision = self.policy.decide(state)
         return EngineOutput(
@@ -185,4 +218,5 @@ class HumanStateEngine:
             baseline=baseline,
             session_seconds=self.policy.session_seconds(now),
             transitions=tuple(transitions),
+            transition_details=tuple(details),
         )
