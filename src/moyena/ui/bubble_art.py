@@ -529,8 +529,8 @@ DUSK = _c(70, 60, 104)  # on the night page, a pale sky is dimmed towards this
 def _sky(p: QPainter, top: QColor, bottom: QColor, dark: bool) -> None:
     g = QLinearGradient(0, -16, 0, 16)
     dim = dark and top.lightness() > 150  # a night sky is already dark
-    g.setColorAt(0.0, mix(top, DUSK, 0.3) if dim else top)
-    g.setColorAt(1.0, mix(bottom, DUSK, 0.3) if dim else bottom)
+    g.setColorAt(0.0, mix(top, DUSK, 0.22) if dim else top)
+    g.setColorAt(1.0, mix(bottom, DUSK, 0.22) if dim else bottom)
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(g)
     p.drawRect(QRectF(-17, -17, 34, 34))

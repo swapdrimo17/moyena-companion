@@ -408,10 +408,10 @@ def pictures_sheet(scale: float) -> QImage:
 
 REFERENCE_SCENES = (
     # (case, panel size, Moyena's window, backdrop, dark bubble)
-    (1, (560, 210), (34, 70), "concept light", False),
-    (0, (420, 210), (290, 70), "concept light", False),
+    (1, (610, 210), (30, 70), "concept light", False),
+    (0, (390, 210), (270, 70), "concept light", False),
     (3, (420, 210), (40, 70), "dark desktop", True),
-    (2, (560, 210), (440, 70), "dark desktop", True),
+    (2, (580, 210), (460, 70), "dark desktop", True),
 )
 
 
