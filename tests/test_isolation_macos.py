@@ -98,9 +98,13 @@ def test_the_self_check_passes_only_inside_the_sandbox(helper: Helper) -> None:
     code = (
         "from moyena.perception.isolation import selfcheck\n"
         "report, _ = selfcheck.run(0, 0)\n"
-        "print(report.isolated, {p.detail for p in report.probes if p.name != 'dns'})"
-    )
-    assert run(helper, code) == "True {'EPERM'}"
+        "print(report.isolated, {p.detail for p in report.probes if p.name not in LOCAL})\n"
+        "print(*(p.detail for p in report.probes if p.name in LOCAL), sep='; ')"
+    ).replace("LOCAL", "('dns', 'unix_sockets')")
+    direct, local = run(helper, code).splitlines()
+    assert direct == "True {'EPERM'}"
+    # The resolver's socket is there but refused; the others do not exist on macOS.
+    assert local == "EAI_NONAME; mDNSResponder EPERM; ENOENT, EPERM"
     assert run(helper, code, sandboxed=False).startswith("False")
 
 

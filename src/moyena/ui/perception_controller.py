@@ -26,7 +26,10 @@ Rules enforced here:
   (``IsolatedFaceLandmarker``). If that cannot be set up or verified, the
   state is ISOLATION_UNAVAILABLE and the camera is never opened. It is not
   retried on resume or show, only when the user turns the camera off and on
-  again; the rest of the companion carries on without the camera.
+  again; the rest of the companion carries on without the camera. The engine
+  keeps the failure too, and it is read when the session is concluded, so a
+  failure whose state change was dropped (the session was already stopping) or
+  overtaken by RELEASE_UNCONFIRMED still keeps the camera off.
 """
 
 from __future__ import annotations
@@ -133,6 +136,10 @@ class PerceptionController(QObject):
         self._awaiting_permission = False
         # Set when isolation failed; cleared only by the user turning the camera off.
         self._isolation_failure: str | None = None
+        # Counts the user's "off" choices. A session's isolation failure counts
+        # only if the user has not turned the camera off since it started.
+        self._off_choices = 0
+        self._session_off_choices = 0
         self._enabled = False
         self._engine: PerceptionEngine | None = None
         self._generation = 0
@@ -224,6 +231,7 @@ class PerceptionController(QObject):
         self._enabled = enabled
         if not enabled:
             self._isolation_failure = None  # the next explicit "on" may try again
+            self._off_choices += 1
         log.info("Perception %s by user", "enabled" if enabled else "disabled")
         self._reconcile()
 
@@ -269,6 +277,7 @@ class PerceptionController(QObject):
         if self._retiring is not None:
             # One session at a time. _conclude_retirement() reconciles again
             # once the old workers have exited and released the camera.
+            self._note_isolation_failure(self._retiring)
             log.info("Camera start deferred: the previous session is still stopping")
             return
         if self._needs_model_file and not self.model_available:
@@ -283,6 +292,7 @@ class PerceptionController(QObject):
         if not self._camera_permitted():
             return
         self._generation += 1
+        self._session_off_choices = self._off_choices
         self._last_stats = None
         engine = PerceptionEngine(
             self._camera_factory,
@@ -393,10 +403,19 @@ class PerceptionController(QObject):
         )
         self._reaper.start()
 
+    def _note_isolation_failure(self, engine: PerceptionEngine) -> None:
+        """Keep the camera off after an isolation failure, even if its state
+        change never reached the UI thread, unless the user has turned the
+        camera off since that session started."""
+        failure = engine.isolation_failure
+        if failure is not None and self._session_off_choices == self._off_choices:
+            self._isolation_failure = failure
+
     def _conclude_retirement(self, final: bool = False) -> None:
         engine = self._retiring
         if engine is None:
             return
+        self._note_isolation_failure(engine)
         if self._camera_state is CameraState.RELEASE_UNCONFIRMED:
             clean = engine.reap()
             if clean:

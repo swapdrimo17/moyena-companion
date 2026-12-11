@@ -18,10 +18,13 @@ thread):
 Any failure kills the worker, reaps it, and raises IsolationUnavailable. There
 is no code path that runs MediaPipe in the app process instead.
 
-``detect`` is bounded (2 s by default) and ``close`` sends QUIT, waits 1 s,
-then kills the worker's process group and reaps it, so no zombie or helper
-outlives it. After any failure the instance is dead: every later call raises
-IsolatedWorkerLost. The engine then turns camera perception off.
+``detect`` is bounded: 2 s by default, 5 s for the first frame (the worker
+warms MediaPipe up on a blank image before READY, but a first frame of another
+size can still cost extra setup). ``close`` sends QUIT, waits 1 s for the
+worker to exit without reaping it, then kills the worker's process group (only
+while it is unreaped, so its pid cannot have been reused) and reaps it, so no
+zombie or helper outlives it. After any failure the instance is dead: every
+later call raises IsolatedWorkerLost. The engine then turns camera perception off.
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -136,6 +140,7 @@ class IsolatedFaceLandmarker:
         handshake_timeout: float = 10.0,
         ready_timeout: float = 15.0,
         detect_timeout: float = 2.0,
+        first_detect_timeout: float = 5.0,
         close_timeout: float = 1.0,
         test_extractor: str | None = None,
     ) -> None:
@@ -144,6 +149,8 @@ class IsolatedFaceLandmarker:
         if not model_path.is_file():
             raise ModelMissingError(f"Face landmarker model not found at {model_path}")
         self._detect_timeout = detect_timeout
+        self._first_detect_timeout = max(first_detect_timeout, detect_timeout)
+        self._detected_once = False
         self._close_timeout = close_timeout
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
@@ -261,13 +268,15 @@ class IsolatedFaceLandmarker:
                 raise ValueError(str(exc)) from None
             height, width = int(image_bgr.shape[0]), int(image_bgr.shape[1])
             began = time.monotonic()
-            deadline = began + self._detect_timeout
+            timeout = self._detect_timeout if self._detected_once else self._first_detect_timeout
+            deadline = began + timeout
             try:
                 protocol.write_message(self._to_worker, MessageType.FRAME, parts, deadline)
                 kind, payload = self._reader.read({MessageType.RESULT, MessageType.ERROR}, deadline)
                 if kind is MessageType.ERROR:
                     raise IsolatedWorkerLost(f"worker error: {protocol.decode_error(payload)}")
                 result = protocol.decode_result(payload, width, height)
+                self._detected_once = True
                 self._timings.append(time.monotonic() - began)
                 return result
             except IsolatedWorkerLost:
@@ -290,9 +299,7 @@ class IsolatedFaceLandmarker:
                     self._to_worker, MessageType.QUIT, (), time.monotonic() + 0.2
                 )
             self._close_pipes(proc)
-            try:
-                proc.wait(self._close_timeout)
-            except subprocess.TimeoutExpired:
+            if not _exited(proc, self._close_timeout):
                 log.warning("Isolated worker did not quit in time; killing it")
             self._terminate_locked()
 
@@ -311,10 +318,14 @@ class IsolatedFaceLandmarker:
         proc, self._proc = self._proc, None
         if proc is None:
             return
-        # The group id is the worker's pid (start_new_session). After a polite quit
-        # the worker is already reaped, and this ends anything left in its group.
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        # The group id is the worker's pid (start_new_session). Signalled only
+        # while the worker is not reaped: until then (running or a zombie) its pid
+        # cannot be reused, so this can only reach the worker's own group. After
+        # a polite quit the worker is a zombie here, and this ends anything left
+        # in its group.
+        if proc.returncode is None:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
         self._close_pipes(proc)
         try:
             proc.wait(2.0)
@@ -327,6 +338,46 @@ class IsolatedFaceLandmarker:
             if stream is not None:
                 with contextlib.suppress(OSError):
                     stream.close()
+
+
+def _exited(proc: subprocess.Popen[bytes], timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for the worker to exit, without reaping it:
+    it stays a zombie, so its pid and group id stay reserved for the ``killpg``
+    that follows."""
+    if sys.platform == "darwin":
+        # No os.waitid on macOS before Python 3.13; kqueue sees the exit without
+        # reaping. A process that already exited cannot be registered (ESRCH).
+        import select  # noqa: PLC0415
+
+        queue = select.kqueue()
+        try:
+            exit_event = select.kevent(
+                proc.pid,
+                filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                fflags=select.KQ_NOTE_EXIT,
+            )
+            try:
+                queue.control([exit_event], 0, 0)
+            except ProcessLookupError:
+                return True
+            return bool(queue.control(None, 1, timeout))
+        finally:
+            queue.close()
+    else:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+                if os.waitid(os.P_PID, proc.pid, flags) is not None:
+                    return True
+            except ChildProcessError:
+                # Reaped elsewhere: poll() records that, so no killpg follows.
+                proc.poll()
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
 
 
 def describe(handshake: protocol.Handshake | None) -> Mapping[str, str]:

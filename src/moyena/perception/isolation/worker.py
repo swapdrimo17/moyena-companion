@@ -10,7 +10,8 @@ before this interpreter started. In order:
 3. Wait for the app's START, which carries the model and is sent only after the
    app checked the handshake and its own probes. QUIT or end of input: exit.
 4. Check that no connection reached the worker's listeners, close them, check
-   that no socket descriptor is open, then load MediaPipe. Give up
+   that no socket descriptor is open, then load MediaPipe and warm it up on a
+   blank image (one-time setup must not eat the first frame's deadline). Give up
    ordinary file writes and (on macOS) starting processes, for good, and send READY.
 5. Answer each FRAME with a RESULT until QUIT or end of input (the app closed
    the pipe or died).
@@ -204,7 +205,22 @@ def _make_extractor(args: argparse.Namespace, model: bytes) -> LandmarkExtractor
     from moyena.perception.landmarks import MediaPipeFaceLandmarker  # noqa: PLC0415
 
     MediaPipeFaceLandmarker.allow_in_isolated_worker()
-    return MediaPipeFaceLandmarker(model)
+    landmarker = MediaPipeFaceLandmarker(model)
+    warm_up(landmarker)
+    return landmarker
+
+
+WARM_UP_SHAPE = (480, 640, 3)  # the default capture size
+
+
+def warm_up(extractor: LandmarkExtractor) -> None:
+    """Run one inference on a blank image before READY, so MediaPipe's one-time
+    setup does not count against the app's deadline for the first real frame.
+    Never a camera frame: the worker has none yet. Timestamp 0 comes before any
+    real frame's, as VIDEO mode requires."""
+    import numpy as np  # noqa: PLC0415
+
+    extractor.detect(np.zeros(WARM_UP_SHAPE, dtype=np.uint8), 0)
 
 
 class _TestExtractor:

@@ -167,18 +167,27 @@ def test_disconnection_invalidates_then_reconnects() -> None:
     # Frames 0-19 arrive, then the device goes quiet for 5 reads, then recovers.
     cam = FakeCamera(reads=lambda n: not 20 <= n < 25)
     engine, _, _, sink = make(cam)
+
+    def recovered() -> bool:
+        # Individual MISSING_FRAME items share the newest-frame slot with real
+        # frames and can be overwritten before inference takes them (by design:
+        # the buffer never queues). The camera-lost flag is sticky, so
+        # CAMERA_UNAVAILABLE is guaranteed; MISSING_FRAME delivery is tested
+        # deterministically in test_frame_buffer.py.
+        statuses = sink.statuses()
+        if ObservationStatus.CAMERA_UNAVAILABLE not in statuses:
+            return False
+        lost = statuses.index(ObservationStatus.CAMERA_UNAVAILABLE)
+        return ObservationStatus.VALID in statuses[lost:]
+
     engine.start()
+    # Wait for what is checked, not for a proxy: inference can lag behind the
+    # camera, so the newest status may still be a VALID from before the loss
+    # when the camera already reports ACTIVE again.
     wait_for(lambda: cam.open_calls >= 2 and engine.state is CameraState.ACTIVE)
-    wait_for(lambda: sink.statuses()[-1] is ObservationStatus.VALID)
+    wait_for(recovered)
     engine.stop()
-    statuses = sink.statuses()
-    # Individual MISSING_FRAME items share the newest-frame slot with real
-    # frames and can be overwritten before inference takes them (by design:
-    # the buffer never queues). The camera-lost flag is sticky, so
-    # CAMERA_UNAVAILABLE is guaranteed; MISSING_FRAME delivery is tested
-    # deterministically in test_frame_buffer.py.
-    lost = statuses.index(ObservationStatus.CAMERA_UNAVAILABLE)
-    assert ObservationStatus.VALID in statuses[lost:]
+    assert recovered()
     assert CameraState.RECONNECTING in sink.states
     assert engine.stats().reconnects == 1
     assert cam.release_calls == 2  # once at the disconnection, once at stop

@@ -19,6 +19,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from moyena.perception import landmarks
 from moyena.perception.isolation import (
     IsolatedWorkerLost,
     IsolationUnavailable,
@@ -26,6 +27,7 @@ from moyena.perception.isolation import (
     selfcheck,
     worker,
 )
+from moyena.perception.isolation import launcher as launcher_module
 from moyena.perception.isolation.client import IsolatedFaceLandmarker
 from moyena.perception.isolation.launcher import (
     LinuxNetnsLauncher,
@@ -220,9 +222,53 @@ def test_launcher_selection() -> None:
         assert isinstance(chosen, MacAppSandboxLauncher)
     elif sys.platform.startswith("linux") and LinuxNetnsLauncher().available():
         assert isinstance(chosen, LinuxNetnsLauncher)
-    argv = LinuxNetnsLauncher("/usr/bin/unshare").command(["--probe-port4", "1"])[0]
-    assert argv[:5] == ["/usr/bin/unshare", "--user", "--map-root-user", "--net", "--"]
+    launcher = LinuxNetnsLauncher("/usr/bin/unshare", "/usr/bin/mount")
+    argv = launcher.command(["--probe-port4", "1"])[0]
+    assert argv[:8] == [
+        "/usr/bin/unshare",
+        "--user",
+        "--map-root-user",
+        "--net",
+        "--mount",
+        "--propagation",
+        "private",
+        "--",
+    ]
     assert argv[-2:] == ["--probe-port4", "1"] and "-I" in argv
+
+
+def test_the_linux_launcher_hides_socket_folders_outermost_first(tmp_path: Path) -> None:
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    hidden = launcher_module.hidden_dirs({"XDG_RUNTIME_DIR": str(runtime)})
+    assert hidden == sorted(set(hidden), key=hidden.index)  # no duplicates
+    for i, folder in enumerate(hidden):  # none inside an earlier one
+        assert not any(launcher_module._within(folder, h) for h in hidden[:i])
+    real = os.path.realpath(runtime)  # itself, unless a folder above covers it
+    assert sum(launcher_module._within(real, h) for h in hidden) == 1
+    assert os.path.realpath("/var/run") in hidden or not Path("/var/run").is_dir()
+    assert launcher_module.hidden_dirs({"XDG_RUNTIME_DIR": "relative"}) == (
+        launcher_module.hidden_dirs({})
+    )
+
+
+def test_the_linux_launcher_refuses_a_python_it_would_hide(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(launcher_module, "hidden_dirs", lambda: ["/tmp"])
+    monkeypatch.setattr(launcher_module, "worker_needs", lambda: ["/tmp/venv"])
+    with pytest.raises(IsolationUnavailable, match="hidden from it"):
+        LinuxNetnsLauncher("/usr/bin/unshare", "/usr/bin/mount").command([])
+
+
+def test_the_linux_launcher_uses_absolute_programs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", "/nowhere")
+    launcher = LinuxNetnsLauncher()
+    if launcher.available():
+        argv = launcher.wrap(["/bin/true"])
+        assert argv[0] in launcher_module.UNSHARE_CANDIDATES
+        assert argv[8] == launcher_module.SHELL
+        assert argv[12] in launcher_module.MOUNT_CANDIDATES
 
 
 # -- failures during a session -------------------------------------------------
@@ -250,12 +296,51 @@ def test_malformed_result_kills_the_worker(model: Path, tmp_path: Path) -> None:
 
 def test_hung_worker_detect_is_bounded(model: Path, tmp_path: Path) -> None:
     launcher = fake("forged-hang", tmp_path)
-    lm = IsolatedFaceLandmarker(model, launcher=launcher, detect_timeout=0.3)
+    lm = IsolatedFaceLandmarker(
+        model, launcher=launcher, detect_timeout=0.3, first_detect_timeout=0.3
+    )
     start = time.monotonic()
     with pytest.raises(IsolatedWorkerLost):
         lm.detect(FRAME, 0)
     assert time.monotonic() - start < 2.0
     assert process_gone(launcher.pid())
+
+
+def test_the_first_frame_has_a_longer_but_bounded_deadline(model: Path, tmp_path: Path) -> None:
+    launcher = fake("forged-slow-first", tmp_path)
+    lm = IsolatedFaceLandmarker(
+        model, launcher=launcher, detect_timeout=0.3, first_detect_timeout=3.0
+    )
+    lm.detect(FRAME, 0)  # 0.8 s: within the first frame's deadline
+    lm.detect(FRAME, 33)
+    start = time.monotonic()
+    with pytest.raises(IsolatedWorkerLost):
+        lm.detect(FRAME, 66)  # 0.8 s again: later frames get the usual deadline
+    assert time.monotonic() - start < 2.0
+    assert process_gone(launcher.pid())
+
+
+def test_mediapipe_is_warmed_up_on_a_blank_image_before_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[tuple[int, ...], int, int]] = []
+
+    class Recording:
+        @classmethod
+        def allow_in_isolated_worker(cls) -> None:
+            pass
+
+        def __init__(self, model: bytes) -> None:
+            pass
+
+        def detect(self, image: np.ndarray, timestamp_ms: int) -> object:
+            calls.append((image.shape, int(image.max()), timestamp_ms))
+            return None
+
+    monkeypatch.setattr(landmarks, "MediaPipeFaceLandmarker", Recording)
+    args = worker.parse_args(["--probe-port4", "0", "--probe-port6", "0"])
+    worker._make_extractor(args, b"model")
+    assert calls == [((480, 640, 3), 0, 0)]  # blank, and before any real timestamp
 
 
 def test_bad_frames_are_refused_without_killing_the_worker(model: Path, tmp_path: Path) -> None:
@@ -281,6 +366,34 @@ def test_close_kills_a_worker_that_ignores_quit_and_its_helpers(
     assert process_gone(launcher.pid())
     assert wait_gone(helper)  # same process group: killed with it
     lm.close()  # idempotent
+
+
+def test_a_worker_that_quits_still_has_its_group_ended(model: Path, tmp_path: Path) -> None:
+    """The worker is waited for without being reaped, so its group can still be
+    signalled safely after it quit."""
+    launcher = fake("forged-quit-leaves-helper", tmp_path)
+    lm = IsolatedFaceLandmarker(model, launcher=launcher, close_timeout=2.0)
+    lm.detect(FRAME, 0)
+    helper = int(Path(f"{launcher.pidfile}.helper").read_text(encoding="ascii"))
+    lm.close()
+    assert process_gone(launcher.pid())
+    assert wait_gone(helper)
+
+
+def test_a_reaped_worker_is_never_signalled(
+    model: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once reaped, the worker's pid may belong to another process."""
+    lm = IsolatedFaceLandmarker(model, launcher=fake("forged-crash-after-one", tmp_path))
+    lm.detect(FRAME, 0)
+    proc = lm._proc
+    assert proc is not None
+    proc.wait(5.0)  # reaped before the client cleans up
+    signalled: list[int] = []
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: signalled.append(pid))
+    lm.close()
+    assert signalled == []
+    assert not lm.running
 
 
 # -- the real worker, really isolated -------------------------------------------
@@ -332,7 +445,11 @@ def test_inherited_socket_in_a_namespace_is_refused(model: Path, tmp_path: Path)
 @pytest.mark.parametrize(("spec", "timeout"), [("crash", 2.0), ("hang", 0.4)])
 def test_real_worker_crash_or_hang_is_contained(model: Path, spec: str, timeout: float) -> None:
     lm = IsolatedFaceLandmarker(
-        model, launcher=real_launcher(), test_extractor=spec, detect_timeout=timeout
+        model,
+        launcher=real_launcher(),
+        test_extractor=spec,
+        detect_timeout=timeout,
+        first_detect_timeout=timeout,
     )
     pid = lm.worker_pid
     assert pid is not None
