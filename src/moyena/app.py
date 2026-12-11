@@ -132,6 +132,7 @@ class MoyenaApp:
             config_mod.model_path(settings),
             camera_factory=camera_factory,
             extractor_factory=extractor_factory,
+            absence_confirmed=lambda: self.presence.absence_confirmed,
         )
         self.presence = PresenceTracker(self.bus)
         self.presence.attach()

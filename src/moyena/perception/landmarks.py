@@ -36,6 +36,16 @@ class MediaPipeOutsideWorkerError(RuntimeError):
     pass
 
 
+def to_rgb(image_bgr: Frame) -> Frame:
+    """A contiguous copy with the channels reversed. OpenCV does it in a tenth of
+    the CPU time of NumPy's ``[:, :, ::-1]``. MediaPipe itself imports cv2, so in
+    the worker it is always there and loaded by the time this runs."""
+    import cv2  # noqa: PLC0415  (never at module load: the worker imports it after its self-check)
+
+    rgb: Frame = np.asarray(cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB), dtype=np.uint8)
+    return rgb
+
+
 class MediaPipeFaceLandmarker:
     """MediaPipe Face Landmarker in VIDEO mode, on the CPU. Only for use inside
     the isolated perception worker (``moyena.perception.isolation.worker``).
@@ -81,8 +91,7 @@ class MediaPipeFaceLandmarker:
     def detect(self, image_bgr: Frame, timestamp_ms: int) -> LandmarkResult:
         ts = max(timestamp_ms, self._last_ts + 1)
         self._last_ts = ts
-        rgb = np.ascontiguousarray(image_bgr[:, :, ::-1])
-        image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
+        image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=to_rgb(image_bgr))
         result = self._landmarker.detect_for_video(image, ts)
         matrices = list(result.facial_transformation_matrixes or [])
         faces = []

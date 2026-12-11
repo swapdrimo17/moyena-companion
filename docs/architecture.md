@@ -181,6 +181,18 @@ The user's on/off choice is kept across pause and hide; the camera itself is
 always released while paused or hidden and reopened on resume. The camera is
 never turned on from the config file.
 
+### Fewer frames while nobody is there
+
+The model normally sees up to `process_fps` (30) frames per second. Once the
+presence logic has confirmed an absence (no face for 3 s in a row), it sees only
+`away_fps` (5); the camera keeps capturing and the frames in between are counted
+as skipped. The first result with a face, or any other result than "no face",
+restores the full rate on the inference thread itself, before the next frame. It
+stays there until the absence is confirmed again. The model is never slowed at
+start-up, while presence is unknown or while a face is visible: blinks come
+without warning. A return is noticed up to about 0.2 s later than at the full
+rate, plus 0.2 s for every look in which the model misses the face.
+
 ### MediaPipe runs in a network-isolated process
 
 MediaPipe's wheel uploads usage metrics and has no switch to stop it, so the

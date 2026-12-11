@@ -218,6 +218,40 @@ def test_tracking_loss_publishes_unknown_states_not_old_values(rig: Rig) -> None
     assert rig.app.model.awareness is Awareness.USER_AWAY
 
 
+def test_confirmed_absence_slows_the_model_and_a_face_restores_it(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, read_delay=0.04)  # 25 fps: below process_fps, so that skips nothing
+    try:
+        face = True
+        rig.script = lambda _n: result(make_face()) if face else result()
+        rig.app.presence.absent_after = 1.0
+
+        def skipped() -> int:
+            stats = rig.controller.stats()
+            assert stats is not None
+            return stats.frames_skipped
+
+        rig.enable_and_wait_present()
+        face = False
+        pump(lambda: rig.observations[-1].status is ObservationStatus.NO_FACE)
+        # Nothing is skipped before absence is confirmed.
+        seen: list[tuple[Presence, int]] = []
+        rig.app.bus.subscribe(
+            PerceptionObservation, lambda _o: seen.append((rig.app.presence.state, skipped()))
+        )
+        pump(lambda: rig.app.presence.state is Presence.ABSENT)
+        assert {n for p, n in seen if p is not Presence.ABSENT} == {0}
+        pump(lambda: skipped() >= 30)  # more than 1 s at the low rate
+        assert rig.app.presence.state is Presence.ABSENT
+        assert ObservationStatus.STALE not in {o.status for o in rig.observations}
+        face = True
+        pump(lambda: rig.observations[-1].is_valid)
+        before = skipped()
+        pump(lambda: rig.app.presence.state is Presence.PRESENT)
+        assert skipped() == before
+    finally:
+        rig.app.lifecycle.stop()
+
+
 def test_quit_releases_camera_and_joins_workers(rig: Rig) -> None:
     rig.enable_and_wait_present()
     rig.app.lifecycle.stop()

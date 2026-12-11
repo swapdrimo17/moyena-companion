@@ -64,6 +64,26 @@ def test_absent_needs_three_seconds_and_brief_gaps_do_not_flicker(bus: EventBus)
     assert currents == [Presence.UNKNOWN, Presence.PRESENT, Presence.ABSENT]
 
 
+def test_absence_is_confirmed_only_by_an_unbroken_run_without_a_face(bus: EventBus) -> None:
+    """``absence_confirmed`` allows a lower frame rate, so one face must end it
+    at once, long before PRESENT, and ABSENT alone must not bring it back."""
+    tracker = active_tracker(bus)
+    assert not tracker.absence_confirmed
+    t = feed(tracker, S.NO_FACE, 0.0, 2.9)
+    assert not tracker.absence_confirmed  # still unknown
+    t = feed(tracker, S.NO_FACE, t, 0.2)
+    assert tracker.absence_confirmed
+    for interruption in (S.VALID, S.POOR_TRACKING, S.MULTIPLE_FACES, S.LOW_LIGHT, S.STALE):
+        tracker.on_observation(obs(interruption, t))
+        assert tracker.state is Presence.ABSENT and not tracker.absence_confirmed
+        t = feed(tracker, S.NO_FACE, t + DT, 2.9)
+        assert tracker.state is Presence.ABSENT and not tracker.absence_confirmed
+        t = feed(tracker, S.NO_FACE, t, 0.2)
+        assert tracker.absence_confirmed
+    tracker.on_camera_state(CameraStateChanged(CameraState.ACTIVE, CameraState.RECONNECTING))
+    assert not tracker.absence_confirmed
+
+
 def test_poor_tracking_and_multiple_faces_still_mean_someone_is_there(bus: EventBus) -> None:
     tracker = active_tracker(bus)
     t = feed(tracker, S.POOR_TRACKING, 0.0, 0.6)
