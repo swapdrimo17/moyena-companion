@@ -29,7 +29,7 @@ from moyena.interpretation.presence import PresenceChanged, PresenceTracker
 from moyena.perception.camera import CameraSettings, OpenCVCamera
 from moyena.perception.engine import PerceptionEngine
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
-from moyena.perception.landmarks import MediaPipeFaceLandmarker
+from moyena.perception.isolation.client import IsolatedFaceLandmarker
 from moyena.perception.schema import CameraState
 
 
@@ -191,7 +191,7 @@ def main() -> int:  # noqa: PLR0915 (one linear interactive script)
         settings.camera_index, settings.capture_width, settings.capture_height, settings.capture_fps
     )
     engine = PerceptionEngine(
-        lambda: OpenCVCamera(cam), lambda: MediaPipeFaceLandmarker(model), sink
+        lambda: OpenCVCamera(cam), lambda: IsolatedFaceLandmarker(model), sink
     )
     results: dict[str, Any] = {}
     engine.start()

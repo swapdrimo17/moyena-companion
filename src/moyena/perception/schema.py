@@ -25,6 +25,10 @@ class CameraState(Enum):
     RECONNECTING = "reconnecting"  # device lost; retrying with backoff
     UNAVAILABLE = "unavailable"  # no device, or it could not be opened
     PERMISSION_DENIED = "permission_denied"  # macOS camera access refused
+    # The network-isolated perception process could not be set up, verified or
+    # kept running. Camera perception stays off until the user turns it off
+    # and on again; MediaPipe never runs unisolated instead.
+    ISOLATION_UNAVAILABLE = "isolation_unavailable"
     # Stop was requested and the workers are exiting. The camera may still be
     # physically on, so this is never shown as "off".
     STOPPING = "stopping"

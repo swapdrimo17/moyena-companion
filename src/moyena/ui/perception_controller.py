@@ -22,6 +22,11 @@ Rules enforced here:
 * If stopping cannot confirm that the camera was released (a worker missed its
   deadline), the state is RELEASE_UNCONFIRMED, not DISABLED, and the camera
   cannot be restarted until a reaper timer sees the old workers exit.
+* MediaPipe runs only in a network-isolated worker process
+  (``IsolatedFaceLandmarker``). If that cannot be set up or verified, the
+  state is ISOLATION_UNAVAILABLE and the camera is never opened. It is not
+  retried on resume or show, only when the user turns the camera off and on
+  again; the rest of the companion carries on without the camera.
 """
 
 from __future__ import annotations
@@ -41,7 +46,8 @@ from moyena.core.lifecycle import Lifecycle
 from moyena.perception.camera import CameraSettings, CameraSource, OpenCVCamera
 from moyena.perception.engine import EngineConfig, EngineStats, PerceptionEngine
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
-from moyena.perception.landmarks import LandmarkExtractor, MediaPipeFaceLandmarker
+from moyena.perception.isolation.client import IsolatedFaceLandmarker
+from moyena.perception.landmarks import LandmarkExtractor
 from moyena.perception.macos_camera import (
     CameraAuthorization,
     camera_authorization,
@@ -117,7 +123,7 @@ class PerceptionController(QObject):
         self._camera_factory = camera_factory or (lambda: OpenCVCamera(cam))
         # The real model must exist before the camera is opened at all.
         self._needs_model_file = extractor_factory is None
-        self._extractor_factory = extractor_factory or (lambda: MediaPipeFaceLandmarker(model_path))
+        self._extractor_factory = extractor_factory or (lambda: IsolatedFaceLandmarker(model_path))
         # Fake cameras in tests need no OS permission unless a test supplies one.
         real_camera = camera_factory is None
         self._authorization: AuthorizationCheck = authorization or (
@@ -125,6 +131,8 @@ class PerceptionController(QObject):
         )
         self._request_access: AccessRequest = request_access or request_camera_access
         self._awaiting_permission = False
+        # Set when isolation failed; cleared only by the user turning the camera off.
+        self._isolation_failure: str | None = None
         self._enabled = False
         self._engine: PerceptionEngine | None = None
         self._generation = 0
@@ -213,6 +221,8 @@ class PerceptionController(QObject):
         if enabled == self._enabled:
             return
         self._enabled = enabled
+        if not enabled:
+            self._isolation_failure = None  # the next explicit "on" may try again
         log.info("Perception %s by user", "enabled" if enabled else "disabled")
         self._reconcile()
 
@@ -265,6 +275,9 @@ class PerceptionController(QObject):
             self._report_unavailable(
                 CameraState.UNAVAILABLE, "face model not installed; run scripts/fetch_model.py"
             )
+            return
+        if self._isolation_failure is not None:
+            self._report_unavailable(CameraState.ISOLATION_UNAVAILABLE, self._isolation_failure)
             return
         if not self._camera_permitted():
             return
@@ -463,6 +476,8 @@ class PerceptionController(QObject):
         assert isinstance(event, CameraStateChanged)
         if event.current is CameraState.DISABLED:
             return  # only the controller itself declares the camera disabled
+        if event.current is CameraState.ISOLATION_UNAVAILABLE:
+            self._isolation_failure = event.detail
         self._set_camera_state(event)
         if event.current is not CameraState.ACTIVE:
             # Measurements from before the problem must not be reused.

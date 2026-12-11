@@ -1,14 +1,18 @@
 """Landmark extraction behind a small interface, with a MediaPipe implementation.
 
-MediaPipe is imported lazily inside ``MediaPipeFaceLandmarker`` so the rest of
-the app (and the test suite) does not load it unless perception is switched on.
+MediaPipe uploads usage metrics and cannot be told not to, so it never runs in
+the app process. The app uses ``isolation.client.IsolatedFaceLandmarker``,
+which runs ``MediaPipeFaceLandmarker`` in a network-isolated worker process.
+``MediaPipeFaceLandmarker`` refuses to start unless that worker has passed its
+network self-check and called ``allow_in_isolated_worker()``; MediaPipe is
+imported only after that, inside the constructor.
 """
 
 from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, ClassVar, Protocol
 
 import numpy as np
 
@@ -29,8 +33,13 @@ class ModelMissingError(FileNotFoundError):
     pass
 
 
+class MediaPipeOutsideWorkerError(RuntimeError):
+    pass
+
+
 class MediaPipeFaceLandmarker:
-    """MediaPipe Face Landmarker in VIDEO mode, on the CPU.
+    """MediaPipe Face Landmarker in VIDEO mode, on the CPU. Only for use inside
+    the isolated perception worker (``moyena.perception.isolation.worker``).
 
     VIDEO mode is synchronous and uses tracking between frames, so a call
     returns the result for that exact frame and jobs can never overlap.
@@ -38,7 +47,19 @@ class MediaPipeFaceLandmarker:
     must not use, and skipping them saves a model run per frame.
     """
 
+    _allowed: ClassVar[bool] = False
+
+    @classmethod
+    def allow_in_isolated_worker(cls) -> None:
+        """Called by the worker once its network self-check has passed and the
+        app has confirmed it. Nothing else may call this."""
+        cls._allowed = True
+
     def __init__(self, model_path: Path, *, max_faces: int = 2) -> None:
+        if not MediaPipeFaceLandmarker._allowed:
+            raise MediaPipeOutsideWorkerError(
+                "MediaPipe runs only inside the network-isolated perception worker"
+            )
         if not model_path.is_file():
             raise ModelMissingError(f"Face landmarker model not found at {model_path}")
         import cv2  # noqa: PLC0415

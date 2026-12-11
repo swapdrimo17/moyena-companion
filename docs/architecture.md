@@ -13,7 +13,7 @@
 |---|---|---|
 | `core/` | no | typed immutable events, synchronous event bus, lifecycle (running, paused, hidden), single-instance guard |
 | `config.py` | no | TOML load, validation and atomic save |
-| `perception/` | no | camera capture, MediaPipe face landmarks, frame quality, reliability and temporal features (eyes, blinks, mouth, head pose) on two worker threads |
+| `perception/` | no | camera capture, MediaPipe face landmarks (in a network-isolated worker process), frame quality, reliability and temporal features (eyes, blinks, mouth, head pose) on two worker threads |
 | `interpretation/` | no | presence: here, away, just came back |
 | `state/` | no | aggregate computer activity (system idle time, lock, sleep), fatigue evidence against a personal baseline, the break-offer policy |
 | `character/` | no | behaviour state machine, personality and utility-based choice, ambient life, optional movement, reactions to state and presence |
@@ -148,7 +148,7 @@ touches the camera or the model.
 |---|---|---|
 | UI (main) | everything Qt, the event bus, presence, character | starts/stops the engine, publishes results |
 | `moyena-capture` | the camera handle | open, read, reconnect with backoff, release |
-| `moyena-inference` | the MediaPipe landmarker, the pipeline's temporal state | one frame at a time |
+| `moyena-inference` | the isolated landmarker client, the pipeline's temporal state | one frame at a time |
 
 * The capture thread never waits for inference. `LatestFrameBuffer` holds at
   most one frame; a newer frame replaces it and the old one counts as dropped.
@@ -173,12 +173,46 @@ touches the camera or the model.
  STARTING ──macOS prompt pending──▶ RECONNECTING ──retry──▶ STARTING
  STARTING ──macOS access denied──▶ PERMISSION_DENIED (no retry; workers exit)
  ACTIVE ──10 failed reads──▶ RECONNECTING (observations invalidated) ──▶ STARTING
+ STARTING/ACTIVE ──isolated worker cannot be set up or fails──▶ ISOLATION_UNAVAILABLE
  any ──user turns camera off, pause, hide, quit──▶ DISABLED (workers joined)
 ```
 
 The user's on/off choice is kept across pause and hide; the camera itself is
 always released while paused or hidden and reopened on resume. The camera is
 never turned on from the config file.
+
+### MediaPipe runs in a network-isolated process
+
+MediaPipe's wheel uploads usage metrics and has no switch to stop it, so the
+app process never runs it. `perception/isolation/` runs it in a worker
+process instead; the inference thread holds an `IsolatedFaceLandmarker`,
+which talks to the worker over its stdin and stdout pipes with
+length-prefixed binary messages (frames in, landmarks out).
+
+1. A launcher starts the worker with the operating system's network
+   restriction already in force: `unshare --user --net` on Linux (development
+   and CI). The macOS launcher is not written yet; until it is, macOS reports
+   no isolation and camera perception stays off.
+2. Before importing MediaPipe, the worker tries outgoing TCP and UDP over IPv4
+   and IPv6, DNS, a connection to a listener the app opens on its own
+   loopback, and listening for connections. It lists its open descriptors:
+   only stdin, stdout and stderr, and no sockets. It reports the outcome of
+   every attempt in its handshake and exits if any got through.
+3. The app checks the handshake (the pid must be the process it started),
+   that nothing reached its loopback listener, and that it cannot connect to
+   any listener the worker managed to open. Only then does it tell the
+   worker to load the model.
+4. Every wait is bounded: handshake, model load, 2 s per frame, 1 s to quit
+   before the worker's process group is killed and reaped.
+
+The camera is opened only after the worker is ready. Any failure kills the
+worker and moves the camera to ISOLATION_UNAVAILABLE ("Camera perception is
+off: privacy isolation could not be set up"). It is not retried on resume or
+show, only when the user turns the camera off and on again, and nothing falls
+back to MediaPipe in the app process: `MediaPipeFaceLandmarker` refuses to
+start outside the worker. The rest of the companion runs as with the camera
+off. `moyena --self-check` runs the whole sequence and prints each probe's
+outcome.
 
 ### Observation validity
 

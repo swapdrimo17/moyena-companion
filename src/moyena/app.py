@@ -72,6 +72,7 @@ _CAMERA_STATUS = {
     CameraState.RECONNECTING: "reconnecting",
     CameraState.UNAVAILABLE: "unavailable",
     CameraState.PERMISSION_DENIED: "access denied",
+    CameraState.ISOLATION_UNAVAILABLE: "off (privacy isolation could not be set up)",
     CameraState.STOPPING: "turning off",
     CameraState.RELEASE_UNCONFIRMED: "stopping; release not confirmed",
 }

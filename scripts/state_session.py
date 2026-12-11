@@ -80,13 +80,13 @@ def main() -> int:  # noqa: PLR0915 (one linear script)
         from moyena.config import PerceptionSettings, model_path  # noqa: PLC0415
         from moyena.perception.camera import CameraSettings, OpenCVCamera  # noqa: PLC0415
         from moyena.perception.engine import PerceptionEngine  # noqa: PLC0415
-        from moyena.perception.landmarks import MediaPipeFaceLandmarker  # noqa: PLC0415
+        from moyena.perception.isolation.client import IsolatedFaceLandmarker  # noqa: PLC0415
 
         s = PerceptionSettings()
         cam = CameraSettings(s.camera_index, s.capture_width, s.capture_height, s.capture_fps)
         model = model_path(s)
         perception = PerceptionEngine(
-            lambda: OpenCVCamera(cam), lambda: MediaPipeFaceLandmarker(model), sink
+            lambda: OpenCVCamera(cam), lambda: IsolatedFaceLandmarker(model), sink
         )
         perception.start()
     sleep = SleepDetector()

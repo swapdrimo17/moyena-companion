@@ -116,6 +116,7 @@ def test_start_twice_does_not_start_a_second_set_of_workers() -> None:
     engine.start()
     engine.start()
     assert len(perception_threads()) == 2
+    wait_for(lambda: cam.open_calls >= 1)  # the camera opens once the extractor is ready
     engine.stop()
     assert cam.open_calls == 1
 

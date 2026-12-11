@@ -13,6 +13,7 @@ from types import TracebackType
 
 from moyena import __version__
 from moyena.config import default_config_path
+from moyena.perception.isolation.launcher import FROZEN_WORKER_FLAG
 
 log = logging.getLogger("moyena")
 
@@ -81,12 +82,18 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 def self_check() -> int:
-    """Checks that a packaged build can run perception, without a camera.
-    Prints only versions, paths and timings."""
+    """Checks that a packaged build can run perception, without a camera: the
+    worker must start network-isolated, pass its self-check, load the model and
+    answer one blank image. Prints only versions, paths, probe outcomes and
+    timings."""
     import numpy as np  # noqa: PLC0415
 
     from moyena.config import PerceptionSettings, model_path  # noqa: PLC0415
-    from moyena.perception.landmarks import MediaPipeFaceLandmarker  # noqa: PLC0415
+    from moyena.perception.isolation import IsolationUnavailable  # noqa: PLC0415
+    from moyena.perception.isolation.client import (  # noqa: PLC0415
+        IsolatedFaceLandmarker,
+        describe,
+    )
 
     path = model_path(PerceptionSettings())
     frozen = getattr(sys, "frozen", False)
@@ -95,18 +102,35 @@ def self_check() -> int:
     if not path.is_file():
         return 2
     t0 = time.perf_counter()
-    extractor = MediaPipeFaceLandmarker(path)
+    try:
+        extractor = IsolatedFaceLandmarker(path)
+    except IsolationUnavailable as exc:
+        print(f"isolation: FAILED ({exc}); camera perception would stay off")
+        return 4
     t1 = time.perf_counter()
-    result = extractor.detect(np.zeros((480, 640, 3), dtype=np.uint8), 0)
+    print(f"isolation: {extractor.launcher_name}, worker pid {extractor.worker_pid}")
+    for name, outcome in describe(extractor.handshake).items():
+        print(f"  {name}: {outcome}")
+    try:
+        result = extractor.detect(np.zeros((480, 640, 3), dtype=np.uint8), 0)
+    finally:
+        extractor.close()
     t2 = time.perf_counter()
-    extractor.close()
-    print(f"model load {1000 * (t1 - t0):.0f} ms; first inference {1000 * (t2 - t1):.0f} ms")
+    print(f"worker start and model load {1000 * (t1 - t0):.0f} ms; ", end="")
+    print(f"first inference {1000 * (t2 - t1):.0f} ms")
     print(f"faces in blank image: {len(result.faces)} (expected 0)")
     return 0 if not result.faces else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     started = time.perf_counter()
+    raw = sys.argv[1:] if argv is None else argv
+    if raw[:1] == [FROZEN_WORKER_FLAG]:
+        # A frozen build has no ``python -m``; the launcher runs the app binary
+        # with this flag, already network-restricted. Nothing else runs first.
+        from moyena.perception.isolation.worker import main as worker_main  # noqa: PLC0415
+
+        return worker_main(raw[1:])
     args = parse_args(argv)
     if args.self_check:
         return self_check()
