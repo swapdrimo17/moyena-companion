@@ -160,6 +160,7 @@ class PerceptionController(QObject):
         # the camera. While set, no new session may start.
         self._retiring: PerceptionEngine | None = None
         self._retire_started = 0.0
+        self._session_started = 0.0
         self._join_timeout = (engine_config or EngineConfig()).join_timeout
         # Fires if the workers miss the stop deadline: RELEASE_UNCONFIRMED.
         self._retire_deadline = QTimer(self)
@@ -290,6 +291,7 @@ class PerceptionController(QObject):
             config=self._engine_config,
         )
         self._engine = engine
+        self._session_started = time.monotonic()
         engine.start()
         self._watchdog.start()
 
@@ -420,6 +422,14 @@ class PerceptionController(QObject):
             return
         self._last_stop_ms = (time.monotonic() - self._retire_started) * 1000
         log.info("Perception stopped; camera released after %.0f ms", self._last_stop_ms)
+        if self._last_stats is not None:
+            log.info(
+                "Session of %.0f s: %d frames captured, %d processed, %d dropped",
+                self._retire_started - self._session_started,
+                self._last_stats.frames_captured,
+                self._last_stats.frames_processed,
+                self._last_stats.frames_dropped,
+            )
         self._retiring = None
         self._retire_deadline.stop()
         self._reaper.stop()
