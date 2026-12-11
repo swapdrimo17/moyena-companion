@@ -42,7 +42,7 @@ Right-click the character, or use the menu bar icon, for the camera, appearance,
 ## Privacy
 
 - **The camera is off at every launch.** It turns on only when you choose *Turn Camera On*, and a green dot shows while it is in use.
-- **Frames never leave memory.** Camera frames are never saved, recorded or sent. Moyena does not identify people, estimate emotions or build a face profile. A log on your Mac (`~/Library/Logs/Moyena`) records state changes, such as when you stepped away; it is never sent anywhere.
+- **Frames never leave memory.** Camera frames are never saved, recorded or sent. Moyena does not identify people, estimate emotions or build a face profile. Measurements such as blink rate stay in memory and are forgotten when you turn the camera off. A log on your Mac (`~/Library/Logs/Moyena`) records state changes by category only, such as when you stepped away, never a measurement; it is never sent anywhere.
 - **One network caveat: MediaPipe.** Moyena's own code makes no network calls while it runs. The MediaPipe library it uses for face landmarks sends performance and usage metrics (not images) to Google, as [its own notice](https://pypi.org/project/mediapipe/) says. It is loaded only when you turn the camera on, so with the camera off nothing is sent. The one download at setup is the face model, verified against a pinned SHA-256.
 - **No microphone, screen recording or accessibility access.** Activity comes from one system idle-time number; keystrokes, documents, app names and browser history are never read.
 - **The camera only nudges.** It can prompt a greeting or a break offer. Expressions and movement come from the character's own behaviour.

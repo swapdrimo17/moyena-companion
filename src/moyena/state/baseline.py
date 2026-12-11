@@ -12,7 +12,8 @@ Rules:
   mostly observed and contained no prolonged closure.
 * Learning pauses while fatigue evidence is elevated (``hold``), so the
   baseline does not drift towards the very behaviour it is compared with.
-* Nothing is written to disk. ``reset()`` forgets everything; so does quitting.
+* Nothing is written to disk. ``reset()`` forgets everything; the engine calls
+  it whenever the camera is turned off, and quitting forgets it too.
 """
 
 from __future__ import annotations

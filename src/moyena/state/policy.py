@@ -40,6 +40,11 @@ delivered: it starts the cooldown. Until then:
 An interruption after display is still a delivery and is never retried.
 Dismissal applies the dismiss snooze. Acknowledgements that do not fit the
 request's current status (duplicates, late, unknown ids) are ignored.
+
+Privacy: a decision's ``reason`` (and a request's) is categorical, such as
+"fatigue evidence elevated", and may be logged. The evidence behind it, with
+its measurements, goes only into ``decision.detail`` for the on-screen
+diagnostics, and is never stored in the interaction ledger.
 """
 
 from __future__ import annotations
@@ -357,7 +362,10 @@ class BehaviourPolicy:
             if self._pending(InteractionKind.SUGGEST_BREAK) is not None:
                 retry = self._retry(InteractionKind.SUGGEST_BREAK, now, blocked, suppressed)
                 if retry is not None:
-                    return self._request(DecisionKind.SUGGEST_BREAK, retry, now, suppressed)
+                    detail = self._break_detail(s)
+                    return self._request(
+                        DecisionKind.SUGGEST_BREAK, retry, now, suppressed, detail=detail
+                    )
             elif self._already_offered(episode_key):
                 suppressed.append("break: already suggested for this episode")
             elif blocked:
@@ -377,7 +385,10 @@ class BehaviourPolicy:
                     now,
                     self.config.break_request_ttl,
                 )
-                return self._request(DecisionKind.SUGGEST_BREAK, req, now, suppressed)
+                detail = self._break_detail(s)
+                return self._request(
+                    DecisionKind.SUGGEST_BREAK, req, now, suppressed, detail=detail
+                )
         if s.fatigue.state == FatigueEvidence.INSUFFICIENT.value:
             why = "nothing to do (fatigue evidence insufficient)"
         else:
@@ -417,22 +428,31 @@ class BehaviourPolicy:
         good.sort(key=lambda x: x[0] is not GreetTrigger.VISUAL_RETURN)
         return good[0]
 
+    def _break_detail(self, s: HumanState) -> str:
+        """The evidence behind the current break reason, with its numbers.
+        For the on-screen diagnostics only: never logged, never stored."""
+        now = s.timestamp
+        _reason, episode = self._break_reason(s)
+        if episode is None:
+            return ""
+        if episode[0] == "fatigue":
+            f = s.fatigue
+            return f"fatigue evidence elevated for {(now - f.since) / 60:.0f} min: " + "; ".join(
+                f.evidence
+            )
+        return f"active for {self.session_seconds(now) / 60:.0f} min without a break"
+
     def _break_reason(self, s: HumanState) -> tuple[str | None, tuple[str, float] | None]:
+        """The categorical reason (safe to log) and episode key of a break
+        offer warranted now; ``_break_detail`` has the evidence."""
         c = self.config
         now = s.timestamp
         f = s.fatigue
         if f.state == FatigueEvidence.ELEVATED.value and now - f.since >= c.fatigue_min_duration:
-            return (
-                f"fatigue evidence elevated for {(now - f.since) / 60:.0f} min: "
-                + "; ".join(f.evidence),
-                ("fatigue", f.since),
-            )
+            return "fatigue evidence elevated", ("fatigue", f.since)
         session = self.session_seconds(now)
         if c.session_reminder and self._session_start is not None and session >= c.session_limit:
-            return (
-                f"active for {session / 60:.0f} min without a break",
-                ("session", self._session_start),
-            )
+            return "active without a break", ("session", self._session_start)
         return None, None
 
     def _request(
@@ -442,11 +462,13 @@ class BehaviourPolicy:
         now: float,
         suppressed: list[str],
         trigger: GreetTrigger | None = None,
+        *,
+        detail: str = "",
     ) -> BehaviourDecision:
         reason = req.reason
         if req.attempts > 1:
             reason += f" (attempt {req.attempts} of {self.config.delivery_attempts})"
-        return self._out(kind, reason, now, suppressed, trigger, req)
+        return self._out(kind, reason, now, suppressed, trigger, req, detail=detail)
 
     def _out(  # noqa: PLR0917 (internal)
         self,
@@ -456,6 +478,8 @@ class BehaviourPolicy:
         suppressed: list[str],
         trigger: GreetTrigger | None = None,
         req: InteractionRequest | None = None,
+        *,
+        detail: str = "",
     ) -> BehaviourDecision:
         return BehaviourDecision(
             kind,
@@ -464,6 +488,7 @@ class BehaviourPolicy:
             tuple(suppressed),
             self.cooldowns(now),
             trigger,
+            detail=detail,
             request_id=None if req is None else req.id,
             attempt=0 if req is None else req.attempts,
         )

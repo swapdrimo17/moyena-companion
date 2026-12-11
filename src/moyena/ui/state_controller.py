@@ -8,6 +8,10 @@ decisions, ``BehaviourDecided``.
 
 The engine runs with the camera off too: presence and activity then come from
 the activity sensors, and fatigue evidence reports INSUFFICIENT.
+
+Logging: only categorical text reaches the log (``out.transitions``,
+``decision.reason``). Measurements stay in ``transition_details`` and
+``decision.detail``, which only the diagnostics panel shows.
 """
 
 from __future__ import annotations
@@ -88,7 +92,7 @@ class StateController(QObject):
         for unsubscribe in self._unsubscribe:
             unsubscribe()
         self._unsubscribe = []
-        self.engine.reset_baseline()  # nothing biometric outlives the session
+        self.engine.forget_camera_data()  # nothing biometric outlives the session
         closer = getattr(self.source, "close", None)
         if callable(closer):
             closer()
@@ -133,7 +137,7 @@ class StateController(QObject):
         out = self.engine.tick(self._clock())
         t3 = pc()
         self.last = out
-        for t in out.transitions:
+        for t in out.transitions:  # categorical: never a measurement
             log.info("State %s", t)
         self.tick_seconds = [*self.tick_seconds[-59:], t3 - started]
         self._bus.publish(HumanStateUpdated(out))

@@ -32,6 +32,26 @@ LONG_MOUTH_OPENING = 1.5  # seconds; counted once per opening, not interpreted
 # down reads as POSITIVE pitch: keyboard +2..+12, screen about -4..+1.
 LOOKING_DOWN_PITCH = 5.0
 
+# Bucket fields filled from the camera; the rest come from activity samples.
+_CAMERA_FIELDS = (
+    "camera",
+    "valid",
+    "face_seen",
+    "no_face",
+    "eye_known",
+    "eye_closed",
+    "looking_down",
+    "blinks",
+    "blink_time",
+    "slow",
+    "prolonged",
+    "unknown_closures",
+    "long_mouth",
+    "pitch_sum",
+    "yaw_sum",
+    "pose_n",
+)
+
 _FACE_SEEN = (
     ObservationStatus.VALID,
     ObservationStatus.POOR_TRACKING,
@@ -120,6 +140,16 @@ class EvidenceAggregator:
         self._mouth_counted = False
         self._last_activity: ActivitySample | None = None
         self._last_activity_t: float | None = None
+
+    def clear_camera(self) -> None:
+        """Forget everything the camera contributed (the camera was turned
+        off). Activity evidence is kept, so idle-time rules keep working."""
+        for b in self._buckets:
+            for name in _CAMERA_FIELDS:
+                setattr(b, name, type(getattr(b, name))())
+        self._last_obs = None
+        self._last_valid = None
+        self._mouth_counted = False
 
     def discontinuity(self) -> None:
         """Forget continuity (for example after sleep); keep collected buckets."""

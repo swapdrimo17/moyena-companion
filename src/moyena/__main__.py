@@ -25,20 +25,28 @@ def _log_dir() -> Path:
     return path
 
 
+# The log file never records below INFO, whatever ``--log-level`` says: it
+# persists on disk, and DEBUG output is for a developer's terminal only.
+FILE_MIN_LEVEL = logging.INFO
+
+
 def setup_logging(level: str, log_file: Path | None) -> None:
+    numeric = getattr(logging, level.upper(), logging.INFO)
+    if not isinstance(numeric, int):
+        numeric = logging.INFO
     handlers: list[logging.Handler] = [logging.StreamHandler()]
     if log_file is not None:
         try:
             log_file.parent.mkdir(parents=True, exist_ok=True)
-            handlers.append(
-                logging.handlers.RotatingFileHandler(
-                    log_file, maxBytes=512_000, backupCount=2, encoding="utf-8"
-                )
+            file_handler = logging.handlers.RotatingFileHandler(
+                log_file, maxBytes=512_000, backupCount=2, encoding="utf-8"
             )
+            file_handler.setLevel(max(numeric, FILE_MIN_LEVEL))
+            handlers.append(file_handler)
         except OSError as exc:
             print(f"moyena: cannot open log file {log_file}: {exc}", file=sys.stderr)
     logging.basicConfig(
-        level=getattr(logging, level.upper(), logging.INFO),
+        level=numeric,
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
         handlers=handlers,
     )
