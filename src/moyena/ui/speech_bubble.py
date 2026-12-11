@@ -159,6 +159,7 @@ SPREAD_TEXT = 206.0  # the message's measure on an open book's left page
 SINGLE_TEXT = 190.0  # ... on a single page
 MAX_LINES = 2  # with answers, if they fit; else up to MAX_LINES_ALONE
 MAX_LINES_ALONE = 3
+WIDER_COST = 4.0  # per px a spread's text runs past SPREAD_TEXT
 TEXT_WIDEST = 420.0  # the widest a line may get (only for text far too long)
 
 # Geometry, logical px.
@@ -468,17 +469,29 @@ class SpeechBubble(QWidget):
         text, lead = curly(text), curly(lead)
         cm = QFontMetricsF(self._chip_font)
         plate_w = max((plate_width(cm.horizontalAdvance(x)) for _, x in replies), default=0.0)
-        # Beside answers, two lines (a little wider if that is all it
-        # takes), else three; alone, up to three. A text too long for any
-        # of those (never one from the catalogue) gets wider lines.
+        # Beside answers, two lines, a few px wider when that buys a break
+        # at a clause; else a little wider still if that is all it takes;
+        # else three. Alone, up to three. A text too long for any of those
+        # (never one from the catalogue) gets wider lines.
         if replies:
-            tries = [(SPREAD_TEXT, MAX_LINES), (SPREAD_TEXT + 12.0, MAX_LINES)]
-            tries.append((SPREAD_TEXT, MAX_LINES_ALONE))
+            tries = [
+                [(SPREAD_TEXT, MAX_LINES), (SPREAD_TEXT + 8.0, MAX_LINES)],
+                [(SPREAD_TEXT + 12.0, MAX_LINES)],
+                [(SPREAD_TEXT, MAX_LINES_ALONE)],
+            ]
         else:
-            tries = [(SINGLE_TEXT, MAX_LINES_ALONE)]
-        for limit, most in tries:
-            lines = lettering.wrap(text, lead, limit, most)
-            if len(lines) <= most and max(x.width for x in lines) <= limit:
+            tries = [[(SINGLE_TEXT, MAX_LINES_ALONE)]]
+        limit, most = tries[-1][-1]
+        lines: list[TextLine] = []
+        for group in tries:
+            scored: list[tuple[float, float, int, list[TextLine]]] = []
+            for limit, most in group:
+                cost, lines = lettering.wrap_scored(text, lead, limit, most)
+                if len(lines) <= most and max(x.width for x in lines) <= limit:
+                    wider = max(0.0, max(x.width for x in lines) - SPREAD_TEXT)
+                    scored.append((cost + WIDER_COST * wider, limit, most, lines))
+            if scored:
+                _, limit, most, lines = min(scored, key=lambda s: s[0])
                 break
         while len(lines) > most or max(x.width for x in lines) > limit:
             if limit >= TEXT_WIDEST:

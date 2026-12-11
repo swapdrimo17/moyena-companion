@@ -25,6 +25,7 @@ the last line and keeps a number with its unit ("25 minutes"). Long text
 from __future__ import annotations
 
 import logging
+import math
 import re
 import sys
 from collections.abc import Sequence
@@ -208,9 +209,11 @@ class Lettering:
                     cost += 400.0
         return cost
 
-    def _best(self, tokens: Sequence[Token], limit: float, most: int) -> list[list[Token]]:
+    def _best(
+        self, tokens: Sequence[Token], limit: float, most: int
+    ) -> tuple[float, list[list[Token]]]:
         """Every way of breaking ``tokens`` into at most ``most`` lines within
-        ``limit``; the best by ``_cost``. Empty if none fits."""
+        ``limit``; the best by ``_cost``, with its cost. Empty if none fits."""
         n = len(tokens)
         span = {(i, j): self.width(tokens[i:j]) for i in range(n) for j in range(i + 1, n + 1)}
         best: tuple[float, list[list[Token]]] | None = None
@@ -224,20 +227,27 @@ class Lettering:
                 cost = self._cost(lines, widths)
                 if best is None or cost < best[0]:
                     best = (cost, lines)
-        return [] if best is None else best[1]
+        return (math.inf, []) if best is None else best
 
     def wrap(self, text: str, lead: str, limit: float, most: int) -> list[TextLine]:
         """``text`` broken into at most ``most`` lines of at most ``limit``
         px where it fits (a longer text just fills lines of ``limit``)."""
+        return self.wrap_scored(text, lead, limit, most)[1]
+
+    def wrap_scored(
+        self, text: str, lead: str, limit: float, most: int
+    ) -> tuple[float, list[TextLine]]:
+        """``wrap``, with how good the breaks are (lower is better; infinite
+        when the lines had to be filled instead)."""
         tokens = self.tokens(text, lead)
         if not tokens:
-            return [self._line([])]
-        lines: list[list[Token]] = []
+            return 0.0, [self._line([])]
+        cost, lines = math.inf, list[list[Token]]()
         if len(tokens) <= BRUTE_WORDS:
-            lines = self._best(tokens, limit, most)
+            cost, lines = self._best(tokens, limit, most)
         if not lines:
             lines = self._greedy(tokens, limit)
-        return [self._line(x) for x in lines]
+        return cost, [self._line(x) for x in lines]
 
     def _line(self, tokens: Sequence[Token]) -> TextLine:
         runs: list[Run] = []

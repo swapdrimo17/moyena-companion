@@ -181,7 +181,7 @@ BACK = (1.6, 3.0)  # the page underneath peeks out this far
 BOW = 1.4  # the page's sides are a little pillowed
 DOG_EAR = 11.0
 # A spread: the message on the left page, the answers on the right one.
-SPREAD_PAD_X, SPREAD_PAD_Y, INNER = 14.0, 9.0, 12.0
+SPREAD_PAD_X, SPREAD_PAD_Y, INNER = 13.0, 9.0, 12.0
 HEAD_R, HEAD_GAP = 13.5, 3.0  # the chapter-head picture over the message
 HEAD_R_LEAST = 11.0
 PLATE_H, PLATE_GAP = 26.0, 4.0
@@ -523,10 +523,14 @@ def paint_picture(
     p.restore()
 
 
-def _sky(p: QPainter, top: QColor, bottom: QColor) -> None:
+DUSK = _c(70, 60, 104)  # on the night page, a pale sky is dimmed towards this
+
+
+def _sky(p: QPainter, top: QColor, bottom: QColor, dark: bool) -> None:
     g = QLinearGradient(0, -16, 0, 16)
-    g.setColorAt(0.0, top)
-    g.setColorAt(1.0, bottom)
+    dim = dark and top.lightness() > 150  # a night sky is already dark
+    g.setColorAt(0.0, mix(top, DUSK, 0.3) if dim else top)
+    g.setColorAt(1.0, mix(bottom, DUSK, 0.3) if dim else bottom)
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(g)
     p.drawRect(QRectF(-17, -17, 34, 34))
@@ -537,7 +541,7 @@ INK_LINE = _c(84, 52, 56)
 
 def _sunrise(p: QPainter, dark: bool) -> None:
     """A big sun coming up over a hill, three rays."""
-    _sky(p, _c(255, 214, 160), _c(255, 238, 206))
+    _sky(p, _c(255, 214, 160), _c(255, 238, 206), dark)
     p.setPen(_pen(_c(214, 120, 30), 2.0))
     for deg in (-150, -90, -30):
         t = math.radians(deg)
@@ -559,7 +563,7 @@ def _sunrise(p: QPainter, dark: bool) -> None:
 
 def _hourglass(p: QPainter, dark: bool) -> None:
     """A tall hourglass, its sand running down."""
-    _sky(p, _c(212, 236, 226), _c(238, 246, 238))
+    _sky(p, _c(212, 236, 226), _c(238, 246, 238), dark)
     glass = QPainterPath(QPointF(-7.5, -10.5))
     glass.lineTo(7.5, -10.5)
     glass.cubicTo(QPointF(7.5, -3.0), QPointF(1.6, -2.0), QPointF(1.6, 0.0))
@@ -595,7 +599,7 @@ def _hourglass(p: QPainter, dark: bool) -> None:
 
 def _teacup(p: QPainter, dark: bool) -> None:
     """A round teacup on its saucer, one curl of steam."""
-    _sky(p, _c(234, 224, 244), _c(246, 240, 248))
+    _sky(p, _c(234, 224, 244), _c(246, 240, 248), dark)
     p.setPen(QPen(INK_LINE, 1.4))
     p.setBrush(_c(222, 206, 236))
     p.drawEllipse(QPointF(0.0, 10.5), 13.5, 3.2)
@@ -620,7 +624,7 @@ def _teacup(p: QPainter, dark: bool) -> None:
 
 def _moon(p: QPainter, dark: bool) -> None:
     """A big crescent moon and one star in a night sky."""
-    _sky(p, _c(62, 58, 118), _c(118, 86, 150))
+    _sky(p, _c(62, 58, 118), _c(118, 86, 150), dark)
     moon = QPainterPath()
     moon.addEllipse(QPointF(-2.0, 1.0), 10.0, 10.0)
     bite = QPainterPath()
