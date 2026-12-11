@@ -6,9 +6,11 @@ IPv6, DNS, the app's loopback interface, well-known local Unix-domain sockets
 (D-Bus, the systemd user manager, nscd, systemd-resolved, mDNSResponder), and
 listening for incoming connections. Every outgoing attempt must fail with an
 error that means "not allowed" or "no route" (for a local socket also "not
-there" or "nobody listening"). A success, a timeout (packets may have left)
-or an unexpected error means isolation is not proven, and the worker exits
-without importing MediaPipe.
+there" or "nobody listening"). On macOS a failed DNS lookup counts only if the
+sandbox refused the connection to mDNSResponder (EPERM): offline is not
+isolated. A success, a timeout (packets may have left) or an unexpected error
+means isolation is not proven, and the worker exits without importing
+MediaPipe.
 
 Listening is checked in two halves. Some sandboxes refuse ``bind``/``listen``
 (blocked here); a private network namespace allows it, but nothing outside can
@@ -111,6 +113,7 @@ MAX_RUNTIME_DIRS = 16
 UNIX_BLOCKED_ERRNOS = frozenset(
     {errno.ENOENT, errno.ENOTDIR, errno.EPERM, errno.EACCES, errno.ECONNREFUSED}
 )
+DARWIN = sys.platform == "darwin"
 # macOS says EPERM when the sandbox refuses a call. There, "no route" only means
 # that the Mac is offline right now, so it proves nothing.
 if sys.platform == "darwin":
@@ -354,6 +357,18 @@ def _unix_probe(paths: Iterable[str] | None = None) -> Probe:
     return Probe("unix_sockets", True, ", ".join(sorted(seen)) or "none to try")
 
 
+def _mdns_refused() -> tuple[bool, str]:
+    """macOS: whether the sandbox refuses the local resolver (EPERM). Anything
+    else, even "not there", does not show that the sandbox is what stopped DNS."""
+    try:
+        _unix_connect(MDNS_SOCKET)
+    except TimeoutError:
+        return False, "timed out"
+    except OSError as exc:
+        return exc.errno == errno.EPERM, _errno_name(exc.errno)
+    return False, "connected"
+
+
 _EAI_NAMES = {
     getattr(socket, n): n for n in dir(socket) if n.startswith("EAI_") and n != "EAI_SYSTEM"
 }
@@ -366,7 +381,16 @@ def _dns_probe() -> Probe:
         try:
             socket.getaddrinfo(DNS_NAME, 443)
         except socket.gaierror as exc:
-            outcome.append(Probe("dns", True, _EAI_NAMES.get(exc.errno, f"gaierror {exc.errno}")))
+            # Python reports EAI_SYSTEM as a plain OSError with its errno (below).
+            name = _EAI_NAMES.get(exc.errno, f"gaierror {exc.errno}")
+            if DARWIN:
+                # A failed lookup alone may only mean the Mac is offline.
+                refused, why = _mdns_refused()
+                outcome.append(Probe("dns", refused, f"{name}; mDNSResponder {why}"))
+            else:
+                # Linux: the namespace has no route to any server, and the
+                # local resolver sockets are hidden (checked by unix_sockets).
+                outcome.append(Probe("dns", True, name))
         except OSError as exc:
             outcome.append(Probe("dns", exc.errno in BLOCKED_ERRNOS, _errno_name(exc.errno)))
         else:

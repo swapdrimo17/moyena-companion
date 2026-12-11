@@ -214,6 +214,32 @@ def test_the_unix_probe_looks_for_every_users_session_bus(
     assert selfcheck.PROBE_NAMES[-1] == "unix_sockets"
 
 
+@pytest.mark.parametrize(
+    ("refused", "blocked"), [((True, "EPERM"), True), ((False, "ENOENT"), False)]
+)
+def test_on_macos_dns_counts_as_blocked_only_if_the_sandbox_refused_it(
+    monkeypatch: pytest.MonkeyPatch, refused: tuple[bool, str], blocked: bool
+) -> None:
+    def no_answer(*_a: object) -> None:
+        raise socket.gaierror(socket.EAI_NONAME, "unknown")
+
+    monkeypatch.setattr(selfcheck, "DARWIN", True)
+    monkeypatch.setattr(socket, "getaddrinfo", no_answer)
+    monkeypatch.setattr(selfcheck, "_mdns_refused", lambda: refused)
+    probe = selfcheck._dns_probe()
+    assert probe.blocked is blocked
+    assert probe.detail == f"EAI_NONAME; mDNSResponder {refused[1]}"
+
+
+def test_on_linux_an_unanswered_lookup_counts_as_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_answer(*_a: object) -> None:
+        raise socket.gaierror(socket.EAI_AGAIN, "again")
+
+    monkeypatch.setattr(selfcheck, "DARWIN", False)
+    monkeypatch.setattr(socket, "getaddrinfo", no_answer)
+    assert selfcheck._dns_probe() == selfcheck.Probe("dns", True, "EAI_AGAIN")
+
+
 @pytest.mark.skipif(not netns_works(), reason="unshare cannot create a network namespace here")
 def test_the_namespace_hides_the_hosts_local_sockets(tmp_path: Path) -> None:
     """A socket the host listens on in /tmp is invisible, and so is the same
