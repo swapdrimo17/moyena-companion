@@ -35,6 +35,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -340,21 +341,43 @@ class IsolatedFaceLandmarker:
 
 
 def _exited(proc: subprocess.Popen[bytes], timeout: float) -> bool:
-    """Wait up to ``timeout`` seconds for the worker to exit, without reaping it
-    (``WNOWAIT``): it stays a zombie, so its pid and group id stay reserved for
-    the ``killpg`` that follows."""
-    deadline = time.monotonic() + timeout
-    while True:
+    """Wait up to ``timeout`` seconds for the worker to exit, without reaping it:
+    it stays a zombie, so its pid and group id stay reserved for the ``killpg``
+    that follows."""
+    if sys.platform == "darwin":
+        # No os.waitid on macOS before Python 3.13; kqueue sees the exit without
+        # reaping. A process that already exited cannot be registered (ESRCH).
+        import select  # noqa: PLC0415
+
+        queue = select.kqueue()
         try:
-            if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+            exit_event = select.kevent(
+                proc.pid,
+                filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                fflags=select.KQ_NOTE_EXIT,
+            )
+            try:
+                queue.control([exit_event], 0, 0)
+            except ProcessLookupError:
                 return True
-        except ChildProcessError:
-            # Reaped elsewhere: poll() records that, so no killpg follows.
-            proc.poll()
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.01)
+            return bool(queue.control(None, 1, timeout))
+        finally:
+            queue.close()
+    else:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+                if os.waitid(os.P_PID, proc.pid, flags) is not None:
+                    return True
+            except ChildProcessError:
+                # Reaped elsewhere: poll() records that, so no killpg follows.
+                proc.poll()
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
 
 
 def describe(handshake: protocol.Handshake | None) -> Mapping[str, str]:
