@@ -50,10 +50,13 @@ Right-click the character, or use the menu bar icon, for the camera, appearance,
 ## How it works
 
 <p align="center">
-  <img src="docs/media/architecture.svg" width="100%" alt="Camera to perception to interpretation to human state, then character, dialogue and the desktop UI, all on a Qt-free core.">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/architecture-dark.svg">
+    <img src="docs/media/architecture-light.svg" width="100%" alt="Moyena runtime by thread: the capture thread fills a one-frame buffer; the inference thread runs frame quality, MediaPipe landmarks, reliability and temporal stages; results cross to the Qt UI thread, where an event bus connects presence, the 1 s state controller and the character.">
+  </picture>
 </p>
 
-The core (events, lifecycle, configuration) imports no Qt and is tested without a display. Perception runs on its own thread and hands results to the UI thread through queued signals. More detail in [docs/architecture.md](docs/architecture.md).
+Events, lifecycle and configuration import no Qt and are tested without a display. Perception runs on two worker threads, capture and inference, and hands each result to the UI thread through a queued signal. Break offers also work with the camera off, from the system idle time alone. More detail in [docs/architecture.md](docs/architecture.md).
 
 ## Roadmap
 

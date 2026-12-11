@@ -1,6 +1,11 @@
 # Moyena architecture
 
-<p align="center"><img src="media/architecture.svg" width="100%" alt="Camera to perception, interpretation and human state, then character and the desktop UI, all on a Qt-free core."></p>
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/architecture-dark.svg">
+  <img src="media/architecture-light.svg" width="100%" alt="Moyena runtime by thread: the capture thread fills a one-frame buffer; the inference thread runs frame quality, MediaPipe landmarks, reliability and temporal stages; results cross to the Qt UI thread, where an event bus connects presence, the 1 s state controller and the character.">
+</picture>
+</p>
 
 ## Packages
 
