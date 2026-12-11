@@ -38,7 +38,7 @@ from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
 from moyena.ui import macos, renderer
 from moyena.ui.renderer import CharacterRenderer
 from moyena.ui.speech import ACK_SECONDS, Showing
-from moyena.ui.speech_bubble import TAIL_REACH, BubbleTone, SpeechBubble
+from moyena.ui.speech_bubble import REACH, BubbleTone, SpeechBubble
 
 OC = InteractionOutcome
 AREA = Rect(0, 24, 1280, 720)
@@ -182,7 +182,7 @@ def press(widget: QWidget, at: QPointF) -> bool:
     return event.isAccepted()
 
 
-def test_only_a_click_on_the_drawn_cloud_closes_it(qt: QApplication) -> None:
+def test_only_a_click_on_the_drawn_jelly_closes_it(qt: QApplication) -> None:
     # For a break offer, "closed" is the user's "not now": a near miss in the
     # transparent part of the window, right beside the character, must not
     # count as one.
@@ -194,48 +194,42 @@ def test_only_a_click_on_the_drawn_cloud_closes_it(qt: QApplication) -> None:
     bubble.present("A little breather?", replies, anchor=Rect(300, 500, 80, 70), areas=[AREA])
     p = bubble.placement
     assert p is not None and p.side.value == "right"
-    outline = bubble.outline()
-    body = bubble._body_rect()
+    slab = bubble.slab_rect()
     tip = bubble.tail_tip()
-    # The glow margin; a dip between two lobes along the top; the empty
-    # column beside the tail, above and below it.
-    dip = next(
-        QPointF(x, body.top() + 3)
-        for x in range(round(body.left()) + 30, round(body.right()) - 30)
-        if not outline.contains(QPointF(x, body.top() + 3))
-    )
+    bead = QPointF(*bubble.bridge().bead)
+    # The shadow margin; just off the slab's round upper corners; the empty
+    # column beside the bridge, above and below it.
     misses = [
         QPointF(3, 3),
         QPointF(bubble.width() - 3, bubble.height() - 3),
-        QPointF(body.center().x(), body.bottom() + 6),
-        dip,
-        QPointF(tip.x() + 2, tip.y() - 30),
-        QPointF(tip.x() + 2, tip.y() + 30),
+        QPointF(slab.left() + 2, slab.top() + 2),
+        QPointF(slab.right() - 2, slab.top() + 2),
+        QPointF(tip.x() + 1, tip.y() - 20),
+        QPointF(tip.x() + 1, tip.y() + 20),
     ]
     for at in misses:
-        assert not outline.contains(at), at
+        assert not bubble.contains(at), at
         assert not press(bubble, at), at  # ignored, not swallowed
     assert got == []
-    # The window's corners and beside the tail are not even part of the
+    # The window's corners and beside the bridge are not even part of the
     # window (its mask): there a click goes to whatever is below it.
     mask = bubble.mask()
     for at in misses[:2] + misses[4:]:
         assert not mask.contains(at.toPoint()), at
-    for at in (bubble.text_center(), tip + QPointF(3, 0)):
+    for at in (bubble.text_center(), bead):
         assert mask.contains(at.toPoint())
     assert press(bubble, bubble.text_center())
     assert got == ["closed"]
-    # The tail and the cloud's edge are part of the bubble.
-    assert press(bubble, tip + QPointF(3, 0))
-    assert press(bubble, QPointF(body.center().x(), body.bottom() - 4))
+    # The bridge's bead and the slab's edge are part of the bubble.
+    assert press(bubble, bead)
+    assert press(bubble, QPointF(slab.center().x(), slab.top() + 2))
     assert got == ["closed"] * 3
     bubble.close()
 
 
 def outline_region(bubble: SpeechBubble) -> QRegion:
-    """The bubble's drawn outline (cloud and tail), as whole pixels."""
-    poly = bubble.outline().toFillPolygon().toPolygon()
-    return QRegion(poly, Qt.FillRule.WindingFill)
+    """The bubble's drawn jelly (slab, drops and bridge), as whole pixels."""
+    return bubble.outline_region()
 
 
 def test_the_window_is_only_the_cloud_and_its_glow(qt: QApplication) -> None:
@@ -292,9 +286,9 @@ def test_the_mask_follows_the_side_and_the_tail(qt: QApplication) -> None:
     assert not outline_region(bubble).subtracted(right).isEmpty()  # the old one would cut it
     # Held at the screen's top while the character goes higher: the tail
     # slides along the edge, and the mask with it.
-    bubble.follow(Rect(1190, 70, 80, 70), [AREA])
+    bubble.follow(Rect(1190, 34, 80, 70), [AREA])
     first = (bubble.placement, bubble.mask())
-    bubble.follow(Rect(1190, 60, 80, 70), [AREA])
+    bubble.follow(Rect(1190, 26, 80, 70), [AREA])
     assert bubble.placement is not None and first[0] is not None
     assert bubble.placement.side is first[0].side
     assert bubble.placement.tail != first[0].tail
@@ -357,25 +351,25 @@ def test_it_sits_beside_the_character_stays_on_screen_and_follows(qt: QApplicati
     assert bubble.placement is not None and bubble.placement.extends_left
     assert bubble.placement.side.value == "left"  # facing the middle of the screen
     # The window stops GAP short of the character's body (a separate window,
-    # whose clicks it must not take); the tail's tip ends TAIL_REACH further
+    # whose clicks it must not take); the tail's tip ends REACH further
     # in, so the glow around it has room to fade out.
     assert bubble.x() + bubble.width() == 1190 - GAP and bubble.y() >= AREA.y
-    assert bubble.placement.tip.x == 1190 - GAP - TAIL_REACH
+    assert bubble.placement.tip.x == 1190 - GAP - REACH
     assert bubble.y() + bubble.height() <= AREA.bottom
     bubble.follow(Rect(10, 30, 80, 70), [AREA])  # dragged to the top-left corner
     assert bubble.placement is not None
     assert bubble.placement.side.value == "right" and not bubble.placement.extends_left
     assert bubble.x() == 10 + 80 + GAP and bubble.y() >= AREA.y
-    assert bubble.placement.tip.x == 10 + 80 + GAP + TAIL_REACH
-    narrow = Rect(0, 24, 400, 720)  # no room beside it: above, then below
+    assert bubble.placement.tip.x == 10 + 80 + GAP + REACH
+    narrow = Rect(0, 24, 330, 720)  # no room beside it: above, then below
     bubble.follow(Rect(150, 500, 80, 70), [narrow])
     assert bubble.placement is not None and bubble.placement.side.value == "above"
     assert bubble.y() + bubble.height() == 500 - GAP
-    assert bubble.placement.tip.y == 500 - GAP - TAIL_REACH
+    assert bubble.placement.tip.y == 500 - GAP - REACH
     bubble.follow(Rect(150, 40, 80, 70), [narrow])
     assert bubble.placement is not None and bubble.placement.side.value == "below"
     assert bubble.y() == 40 + 70 + GAP
-    assert bubble.placement.tip.y == 40 + 70 + GAP + TAIL_REACH
+    assert bubble.placement.tip.y == 40 + 70 + GAP + REACH
     bubble.close()
 
 
