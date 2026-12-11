@@ -330,7 +330,7 @@ class Skin:
     deformation: Deformation
     face: FaceStyle
     description: str = ""
-    approved: bool = False  # final artwork needs Rimo's approval
+    approved: bool = False  # final artwork needs the maintainer's approval
 
     def __post_init__(self) -> None:
         if not self.id or not self.id.replace("_", "").isalnum() or self.id != self.id.lower():

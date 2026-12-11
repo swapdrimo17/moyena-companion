@@ -537,7 +537,7 @@ def main() -> int:
     ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--dwells", default="", help="comma list of present->unknown dwells")
-    ap.add_argument("--out", type=Path, default=Path("docs/phase3_1/evaluation"))
+    ap.add_argument("--out", type=Path, default=Path("measurements/evaluation"))
     args = ap.parse_args()
     seeds = list(range(101, 101 + args.seeds))
     report: dict[str, Any] = {

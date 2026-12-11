@@ -192,7 +192,7 @@ def _hop(p: float, t: float, _m: bool) -> Pose:
 
 # The arrival, played the moment the user switches app or desktop: one jump
 # straight away (no crouch first, so there is no visible delay), a landing
-# squash, and back to rest. Rimo asked for "one jump immediately". The highest
+# squash, and back to rest. The maintainer asked for "one jump immediately". The highest
 # point stays inside BOUNCE_FRACTION.
 _ARRIVE_HEIGHT = 0.13
 _ARRIVE_SEGMENTS: tuple[tuple[str, float, float], ...] = (
@@ -331,7 +331,7 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         base_weight=0.5,
         cooldown=360.0,  # "normal" in EXPLORE_FREQUENCIES
         curve=_explore,
-        # Never while the user types or moves the mouse (PHASE_05_DESIGN 5.5),
+        # Never while the user types or moves the mouse,
         # never on a locked screen.
         requires=frozenset({SCREEN_AVAILABLE, NO_RECENT_INPUT}),
         min_settled=30.0,  # not straight after a drag, a click or a pause

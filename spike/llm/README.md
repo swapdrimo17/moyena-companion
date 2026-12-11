@@ -1,7 +1,7 @@
 # Phase 5C.0 LLM spike (measurement only)
 
-This folder is a **separate measurement tool** for the 5C.0 spike in
-[CONVERSATION_ARCHITECTURE.md](../../CONVERSATION_ARCHITECTURE.md) (section 22).
+This folder is a **separate measurement tool** for the 5C.0 spike, which
+checks whether a small on-device model fits Moyena's conversation budgets.
 It is **not part of the Moyena app**:
 
 - The app (`src/moyena`) never imports anything from here, and the app's

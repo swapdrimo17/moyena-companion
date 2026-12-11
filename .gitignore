@@ -29,3 +29,54 @@ recordings/
 # tests/test_repository_hygiene.py and .githooks/pre-commit.
 PROGRESS_SUMMARY.md
 *.local.md
+
+# Internal development documents stay in the private project archive, not in
+# this public repository. Root Markdown is an allow-list; public docs go in docs/.
+# Kept in step with tests/test_repository_hygiene.py and .githooks/pre-commit.
+/*.md
+!/README.md
+!/LICENSE.md
+!/CHANGELOG.md
+!/CONTRIBUTING.md
+!/SECURITY.md
+!/CODE_OF_CONDUCT.md
+PHASE_*.md
+*_VERIFICATION.md
+*_REVIEW_SUBMISSION.md
+*_BACKLOG.md
+internal/
+*.internal.md
+
+# Raw benchmark, evaluation and diagnostic output
+docs/phase*/
+*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].json
+*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].txt
+*diagnostics-*.png
+screenshots/
+*.log
+
+# PDFs need review first (tests/test_repository_hygiene.py: APPROVED_PDFS)
+*.pdf
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+
+# Model weights
+*.gguf
+*.safetensors
+*.onnx
+*.tflite
+*.h5
+*.pt
+*.pth
+*.mlmodel
+
+# Private recordings (public demo media: GIF, WebP or PNG in docs/media/)
+*.mov
+*.mp4
+*.m4a
+*.wav

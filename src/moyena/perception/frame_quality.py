@@ -45,7 +45,7 @@ class FrameCondition(Enum):
 @dataclass(frozen=True, slots=True)
 class FrameQualityConfig:
     # Engineering defaults, checked against covered-camera and dark-room frames
-    # on the development Mac (PHASE_02_1_REPORT.md). Not universal constants.
+    # on the development Mac. Not universal constants.
     max_uniform_contrast: float = 6.0
     max_uniform_detail: float = 3.0
     dark_brightness: float = 40.0
