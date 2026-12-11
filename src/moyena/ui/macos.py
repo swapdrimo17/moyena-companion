@@ -6,7 +6,8 @@ hands keyboard focus back if it happens anyway: when started from a terminal
 (or any app that is frontmost), Qt activates Moyena in that app's place,
 which would take focus away from the user. Keeps the character window over every app, on every
 desktop Space, including full-screen apps, and tells the app when the user
-switches app or desktop. Elsewhere these are no-ops.
+switches app or desktop. Reads the Reduce Motion setting and tells the app
+when it changes. Elsewhere these are no-ops.
 """
 
 from __future__ import annotations
@@ -77,6 +78,8 @@ class _ObjC:
     # Phase 5C.1: an NSUInteger getter and a BOOL message with one object argument.
     get_ulong: Callable[..., Any] | None = None
     send_bool_ptr: Callable[..., Any] | None = None
+    # A BOOL getter with no argument (Reduce Motion).
+    get_bool: Callable[..., Any] | None = None
 
     def cls(self, name: bytes) -> int | None:
         result: int | None = self.lib.objc_getClass(name)
@@ -110,6 +113,7 @@ def _objc() -> _ObjC | None:
         set_bool=ctypes.CFUNCTYPE(None, vp, sel, ctypes.c_bool)(addr),
         get_ulong=ctypes.CFUNCTYPE(ctypes.c_ulong, vp, sel)(addr),
         send_bool_ptr=ctypes.CFUNCTYPE(ctypes.c_bool, vp, sel, vp)(addr),
+        get_bool=ctypes.CFUNCTYPE(ctypes.c_bool, vp, sel)(addr),
     )
 
 
@@ -393,11 +397,21 @@ class LaunchFocusGuard(QObject):
 # from the notification itself.
 SPACE_CHANGED = "space"
 APP_ACTIVATED = "app"
+DISPLAY_OPTIONS_CHANGED = "display"
 SWITCH_NOTIFICATIONS = (
     (b"NSWorkspaceActiveSpaceDidChangeNotification", b"moyenaSpaceChanged:", SPACE_CHANGED),
     (b"NSWorkspaceDidActivateApplicationNotification", b"moyenaAppActivated:", APP_ACTIVATED),
 )
+# The accessibility display options (Reduce Motion among them) changed.
+DISPLAY_NOTIFICATIONS = (
+    (
+        b"NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification",
+        b"moyenaDisplayOptionsChanged:",
+        DISPLAY_OPTIONS_CHANGED,
+    ),
+)
 _OBSERVER_CLASS = b"MoyenaSwitchObserver"
+_DISPLAY_OBSERVER_CLASS = b"MoyenaDisplayOptionsObserver"
 _IMP = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
 # Observer object address -> callback(kind). The Objective-C methods look the
 # observer up here; their function pointers must outlive every observer, so
@@ -423,6 +437,10 @@ def _on_app_activated(observer: int | None, _sel: int | None, _note: int | None)
     _dispatch(observer, APP_ACTIVATED)
 
 
+def _on_display_options_changed(observer: int | None, _sel: int | None, _note: int | None) -> None:
+    _dispatch(observer, DISPLAY_OPTIONS_CHANGED)
+
+
 _switch_imps: dict[str, Any] = {}
 
 
@@ -430,10 +448,16 @@ def _imps() -> dict[str, Any]:
     if not _switch_imps:
         _switch_imps[SPACE_CHANGED] = _IMP(_on_space_changed)
         _switch_imps[APP_ACTIVATED] = _IMP(_on_app_activated)
+        _switch_imps[DISPLAY_OPTIONS_CHANGED] = _IMP(_on_display_options_changed)
     return _switch_imps
 
 
-def _register_observer_class(objc: _ObjC) -> int | None:
+Notifications = tuple[tuple[bytes, bytes, str], ...]
+
+
+def _register_observer_class(
+    objc: _ObjC, name: bytes = _OBSERVER_CLASS, notifications: Notifications = SWITCH_NOTIFICATIONS
+) -> int | None:
     """Define the NSObject subclass whose methods receive the notifications."""
     lib, vp = objc.lib, ctypes.c_void_p
     lib.objc_allocateClassPair.restype = vp
@@ -442,11 +466,11 @@ def _register_observer_class(objc: _ObjC) -> int | None:
     lib.objc_disposeClassPair.argtypes = [vp]
     lib.class_addMethod.restype = ctypes.c_bool
     lib.class_addMethod.argtypes = [vp, vp, vp, ctypes.c_char_p]
-    cls: int | None = lib.objc_allocateClassPair(objc.cls(b"NSObject"), _OBSERVER_CLASS, 0)
+    cls: int | None = lib.objc_allocateClassPair(objc.cls(b"NSObject"), name, 0)
     if not cls:
         return None
     imps = _imps()
-    for _name, selector, kind in SWITCH_NOTIFICATIONS:
+    for _name, selector, kind in notifications:
         if not lib.class_addMethod(cls, objc.sel(selector), ctypes.cast(imps[kind], vp), b"v@:@"):
             # Without the method, a notification would raise an Objective-C
             # exception and take the app down. Give up instead.
@@ -456,16 +480,20 @@ def _register_observer_class(objc: _ObjC) -> int | None:
     return cls
 
 
-class SwitchWatcher:
-    """macOS: calls ``callback`` on the main thread when the user switches
-    desktop Space or brings another app to the front. Moyena itself coming
-    to the front is ignored. It only listens to notifications the system
-    already sends (no polling, no permission) and reads nothing about the apps.
+class _WorkspaceWatcher:
+    """Listens to some of NSWorkspace's notifications on the main thread,
+    through an Objective-C class made at run time (one per watcher kind).
+    Subclasses name the class, the notifications and what to do with them.
+    No polling, no permission.
 
     ``start()`` returns False (and logs) off macOS or if the runtime refuses.
     """
 
-    def __init__(self, callback: Callable[[], None]) -> None:
+    _CLASS = _OBSERVER_CLASS
+    _NOTIFICATIONS: Notifications = SWITCH_NOTIFICATIONS
+    _WHAT = "app and desktop switches"
+
+    def __init__(self, callback: Callable[[], object]) -> None:
         self._callback = callback
         self._objc: _ObjC | None = None
         self._observer: int | None = None
@@ -488,11 +516,13 @@ class SwitchWatcher:
             appkit = ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
             # Look everything up before registering anything, so a failure
             # cannot leave a half-registered observer behind.
-            names = [vp.in_dll(appkit, name.decode()).value for name, _, _ in SWITCH_NOTIFICATIONS]
+            names = [vp.in_dll(appkit, name.decode()).value for name, _, _ in self._NOTIFICATIONS]
             addr = ctypes.cast(lib.objc_msgSend, vp).value
             cls = None
             if addr is not None and all(names):
-                cls = objc.cls(_OBSERVER_CLASS) or _register_observer_class(objc)
+                cls = objc.cls(self._CLASS) or _register_observer_class(
+                    objc, self._CLASS, self._NOTIFICATIONS
+                )
             if cls:
                 observer = objc.send0(objc.send0(cls, objc.sel(b"alloc")), objc.sel(b"init"))
             if not observer or addr is None:
@@ -502,7 +532,7 @@ class SwitchWatcher:
             add = ctypes.CFUNCTYPE(None, vp, vp, vp, vp, vp, vp)(addr)
             _switch_callbacks[observer] = self._notified
             self._objc, self._observer, self._center = objc, observer, center
-            for ns_name, (_, selector, _kind) in zip(names, SWITCH_NOTIFICATIONS, strict=True):
+            for ns_name, (_, selector, _kind) in zip(names, self._NOTIFICATIONS, strict=True):
                 add(
                     center,
                     objc.sel(b"addObserver:selector:name:object:"),
@@ -511,23 +541,15 @@ class SwitchWatcher:
                     ns_name,
                     None,
                 )
-            log.info("Watching for app and desktop switches")
+            log.info("Watching for %s", self._WHAT)
             return True
         except Exception:
-            log.exception("Could not watch for app and desktop switches")
+            log.exception("Could not watch for %s", self._WHAT)
             if observer and objc is not None:
                 self.stop()  # removes whatever was registered and releases it
             return False
 
     def _notified(self, kind: str) -> None:
-        objc = self._objc
-        if kind == APP_ACTIVATED and objc is not None:
-            ws = objc.send0(objc.cls(b"NSWorkspace"), objc.sel(b"sharedWorkspace"))
-            front = objc.send0(ws, objc.sel(b"frontmostApplication"))
-            if front and objc.send_int(front, objc.sel(b"processIdentifier")) == os.getpid():
-                return  # Moyena itself came to the front (its menu or a click)
-        # A Space change always counts, even while Moyena is frontmost: its
-        # window is on every Space, so macOS may keep it active after a swipe.
         self._callback()
 
     def stop(self) -> None:
@@ -545,4 +567,70 @@ class SwitchWatcher:
             remove(center, objc.sel(b"removeObserver:"), observer)
             objc.send0(observer, objc.sel(b"release"))
         except Exception:
-            log.exception("Could not stop watching for switches")
+            log.exception("Could not stop watching for %s", self._WHAT)
+
+
+class SwitchWatcher(_WorkspaceWatcher):
+    """macOS: calls ``callback`` on the main thread when the user switches
+    desktop Space or brings another app to the front. Moyena itself coming
+    to the front is ignored. It only listens to notifications the system
+    already sends (no polling, no permission) and reads nothing about the apps.
+
+    ``start()`` returns False (and logs) off macOS or if the runtime refuses.
+    """
+
+    def _notified(self, kind: str) -> None:
+        objc = self._objc
+        if kind == APP_ACTIVATED and objc is not None:
+            ws = objc.send0(objc.cls(b"NSWorkspace"), objc.sel(b"sharedWorkspace"))
+            front = objc.send0(ws, objc.sel(b"frontmostApplication"))
+            if front and objc.send_int(front, objc.sel(b"processIdentifier")) == os.getpid():
+                return  # Moyena itself came to the front (its menu or a click)
+        # A Space change always counts, even while Moyena is frontmost: its
+        # window is on every Space, so macOS may keep it active after a swipe.
+        self._callback()
+
+
+# -- Reduce Motion ---------------------------------------------------------------
+
+REDUCE_MOTION_VAR = "MOYENA_REDUCE_MOTION"  # "1" or "0" overrides the system (checks, demos)
+
+
+def reduce_motion_enabled(environ: MutableMapping[str, str] | None = None) -> bool:
+    """The system's Reduce Motion setting (System Settings > Accessibility >
+    Display > Reduce motion): ``NSWorkspace.sharedWorkspace
+    .accessibilityDisplayShouldReduceMotion``.
+
+    A plain read of a user preference: no Accessibility permission, no
+    prompt, nothing else read. False off macOS and on any failure (full
+    motion). ``MOYENA_REDUCE_MOTION`` set to "1" or "0" overrides it on any
+    platform. Read it at start and on ``DisplayOptionsWatcher``, never per
+    frame."""
+    env = os.environ if environ is None else environ
+    forced = env.get(REDUCE_MOTION_VAR, "")
+    if forced in ("0", "1"):
+        return forced == "1"
+    if not IS_MACOS:
+        return False
+    try:
+        objc = _objc()
+        if objc is None or objc.get_bool is None:
+            return False
+        ws = objc.send0(objc.cls(b"NSWorkspace"), objc.sel(b"sharedWorkspace"))
+        if not ws:
+            return False
+        return bool(objc.get_bool(ws, objc.sel(b"accessibilityDisplayShouldReduceMotion")))
+    except Exception:
+        log.exception("Could not read the Reduce Motion setting; assuming it is off")
+        return False
+
+
+class DisplayOptionsWatcher(_WorkspaceWatcher):
+    """macOS: calls ``callback`` on the main thread when the accessibility
+    display options change (Reduce Motion, Reduce Transparency, contrast).
+    The callback re-reads ``reduce_motion_enabled()``; the notification
+    itself carries nothing that is read."""
+
+    _CLASS = _DISPLAY_OBSERVER_CLASS
+    _NOTIFICATIONS = DISPLAY_NOTIFICATIONS
+    _WHAT = "accessibility display option changes"
