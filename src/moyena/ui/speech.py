@@ -212,6 +212,7 @@ class SpeechController(QObject):
             [(r, REPLY_LABELS[r]) for r in spoken.replies],
             anchor=self.anchor(),
             areas=self._areas(),
+            clear=self.click_area(),
             timeout=timeout,
             tone=tone_for(spoken.showing, spoken.topic),
         )
@@ -238,9 +239,17 @@ class SpeechController(QObject):
             max(1, round(body.height())),
         )
 
+    def click_area(self) -> Rect:
+        """Where the character takes clicks (its body and the room it hops
+        into, ``CharacterRenderer.hit_rect``), in global coordinates, rounded
+        outwards. The bubble's window keeps clear of it."""
+        o = self._overlay
+        r = self._renderer.hit_rect(o.width(), o.height()).toAlignedRect()
+        return Rect(o.x() + r.x(), o.y() + r.y(), max(1, r.width()), max(1, r.height()))
+
     def follow(self) -> None:
         if self.bubble.isVisible():
-            self.bubble.follow(self.anchor(), self._areas())
+            self.bubble.follow(self.anchor(), self._areas(), self.click_area())
 
     def set_window_mode(self, mode: str) -> None:
         self.bubble.set_window_mode(mode)

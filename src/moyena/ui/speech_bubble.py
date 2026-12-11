@@ -468,20 +468,22 @@ class SpeechBubble(QWidget):
         *,
         anchor: Rect,
         areas: Sequence[Rect],
+        clear: Rect | None = None,
         timeout: float | None = None,
         tone: BubbleTone = BubbleTone.CHECK_IN,
     ) -> None:
         """Show ``text`` (plain) with reply pills beside ``anchor`` (the
-        character's body, global coordinates), in the look of ``tone``.
-        ``timeout`` seconds later it hides by itself (None: it stays until
-        told to hide)."""
+        character's body, global coordinates), in the look of ``tone``,
+        its window clear of ``clear`` (where the character takes clicks;
+        by default its body). ``timeout`` seconds later it hides by itself
+        (None: it stays until told to hide)."""
         self.text = plain_text(text)
         self.tone = tone
         self._layout([(r, plain_text(label, 24)) for r, label in replies])
         self._hover = None
         entering = not self.isVisible() or self._exiting
         self._exiting = False
-        self.follow(anchor, areas)
+        self.follow(anchor, areas, clear)
         self.update()
         if entering:
             self._start(enter=True)
@@ -673,15 +675,22 @@ class SpeechBubble(QWidget):
 
     # -- placement ----------------------------------------------------------------
 
-    def follow(self, anchor: Rect, areas: Sequence[Rect]) -> None:
-        """Re-place beside the character (it moved, rolled or was dropped).
-        It keeps its side while that still works. A bubble on its way out
-        stays where it is."""
+    def follow(self, anchor: Rect, areas: Sequence[Rect], clear: Rect | None = None) -> None:
+        """Re-place beside the character (it moved, rolled or was dropped),
+        clear of ``clear`` (where it takes clicks; by default its body,
+        ``anchor``). It keeps its side while that still works. A bubble on
+        its way out stays where it is."""
         if self._exiting:
             return
         current = self.placement.side if self.placement is not None and self.isVisible() else None
         placement = place_bubble(
-            anchor, self.body_size(), areas, tail=TAIL_OUT, reach=TAIL_REACH, current=current
+            anchor,
+            self.body_size(),
+            areas,
+            tail=TAIL_OUT,
+            reach=TAIL_REACH,
+            current=current,
+            clear=clear,
         )
         changed = self.placement is None or (placement.side, placement.tail) != (
             self.placement.side,

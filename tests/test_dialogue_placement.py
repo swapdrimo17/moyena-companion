@@ -354,3 +354,87 @@ def test_without_screen_information_it_still_places_the_bubble() -> None:
     pl = place_bubble(body_at(50, 400), BUBBLE, [])
     assert pl.side.beside
     assert pl.tip == Point(pl.position.x + pl.tail_x, pl.position.y + pl.tail_y)
+
+
+# -- clear of where the character takes clicks (its body and its hop room) ----------------
+
+HOP = 18  # the room above the body the character hops into (0.15 x a 120 px window)
+
+
+def hop_area(anchor: Rect) -> Rect:
+    """The body and the hop room above it, as ``CharacterRenderer.hit_rect``."""
+    return Rect(anchor.x, anchor.y - HOP, anchor.width, anchor.height + HOP)
+
+
+def test_above_it_leaves_the_hop_room_free() -> None:
+    # On a Mac the bubble's window took the clicks on the band above the
+    # body that the character hops into: placed above, the window now ends
+    # GAP above that band, and the tail still points down at the body.
+    area = Rect(0, 24, 560, 820)  # too narrow beside: above
+    reach = 5
+    anchor = body_at(240, 600)
+    clear = hop_area(anchor)
+    pl = place_bubble(anchor, BUBBLE, [area], tail=TAIL + reach, reach=reach, clear=clear)
+    assert pl.side is Side.ABOVE
+    assert pl.position.y + pl.size.height == clear.y - GAP
+    assert pl.tip.y == anchor.y - HOP - GAP - reach  # a little higher over the body
+    assert not overlaps(pl, clear)
+    assert points_at_the_body(pl, anchor)
+    # Without the hop room it would have covered the band (the Mac's finding).
+    old = place_bubble(anchor, BUBBLE, [area], tail=TAIL + reach, reach=reach)
+    assert overlaps(old, clear)
+
+
+def test_beside_and_below_the_hop_room_changes_nothing_but_the_room() -> None:
+    # The hop room is above the body, as wide as it: beside the character
+    # the bubble is where it was, aimed at the body; below too. Room above
+    # counts from the top of the hop room.
+    reach = 5
+    narrow = Rect(0, 24, 470, 820)
+    for anchor, area in ((body_at(1000, 600), AREA), (body_at(300, 600), AREA)):
+        plain = place_bubble(anchor, BUBBLE, [area], tail=TAIL + reach, reach=reach)
+        clear = place_bubble(
+            anchor, BUBBLE, [area], tail=TAIL + reach, reach=reach, clear=hop_area(anchor)
+        )
+        assert plain == clear and clear.side.beside
+    top = body_at(200, 40)
+    pl = place_bubble(top, BUBBLE, [narrow], tail=TAIL + reach, reach=reach, clear=hop_area(top))
+    assert pl.side is Side.BELOW and pl.position.y == top.bottom + GAP
+    # Room above for the body, but not for the body and its hop room: below.
+    size = window_size(BUBBLE, Side.ABOVE, TAIL + reach)
+    y = narrow.y + MARGIN + size.height + GAP + HOP // 2
+    anchor = body_at(200, y)
+    assert place_bubble(anchor, BUBBLE, [narrow], tail=TAIL + reach, reach=reach).side is Side.ABOVE
+    pl = place_bubble(
+        anchor, BUBBLE, [narrow], tail=TAIL + reach, reach=reach, clear=hop_area(anchor)
+    )
+    assert pl.side is Side.BELOW and not overlaps(pl, hop_area(anchor))
+
+
+def test_the_window_never_covers_where_the_character_takes_clicks() -> None:
+    # As the sweep above, with the hop room: the window and the character's
+    # whole click area never share a pixel.
+    rng = random.Random(23)
+    screens = (
+        Rect(0, 24, 1440, 820),
+        Rect(0, 0, 800, 600),
+        Rect(0, 24, 470, 820),
+        Rect(0, 0, 420, 220),
+        Rect(0, 0, 1000, 150),
+    )
+    for _ in range(6000):
+        area = rng.choice(screens)
+        body = Size(rng.randint(120, 460), rng.randint(60, 200))
+        size = Size(rng.randint(30, 140), rng.randint(30, 140))
+        x = rng.randint(area.x - size.width // 2, area.right - size.width // 2)
+        y = rng.randint(area.y - size.height // 2, area.bottom - size.height // 2)
+        anchor = Rect(x, y, size.width, size.height)
+        clear = Rect(x, y - rng.randint(0, 30), size.width, size.height + 30)
+        reach = rng.choice([0, 5, 12])
+        current = rng.choice([None, *Side])
+        pl = place_bubble(
+            anchor, body, [area], tail=TAIL + reach, reach=reach, current=current, clear=clear
+        )
+        hit = Rect(x, clear.y, size.width, max(clear.bottom, anchor.bottom) - clear.y)
+        assert not overlaps(pl, hit), (area, anchor, clear, body, current, pl)
+        assert pl.size == window_size(body, pl.side, TAIL + reach)

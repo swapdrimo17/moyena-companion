@@ -9,6 +9,7 @@ window active, and that the macOS helper sets only window properties.
 from __future__ import annotations
 
 import os
+import random
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -34,6 +35,7 @@ from moyena.dialogue.placement import GAP
 from moyena.state.events import BehaviourDecided
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
 from moyena.ui import macos, renderer
+from moyena.ui.renderer import CharacterRenderer
 from moyena.ui.speech import ACK_SECONDS, Showing
 from moyena.ui.speech_bubble import TAIL_REACH, BubbleTone, SpeechBubble
 
@@ -219,6 +221,48 @@ def test_only_a_click_on_the_drawn_cloud_closes_it(qt: QApplication) -> None:
     assert press(bubble, tip + QPointF(3, 0))
     assert press(bubble, QPointF(body.center().x(), body.bottom() - 4))
     assert got == ["closed"] * 3
+    bubble.close()
+
+
+def character_hit_rect(window: QRect) -> QRect:
+    """Where the character takes clicks, for its window: the renderer's own
+    hit area (body and hop room), in global coordinates."""
+    r = CharacterRenderer().hit_rect(window.width(), window.height()).toAlignedRect()
+    return r.translated(window.topLeft())
+
+
+def test_the_bubble_never_covers_where_the_character_takes_clicks(qt: QApplication) -> None:
+    # On a Mac, the bubble above the character took the clicks on the band
+    # above its body that it hops into (1286 px of its click area). In
+    # every placement, the window shares no pixel with the character's
+    # click area.
+    bubble = SpeechBubble(animate=False)
+    rng = random.Random(7)
+    screens = (AREA, Rect(0, 24, 470, 720), Rect(0, 0, 800, 600), Rect(0, 0, 420, 260))
+    lines = ("Hi again!", "Psst… 25 minutes already. Still at it?")
+    replies = [(Reply.TAKE_BREAK, "Take a break"), (Reply.REMIND_LATER, "Remind me later")]
+    sides = set()
+    for _ in range(300):
+        area = rng.choice(screens)
+        x = rng.randint(area.x, area.right - 140)
+        y = rng.randint(area.y, area.bottom - 120)
+        window = QRect(x, y, 140, 120)  # the character's window
+        hit = character_hit_rect(window)
+        body = CharacterRenderer().body_rect(140, 120).toAlignedRect().translated(x, y)
+        anchor = Rect(body.x(), body.y(), body.width(), body.height())
+        clear = Rect(hit.x(), hit.y(), hit.width(), hit.height())
+        bubble.present(
+            rng.choice(lines),
+            rng.choice([replies, []]),
+            anchor=anchor,
+            areas=[area],
+            clear=clear,
+        )
+        p = bubble.placement
+        assert p is not None
+        sides.add(p.side)
+        assert not bubble.geometry().intersects(hit), (area, hit, p)
+    assert len(sides) == 4  # every side was tried
     bubble.close()
 
 
@@ -508,6 +552,34 @@ def test_the_bubble_follows_the_character(app: MoyenaApp) -> None:
     app.overlay.move(app.overlay.pos() - QPoint(200, 0))
     after = app.speech.bubble.pos()
     assert after != before
+
+
+def test_above_the_character_the_bubble_leaves_its_hop_room_free(app: MoyenaApp) -> None:
+    # The app passes the character's whole click area (the renderer's hit
+    # area: body and the room above it that it hops into) as the area to
+    # keep clear; placed above, the bubble's window ends above that room,
+    # and its tail still points down at the body.
+    narrow = Rect(0, 24, 400, 720)  # no room beside it
+    app.speech._areas = lambda: [narrow]
+    o = app.overlay
+    o.move(QPoint(150, 500))
+    hit = app.renderer.hit_rect(o.width(), o.height()).toAlignedRect().translated(o.pos())
+    click = app.speech.click_area()
+    assert (click.x, click.y, click.width, click.height) == (
+        hit.x(),
+        hit.y(),
+        hit.width(),
+        hit.height(),
+    )
+    body = app.speech.anchor()
+    assert click.y < body.y - 10  # the hop room, above the body
+    offer(app, DecisionKind.CHECK_IN, Topic.CHECK_IN_ACTIVE)
+    bubble = app.speech.bubble
+    p = bubble.placement
+    assert p is not None and p.side.value == "above"
+    assert bubble.y() + bubble.height() == click.y - GAP
+    assert not bubble.geometry().intersects(hit)
+    assert body.x <= p.tip.x <= body.right and p.tip.y < body.y
 
 
 def test_the_menu_shows_check_ins(app: MoyenaApp) -> None:

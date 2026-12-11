@@ -208,9 +208,14 @@ class CharacterRenderer:
         bh = height * shape.height
         return QRectF((width - bw) / 2.0, height - bh - height * 0.06, bw, bh)
 
+    def hit_rect(self, width: float, height: float) -> QRectF:
+        """Where the character takes clicks: its body at rest and, above it,
+        the room it hops into (``BOUNCE_FRACTION`` of the window's height).
+        The speech bubble's window keeps clear of all of it."""
+        return self.body_rect(width, height).adjusted(0, -height * BOUNCE_FRACTION, 0, 0)
+
     def hit_test(self, x: float, y: float, width: float, height: float) -> bool:
-        r = self.body_rect(width, height).adjusted(0, -height * BOUNCE_FRACTION, 0, 0)
-        return r.contains(QPointF(x, y))
+        return self.hit_rect(width, height).contains(QPointF(x, y))
 
     def paint(
         self,

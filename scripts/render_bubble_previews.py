@@ -185,6 +185,12 @@ class Stage:
             max(1, round(body.height())),
         )
 
+    def click_area(self) -> Rect:
+        """Where Moyena takes clicks (body and hop room), as the app passes it."""
+        o = self.overlay
+        r = self.renderer.hit_rect(o.width(), o.height()).toAlignedRect()
+        return Rect(o.x() + r.x(), o.y() + r.y(), r.width(), r.height())
+
     def show(self, case: Case, dark: bool) -> None:
         replies = [(Reply[r], label) for r, label in case.replies]
         kwargs: dict[str, Any] = {}
@@ -193,6 +199,8 @@ class Stage:
             # before the tones existed.
             kwargs["tone"] = getattr(speech_bubble, "BubbleTone")[case.tone]  # noqa: B009
             self.bubble.set_dark(dark)
+            if hasattr(self.renderer, "hit_rect"):  # not on an older checkout
+                kwargs["clear"] = self.click_area()
         self.bubble.present(case.text, replies, anchor=self.anchor(), areas=[self.area], **kwargs)
         QApplication.processEvents()
 
