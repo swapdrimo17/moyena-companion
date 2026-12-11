@@ -111,9 +111,15 @@ class PerceptionController(QObject):
         authorization: AuthorizationCheck | None = None,
         request_access: AccessRequest | None = None,
         engine_config: EngineConfig | None = None,
+        absence_confirmed: Callable[[], bool] = lambda: False,
     ) -> None:
+        """``absence_confirmed`` is asked after each published observation; while
+        it says True the engine runs the model at ``settings.away_fps`` only."""
         super().__init__()
-        self._engine_config = engine_config or EngineConfig(process_fps=settings.process_fps)
+        self._absence_confirmed = absence_confirmed
+        self._engine_config = engine_config or EngineConfig(
+            process_fps=settings.process_fps, away_fps=settings.away_fps
+        )
         self._bus = bus
         self._lifecycle = lifecycle
         self._model_path = model_path
@@ -443,10 +449,11 @@ class PerceptionController(QObject):
         log.info("Perception stopped; camera released after %.0f ms", self._last_stop_ms)
         if self._last_stats is not None:
             log.info(
-                "Session of %.0f s: %d frames captured, %d processed, %d dropped",
+                "Session of %.0f s: %d frames captured, %d processed, %d skipped, %d dropped",
                 self._retire_started - self._session_started,
                 self._last_stats.frames_captured,
                 self._last_stats.frames_processed,
+                self._last_stats.frames_skipped,
                 self._last_stats.frames_dropped,
             )
         self._retiring = None
@@ -501,6 +508,12 @@ class PerceptionController(QObject):
             return
         self._watchdog.start()
         self._bus.publish(observation)
+        self._report_absence(observation.timestamp)
+
+    def _report_absence(self, at: float) -> None:
+        """Tell the engine what the presence logic made of the latest observation."""
+        if self._engine is not None:  # a handler may have stopped it
+            self._engine.set_absence(at if self._absence_confirmed() else None)
 
     def _deliver_camera_state(self, payload: object) -> None:
         assert isinstance(payload, tuple)
@@ -518,10 +531,12 @@ class PerceptionController(QObject):
             self._bus.publish(
                 PerceptionObservation(ObservationStatus.CAMERA_UNAVAILABLE, time.monotonic())
             )
+            self._report_absence(time.monotonic())
 
     def _on_watchdog(self) -> None:
         if self._engine is None:
             return
         if self._camera_state is CameraState.ACTIVE:
             self._bus.publish(PerceptionObservation(ObservationStatus.STALE, time.monotonic()))
+            self._report_absence(time.monotonic())
         self._watchdog.start()

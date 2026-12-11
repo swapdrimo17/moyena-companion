@@ -14,6 +14,11 @@ or the network-isolated perception process could not be set up), the camera is
 never opened. The sink is called from the worker threads. The Qt bridge forwards to the UI
 thread; nothing here touches Qt or the event bus.
 
+While nobody is there (``set_absence``, from the presence logic) only ``away_fps``
+frames per second reach the model; capture goes on as before. The inference
+thread itself goes back to the full rate on the first result that is anything
+but "no face", without waiting for the presence logic to hear of it.
+
 Stopping comes in two forms. ``request_stop()`` only signals the workers and
 returns at once; the caller is told through ``on_finished`` (called from the last
 worker thread to exit) and then calls ``finish_stop()``, or calls it when its own
@@ -31,6 +36,7 @@ until the old workers are gone (``reap()``).
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -103,6 +109,9 @@ class EngineConfig:
     # purpose and counted separately from frames dropped because inference
     # was busy. 0 runs no inference at all (capture-cost measurement only).
     process_fps: float | None = None
+    # The lower limit while absence is confirmed (None: no lower limit). At least
+    # 5, so that gaps stay below the 0.3 s at which observations count as broken off.
+    away_fps: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,7 +121,7 @@ class EngineStats:
     frames_dropped: int
     read_failures: int
     reconnects: int
-    frames_skipped: int = 0  # skipped by the process_fps cap
+    frames_skipped: int = 0  # skipped by the process_fps and away_fps caps
 
 
 class _Run:
@@ -184,6 +193,7 @@ class PerceptionEngine:
         # Workers that missed the stop deadline, with their run (for its done flag).
         self._lingering: list[tuple[threading.Thread, _Run]] = []
         self._captured = self._failures = self._reconnects = self._skipped = 0
+        self._absent_at: float | None = None  # see set_absence()
         # Set (to the user-facing reason) when isolation failed in this engine.
         # Kept here, not only sent as a state change: the controller may drop that
         # event (the session was already stopping) or the state may say
@@ -240,6 +250,7 @@ class PerceptionEngine:
             return False
         run = self._run = _Run(2)
         self._captured = self._failures = self._reconnects = self._skipped = 0
+        self._absent_at = None
         stop, buffer, released, ready = run.stop, run.buffer, run.released, run.extractor_ready
         self._threads = [
             threading.Thread(
@@ -259,6 +270,12 @@ class PerceptionEngine:
         for t in self._threads:
             t.start()
         return True
+
+    def set_absence(self, confirmed_at: float | None) -> None:
+        """Absence is confirmed as of the observation with this timestamp, or
+        (None) it is not. Never blocks. A confirmation older than the newest
+        result with a face has no effect, so a late one cannot slow tracking."""
+        self._absent_at = confirmed_at
 
     def request_stop(self, on_finished: Callable[[], None] | None = None) -> None:
         """Signal both workers to stop and return immediately. ``on_finished`` is
@@ -470,6 +487,10 @@ class PerceptionEngine:
         pipeline: PerceptionPipeline | None = None
         rate = self.config.process_fps
         cap = FrameRateCap(rate) if rate else None
+        away_rate = self.config.away_fps
+        away_cap = FrameRateCap(away_rate) if away_rate and away_rate < (rate or math.inf) else None
+        # Time of the newest result that was not "no face" (a face, or no evidence).
+        not_absent_at = -math.inf
         try:
             pipeline = PerceptionPipeline(self._extractor_factory(), clock=self._clock)
             extractor_ready.set()
@@ -478,15 +499,25 @@ class PerceptionEngine:
                 if taken is None or stop.is_set():
                     continue
                 if taken.interrupted_at is not None:
+                    not_absent_at = taken.interrupted_at
                     self._emit(pipeline.camera_lost(taken.interrupted_at))
                 item = taken.item
                 if isinstance(item, MissingFrame):
+                    not_absent_at = item.timestamp
                     self._emit(pipeline.missing_frame(item.timestamp))
                 elif item is not None:
                     if rate == 0 or (cap is not None and not cap.admit(item.timestamp)):
                         self._skipped += 1
                         continue
-                    self._emit(pipeline.process(item))
+                    absent_at = self._absent_at
+                    away = absent_at is not None and absent_at > not_absent_at
+                    if away and away_cap is not None and not away_cap.admit(item.timestamp):
+                        self._skipped += 1
+                        continue
+                    observation = pipeline.process(item)
+                    if observation.status is not ObservationStatus.NO_FACE:
+                        not_absent_at = item.timestamp
+                    self._emit(observation)
         except IsolationUnavailable as exc:
             # Never retried here and never replaced by an unisolated model.
             log.error("Camera perception off: %s", exc)

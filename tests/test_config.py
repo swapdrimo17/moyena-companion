@@ -84,6 +84,8 @@ def test_perception_settings_round_trip(tmp_path: Path) -> None:
             capture_width=1280,
             capture_height=720,
             capture_fps=15,
+            process_fps=20,
+            away_fps=8,
             model_path='~/models/"x"\\face.task',
             diagnostics=True,
         )
@@ -99,6 +101,14 @@ def test_invalid_perception_values_fall_back(tmp_path: Path) -> None:
         'diagnostics = "yes"\nenabled = true\n'
     )
     assert cfg.load(path).perception == cfg.PerceptionSettings()
+
+
+def test_configs_saved_before_away_fps_keep_their_settings(tmp_path: Path) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text("[perception]\nprocess_fps = 20\n")
+    assert cfg.load(path).perception == cfg.PerceptionSettings(process_fps=20, away_fps=5)
+    path.write_text("[perception]\naway_fps = 1\n")  # gaps would break continuity
+    assert cfg.load(path).perception.away_fps == 5
 
 
 def test_camera_is_never_enabled_from_config() -> None:

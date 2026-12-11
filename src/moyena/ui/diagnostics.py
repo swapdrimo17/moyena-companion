@@ -75,7 +75,7 @@ ROWS = (
     ("fps", "Updates/s (all / valid)"),
     ("latency", "Inference mean / p95"),
     ("e2e", "Capture→result mean / p95"),
-    ("frames", "Frames captured / processed"),
+    ("frames", "Frames captured / processed / skipped"),
     ("dropped", "Dropped frames"),
     ("failures", "Read failures / reconnects"),
     ("presence", "Presence"),
@@ -590,7 +590,10 @@ class DiagnosticsPanel(QWidget):
         self._set("e2e", _mean_p95(self._latency))
         stats = c.stats()
         if stats:
-            self._set("frames", f"{stats.frames_captured} / {stats.frames_processed}")
+            self._set(
+                "frames",
+                f"{stats.frames_captured} / {stats.frames_processed} / {stats.frames_skipped}",
+            )
             self._set("dropped", str(stats.frames_dropped))
             self._set("failures", f"{stats.read_failures} / {stats.reconnects}")
         else:

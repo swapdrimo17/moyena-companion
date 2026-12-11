@@ -66,6 +66,18 @@ class PresenceTracker:
     def state(self) -> Presence:
         return self._state
 
+    @property
+    def absence_confirmed(self) -> bool:
+        """ABSENT, and the latest evidence still says so: no face for
+        ``absent_after`` seconds in a row. A face ends this at once, while
+        ``state`` stays ABSENT until it has been seen for ``present_after``."""
+        return (
+            self._state is Presence.ABSENT
+            and self._last_evidence is not None
+            and self._unseen_since is not None
+            and self._last_evidence - self._unseen_since >= self.absent_after
+        )
+
     def attach(self) -> None:
         """Subscribe to perception events. Safe to call more than once."""
         if self._unsubscribe:

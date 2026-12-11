@@ -47,6 +47,7 @@ class PerceptionSettings:
     capture_height: int = 480
     capture_fps: int = 30
     process_fps: int = 30  # model runs on at most this many frames per second
+    away_fps: int = 5  # the same while nobody is there; a face restores process_fps
     model_path: str = ""  # empty: the default location from default_model_path()
     diagnostics: bool = False  # offer the developer diagnostics panel in the menu
 
@@ -140,6 +141,7 @@ _LIMITS: dict[str, tuple[float, float]] = {
     "capture_height": (120, 1080),
     "capture_fps": (5, 60),
     "process_fps": (5, 60),
+    "away_fps": (5, 60),
     "break_reminder_minutes": (15, 240),
     "energy": (0.0, 1.0),
     "curiosity": (0.0, 1.0),
@@ -232,6 +234,7 @@ def _perception(table: dict[str, Any]) -> PerceptionSettings:
         capture_height=_number(table, "capture_height", d.capture_height, int),
         capture_fps=_number(table, "capture_fps", d.capture_fps, int),
         process_fps=_number(table, "process_fps", d.process_fps, int),
+        away_fps=_number(table, "away_fps", d.away_fps, int),
         model_path=path,
         diagnostics=diagnostics,
     )
@@ -349,6 +352,7 @@ def to_toml(config: Config) -> str:
         f"capture_height = {p.capture_height}",
         f"capture_fps = {p.capture_fps}",
         f"process_fps = {p.process_fps}",
+        f"away_fps = {p.away_fps}",
         f"model_path = {_toml_string(p.model_path)}",
         f"diagnostics = {'true' if p.diagnostics else 'false'}",
         "",
