@@ -80,3 +80,10 @@ class PositionChanged(Event):
 @dataclass(frozen=True, slots=True)
 class QuitRequested(Event):
     reason: str = "user"
+
+
+@dataclass(frozen=True, slots=True)
+class ReduceMotionChanged(Event):
+    """The system's Reduce Motion setting (macOS accessibility) changed."""
+
+    enabled: bool
