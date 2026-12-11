@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from moyena.perception.landmarks import (
     MediaPipeFaceLandmarker,
     MediaPipeOutsideWorkerError,
     ModelMissingError,
+    to_rgb,
 )
 from tests.isolation_helpers import isolation_works, process_gone, real_launcher
 
@@ -52,6 +54,25 @@ def test_blank_frames_have_no_face_and_timestamps_may_repeat() -> None:
         lm.close()
     assert process_gone(pid)
     assert "mediapipe" not in sys.modules  # it ran only in the worker
+
+
+@pytest.mark.parametrize("shape", [(480, 640, 3), (479, 637, 3), (1, 1, 3)])
+def test_rgb_conversion_is_an_exact_channel_reversal(shape: tuple[int, int, int]) -> None:
+    pixels = np.random.default_rng(5).integers(0, 256, shape, dtype=np.uint8)
+    received = np.frombuffer(pixels.tobytes(), dtype=np.uint8).reshape(shape)  # read-only
+    rgb = to_rgb(received)
+    assert rgb.dtype == np.uint8 and rgb.flags.c_contiguous
+    assert np.array_equal(rgb, pixels[:, :, ::-1])
+
+
+def test_worker_loads_only_the_standard_library_before_its_self_check() -> None:
+    code = (
+        "import sys\n"
+        "import moyena.perception.isolation.worker\n"
+        "print(sorted({m.partition('.')[0] for m in sys.modules} & {'cv2', 'numpy', 'mediapipe'}))"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert done.stdout.strip() == "[]"
 
 
 def test_only_the_isolated_worker_constructs_mediapipe() -> None:
