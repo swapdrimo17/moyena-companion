@@ -612,6 +612,7 @@ def test_an_answer_is_recorded_at_once_and_seen_before_the_handoff(qt: QApplicat
     assert bubble.text.startswith("Gotcha") and bubble.tone is BubbleTone.ACK
     assert bubble.timer_active and bubble.shown
     assert len(bubble.chips) == 3  # the question still on screen, pressed
+    assert bubble.palette_now() == palette_for(BubbleTone.CHECK_IN, bubble.dark)  # in its colours
     click(bubble, at)  # a second press is nobody's answer
     assert len(got) == 1
     wait_until(qt, lambda: bool(swapped), 1.0)

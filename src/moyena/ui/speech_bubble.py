@@ -449,7 +449,7 @@ class SpeechBubble(QWidget):
         )
 
     def lettering(self, tone: BubbleTone | None = None) -> Lettering:
-        tone = self.tone if tone is None else tone
+        tone = self._content.tone if tone is None else tone
         if tone not in self._letterings:
             g = GESTURES[tone]
             lead = bubble_font(g.lead_px, g.lead_weight, 0.2)
@@ -791,7 +791,7 @@ class SpeechBubble(QWidget):
         self.update()
 
     def palette_now(self) -> Palette:
-        return palette_for(self.tone, self.dark)
+        return palette_for(self._content.tone, self.dark)  # as drawn (a waiting line: later)
 
     def _on_scheme(self, _scheme: object = None) -> None:
         if self._dark is None and self.isVisible():
@@ -1050,7 +1050,7 @@ class SpeechBubble(QWidget):
             self.lines,
             QPointF(tx, ty) + origin,
             tw,
-            centred=GESTURES[self.tone].centred,
+            centred=GESTURES[self._content.tone].centred,
             ink=pal.ink,
             lead_ink=pal.lead,
         )
@@ -1080,7 +1080,7 @@ class SpeechBubble(QWidget):
             self.lines,
             QPointF(tx, ty) + self._origin(),
             tw,
-            centred=GESTURES[self.tone].centred,
+            centred=GESTURES[self._content.tone].centred,
             ink=pal.ink,
             lead_ink=pal.lead,
         )
