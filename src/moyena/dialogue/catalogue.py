@@ -23,17 +23,24 @@ Rules the lines keep (``tests/test_dialogue_catalogue.py`` checks them):
   as "Quiet time" on the bubble; it holds everything proactive for
   ``{quiet}``); "I'll ask again" only answers Remind me later (offered only
   while a re-offer is left).
-* Numbers only from settings. No line has a digit or a number word; every
-  duration is a placeholder the app fills from its own configuration, and a
-  topic may use only the one it has: ``{minutes}`` (check-in threshold) for
-  ``CHECK_IN_ACTIVE``, ``{duration}`` (break threshold) for
-  ``BREAK_SESSION``, ``{snooze}`` for the Remind me later answer and
-  ``{quiet}`` for the Don't disturb answer. Some variants leave it out.
+* Numbers only through placeholders. No line has a digit or a number word;
+  every duration is a placeholder the app fills in, and a topic may use only
+  the one it has. The two elapsed times, ``{minutes}`` for
+  ``CHECK_IN_ACTIVE`` and ``{duration}`` for ``BREAK_SESSION``, are the
+  activity time the policy measured for the current session when the bubble
+  shows (``elapsed_minutes``: rounded down, never more than was measured),
+  so a bubble held back by a cooldown or quiet time still says the real
+  time. When that figure is uncertain the app picks a variant without the
+  placeholder (``LineChooser.choose``), so every such topic keeps at least
+  two of those. ``{snooze}`` for the Remind me later answer and ``{quiet}``
+  for the Don't disturb answer say what the app will do, so they come from
+  its settings.
 * Varied: no line twice in a topic, no two variants of a topic opening with
   the same two words, at most a third of them with "!" (never "!!"), at most
   two playful sounds ("psst", "hehe") per topic, no emoji.
 * Short: a line fits a small bubble (``MAX_LINE``, with the longest
-  durations the settings allow), a label a small button.
+  durations it can be given: ``ELAPSED_LIMIT`` for the elapsed times, the
+  settings' bounds for the others), a label a small button.
 * Lead-ins are data. A line may mark its opening interjection (``lead``:
   "Psst\u2026", "Hi again.", "Hehe,") for the bubble to set apart; it is
   exactly how the text starts, a few words ending before a space, with no
@@ -49,6 +56,7 @@ from __future__ import annotations
 
 import random
 import re
+import string
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -271,24 +279,76 @@ def duration_phrase(minutes: float) -> str:
     return f"{unit(hours, 'hour')} {unit(rest, 'minute')}"
 
 
+# The placeholders that say how long the user has been active (measured, not
+# a setting), and the longest such time a line may say, in minutes. Pauses
+# shorter than ``break_resets_session`` count as part of a session, so the
+# longer it runs, the more of it may be time nobody was at the computer:
+# past a few hours the figure is not said as fact.
+ELAPSED_FIELDS = frozenset({"minutes", "duration"})
+ELAPSED_LIMIT = 240
+
+
+def elapsed_minutes(seconds: float | None, threshold: float) -> int | None:
+    """The measured activity time a line may say, in whole minutes, or None
+    when it is uncertain and the line must not name a time at all.
+
+    ``seconds`` is the policy's own measure of the current session
+    (``BehaviourPolicy.session_seconds``) when the bubble shows;
+    ``threshold`` the setting, in seconds, that made the offer
+    (``check_in_after`` or ``session_limit``).
+
+    Rounded down, never up: whole minutes below an hour, and from an hour on
+    to the nearest five minutes below ("1 hour 25 minutes", never "1 hour 27
+    minutes"). Uncertain, so None:
+
+    * no session is known (``seconds`` None or not above 0);
+    * less than ``threshold`` measured: the measure and the offer disagree;
+    * more than ``ELAPSED_LIMIT`` minutes after rounding.
+
+    The session never spans time the app could not observe: a sleep, or a
+    stall between engine ticks, ends it (``BehaviourPolicy.note_sleep``), and
+    a locked screen counts as idle, so a lock of ``break_resets_session``
+    ends it too; a shorter one is a short pause like any other, which the
+    policy's continuous-activity measure includes by design. A clock that
+    missed a sleep can only make the figure smaller. A session that just
+    ended reads as no session (0 s)."""
+    if seconds is None or seconds <= 0 or seconds < threshold:
+        return None
+    minutes = int(seconds // 60)
+    if minutes >= 60:
+        minutes -= minutes % 5
+    if minutes < 1 or minutes > ELAPSED_LIMIT:
+        return None
+    return minutes
+
+
 @dataclass(frozen=True, slots=True)
 class Durations:
-    """The app's own settings, in minutes, for the placeholders. Each is
-    filled in as a phrase ("25 minutes", "an hour"), so a line never adds a
-    unit of its own."""
+    """The minutes behind the placeholders. Each is filled in as a phrase
+    ("25 minutes", "an hour"), so a line never adds a unit of its own.
 
-    check_in: float = 25.0  # {minutes}: check_in_minutes
-    session: float = 60.0  # {duration}: break_reminder_minutes
+    ``check_in`` and ``session`` are the measured activity time
+    (``elapsed_minutes``), or None when it is uncertain: then no line with
+    that placeholder may be rendered (``LineChooser.choose`` leaves them
+    out). ``snooze`` and ``quiet`` are the app's own settings."""
+
+    check_in: float | None = 25.0  # {minutes}: measured, for CHECK_IN_ACTIVE
+    session: float | None = 60.0  # {duration}: measured, for BREAK_SESSION
     snooze: float = 10.0  # {snooze}: remind_later_minutes
     quiet: float = 60.0  # {quiet}: do_not_disturb_minutes
 
     def values(self) -> dict[str, str]:
-        return {
-            "minutes": duration_phrase(self.check_in),
-            "duration": duration_phrase(self.session),
-            "snooze": duration_phrase(self.snooze),
-            "quiet": duration_phrase(self.quiet),
-        }
+        out = {"snooze": duration_phrase(self.snooze), "quiet": duration_phrase(self.quiet)}
+        if self.check_in is not None:
+            out["minutes"] = duration_phrase(self.check_in)
+        if self.session is not None:
+            out["duration"] = duration_phrase(self.session)
+        return out
+
+
+def placeholders(text: str) -> frozenset[str]:
+    """The placeholder names in a line's text ("minutes", "quiet", ...)."""
+    return frozenset(name for _lit, name, _spec, _conv in string.Formatter().parse(text) if name)
 
 
 # Characters a bubble never draws: control characters (other than plain
@@ -348,8 +408,13 @@ class LineChooser:
         self._previous = line
         return line
 
-    def choose(self, topic: Topic) -> Line:
-        return self._pick(topic, self._catalogue[topic])
+    def choose(self, topic: Topic, leave_out: frozenset[str] = frozenset()) -> Line:
+        """A variant for ``topic``; with ``leave_out``, only one without any
+        of those placeholders (``ELAPSED_FIELDS`` when the time is uncertain)."""
+        lines = self._catalogue[topic]
+        if leave_out:
+            lines = tuple(x for x in lines if not placeholders(x.text) & leave_out)
+        return self._pick(topic, lines)
 
     def acknowledgement(self, reply: Reply) -> Line:
         return self._pick(reply, self._acks[reply])
