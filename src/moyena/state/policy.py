@@ -70,12 +70,16 @@ the dialogue catalogue only supplies the words for a request's ``topic``.
   acknowledged and passed to the ``FeedbackSink``. A bubble ignored until it
   times out ends COMPLETED: no snooze, no preference, nothing recorded.
 
-Camera absence (release fix).
+Camera (release fixes).
 * ``set_camera_away``: reliable camera observations confirm that the user has
   left (the engine decides what counts as reliable). Nothing proactive starts
   while it holds, pending requests are cancelled, and an offer already on
   screen is withdrawn (``withdrawals``): CANCELLED, never an answer, never a
   dismissal. Without a camera opinion the rules above apply unchanged.
+* ``forget_camera_data``: the camera ended. Everything the policy kept from it
+  goes (the last human state, the camera-seen absence, the fatigue episode),
+  and a fatigue break offer, pending or on screen, is withdrawn: its basis is
+  gone. Computer-activity timers (session, check-ins, cooldowns) stay.
 """
 
 from __future__ import annotations
@@ -274,6 +278,23 @@ class BehaviourPolicy:
         """Reliable camera observations confirm that the user has left (True),
         or the camera has no such opinion (False)."""
         self._camera_away = away
+
+    def forget_camera_data(self, now: float, state: HumanState | None = None) -> None:
+        """The camera ended: drop everything taken from it. ``state`` replaces
+        the last human state (already without camera data), or None."""
+        self._camera_away = False
+        self._last_state = state
+        self._absent_since, self._absence_credit = None, 0.0  # seen by the camera
+        self._offered_until.pop("fatigue", None)
+        if self._reminder is not None and self._reminder.episode[0] == "fatigue":
+            self._reminder = None
+        if self._reminders_used is not None and self._reminders_used[0][0] == "fatigue":
+            self._reminders_used = None
+        for req in (*self.interactions.undelivered(), *self.interactions.displayed()):
+            if req.episode[0] == "fatigue":
+                if req.status is InteractionOutcome.DISPLAYED:
+                    self._withdrawn.append((req.id, "camera off"))
+                self._close(req, _CANCELLED, now, "camera off")
 
     def withdrawals(self, now: float) -> list[tuple[int, str]]:
         """Offers on screen that must be taken down now, with a categorical

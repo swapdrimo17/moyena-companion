@@ -396,6 +396,7 @@ def test_slow_down_is_off_once_the_camera_stops_delivering(
     session.controller._deliver_camera_state((1, CameraStateChanged(CameraState.ACTIVE, state)))
     assert session.engine.absence[-1] is None
     assert not session.presence.absence_confirmed
+    assert session.controller._pending is None  # the result from before is dropped
 
 
 def test_slow_down_is_off_when_the_camera_is_turned_off(session: FakeSession) -> None:

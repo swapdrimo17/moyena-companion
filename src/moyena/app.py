@@ -674,8 +674,8 @@ class MoyenaApp:
             self.overlay.sync()
 
     def _on_offer_withdrawn(self, _event: OfferWithdrawn) -> None:
-        """The policy took back the offer on screen (the camera sees nobody).
-        Like quiet mode, it ends
+        """The policy took back the offer on screen (the camera sees nobody,
+        or the camera behind a fatigue offer ended). Like quiet mode, it ends
         CANCELLED: not the user's answer, so no snooze follows; the bubble
         goes with it."""
         if self.model.withdraw_suggestion():

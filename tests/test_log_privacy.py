@@ -137,24 +137,28 @@ def _file_text(path: Path) -> str:
     return "".join(p.read_text(encoding="utf-8") for p in sorted(path.parent.glob("moyena.log*")))
 
 
-def _run_session(bus: EventBus) -> None:
+def _run_session(bus: EventBus) -> StateController:
     """Baseline, then fatigue-like behaviour long enough for a fatigue break
-    offer, a time-on-task offer, then the camera turned off."""
+    offer, a time-on-task offer, a short time away (the camera sees it), then
+    the camera turned off."""
     clock = FakeClock(0.0)
     activity = ScriptedActivity()
+    tracker = PresenceTracker(bus)
+    tracker.attach()
     controller = StateController(
         bus,
         activity_source=activity,
         sleep_detector=SleepDetector(monotonic=clock, inclusive=clock),
         policy_config=PolicyConfig(session_limit=1500.0, break_cooldown=0.0, retry_interval=0.0),
         clock=clock,
+        absence_confirmed=lambda: tracker.absence_confirmed,
     )
     StateReactions(bus, Presenter(), policy=controller.engine.policy, clock=clock).attach()
-    tracker = PresenceTracker(bus)
-    tracker.attach()
     phases = [
         Phase(Kind.WORK, 900),
-        Phase(Kind.FATIGUE, 900),
+        Phase(Kind.FATIGUE, 840),
+        Phase(Kind.AWAY, 30),
+        Phase(Kind.FATIGUE, 30),
         Phase(Kind.WORK, 120, camera=False),
     ]
     camera = CameraState.DISABLED
@@ -175,6 +179,7 @@ def _run_session(bus: EventBus) -> None:
             controller.tick()
     tracker.detach()
     controller.stop()
+    return controller
 
 
 def test_a_simulated_session_writes_no_measurement_to_the_log_file(log_file: Path) -> None:
@@ -190,7 +195,7 @@ def test_a_simulated_session_writes_no_measurement_to_the_log_file(log_file: Pat
 
     bus.subscribe(PerceptionObservation, fails_once)
     bus.subscribe(HumanStateUpdated, fails_once)
-    _run_session(bus)
+    controller = _run_session(bus)
     logging.getLogger("moyena.state").debug("debug line 12 ms, 0.287 EAR")
     text = _file_text(log_file)
 
@@ -203,6 +208,15 @@ def test_a_simulated_session_writes_no_measurement_to_the_log_file(log_file: Pat
     assert "Character busy (idle); suggest_break not shown (" in text
     assert "failed for PerceptionObservation" in text
     assert "failed for HumanStateUpdated" in text
+    # Release fixes: an offer withdrawn while the camera saw nobody, and the
+    # camera ending in the middle of the session.
+    assert re.search(r"Offer #\d+ withdrawn: user away \(camera\)", text)
+    assert "State fatigue: elevated -> insufficient (camera off)" in text
+    # Nothing camera-derived is held once the session has stopped.
+    assert controller.last is None
+    assert controller.engine.policy._last_state is None or not MEASUREMENT.search(
+        repr(controller.engine.policy._last_state)
+    )
     # The file handler stays at INFO even when the app runs at DEBUG.
     assert logging.getLogger().level == logging.DEBUG
     assert " DEBUG " not in text and "debug line" not in text
@@ -496,10 +510,13 @@ def test_the_speech_bubble_logs_no_measurement_and_none_of_its_words(
     assert said and not any(words in text for words in said)
 
 
-@pytest.mark.parametrize("state", [CameraState.DISABLED, CameraState.ISOLATION_UNAVAILABLE])
+@pytest.mark.parametrize(
+    "state", [CameraState.DISABLED, CameraState.STOPPING, CameraState.ISOLATION_UNAVAILABLE]
+)
 def test_the_policy_keeps_no_measurement_once_the_camera_has_ended(state: CameraState) -> None:
-    """Revalidation keeps the last human state; after the camera ends the next
-    tick replaces it, and a fatigue reminder asked for earlier is dropped."""
+    """Revalidation keeps the last human state; the moment the camera ends it
+    is replaced by one without camera data (no waiting for the next tick), and
+    a fatigue reminder asked for earlier is dropped."""
     eng = HumanStateEngine(
         policy=BehaviourPolicy(PolicyConfig(break_request_ttl=3600.0)),
         activity_available=True,
@@ -514,11 +531,24 @@ def test_the_policy_keeps_no_measurement_once_the_camera_has_ended(state: Camera
     assert pol.feedback(offer.request_id, Reply.REMIND_LATER, now)
     assert "reminder" in pol.cooldowns(now)
 
-    eng.on_camera_state(state)
+    eng.on_camera_state(state, now)
+    # Cleared in that same call: the policy, the engine and its estimators.
+    for kept in (pol._last_state, eng._previous):
+        assert kept is not None and kept.fatigue.state == "insufficient"
+        assert kept.fatigue.evidence == () and kept.fatigue.transition_detail is None
+        assert not MEASUREMENT.search(repr(kept))
+    assert eng.fatigue.state.value == "insufficient" and eng.fatigue._t.detail is None
+    assert "reminder" not in pol.cooldowns(now)
+    assert "fatigue" not in pol.offered_episodes()
+    assert eng.baseline.snapshot(now).open_ear_samples == 0
+    assert eng.evidence.snapshot(now).windows[300].blinks == 0
+    assert not eng.policy._camera_away and not eng._absence_confirmed
+
     eng.on_activity(ActivitySample(now + 1.0, 0.0, False))
-    eng.tick(now + 1.0)
+    later = eng.tick(now + 1.0)
     assert pol._last_state is not None
     fatigue = pol._last_state.fatigue
     assert fatigue.state == "insufficient"
     assert not any(MEASUREMENT.search(fact) for fact in fatigue.evidence)
     assert "reminder" not in pol.cooldowns(now + 1.0)
+    assert later.transitions == ("fatigue: elevated -> insufficient (camera off)",)

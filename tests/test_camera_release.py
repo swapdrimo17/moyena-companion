@@ -10,6 +10,7 @@ B. Everything camera-derived is forgotten in the same event that ends the
 from __future__ import annotations
 
 import os
+import re
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -36,6 +37,7 @@ from moyena.state.simulation import Generator, Kind, Phase, drive
 from moyena.ui.state_controller import StateController
 from tests.conftest import FakeClock, Recorder
 from tests.test_interactions import T0, break_request, fatigue, greet_request, human, rid, status
+from tests.test_log_privacy import MEASUREMENT
 
 OC = InteractionOutcome
 AWAY = "user away (camera)"
@@ -298,6 +300,97 @@ def test_the_controller_withdraws_an_offer_when_the_camera_sees_nobody() -> None
     assert not c.policy._camera_away
 
 
+@pytest.fixture
+def fatigued() -> Iterator[Controller]:
+    """A controller whose engine has a fatigue break offer on screen."""
+    c = Controller(PolicyConfig(break_request_ttl=3600.0))
+    eng = c.state.engine
+    run = drive(eng, Generator([Phase(Kind.WORK, 900), Phase(Kind.FATIGUE, 900)]))
+    offer = next(o.decision for o in run.outputs if o.decision.topic is Topic.BREAK_FATIGUE)
+    assert offer.request_id is not None
+    c.clock.now = run.outputs[-1].state.timestamp
+    c.policy.acknowledge(offer.request_id, OC.DISPLAYED, c.clock())
+    c.offer = offer.request_id  # type: ignore[attr-defined]
+    c.state.last = run.outputs[-1]
+    c.session = eng.policy._session_start  # type: ignore[attr-defined]
+    assert MEASUREMENT.search(c.state.last.decision.detail or "fatigue 3 ms")
+    yield c
+    c.state.stop()
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [CameraState.DISABLED, CameraState.STOPPING, CameraState.ISOLATION_UNAVAILABLE],
+)
+def test_the_camera_ending_forgets_everything_at_once_but_keeps_activity(
+    fatigued: Controller, ending: CameraState
+) -> None:
+    c, eng, pol = fatigued, fatigued.state.engine, fatigued.policy
+    now = c.clock()
+    before = c.state.last
+    assert before is not None and before.state.fatigue.state == "elevated"
+    activity = before.evidence.windows[300].activity_coverage
+    session, computer = eng.policy.session_seconds(now), eng.computer.state
+    published = len(c.events.events)
+
+    c.camera(CameraState.ACTIVE, ending)  # no tick in between
+
+    # The fatigue offer on screen lost its basis.
+    offer: int = c.offer  # type: ignore[attr-defined]
+    assert c.withdrawn() == [(offer, "camera off")]
+    assert status(pol, offer) is OC.CANCELLED
+    assert "dismissed" not in pol.cooldowns(now)
+    # Every holder of camera data, in this same event.
+    after = c.state.last
+    assert after is not None and after is not before
+    assert c.events.events[published:][0] == HumanStateUpdated(after)
+    assert after.state.fatigue.state == "insufficient" and after.state.fatigue.evidence == ()
+    assert after.decision.detail == ""
+    assert after.transition_details == after.transitions
+    w = after.evidence.windows[300]
+    assert (w.blinks, w.eye_known_seconds, w.camera_coverage, w.mean_pitch) == (0, 0.0, 0.0, None)
+    assert after.baseline.open_ear_samples == 0 and after.baseline.status.value != "ready"
+    assert eng.fatigue.state.value == "insufficient"
+    assert eng._previous is not None and eng._previous.fatigue.evidence == ()
+    assert pol._last_state is eng._previous
+    assert "fatigue" not in pol.offered_episodes()
+    for text in (*after.transition_details, after.decision.detail, *after.state.presence.evidence):
+        assert not MEASUREMENT.search(text)
+    # Computer activity stays as it was.
+    assert w.activity_coverage == activity
+    assert eng.policy.session_seconds(now) == session
+    assert eng.policy._session_start == c.session  # type: ignore[attr-defined]
+    assert eng.computer.state == computer
+    # The next tick logs the change in categories only.
+    c.tick()
+    assert c.state.last is not None
+    assert "fatigue: elevated -> insufficient (camera off)" in c.state.last.transitions
+
+
+def test_a_short_glitch_is_not_the_camera_ending(fatigued: Controller) -> None:
+    c = fatigued
+    before = c.state.last
+    c.camera(CameraState.ACTIVE, CameraState.RECONNECTING)
+    assert c.withdrawn() == [] and c.state.last is before
+    assert c.state.engine.baseline.snapshot(c.clock()).open_ear_samples > 0
+
+
+def test_a_camera_absence_is_forgotten_when_the_camera_ends() -> None:
+    """No greeting for a return the camera can no longer vouch for, and
+    presence goes back to the activity rules at once."""
+    eng = HumanStateEngine(activity_available=True, lock_available=True)
+    out = drive(eng, Generator([Phase(Kind.WORK, 120), Phase(Kind.AWAY, 120)])).outputs
+    assert out[-1].state.presence.state == "absent" and eng.policy._absent_since is not None
+    eng.on_camera_state(CameraState.ISOLATION_UNAVAILABLE, out[-1].state.timestamp)
+    assert eng.presence.state.value == "unknown"
+    assert eng.policy._absent_since is None
+    rest = drive(
+        eng, Generator([Phase(Kind.WORK, 60, camera=False)], start=out[-1].state.timestamp)
+    ).outputs
+    assert not any(o.decision.kind is DecisionKind.GREET for o in rest)
+    assert "presence: absent -> unknown (camera off)" in rest[0].transitions
+
+
 # -- the app: the bubble goes with the withdrawn offer --------------------------------
 
 
@@ -342,3 +435,53 @@ def test_the_app_takes_down_an_offer_when_the_camera_sees_nobody(app: MoyenaApp)
     req = policy.interactions.get(request_id)
     assert req is not None and req.status is OC.CANCELLED and req.detail == AWAY
     assert "dismissed" not in policy.cooldowns(time.monotonic())
+
+
+def test_the_app_takes_down_a_fatigue_offer_when_isolation_fails(app: MoyenaApp) -> None:
+    request_id = show_offer(app, Topic.BREAK_FATIGUE, "fatigue")
+    app.bus.publish(CameraStateChanged(CameraState.ACTIVE, CameraState.ISOLATION_UNAVAILABLE))
+    assert app.model.state is not CharacterState.SUGGESTING_BREAK
+    assert app.speech.spoken is None
+    req = app.state.engine.policy.interactions.get(request_id)
+    assert req is not None and req.status is OC.CANCELLED and req.detail == "camera off"
+
+
+def test_a_session_break_offer_outlives_the_camera(app: MoyenaApp) -> None:
+    """Time on task comes from the computer, not the camera."""
+    request_id = show_offer(app, Topic.BREAK_SESSION, "session")
+    app.bus.publish(CameraStateChanged(CameraState.ACTIVE, CameraState.DISABLED))
+    assert app.model.state is CharacterState.SUGGESTING_BREAK
+    assert app.speech.spoken is not None and app.speech.spoken.request_id == request_id
+
+
+def test_withdrawal_reasons_are_categorical() -> None:
+    for reason in (AWAY, "camera off"):
+        assert not MEASUREMENT.search(reason) and not re.search(r"\d", reason)
+
+
+# -- the diagnostics panel -------------------------------------------------------------
+
+
+def test_the_diagnostics_panel_drops_camera_values_when_the_camera_ends(
+    tmp_path: Path,
+) -> None:
+    from tests.test_diagnostics import Rig  # noqa: PLC0415 (Qt rig, this test only)
+
+    rig = Rig(tmp_path)
+    try:
+        rig.show("Perception")
+        obs = next(
+            p
+            for kind, p in Generator([Phase(Kind.WORK, 2)])
+            if kind == "obs" and isinstance(p, PerceptionObservation) and p.is_valid
+        )
+        rig.bus.publish(obs)
+        rig.panel.refresh()
+        assert rig.text("eyes") != "n/a" and MEASUREMENT.search(rig.text("pose"))
+        rig.panel._last_transition = "fatigue: low -> elevated: 24 blinks/min"
+        rig.bus.publish(CameraStateChanged(CameraState.ACTIVE, CameraState.DISABLED))
+        assert rig.panel._last is None and rig.panel._last_transition == "n/a"
+        assert rig.text("eyes") == "n/a" and rig.text("pose") == "n/a"
+        assert not any(MEASUREMENT.search(label.text()) for label in rig.panel.labels.values())
+    finally:
+        rig.close()

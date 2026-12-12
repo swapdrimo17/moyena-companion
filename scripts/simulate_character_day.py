@@ -567,8 +567,9 @@ class DaySimulation:
             elif kind == "camera":
                 assert isinstance(payload, CameraState)
                 self.bus.publish(CameraStateChanged(self.camera_state, payload))
-                self.engine.on_camera_state(payload)
+                self.engine.on_camera_state(payload, self.clock.now)
                 self.camera_state = payload
+                self._withdraw(self.clock.now)
         self._close_hour()
         self.reactions.detach()
         self.tracker.detach()

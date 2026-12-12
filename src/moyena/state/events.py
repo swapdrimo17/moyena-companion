@@ -33,8 +33,8 @@ class BehaviourDecided(Event):
 
 @dataclass(frozen=True, slots=True)
 class OfferWithdrawn(Event):
-    """An offer on screen lost its basis (the camera confirms the user left)
-    and must be taken down.
+    """An offer on screen lost its basis (the camera confirms the user left,
+    or the camera that raised a fatigue offer ended) and must be taken down.
     The policy has already closed the request CANCELLED: not an answer, not a
     dismissal. ``reason`` is categorical and may be logged."""
 
