@@ -769,6 +769,12 @@ def test_r3_bubbles_of_different_kinds_are_five_minutes_apart(name: str) -> None
         # Dropping a check-in that would come shortly before the hour's break
         # offer is a valid way to prioritise the break: one bubble is enough.
         assert who.shown, "nothing was shown"
+    elif name == "greeting-then-check-in":
+        # A welcome back that falls on the tick the check-in is due gives way
+        # to it (greetings have the lowest priority): one bubble is enough,
+        # and it must be the check-in.
+        assert who.shown, "nothing was shown"
+        assert who.shown[0].kind is DecisionKind.CHECK_IN, who.shown
     else:
         assert len(who.shown) >= 2, who.shown  # the scenario really had two bubbles
     assert_spacing(who.shown)
