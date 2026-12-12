@@ -533,18 +533,96 @@ def test_a_check_in_is_never_shown_within_the_gap_before_the_break_offer(
         assert len(ledger(st.policy, InteractionKind.CHECK_IN)) == 1
 
 
-def test_a_break_offer_due_soon_after_a_check_in_is_still_shown_on_time() -> None:
+@pytest.mark.parametrize("answered", [True, False])
+def test_a_break_offer_due_soon_after_a_check_in_waits_for_the_gap(answered: bool) -> None:
     """Fatigue evidence cannot be foreseen. When it turns elevated right after
-    a check-in, the break offer does not wait for the gap."""
+    a check-in (26:00, so the offer is due at 27:00), the break offer waits
+    for the gap after the check-in closed, keeps its episode, and comes as
+    soon as the gap is over."""
+    pol = BehaviourPolicy()
+    check = run(pol, 0.0, 26 * MIN)[0]
+    assert check.timestamp == 25 * MIN
+    rid = show(pol, check, check.timestamp)
+    if answered:
+        closed = check.timestamp + 5
+        assert pol.feedback(rid, Reply.STILL_WORKING, closed)
+        assert pol.acknowledge(rid, OC.ANSWERED, closed)
+    else:  # ignored: it timed out on screen
+        closed = check.timestamp + 30
+        assert pol.acknowledge(rid, OC.COMPLETED, closed)
+    since = 26 * MIN
+    due = since + PolicyConfig().fatigue_min_duration
+    held = pol.decide(human(due, fatigue="elevated", fsince=since))
+    assert held.kind is DecisionKind.NONE
+    assert any(x.startswith("break: spacing after another bubble") for x in held.suppressed)
+    assert "fatigue" not in pol.offered_episodes()  # delayed, not spoken for
+    found = run(pol, due + 10, 35 * MIN, fatigue="elevated", fsince=since)
+    assert [(d.kind, d.topic) for d in found] == [(DecisionKind.SUGGEST_BREAK, Topic.BREAK_FATIGUE)]
+    ends = closed + 10 + GAP  # WORDS_LINGER, then the gap
+    assert ends <= found[0].timestamp < ends + 10  # the first tick after it
+    assert pol.offered_episodes()["fatigue"] == since
+
+
+def test_a_break_offer_is_never_shown_within_the_gap_after_a_check_in() -> None:
+    """The acceptance case, through the character: the check-in at 25:00,
+    fatigue evidence elevated at 26:00. The break offer is shown no sooner
+    than the gap after the check-in's bubble closed, and still shown."""
+    st = Stack()
+    st.until(26 * MIN)
+    st.until(40 * MIN, fatigue="elevated", fsince=26 * MIN)
+    [check] = ledger(st.policy, InteractionKind.CHECK_IN)
+    [offer] = ledger(st.policy, InteractionKind.SUGGEST_BREAK)
+    assert check.displayed_at == 25 * MIN
+    assert check.ended_at is not None
+    assert offer.displayed_at - check.ended_at >= GAP
+    assert offer.displayed_at - check.ended_at < GAP + 15  # no later than needed
+    assert offer.topic == Topic.BREAK_FATIGUE.value
+
+
+def test_a_delayed_break_offer_is_revalidated_when_the_gap_ends() -> None:
+    """The fatigue episode is over before the gap: nothing is shown for it."""
     pol = BehaviourPolicy()
     check = run(pol, 0.0, 26 * MIN)[0]
     rid = show(pol, check, check.timestamp)
-    assert pol.feedback(rid, Reply.STILL_WORKING, check.timestamp + 5)
-    assert pol.acknowledge(rid, OC.ANSWERED, check.timestamp + 5)
-    since = 26 * MIN
-    found = run(pol, 26 * MIN, 29 * MIN, fatigue="elevated", fsince=since)
-    assert [(d.kind, d.topic) for d in found] == [(DecisionKind.SUGGEST_BREAK, Topic.BREAK_FATIGUE)]
-    assert found[0].timestamp == since + PolicyConfig().fatigue_min_duration
+    assert pol.acknowledge(rid, OC.COMPLETED, check.timestamp + 30)
+    run(pol, 26 * MIN, 29 * MIN, fatigue="elevated", fsince=26 * MIN)
+    assert run(pol, 29 * MIN, 35 * MIN, fatigue="normal", fsince=29 * MIN) == []
+
+
+@pytest.mark.parametrize("which", ["session", "reminder"])
+def test_a_break_offer_due_while_a_greeting_was_up_waits_for_the_gap(which: str) -> None:
+    """A greeting started early enough, but it stayed on screen past the
+    moment the break offer (the session's, or a "remind me later") came due.
+    The offer waits for the gap after the greeting closed, then is shown."""
+    pol = BehaviourPolicy(PolicyConfig(frequency="off", remind_later=20 * MIN))
+    if which == "session":
+        run(pol, 0.0, 50 * MIN)
+        away, back = 50 * MIN, 52 * MIN + 30
+        topic, due = Topic.BREAK_SESSION, 60 * MIN
+    else:
+        offer = run(pol, 0.0, 61 * MIN)[0]
+        rid = show(pol, offer, offer.timestamp)
+        assert pol.feedback(rid, Reply.REMIND_LATER, offer.timestamp + 2)
+        assert pol.acknowledge(rid, OC.ANSWERED, offer.timestamp + 2)
+        due = offer.timestamp + 2 + 20 * MIN
+        run(pol, offer.timestamp + 10, due - 10 * MIN)
+        away, back = due - 10 * MIN, due - 8 * MIN
+        topic = Topic.BREAK_REMINDER
+    run(pol, away, back, presence="absent", activity="idle", psince=away)
+    greet = pol.decide(human(back, psince=back))
+    assert greet.kind is DecisionKind.GREET
+    show(pol, greet, back)
+    closed = due - 2 * MIN  # still up when the offer came due
+    run(pol, back + 10, closed, psince=back)
+    assert pol.acknowledge(greet.request_id or 0, OC.COMPLETED, closed)
+    held = pol.decide(human(due + 30, psince=back))
+    assert any(
+        x.startswith(("break: spacing after another", "break: reminder held, spacing"))
+        for x in held.suppressed
+    )
+    found = run(pol, closed, closed + 10 * MIN, psince=back)
+    assert [(d.kind, d.topic) for d in found] == [(DecisionKind.SUGGEST_BREAK, topic)]
+    assert found[0].timestamp == closed + 10 + GAP
 
 
 def test_an_undelivered_check_in_gives_way_to_a_break_offer() -> None:
