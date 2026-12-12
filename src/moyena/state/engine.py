@@ -4,18 +4,29 @@ Single-threaded and clock-driven: the owner feeds observations and events as
 they arrive and calls ``tick()`` about once a second. No Qt, no event bus, no
 threads, so it can be replayed deterministically in tests and evaluations.
 
-Privacy: everything the camera contributed (the camera evidence windows and
-the personal baseline) is forgotten as soon as the camera is turned off, so
-no biometric measurement outlives the camera session. Computer-activity
-evidence (idle time) is kept, so time-on-task break offers work with the
-camera off. ``EngineOutput.transitions`` is categorical and safe to log;
+Privacy: everything the camera contributed (the camera evidence windows, the
+personal baseline, the fatigue verdict and its evidence, a camera-seen
+absence, and what the policy kept of them) is forgotten as soon as the camera
+is turned off or fails, in that same call, so no biometric measurement
+outlives the camera session. Computer-activity evidence (idle time, the
+session, sleep and pause tracking) is kept, so time-on-task break offers work
+with the camera off.
+
+Camera absence (``on_camera_absence``): while the presence logic confirms that
+nobody is in view, the policy holds every proactive behaviour. Only a reliable
+opinion counts: the camera running unobstructed, absence confirmed (not one
+missed face), and no keyboard or mouse input for ``input_present`` seconds,
+since input outranks the camera. Anything else leaves the policy to the
+activity-based rules, exactly as with the camera off.
+
+``EngineOutput.transitions`` is categorical and safe to log;
 ``transition_details`` holds the facts with their numbers for the on-screen
 diagnostics only.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from moyena.interpretation.presence import Presence
 from moyena.perception.events import PerceptionObservation
@@ -31,7 +42,16 @@ from moyena.state.estimation import (
 )
 from moyena.state.evidence import EvidenceAggregator, EvidenceSnapshot
 from moyena.state.policy import BehaviourPolicy
-from moyena.state.schema import BehaviourDecision, HumanState, SensorReport, SensorStatus
+from moyena.state.schema import (
+    BehaviourDecision,
+    Estimate,
+    FatigueEvidence,
+    HumanState,
+    PresenceState,
+    Reliability,
+    SensorReport,
+    SensorStatus,
+)
 
 MAX_TICK_GAP = 10.0  # a longer pause between ticks is treated like a sleep
 
@@ -56,7 +76,7 @@ _CAMERA_SENSOR = {
 # The camera is off, or on its way off: camera-derived data is forgotten.
 # STARTING and AWAITING_PERMISSION never follow a session that could have
 # measured anything, and RECONNECTING is a short device glitch mid-session.
-_CAMERA_OFF = frozenset(
+CAMERA_OFF = frozenset(
     {
         CameraState.DISABLED,
         CameraState.STOPPING,
@@ -88,13 +108,14 @@ class HumanStateEngine:
         self.fatigue = fatigue or FatigueEstimator()
         self.policy = policy or BehaviourPolicy()
         self.computer = ComputerEstimator()
-        self._slept_note: str | None = None
+        self._notes: list[str] = []  # categorical transitions for the next tick
         self._activity_sensor = (
             SensorStatus.AVAILABLE if activity_available else SensorStatus.UNAVAILABLE
         )
         self._lock_sensor = SensorStatus.AVAILABLE if lock_available else SensorStatus.UNAVAILABLE
         self._camera_state = CameraState.DISABLED
         self._camera_presence = Presence.DISABLED
+        self._absence_confirmed = False  # see on_camera_absence()
         self._obstructed = False
         self._locked: bool | None = None
         self._last_wake: float | None = None
@@ -104,15 +125,26 @@ class HumanStateEngine:
 
     # -- inputs --------------------------------------------------------------
 
-    def on_camera_state(self, state: CameraState) -> None:
+    def on_camera_state(self, state: CameraState, now: float | None = None) -> None:
+        """A camera state in ``CAMERA_OFF`` forgets the camera's data at once."""
         self._camera_state = state
+        self._absence_confirmed = False  # the presence logic starts over
+        self.policy.set_camera_away(False)
         if state is not CameraState.ACTIVE:
             self._obstructed = False
-        if state in _CAMERA_OFF:
-            self.forget_camera_data()
+        if state in CAMERA_OFF:
+            self.forget_camera_data(now)
 
     def on_camera_presence(self, presence: Presence) -> None:
         self._camera_presence = presence
+
+    def on_camera_absence(self, confirmed: bool) -> None:
+        """The presence logic's ``absence_confirmed``. A hold is lifted at
+        once; a new one takes effect on the next tick, where recent input is
+        known."""
+        self._absence_confirmed = confirmed
+        if not confirmed:
+            self.policy.set_camera_away(False)
 
     def on_observation(self, obs: PerceptionObservation) -> None:
         if obs.status is ObservationStatus.CAMERA_OBSTRUCTED:
@@ -138,7 +170,8 @@ class HumanStateEngine:
             seconds = event.seconds or 0.0
             self.policy.note_sleep(event.timestamp, seconds)
             self.computer.note_sleep(event.timestamp, seconds)
-            self._slept_note = f"computer: asleep for {seconds / 60:.1f} min (seen on wake)"
+            # Computer sleep, not a measurement.
+            self._notes.append(f"computer: asleep for {seconds / 60:.1f} min (seen on wake)")
         elif event.kind is SystemEventKind.APP_PAUSED:
             self.policy.set_paused(True)
         elif event.kind is SystemEventKind.APP_RESUMED:
@@ -149,11 +182,70 @@ class HumanStateEngine:
     def reset_baseline(self) -> None:
         self.baseline.reset()
 
-    def forget_camera_data(self) -> None:
-        """Drop every camera-derived measurement held in memory: the camera
-        evidence windows and the personal baseline. Activity evidence stays."""
+    def forget_camera_data(self, now: float | None = None) -> None:
+        """Drop everything the camera contributed, here and in the policy: the
+        camera evidence windows, the personal baseline, the fatigue verdict
+        and its evidence, a camera-seen absence, and the camera-absence hold.
+        Activity evidence, the session and sleep tracking stay."""
+        at = now if now is not None else (self._last_tick or 0.0)
         self.evidence.clear_camera()
         self.baseline.reset()
+        self.fatigue.reset()
+        self.presence.forget_camera(at)
+        self._absence_confirmed = False
+        if self._camera_presence not in (Presence.DISABLED, Presence.UNAVAILABLE):
+            off = self._camera_state is CameraState.DISABLED
+            self._camera_presence = Presence.DISABLED if off else Presence.UNAVAILABLE
+        prev = self._previous
+        if prev is not None:
+            if prev.fatigue.state != FatigueEvidence.INSUFFICIENT.value:
+                self._notes.append(f"fatigue: {prev.fatigue.state} -> insufficient (camera off)")
+            if prev.presence.state == PresenceState.ABSENT.value:
+                self._notes.append("presence: absent -> unknown (camera off)")
+            prev = self._previous = self._without_camera(prev, at)
+        self.policy.forget_camera_data(at, prev)
+
+    def _without_camera(self, s: HumanState, now: float) -> HumanState:
+        """``s`` with nothing the camera contributed: no fatigue verdict, no
+        camera-seen absence, no evidence text."""
+        fatigue = Estimate(
+            "fatigue",
+            FatigueEvidence.INSUFFICIENT.value,
+            (),
+            0.0,
+            Reliability.LOW,
+            s.timestamp,
+            now,
+            abstain_reason="camera off",
+        )
+        p = s.presence
+        if p.state == PresenceState.ABSENT.value:
+            presence = Estimate(
+                "presence",
+                PresenceState.UNKNOWN.value,
+                (),
+                0.0,
+                Reliability.LOW,
+                s.timestamp,
+                now,
+                abstain_reason="camera off",
+            )
+        else:
+            presence = replace(p, evidence=(), transition_detail=None)
+        return replace(s, presence=presence, fatigue=fatigue, sensors=self.sensors())
+
+    def without_camera(self, out: EngineOutput) -> EngineOutput:
+        """``out`` (the last tick's output) once camera data is forgotten: for
+        anyone still holding it, such as the diagnostics panel."""
+        at = out.state.timestamp
+        return replace(
+            out,
+            state=self._previous or self._without_camera(out.state, at),
+            decision=replace(out.decision, detail=""),
+            evidence=self.evidence.snapshot(at),
+            baseline=self.baseline.snapshot(at),
+            transition_details=out.transitions,
+        )
 
     # -- output --------------------------------------------------------------
 
@@ -168,6 +260,7 @@ class HumanStateEngine:
             self.on_system(SystemEvent(SystemEventKind.WOKE, now, now - self._last_tick))
         self._last_tick = now
         evidence = self.evidence.snapshot(now)
+        self.policy.set_camera_away(self._camera_away(evidence.seconds_since_input))
         self.baseline.add_minute(now, evidence.windows[60])
         baseline = self.baseline.snapshot(now)
         sensors = self.sensors()
@@ -191,11 +284,8 @@ class HumanStateEngine:
         )
         elevated = state.fatigue.state == "elevated"
         self.baseline.hold = "fatigue evidence elevated" if elevated else None
-        transitions, details = [], []
-        if self._slept_note is not None:
-            transitions.append(self._slept_note)  # computer sleep, not a measurement
-            details.append(self._slept_note)
-            self._slept_note = None
+        transitions, details = list(self._notes), list(self._notes)  # categorical
+        self._notes.clear()
         prev = self._previous
         if prev is not None:
             pairs = [
@@ -220,4 +310,17 @@ class HumanStateEngine:
             session_seconds=self.policy.session_seconds(now),
             transitions=tuple(transitions),
             transition_details=tuple(details),
+        )
+
+    def _camera_away(self, seconds_since_input: float | None) -> bool:
+        """Reliable camera observations confirm that nobody is there."""
+        return (
+            self._absence_confirmed
+            and self._camera_state is CameraState.ACTIVE
+            and not self._obstructed
+            and self._camera_presence is Presence.ABSENT
+            and (
+                seconds_since_input is None
+                or seconds_since_input >= self.presence.config.input_present
+            )
         )

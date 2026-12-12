@@ -525,9 +525,15 @@ class PerceptionController(QObject):
             return  # only the controller itself declares the camera disabled
         if event.current is CameraState.ISOLATION_UNAVAILABLE:
             self._isolation_failure = event.detail
+        if event.current is not CameraState.ACTIVE:
+            # Measurements from before the problem must not be reused: a
+            # result still waiting for the UI thread is dropped with them,
+            # and the model goes back to the full rate.
+            with self._pending_lock:
+                self._pending = None
+            self._engine.set_absence(None)
         self._set_camera_state(event)
         if event.current is not CameraState.ACTIVE:
-            # Measurements from before the problem must not be reused.
             self._bus.publish(
                 PerceptionObservation(ObservationStatus.CAMERA_UNAVAILABLE, time.monotonic())
             )

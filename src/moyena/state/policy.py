@@ -77,6 +77,17 @@ the dialogue catalogue only supplies the words for a request's ``topic``.
   ``FeedbackSink``. No reply changes a setting or outlives the session. A
   bubble ignored until it times out ends COMPLETED: no snooze, no
   preference, nothing recorded.
+
+Camera (release fixes).
+* ``set_camera_away``: reliable camera observations confirm that the user has
+  left (the engine decides what counts as reliable). Nothing proactive starts
+  while it holds, pending requests are cancelled, and an offer already on
+  screen is withdrawn (``withdrawals``): CANCELLED, never an answer, never a
+  dismissal. Without a camera opinion the rules above apply unchanged.
+* ``forget_camera_data``: the camera ended. Everything the policy kept from it
+  goes (the last human state, the camera-seen absence, the fatigue episode),
+  and a fatigue break offer, pending or on screen, is withdrawn: its basis is
+  gone. Computer-activity timers (session, check-ins, cooldowns) stay.
 """
 
 from __future__ import annotations
@@ -236,6 +247,8 @@ class BehaviourPolicy:
         self._check_in_detail = ""
         self._answered: deque[int] = deque(maxlen=32)  # request ids given feedback
         self._last_bubble: _Bubble | None = None  # for the spacing between kinds
+        self._camera_away = False  # see set_camera_away()
+        self._withdrawn: list[tuple[int, str]] = []  # closed on screen, not yet taken down
         for req in self.interactions.undelivered():
             self.interactions.record(req.id, InteractionOutcome.CANCELLED, req.created_at, "reset")
 
@@ -300,7 +313,43 @@ class BehaviourPolicy:
     def end_do_not_disturb(self) -> None:
         self._dnd_until = None
 
+    def set_camera_away(self, away: bool) -> None:
+        """Reliable camera observations confirm that the user has left (True),
+        or the camera has no such opinion (False)."""
+        self._camera_away = away
+
+    def forget_camera_data(self, now: float, state: HumanState | None = None) -> None:
+        """The camera ended: drop everything taken from it. ``state`` replaces
+        the last human state (already without camera data), or None."""
+        self._camera_away = False
+        self._last_state = state
+        self._absent_since, self._absence_credit = None, 0.0  # seen by the camera
+        self._offered_until.pop("fatigue", None)
+        if self._reminder is not None and self._reminder.episode[0] == "fatigue":
+            self._reminder = None
+        if self._reminders_used is not None and self._reminders_used[0][0] == "fatigue":
+            self._reminders_used = None
+        for req in (*self.interactions.undelivered(), *self.interactions.displayed()):
+            if req.episode[0] == "fatigue":
+                if req.status is InteractionOutcome.DISPLAYED:
+                    self._withdrawn.append((req.id, "camera off"))
+                self._close(req, _CANCELLED, now, "camera off")
+
+    def withdrawals(self, now: float) -> list[tuple[int, str]]:
+        """Offers on screen that must be taken down now, with a categorical
+        reason each. They are already CANCELLED here, so a late click on one
+        is neither an answer nor a dismissal and starts no snooze."""
+        if self._camera_away:
+            for req in self.interactions.displayed():
+                if req.kind is not InteractionKind.GREET:  # a greeting asks nothing
+                    self._close(req, _CANCELLED, now, "user away (camera)")
+                    self._withdrawn.append((req.id, "user away (camera)"))
+        found, self._withdrawn = self._withdrawn, []
+        return found
+
     def _blocked(self, now: float) -> str | None:
+        if self._camera_away:
+            return "user away (camera)"
         if self.quiet:
             return "quiet mode"
         if self._paused:
@@ -386,6 +435,8 @@ class BehaviourPolicy:
         for req in self.interactions.undelivered():
             if now >= req.expires_at:
                 self._close(req, InteractionOutcome.EXPIRED, now, "not shown in time")
+            elif self._camera_away:  # never held over to the return
+                self._close(req, InteractionOutcome.CANCELLED, now, "user away (camera)")
             elif self.quiet:
                 self._close(req, InteractionOutcome.CANCELLED, now, "quiet mode")
             elif self.do_not_disturb_left(now) > 0:
@@ -579,6 +630,8 @@ class BehaviourPolicy:
         if presence == PresenceState.ABSENT.value or s.activity.state == ActivityState.IDLE.value:
             why = "user away" if presence == PresenceState.ABSENT.value else "user idle"
             return self._out(DecisionKind.STAY_QUIET, why, now, suppressed)
+        if self._camera_away:
+            return self._out(DecisionKind.STAY_QUIET, "user away (camera)", now, suppressed)
 
         # 3. Optional break suggestion on sustained evidence.
         reason, episode_key = self._break_reason(s)

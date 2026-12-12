@@ -39,7 +39,7 @@ from moyena.interpretation.presence import PresenceTracker
 from moyena.perception.isolation.errors import WORKER_LOST_HELP
 from moyena.perception.schema import CameraState
 from moyena.state.activity import ActivitySource
-from moyena.state.events import HumanStateUpdated
+from moyena.state.events import HumanStateUpdated, OfferWithdrawn
 from moyena.state.policy import PolicyConfig
 from moyena.state.schema import ActivityState, ComputerState
 from moyena.ui.diagnostics import DiagnosticsPanel
@@ -143,7 +143,10 @@ class MoyenaApp:
         self.reactions.attach()
         # Human state: works with or without the camera.
         self.state = StateController(
-            self.bus, activity_source=activity_source, policy_config=policy_config
+            self.bus,
+            activity_source=activity_source,
+            policy_config=policy_config,
+            absence_confirmed=lambda: self.presence.absence_confirmed,
         )
         prefs = self.config.companion
         self.state.set_quiet(prefs.quiet_mode)
@@ -210,6 +213,7 @@ class MoyenaApp:
         )
         speech.attach()
         reactions.on_presented = speech.present
+        self.bus.subscribe(OfferWithdrawn, self._on_offer_withdrawn)
         return reactions, speech
 
     def _create_model(self) -> CharacterModel:
@@ -667,6 +671,14 @@ class MoyenaApp:
         if self.dismiss_offer():
             pass
         elif self.model.click():
+            self.overlay.sync()
+
+    def _on_offer_withdrawn(self, _event: OfferWithdrawn) -> None:
+        """The policy took back the offer on screen (the camera sees nobody,
+        or the camera behind a fatigue offer ended). Like quiet mode, it ends
+        CANCELLED: not the user's answer, so no snooze follows; the bubble
+        goes with it."""
+        if self.model.withdraw_suggestion():
             self.overlay.sync()
 
     def _on_moved(self, pos: QPoint) -> None:

@@ -45,7 +45,8 @@ from moyena.character.utility import Selection
 from moyena.core.event_bus import EventBus
 from moyena.core.events import CharacterState
 from moyena.interpretation.presence import Presence
-from moyena.perception.events import PerceptionObservation
+from moyena.perception.events import CameraStateChanged, PerceptionObservation
+from moyena.perception.schema import CameraState
 from moyena.state.engine import EngineOutput
 from moyena.state.events import HumanStateUpdated
 from moyena.state.schema import Estimate
@@ -340,6 +341,7 @@ class DiagnosticsPanel(QWidget):
         self._presence = presence
         self._clock = clock
         self._unsubscribe: Callable[[], None] | None = None
+        self._camera_unsubscribe: Callable[[], None] | None = None
         self._last: PerceptionObservation | None = None
         self._all: deque[float] = deque()
         self._valid: deque[float] = deque()
@@ -453,11 +455,17 @@ class DiagnosticsPanel(QWidget):
 
     @property
     def subscribed(self) -> bool:
-        return self._unsubscribe is not None or self._state_unsubscribe is not None
+        return (
+            self._unsubscribe is not None
+            or self._state_unsubscribe is not None
+            or self._camera_unsubscribe is not None
+        )
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
         if self._unsubscribe is None:  # never subscribe twice
             self._unsubscribe = self._bus.subscribe(PerceptionObservation, self._on_observation)
+        if self._camera_unsubscribe is None:
+            self._camera_unsubscribe = self._bus.subscribe(CameraStateChanged, self._on_camera)
         if self._state is not None and self._state_unsubscribe is None:
             self._state_unsubscribe = self._bus.subscribe(HumanStateUpdated, self._on_state)
         self._timer.start()
@@ -488,10 +496,29 @@ class DiagnosticsPanel(QWidget):
         if self._state_unsubscribe is not None:
             self._state_unsubscribe()
             self._state_unsubscribe = None
-        self._last = None
+        if self._camera_unsubscribe is not None:
+            self._camera_unsubscribe()
+            self._camera_unsubscribe = None
         self._last_state = None
+        self._forget_camera()
+
+    def _forget_camera(self) -> None:
+        """Drop what the camera contributed: the last observation, its timings,
+        the last transition's facts, and every value already on a label."""
+        self._last = None
+        self._last_transition = NA
         for d in (self._all, self._valid, self._inference, self._latency):
             d.clear()
+        for label in self.labels.values():
+            label.setText(NA)
+
+    def _on_camera(self, event: CameraStateChanged) -> None:
+        """The camera stopped delivering (off, failed, reconnecting): nothing
+        it measured stays here. The state controller has already republished
+        the human state without camera data."""
+        if event.current is not CameraState.ACTIVE:
+            self._forget_camera()
+            self.refresh()
 
     def _on_observation(self, obs: PerceptionObservation) -> None:
         self._last = obs

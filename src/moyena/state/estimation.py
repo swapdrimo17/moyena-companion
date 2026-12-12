@@ -134,6 +134,14 @@ class PresenceEstimator:
     def reset(self) -> None:
         self._t = _Tracked("presence", PresenceState.UNKNOWN.value)
 
+    def forget_camera(self, now: float) -> None:
+        """The camera ended. Only the camera can say ABSENT, so an absence
+        becomes UNKNOWN at once; presence from input is kept."""
+        if self._t.state == PresenceState.ABSENT.value:
+            self._t = _Tracked("presence", PresenceState.UNKNOWN.value)
+            self._t.since = now
+            self._t.reason = self._t.detail = "absent -> unknown (camera off)"
+
     def _verdict(self, ctx: Context) -> _Verdict:
         c = self.config
         idle = ctx.evidence.seconds_since_input
