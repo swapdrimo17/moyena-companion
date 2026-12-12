@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/media/banner@2x.png" width="100%" alt="Moyena: a small friend for your desktop. It notices when you need a break, and keeps it to itself.">
+  <img src="docs/media/banner@2x.png" width="100%" alt="Moyena: a small desktop companion that notices when you need a break. Everything stays on your Mac.">
 </p>
 
 <p align="center">
