@@ -1,0 +1,25 @@
+name: attribution
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Refuse AI tool authors and attribution trailers
+        run: |
+          bad=$(git log --all --format='%H%x09%an <%ae>%x09%cn <%ce>%n%B' \
+            | grep -iE 'noreply@anthropic\.com|^co-authored-by:.*(claude|anthropic)|^claude-session:|generated with \[?claude' || true)
+          if [ -n "$bad" ]; then
+            echo "Found AI tool attribution in commit history:"
+            echo "$bad"
+            exit 1
+          fi
