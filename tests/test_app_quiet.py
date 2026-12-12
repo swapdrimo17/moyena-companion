@@ -1,7 +1,9 @@
 """App: turning quiet mode on withdraws a break offer on screen.
 
 Withdrawal is not the user saying "not now": the request ends CANCELLED and
-the dismissal snooze is not applied. A click on the offer still dismisses it.
+the dismissal snooze is not applied. A click on the offer still dismisses it,
+and "Skip" is the same "not now": both hold break offers for the same hour,
+for this session only, and neither touches a setting or the config file.
 """
 
 from __future__ import annotations
@@ -9,6 +11,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Iterator
+from inspect import signature
 from pathlib import Path
 
 import pytest
@@ -18,9 +21,12 @@ pytest.importorskip("PySide6.QtWidgets")
 
 from moyena.app import MoyenaApp, create_qt_app
 from moyena.character.interactions import InteractionKind, InteractionOutcome
+from moyena.character.state import CharacterModel
 from moyena.core.events import CharacterState
 from moyena.state.events import BehaviourDecided
+from moyena.state.policy import ON_SCREEN, WORDS_LINGER
 from moyena.state.schema import BehaviourDecision, DecisionKind
+from moyena.ui import speech
 
 
 @pytest.fixture
@@ -82,3 +88,13 @@ def test_quiet_mode_keeps_direct_interaction_and_drops_the_arrival(app: MoyenaAp
     assert app.model.state is CharacterState.DRAGGING
     app.model.end_drag()
     assert app.model.state is CharacterState.IDLE
+
+
+def test_the_spacing_allows_for_words_that_stay_up_after_a_bubble_ends() -> None:
+    """The policy counts the gap from WORDS_LINGER after a bubble ended, and
+    looks ahead ON_SCREEN for an offer: both must cover the bubble's times."""
+    assert speech.ACK_SECONDS <= WORDS_LINGER
+    assert speech.LINGER_MAX <= WORDS_LINGER
+    params = signature(CharacterModel).parameters
+    for name in ("suggestion_duration", "check_in_duration"):
+        assert params[name].default <= ON_SCREEN
