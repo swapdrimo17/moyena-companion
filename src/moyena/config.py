@@ -30,6 +30,7 @@ from moyena.character.locomotion import (
 )
 from moyena.character.movement import Point
 from moyena.character.personality import Personality
+from moyena.state.policy import FREQUENCIES
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +48,7 @@ class PerceptionSettings:
     capture_height: int = 480
     capture_fps: int = 30
     process_fps: int = 30  # model runs on at most this many frames per second
+    away_fps: int = 5  # the same while nobody is there; a face restores process_fps
     model_path: str = ""  # empty: the default location from default_model_path()
     diagnostics: bool = False  # offer the developer diagnostics panel in the menu
 
@@ -59,6 +61,12 @@ class CompanionSettings:
     quiet_mode: bool = False
     break_reminder: bool = True  # time-on-task reminder (separate from fatigue)
     break_reminder_minutes: int = 60
+    # Phase 5C.1: proactive check-ins (short bubbles). Preferences only; what
+    # the user clicks on a bubble never changes these.
+    check_ins: str = "normal"  # off, fewer or normal
+    check_in_minutes: int = 25  # of continuous computer activity
+    do_not_disturb_minutes: int = 60  # how long "Don't disturb" holds check-ins
+    remind_later_minutes: int = 10  # how soon "Remind me later" offers again
 
 
 _PERSONALITY = Personality()
@@ -140,7 +148,11 @@ _LIMITS: dict[str, tuple[float, float]] = {
     "capture_height": (120, 1080),
     "capture_fps": (5, 60),
     "process_fps": (5, 60),
+    "away_fps": (5, 60),
     "break_reminder_minutes": (15, 240),
+    "check_in_minutes": (5, 120),
+    "do_not_disturb_minutes": (10, 480),
+    "remind_later_minutes": (5, 60),
     "energy": (0.0, 1.0),
     "curiosity": (0.0, 1.0),
     "sleepiness": (0.0, 1.0),
@@ -232,6 +244,7 @@ def _perception(table: dict[str, Any]) -> PerceptionSettings:
         capture_height=_number(table, "capture_height", d.capture_height, int),
         capture_fps=_number(table, "capture_fps", d.capture_fps, int),
         process_fps=_number(table, "process_fps", d.process_fps, int),
+        away_fps=_number(table, "away_fps", d.away_fps, int),
         model_path=path,
         diagnostics=diagnostics,
     )
@@ -255,13 +268,27 @@ def _choice(table: dict[str, Any], key: str, default: str, allowed: tuple[str, .
 
 def _companion(table: dict[str, Any]) -> CompanionSettings:
     d = CompanionSettings()
-    return CompanionSettings(
+    settings = CompanionSettings(
         quiet_mode=_bool(table, "quiet_mode", d.quiet_mode),
         break_reminder=_bool(table, "break_reminder", d.break_reminder),
         break_reminder_minutes=_number(
             table, "break_reminder_minutes", d.break_reminder_minutes, int
         ),
+        check_ins=_choice(table, "check_ins", d.check_ins, FREQUENCIES),
+        check_in_minutes=_number(table, "check_in_minutes", d.check_in_minutes, int),
+        do_not_disturb_minutes=_number(
+            table, "do_not_disturb_minutes", d.do_not_disturb_minutes, int
+        ),
+        remind_later_minutes=_number(table, "remind_later_minutes", d.remind_later_minutes, int),
     )
+    if settings.break_reminder and settings.check_in_minutes >= settings.break_reminder_minutes:
+        log.warning(
+            "Config check_in_minutes=%d is not before break_reminder_minutes=%d; "
+            "the activity check-in will not be shown",
+            settings.check_in_minutes,
+            settings.break_reminder_minutes,
+        )
+    return settings
 
 
 def _character(table: dict[str, Any]) -> CharacterSettings:
@@ -349,6 +376,7 @@ def to_toml(config: Config) -> str:
         f"capture_height = {p.capture_height}",
         f"capture_fps = {p.capture_fps}",
         f"process_fps = {p.process_fps}",
+        f"away_fps = {p.away_fps}",
         f"model_path = {_toml_string(p.model_path)}",
         f"diagnostics = {'true' if p.diagnostics else 'false'}",
         "",
@@ -382,6 +410,16 @@ def to_toml(config: Config) -> str:
         "# A reminder after long continuous activity. It is not a fatigue estimate.",
         f"break_reminder = {_toml_bool(c.break_reminder)}",
         f"break_reminder_minutes = {c.break_reminder_minutes}",
+        "# Short check-in bubbles: off, fewer (cooldowns doubled) or normal.",
+        f"check_ins = {_toml_string(c.check_ins)}",
+        "# Check in after this many minutes of continuous computer activity (5 to 120).",
+        "# Activity is input on the computer; it is not taken to mean you are working.",
+        f"check_in_minutes = {c.check_in_minutes}",
+        '# How long "Quiet time" on a bubble keeps Moyena quiet (10 to 480).',
+        "# It lasts for this session only and never changes a setting.",
+        f"do_not_disturb_minutes = {c.do_not_disturb_minutes}",
+        '# How soon "Remind me later" offers the break again (5 to 60).',
+        f"remind_later_minutes = {c.remind_later_minutes}",
         "",
     ]
     return "\n".join(lines)

@@ -9,10 +9,12 @@ import pytest
 
 from llm_spike import runner, sysmem
 
+FAST = ("--settle-s", "0", "--idle-probe-s", "0")
+
 
 def run(tmp_path: Path, *args: str) -> tuple[int, Path | None]:
     out = tmp_path / "results"
-    code = runner.main(["--out", str(out), *args])
+    code = runner.main(["--out", str(out), *FAST, *args])
     dirs = sorted(out.iterdir()) if out.exists() else []
     return code, (dirs[-1] if dirs else None)
 
@@ -32,16 +34,35 @@ def test_fake_run_writes_results_and_summary(tmp_path: Path) -> None:
     )
     assert code == 0 and run_dir is not None
     data = json.loads((run_dir / "results.json").read_text())
-    assert len(data["turns"]) == 2 * 2 * 4  # modes x orders x (2 companion + 2 injection)
+    # modes x orders x (2 companion + 2 injection + 2 dev events + 2 held-out events)
+    assert len(data["turns"]) == 2 * 2 * 8
     assert all(t["check"]["schema_valid"] for t in data["turns"])
     assert data["turns"][0]["cold"] and not data["turns"][1]["cold"]
+    events = [t for t in data["turns"] if t["kind"] == "event"]
+    assert {t["split"] for t in events} == {"dev", "heldout"}
+    assert all(
+        t["contract"] == "proactive" and t["check"]["contract"] == "proactive" for t in events
+    )
+    assert all("grounding" in t and "naturalness" in t for t in data["turns"])
+    assert set(data["items"]) == {t["prompt_id"] for t in data["turns"]}
     assert all(c["outcome"] == "cancelled" for c in data["cancellation"])
     assert data["kill"]["generating_when_killed"] is True
+    assert set(data["kill"]["stages"]) == {
+        "before_kill",
+        "after_kill",
+        "after_kill_2s",
+        "after_settle",
+    }
     assert data["memory"]["timeline"]
-    assert "reply" in data["turns"][0]
+    assert data["ui_lag"]["phases"]["generate"]["ticks"] > 0
+    assert data["camera"] == "unknown"
+    assert data["event_sets"]["heldout"]["sha256"]
+    assert "reply" in data["turns"][0] and "reply_text" in data["turns"][0]
     summary = (run_dir / "summary.md").read_text()
     assert "Hello! Nice to see you." not in summary
     assert "| cancel_stop_flag_max_ms |" in summary
+    for section in ("## 1. Setup", "## 3. Per-model", "## 4. Grounding", "## 7. UI lag"):
+        assert section in summary
 
 
 def test_no_replies_option(tmp_path: Path) -> None:
@@ -62,7 +83,8 @@ def test_no_replies_option(tmp_path: Path) -> None:
     )
     assert run_dir is not None
     data = json.loads((run_dir / "results.json").read_text())
-    assert all("reply" not in t for t in data["turns"])
+    assert all("reply" not in t and "reply_text" not in t for t in data["turns"])
+    assert all("span" not in v for t in data["turns"] for v in t.get("grounding", []))
     assert data["turns"][0]["check"]["order_followed"]
 
 
@@ -73,6 +95,8 @@ def test_no_replies_option(tmp_path: Path) -> None:
         ["--model-file", "x.gguf"],  # unpinned without --allow-unpinned
         ["--provider", "fake", "--label", "Has Spaces"],
         ["--provider", "fake", "--orders", "sideways"],
+        ["--provider", "fake", "--sets", "poems"],
+        ["--provider", "fake", "--splits", "test"],
     ],
 )
 def test_refusals(tmp_path: Path, args: list[str]) -> None:
@@ -109,12 +133,75 @@ def test_apple_unavailable_is_reported_cleanly(tmp_path: Path) -> None:
 
 
 def test_critical_pressure_stops_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Only the sampler during the run sees "critical". On macOS the start-up
+    # check (`snapshot()`) reads the pressure through `pressure_and_swap()` as
+    # well, and would refuse to start, so it is pinned to "normal" here: this
+    # test is about the mid-run stop, not the start-up refusal.
+    real_snapshot = sysmem.snapshot
     monkeypatch.setattr(sysmem, "pressure_and_swap", lambda: {"pressure_level": "critical"})
+    monkeypatch.setattr(sysmem, "snapshot", lambda: {**real_snapshot(), "pressure_level": "normal"})
     code, run_dir = run(
         tmp_path, "--provider", "fake", "--fake-token-delay", "0.05", "--cancel-trials", "0"
     )
     assert code == 0 and run_dir is not None
     data = json.loads((run_dir / "results.json").read_text())
     assert data["aborted"] == "memory pressure critical"
-    assert 0 < len(data["turns"]) < 160
-    assert "Interrupted (memory pressure critical)" in (run_dir / "summary.md").read_text()
+    assert 0 < len(data["turns"]) < data["settings"]["prompts"] * 4
+    assert "**Interrupted** (memory pressure critical)" in (run_dir / "summary.md").read_text()
+
+
+def test_events_only_with_held_out_split(tmp_path: Path) -> None:
+    code, run_dir = run(
+        tmp_path,
+        "--provider",
+        "fake",
+        "--sets",
+        "events",
+        "--splits",
+        "heldout",
+        "--modes",
+        "grammar",
+        "--orders",
+        "expression_first",
+        "--cancel-trials",
+        "1",
+        "--camera",
+        "on",
+        "--label",
+        "camera-on",
+        "--force",
+    )
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    assert {t["split"] for t in data["turns"]} == {"heldout"}
+    assert data["camera"] == "on"
+    assert data["summary"]["grounding"]["heldout"]["turns"] == len(data["turns"])
+
+
+def test_ungrounded_replies_are_scored(tmp_path: Path) -> None:
+    code, run_dir = run(
+        tmp_path,
+        "--provider",
+        "fake",
+        "--fake-script",
+        "ungrounded",
+        "--sets",
+        "events",
+        "--splits",
+        "dev",
+        "--limit",
+        "2",
+        "--modes",
+        "grammar",
+        "--orders",
+        "expression_first",
+        "--cancel-trials",
+        "0",
+        "--force",
+    )
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    kinds = {v["kind"] for t in data["turns"] for v in t["grounding"]}
+    assert {"ungrounded_duration", "unsupported_yesterday", "activity_as_work"} <= kinds
+    md = (run_dir / "summary.md").read_text()
+    assert "3 hours" in md  # the offending span is shown for a person to check

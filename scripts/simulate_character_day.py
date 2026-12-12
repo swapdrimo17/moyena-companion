@@ -402,6 +402,7 @@ class DaySimulation:
                 CharacterState.REACTING: 1.2,
                 CharacterState.GREETING: 1.6,
                 CharacterState.SUGGESTING_BREAK: 45.0,
+                CharacterState.CHECKING_IN: 30.0,
             }[event.previous]
             if now - self._entered_at > limit + TIMED_SLACK:
                 self._fail(f"{event.previous.value} lasted {now - self._entered_at:.1f} s")
@@ -409,7 +410,7 @@ class DaySimulation:
         if not self.present:
             return
         r, roll = self.rates, self.rng.random()
-        if event.current is CharacterState.SUGGESTING_BREAK:
+        if event.current in (CharacterState.SUGGESTING_BREAK, CharacterState.CHECKING_IN):
             if roll < r.offer_click:
                 self._at(self.rng.uniform(2, 30), "click")
             elif roll < r.offer_click + r.offer_drag:
@@ -427,10 +428,7 @@ class DaySimulation:
         self.hour.user[action] += 1
         m = self.model
         if action == "click" and not self.hidden and not self.dragging:
-            if m.dismiss_suggestion():
-                self.policy.dismiss(self.clock.now)  # app: state.dismiss()
-            else:
-                m.click()
+            self._click()
         elif action == "drag" and not self.hidden and not self.dragging:
             self.dragging = True
             m.begin_drag()
@@ -454,6 +452,15 @@ class DaySimulation:
         elif action == "unquiet" and self.policy.quiet:
             self._toggle_quiet()
         self.sync()
+
+    def _click(self) -> None:
+        m = self.model
+        offer = m.state is CharacterState.SUGGESTING_BREAK
+        if m.dismiss_suggestion():
+            if offer:  # as the app: closing a check-in is no "not now"
+                self.policy.dismiss(self.clock.now)  # app: state.dismiss()
+        else:
+            m.click()
 
     def _toggle_quiet(self) -> None:
         quiet = not self.policy.quiet

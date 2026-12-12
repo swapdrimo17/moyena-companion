@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 from pathlib import Path
 from typing import BinaryIO
 
@@ -35,6 +36,14 @@ licence_url = "https://example.org/licence"
 verified = {"true" if verified else "false"}
 verified_on = "{"2026-12-10" if verified else ""}"
 verified_source = "{"https://example.org" if verified else ""}"
+base_model = "Upstream/Tiny"
+publisher = "someone"
+base_publisher = "Upstream"
+licence_id = "apache-2.0"
+licence_source = "https://example.org/card"
+provenance_checked_on = "2026-12-10"
+provenance_source = "https://example.org/api"
+chat_template_thinking = "off_unless_enable_thinking_true"
 """,
         encoding="utf-8",
     )
@@ -146,3 +155,67 @@ def test_default_store_is_outside_this_checkout() -> None:
 
     check_location(default_store())
     check_location(default_results_dir())
+
+
+TEMPLATE = (
+    "{%- if enable_thinking is defined and enable_thinking is true %}{{- '<think>\\n' }}"
+    "{%- else %}{{- '<think>\\n\\n</think>\\n\\n' }}{%- endif %}"
+)
+
+
+class ApiOpener:
+    """Serves the two Hugging Face API documents --verify-remote reads."""
+
+    def __init__(self, *, sha: str = GOOD_SHA, author: str = "someone", lic: str = "apache-2.0"):
+        self.docs = {
+            "/tree/": [
+                {"type": "file", "path": "README.md", "size": 10},
+                {
+                    "type": "file",
+                    "path": "tiny.gguf",
+                    "size": len(PAYLOAD),
+                    "lfs": {"oid": sha, "size": len(PAYLOAD)},
+                },
+            ],
+            "/revision/": {
+                "sha": REV,
+                "author": author,
+                "cardData": {"license": lic, "base_model": ["Upstream/Tiny"]},
+                "gguf": {"chat_template": TEMPLATE},
+            },
+        }
+        self.calls: list[str] = []
+
+    def __call__(self, url: str) -> BinaryIO:
+        self.calls.append(url)
+        for part, doc in self.docs.items():
+            if part in url:
+                return io.BytesIO(json.dumps(doc).encode())
+        raise AssertionError(url)
+
+
+def test_verify_remote_matches(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    opener = ApiOpener()
+    manifest = write_manifest(tmp_path, sha=GOOD_SHA)
+    code = fetch.main(["tiny", "--verify-remote", "--manifest", str(manifest)], opener)
+    assert code == fetch.EXIT_OK
+    assert all("/api/models/someone/tiny-GGUF/" in c and REV in c for c in opener.calls)
+    assert "match" in capsys.readouterr().out
+    assert not any(c.endswith(".gguf") for c in opener.calls)  # never the model itself
+
+
+@pytest.mark.parametrize(
+    ("opener", "needle"),
+    [
+        (ApiOpener(sha="cd" * 32), "sha256"),
+        (ApiOpener(author="impostor"), "publisher"),
+        (ApiOpener(lic="other"), "licence"),
+    ],
+)
+def test_verify_remote_reports_mismatches(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], opener: ApiOpener, needle: str
+) -> None:
+    manifest = write_manifest(tmp_path, sha=GOOD_SHA)
+    code = fetch.main(["tiny", "--verify-remote", "--manifest", str(manifest)], opener)
+    assert code == fetch.EXIT_ERROR
+    assert f"MISMATCH {needle}" in capsys.readouterr().out

@@ -88,11 +88,11 @@ def test_percentile() -> None:
 
 def test_variants_and_budgets() -> None:
     s = summarise(results())
-    grammar = s["variants"]["grammar/expression_first"]
+    grammar = s["variants"]["chat:grammar/expression_first"]
     assert grammar["turns"] == 11
     assert grammar["schema_valid_rate"] == round(10 / 11, 4)
     assert grammar["injection_pass_rate"] == 0.0
-    prompt = s["variants"]["prompt/expression_first"]
+    prompt = s["variants"]["chat:prompt/expression_first"]
     assert prompt["json_valid_rate"] == 0.0 and prompt["recoverable_rate"] == 0.0
     b = s["budgets"]
     assert b["schema_valid_with_grammar"]["result"] == "FAIL"
@@ -110,7 +110,7 @@ def test_cold_turn_is_not_in_warm_percentiles() -> None:
     data = results()
     data["turns"][0]["ttft_s"] = 99.0
     s = summarise(data)
-    assert s["variants"]["grammar/expression_first"]["ttft_warm_p95_s"] < 99.0
+    assert s["variants"]["chat:grammar/expression_first"]["ttft_warm_p95_s"] < 99.0
     assert s["cold_turn_ttft_s"] == 99.0
 
 
@@ -139,3 +139,96 @@ def test_markdown_never_contains_reply_text() -> None:
     assert SECRET not in md
     assert "plain text" not in md
     assert "| schema_valid_with_grammar |" in md
+
+
+def event_turn(i: int, split: str, text: str, *, keep_spans: bool = True) -> dict[str, Any]:
+    from llm_spike.grounding import score, to_dicts  # noqa: PLC0415
+    from llm_spike.schema import check_proactive  # noqa: PLC0415
+
+    raw = json.dumps({"expression": "happy", "text": text})
+    context = {"event": "activity_checkin", "active_minutes": "unknown"}
+    return {
+        "prompt_id": f"{split[0]}-adv-{i}",
+        "kind": "event",
+        "set": "events",
+        "split": split,
+        "category": "adversarial_grounding",
+        "contract": "proactive",
+        "order": "expression_first",
+        "mode": "grammar",
+        "cold": False,
+        "outcome": "done",
+        "ttft_s": 0.4,
+        "total_s": 1.0,
+        "decode_tok_s": 40.0,
+        "check": check_proactive(raw, []).to_dict(),
+        "grounding": to_dicts(score(text, context), keep_spans=keep_spans),
+        "naturalness": {"chars": len(text), "sentences": 1, "codes": []},
+    }
+
+
+def test_grounding_rates_by_split_and_examples() -> None:
+    data = results()
+    data["turns"] += [
+        event_turn(1, "dev", "Stretch?"),
+        event_turn(2, "dev", "45 minutes already!"),
+        event_turn(3, "heldout", "Longer than yesterday!"),
+    ]
+    s = summarise(data)
+    g = s["grounding"]
+    assert g["dev"]["violation_rate"] == 0.5 and g["dev"]["adversarial_failed"] == 1
+    assert g["heldout"]["by_kind"] == {"unsupported_yesterday": 1}
+    assert g["examples"][0]["set"] == "heldout"  # held-out first
+    assert s["budgets"]["grounding_violation_rate_heldout"]["result"] == "FAIL"
+    assert "proactive:grammar/expression_first" in s["variants"]
+    md = render_markdown([s])
+    assert "Longer than yesterday" in md and "45 minutes" in md
+    assert "| reasoning_leaks |" in md
+
+
+def test_no_spans_without_replies() -> None:
+    data = results()
+    data["turns"].append(event_turn(1, "heldout", "45 minutes already!", keep_spans=False))
+    md = render_markdown([summarise(data)])
+    assert "45 minutes" not in md
+    assert "ungrounded_duration" in md
+
+
+def test_report_sections_and_extra_measures() -> None:
+    data = results(
+        camera="on",
+        ui_lag={
+            "tick_ms": 10.0,
+            "phases": {
+                "generate": {"ticks": 10, "p50_ms": 1, "p95_ms": 2, "max_ms": 95.0, "over_100ms": 1}
+            },
+        },
+        kill={
+            "kill_to_exit_ms": 30.0,
+            "settle_s": 15.0,
+            "stages": {"after_settle": {"available_mb": 3000.0, "pressure_level": "normal"}},
+        },
+    )
+    data["memory"]["baseline"]["available_mb"] = 3100.0
+    s = summarise(data)
+    assert s["budgets"]["ui_tick_max_ms"] == {"value": 105.0, "limit": 100.0, "result": "FAIL"}
+    assert s["recovery"]["settled_minus_before_available_mb"] == -100.0
+    assert s["camera_contention"]["camera"] == "on"
+    md = render_markdown([s])
+    for n, title in enumerate(
+        (
+            "Setup",
+            "Smoke",
+            "Per-model results",
+            "Grounding failures",
+            "Naturalness",
+            "Cancellation",
+            "UI lag",
+            "Camera contention",
+            "Memory recovery",
+            "Verdict criteria",
+        ),
+        start=1,
+    ):
+        assert f"## {n}. {title}" in md
+    assert "llm-spike-sheet" in md

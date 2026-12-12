@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import signal
 import socket
 import sys
@@ -25,7 +26,14 @@ from moyena.character.perception_reactions import PerceptionReactions
 from moyena.character.state import CharacterModel
 from moyena.character.state_reactions import StateReactions
 from moyena.core.event_bus import EventBus
-from moyena.core.events import AwarenessChanged, PausedChanged, QuitRequested, VisibilityChanged
+from moyena.core.events import (
+    AwarenessChanged,
+    CharacterState,
+    PausedChanged,
+    QuitRequested,
+    ReduceMotionChanged,
+    VisibilityChanged,
+)
 from moyena.core.lifecycle import Lifecycle
 from moyena.interpretation.presence import PresenceTracker
 from moyena.perception.isolation.errors import WORKER_LOST_HELP
@@ -37,10 +45,12 @@ from moyena.state.schema import ActivityState, ComputerState
 from moyena.ui.diagnostics import DiagnosticsPanel
 from moyena.ui.macos import (
     IS_MACOS,
+    DisplayOptionsWatcher,
     LaunchFocusGuard,
     SwitchWatcher,
     make_accessory_app,
     prepare_qt_environment,
+    reduce_motion_enabled,
 )
 from moyena.ui.overlay import OverlayWindow
 from moyena.ui.perception_controller import (
@@ -49,6 +59,7 @@ from moyena.ui.perception_controller import (
     PerceptionController,
 )
 from moyena.ui.renderer import CharacterRenderer
+from moyena.ui.speech import SpeechController
 from moyena.ui.state_controller import StateController
 from moyena.ui.tray import ControlMenu, Tray, character_icon
 
@@ -100,7 +111,7 @@ class MoyenaApp:
         self.bus = EventBus()
         self.lifecycle = Lifecycle(self.bus)
         self.model = self._create_model()
-        self.renderer = CharacterRenderer(skin_named(self.config.character.skin))  # Phase 5A
+        self.renderer = self._create_renderer()
 
         qt_app.setQuitOnLastWindowClosed(False)
         qt_app.setApplicationName("Moyena")
@@ -121,6 +132,7 @@ class MoyenaApp:
             config_mod.model_path(settings),
             camera_factory=camera_factory,
             extractor_factory=extractor_factory,
+            absence_confirmed=lambda: self.presence.absence_confirmed,
         )
         self.presence = PresenceTracker(self.bus)
         self.presence.attach()
@@ -135,13 +147,7 @@ class MoyenaApp:
         )
         prefs = self.config.companion
         self.state.set_quiet(prefs.quiet_mode)
-        self.state.engine.policy.set_session_reminder(
-            prefs.break_reminder, prefs.break_reminder_minutes
-        )
-        self.state_reactions = StateReactions(
-            self.bus, self.model, on_change=self._sync_overlay, policy=self.state.engine.policy
-        )
-        self.state_reactions.attach()
+        self.state_reactions, self.speech = self._attach_proactive(prefs)
         self._context_unsubscribe = self._attach_character_context()
         self.diagnostics_enabled = settings.diagnostics if diagnostics is None else diagnostics
         self.diagnostics: DiagnosticsPanel | None = None
@@ -150,6 +156,7 @@ class MoyenaApp:
         # The menu bar or right-click menu opening is the user's; so is
         # whatever they pick from it (diagnostics): focus is theirs to give.
         self.menu.menu.aboutToShow.connect(self.focus_guard.user_acted)
+        self.menu.menu.aboutToShow.connect(self._refresh_menu)  # tray too: live status
         self.tray = Tray(character_icon(self.renderer), self.menu)
 
         self.overlay.clicked.connect(self._on_click)
@@ -165,6 +172,7 @@ class MoyenaApp:
         qt_app.aboutToQuit.connect(self.lifecycle.stop)
         self.lifecycle.add_shutdown_hook("close tray", self.tray.close)
         self.lifecycle.add_shutdown_hook("close overlay", self._close_overlay)
+        self.lifecycle.add_shutdown_hook("close speech bubble", self.speech.shutdown)
         self.lifecycle.add_shutdown_hook("save config", self._save_config)
         self.lifecycle.add_shutdown_hook("stop human state", self.state.stop)
         self.lifecycle.add_shutdown_hook("detach character context", self._context_unsubscribe)
@@ -172,6 +180,37 @@ class MoyenaApp:
         self.lifecycle.add_shutdown_hook("close diagnostics", self._close_diagnostics)
         self.lifecycle.add_shutdown_hook("stop perception", self._stop_perception)
         self._install_signal_handlers()
+
+    def _attach_proactive(
+        self, prefs: config_mod.CompanionSettings
+    ) -> tuple[StateReactions, SpeechController]:
+        """Policy decisions -> the character -> (Phase 5C.1) words in a speech
+        bubble beside it: predefined lines, no model."""
+        policy = self.state.engine.policy
+        policy.set_session_reminder(prefs.break_reminder, prefs.break_reminder_minutes)
+        policy.set_dialogue_preferences(
+            frequency=prefs.check_ins,
+            check_in_minutes=prefs.check_in_minutes,
+            do_not_disturb_minutes=prefs.do_not_disturb_minutes,
+            remind_later_minutes=prefs.remind_later_minutes,
+        )
+        reactions = StateReactions(
+            self.bus, self.model, on_change=self._sync_overlay, policy=policy
+        )
+        reactions.attach()
+        speech = SpeechController(
+            self.bus,
+            self.model,
+            policy,
+            self.overlay,
+            self.renderer,
+            on_dismiss=self.dismiss_offer,
+            calm=lambda: self.config.character.calm_mode,
+            reduce_motion=lambda: self._reduce_motion,
+        )
+        speech.attach()
+        reactions.on_presented = speech.present
+        return reactions, speech
 
     def _create_model(self) -> CharacterModel:
         model = CharacterModel(
@@ -184,6 +223,18 @@ class MoyenaApp:
         model.set_preferences(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
         log.info("Character seed %d", model.seed)  # quote it in bug reports
         return model
+
+    def _create_renderer(self) -> CharacterRenderer:
+        # The system's Reduce Motion setting, read once here and again when
+        # it changes (``refresh_reduce_motion``); never per frame.
+        self._reduce_motion = reduce_motion_enabled()
+        renderer = CharacterRenderer(skin_named(self.config.character.skin))  # Phase 5A
+        renderer.set_motion_preferences(  # Phase 5C.2: Moyena's reactions
+            calm=self.config.character.calm_mode,
+            reduced=self._reduce_motion,
+            quiet=self.config.companion.quiet_mode,
+        )
+        return renderer
 
     def _create_overlay(self) -> OverlayWindow:
         overlay = OverlayWindow(
@@ -226,6 +277,8 @@ class MoyenaApp:
             on_movement_mode=self.set_movement_mode,
             on_movement_frequency=self.set_movement_frequency,
             on_return_home=self.return_to_resting_place,
+            on_check_ins=self.set_check_ins,  # Phase 5C.1
+            on_end_do_not_disturb=self.end_do_not_disturb,
         )
         menu.refresh_quiet(prefs.quiet_mode)
         menu.refresh_calm(self.config.character.calm_mode)
@@ -251,6 +304,7 @@ class MoyenaApp:
         self.overlay.set_animating(self.lifecycle.is_active)
         self._refresh_menu()
         self._watch_switches()
+        self._watch_display_options()
         log.info("Moyena started at (%d, %d)", self.overlay.x(), self.overlay.y())
 
     def run(self, on_started: Callable[[], None] | None = None) -> int:
@@ -323,14 +377,18 @@ class MoyenaApp:
         # now", so it ends CANCELLED and no dismissal snooze is applied.
         if self.state.quiet and self.model.withdraw_suggestion():
             self.overlay.sync()
+        if self.state.quiet:
+            self.speech.hide("quiet mode")  # a greeting's words too
         if self.model.set_context(quiet=self.state.quiet):
             self.overlay.sync()
+        self.renderer.set_motion_preferences(quiet=self.state.quiet)
         self._save_preferences(quiet_mode=self.state.quiet)
 
     def toggle_calm(self) -> None:
         calm = not self.config.character.calm_mode
         if self.model.set_context(calm=calm):
             self.overlay.sync()
+        self.renderer.set_motion_preferences(calm=calm)
         self.menu.refresh_calm(calm)
         self.config = self.config.with_character(calm_mode=calm)
         self._save_config_now("calm mode")
@@ -397,9 +455,58 @@ class MoyenaApp:
         mode = "floating" if self.config.window_mode == "always_visible" else "always_visible"
         self.config = replace(self.config, window_mode=mode)
         self.overlay.set_window_mode(mode)
+        self.speech.set_window_mode(mode)
         self.menu.refresh_window_mode(mode)
         self._save_config_now("window mode")
         log.info("Window mode %s", mode)
+
+    # -- Phase 5C.1: check-ins ----------------------------------------------
+
+    def set_check_ins(self, level: str) -> None:
+        """How often Moyena checks in: "off", "fewer" or "normal"."""
+        self.state.engine.policy.set_frequency(level)
+        if (
+            level == "off"
+            and self.model.state is CharacterState.CHECKING_IN
+            and self.model.withdraw_suggestion()  # not the user's "no": CANCELLED
+        ):
+            self.overlay.sync()
+        self._save_preferences(check_ins=level)
+        self._refresh_menu()
+        log.info("Check-ins %s", level)
+
+    def end_do_not_disturb(self) -> None:
+        self.state.engine.policy.end_do_not_disturb()
+        self._refresh_menu()
+        log.info("Quiet time (Don't disturb) ended from the menu")
+
+    def check_in_status(self) -> str:
+        """One line for the menu: what Moyena does about check-ins right now."""
+        policy = self.state.engine.policy
+        left = policy.do_not_disturb_left(time.monotonic())
+        level = policy.config.frequency
+        if self.state.quiet:
+            return "Quiet Mode: no check-ins"
+        if left > 0:
+            return f"Quiet time: {math.ceil(left / 60)} min left"
+        if level == "off":
+            return "Check-ins: off"
+        minutes = round(policy.config.check_in_after / 60)
+        return f"Check-ins: after {minutes} min of activity" + (
+            " (fewer)" if level == "fewer" else ""
+        )
+
+    def dismiss_offer(self) -> bool:
+        """A click on the character or its bubble during a break offer or
+        check-in. True if one was showing."""
+        offer = self.model.state is CharacterState.SUGGESTING_BREAK
+        if not self.model.dismiss_suggestion():
+            return False
+        if offer:
+            self.state.dismiss()  # a click on a break offer means "not now"
+        # Closing a check-in is no answer: its cooldown already runs.
+        self.overlay.sync()
+        return True
 
     def toggle_break_reminder(self) -> None:
         prefs = self.config.companion
@@ -432,6 +539,12 @@ class MoyenaApp:
         if p.camera_detail == WORKER_LOST_HELP:
             status = "off (the isolated face tracking stopped)"
         self.menu.refresh_camera(enabled=p.enabled, status=status)
+        policy = self.state.engine.policy
+        self.menu.refresh_check_ins(
+            policy.config.frequency,
+            self.check_in_status(),
+            do_not_disturb=policy.do_not_disturb_left(time.monotonic()) > 0,
+        )
 
     def _stop_perception(self) -> None:
         if not self.perception.shutdown():
@@ -505,6 +618,36 @@ class MoyenaApp:
         else:
             log.info("No arrival jump after a switch: %s", reason)
 
+    # -- Reduce Motion ---------------------------------------------------
+
+    @property
+    def reduce_motion(self) -> bool:
+        """The system's Reduce Motion setting (False off macOS). Moyena's
+        reactions then change the face only, with no body movement."""
+        return self._reduce_motion
+
+    def refresh_reduce_motion(self) -> bool:
+        """Read the setting again; on a change apply it and publish
+        ``ReduceMotionChanged``. True if it changed."""
+        enabled = reduce_motion_enabled()
+        if enabled == self._reduce_motion:
+            return False
+        self._reduce_motion = enabled
+        self.renderer.set_motion_preferences(reduced=enabled)
+        log.info("Reduce Motion %s", "on" if enabled else "off")
+        self.bus.publish(ReduceMotionChanged(enabled))
+        return True
+
+    def _watch_display_options(self) -> None:
+        """Re-read Reduce Motion when macOS says the accessibility display
+        options changed and, as a fallback, whenever Moyena becomes active
+        (its menu opens)."""
+        self.qt.applicationStateChanged.connect(lambda _s: self.refresh_reduce_motion())
+        self.display_options = DisplayOptionsWatcher(self.refresh_reduce_motion)
+        if QGuiApplication.platformName() == "cocoa" and not self.display_options.start():
+            log.warning("Not watching for Reduce Motion changes; read at start and on activation")
+        self.lifecycle.add_shutdown_hook("stop display options watcher", self.display_options.stop)
+
     # -- event handlers --------------------------------------------------
 
     def _on_human_state(self, event: HumanStateUpdated) -> None:
@@ -521,9 +664,8 @@ class MoyenaApp:
             self.overlay.sync()
 
     def _on_click(self) -> None:
-        if self.model.dismiss_suggestion():
-            self.state.dismiss()  # a click on a break offer means "not now"
-            self.overlay.sync()
+        if self.dismiss_offer():
+            pass
         elif self.model.click():
             self.overlay.sync()
 
@@ -549,6 +691,9 @@ class MoyenaApp:
             self.overlay.show()
             self.overlay.reclamp()
         else:
+            # Phase 5C.1: an offer nobody can see is withdrawn (CANCELLED, no
+            # snooze), rather than left to run out unseen.
+            self.model.withdraw_suggestion()
             self.overlay.hide()
         self.overlay.set_animating(self.lifecycle.is_active)
         self._refresh_menu()

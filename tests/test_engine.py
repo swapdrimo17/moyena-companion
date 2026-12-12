@@ -424,3 +424,111 @@ def test_frame_rate_cap_never_bursts_after_a_pause() -> None:
     cap = FrameRateCap(5.0)
     assert cap.admit(0.0)
     assert [cap.admit(10.0), cap.admit(10.01), cap.admit(10.02)] == [True, True, False]
+
+
+# -- fewer frames while nobody is there ---------------------------------------
+
+
+class AwayRig:
+    """A camera at about 200 fps, a switchable face, and no process_fps cap, so
+    every skipped frame was skipped because of the absence."""
+
+    def __init__(self) -> None:
+        self.face = False
+        self.camera_works = True
+        self.cam = FakeCamera(reads=lambda _n: self.camera_works)
+        self.ex = FakeExtractor(lambda _n: result(make_face()) if self.face else result())
+        self.sink = Sink()
+        cfg = EngineConfig(failures_before_reconnect=10_000, take_timeout=0.05, away_fps=5.0)
+        self.engine = track(
+            PerceptionEngine(lambda: self.cam, lambda: self.ex, self.sink, config=cfg), self.cam
+        )
+        self.engine.start()
+        self.wait_results(10)
+
+    @property
+    def skipped(self) -> int:
+        return self.engine.stats().frames_skipped
+
+    def wait_results(self, n: int) -> None:
+        goal = self.ex.calls + n
+        wait_for(lambda: self.ex.calls >= goal)
+
+    def confirm_absence(self) -> None:
+        self.engine.set_absence(time.monotonic())
+        before = self.skipped
+        wait_for(lambda: self.skipped > before + 10)
+
+
+def test_model_gets_about_five_frames_per_second_while_absence_is_confirmed() -> None:
+    rig = AwayRig()
+    assert rig.skipped == 0  # no face yet, but absence was never confirmed
+    rig.confirm_absence()
+    started, calls, before = time.monotonic(), rig.ex.calls, rig.engine.stats()
+    wait_for(lambda: time.monotonic() - started >= 1.5)
+    seconds, after = time.monotonic() - started, rig.engine.stats()
+    assert 1 <= rig.ex.calls - calls <= 5 * seconds + 2
+    assert after.frames_captured - before.frames_captured > 10 * (rig.ex.calls - calls)
+    rig.engine.set_absence(None)  # presence is no longer a confirmed absence
+    rig.wait_results(2)  # the first may have been admitted before the change
+    skipped = rig.skipped
+    rig.wait_results(20)
+    assert rig.skipped == skipped
+    rig.engine.stop()
+    stats = rig.engine.stats()
+    assert stats.frames_processed == rig.ex.calls
+
+
+def test_first_face_restores_the_full_rate_without_the_presence_logic() -> None:
+    rig = AwayRig()
+    rig.confirm_absence()
+    stale_confirmation = time.monotonic()
+    rig.face = True
+    wait_for(lambda: ObservationStatus.VALID in rig.sink.statuses())
+    skipped = rig.skipped
+    rig.wait_results(20)
+    # A confirmation from before the face, still on its way, must not slow it down.
+    rig.engine.set_absence(stale_confirmation)
+    rig.wait_results(20)
+    rig.face = False  # one lost face is not a new absence either
+    rig.wait_results(20)
+    assert rig.skipped == skipped
+    rig.confirm_absence()  # only a newer confirmation is
+
+
+def test_a_camera_failure_restores_the_full_rate() -> None:
+    rig = AwayRig()
+    rig.confirm_absence()
+    rig.camera_works = False
+    wait_for(lambda: ObservationStatus.MISSING_FRAME in rig.sink.statuses())
+    rig.camera_works = True
+    skipped = rig.skipped
+    rig.wait_results(20)
+    assert rig.skipped == skipped
+
+
+def test_a_new_session_starts_at_the_full_rate() -> None:
+    rig = AwayRig()
+    rig.confirm_absence()
+    assert rig.engine.stop()
+    rig.engine.start()
+    rig.wait_results(20)
+    assert rig.skipped == 0
+
+
+@pytest.mark.parametrize("capture_fps", [15.0, 22.5, 30.0])
+def test_away_rate_keeps_gaps_below_the_continuity_limit(capture_fps: float) -> None:
+    """Observations more than 0.3 s apart count as broken off (state/evidence.py)."""
+    import itertools  # noqa: PLC0415
+    import random  # noqa: PLC0415
+
+    from moyena.config import PerceptionSettings  # noqa: PLC0415
+    from moyena.perception.engine import FrameRateCap  # noqa: PLC0415
+    from moyena.state.evidence import MAX_OBSERVATION_STEP  # noqa: PLC0415
+
+    rng = random.Random(3)
+    cap = FrameRateCap(PerceptionSettings().away_fps)
+    times = [i / capture_fps + rng.uniform(0, 0.01) for i in range(5000)]
+    kept = [t for t in times if cap.admit(t)]
+    assert max(b - a for a, b in itertools.pairwise(kept)) < MAX_OBSERVATION_STEP
+    assert len(kept) / times[-1] == pytest.approx(5.0, rel=0.05)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 
 from llm_spike import sysmem
 
@@ -93,3 +94,29 @@ def test_live_readings_work_here() -> None:
     info = sysmem.host_info()
     assert info["cpu_count"]
     assert "node" not in info and "hostname" not in info
+
+
+def test_parse_footprint_and_vmmap() -> None:
+    text = "=====\npython3.11 [4242]: 64-bit    Footprint: 812 MB (16384 bytes per page)\n====="
+    assert sysmem.parse_footprint_tool(text) == {"footprint_tool_mb": 812.0}
+    assert sysmem.parse_footprint_tool("Footprint: 1.5 GB") == {"footprint_tool_mb": 1536.0}
+    assert sysmem.parse_footprint_tool("nothing here") == {}
+    vmmap = "Physical footprint:         812.3M\nPhysical footprint (peak):  1.1G\n"
+    assert sysmem.parse_vmmap_summary(vmmap) == {
+        "vmmap_footprint_mb": 812.3,
+        "vmmap_footprint_peak_mb": 1126.4,
+    }
+
+
+def test_darwin_available_estimate() -> None:
+    vm = sysmem.parse_vm_stat(VM_STAT)
+    expected = vm["free_mb"] + vm["inactive_mb"] + vm["speculative_mb"] + vm["purgeable_mb"]
+    assert sysmem.darwin_available_estimate(vm) == round(expected, 1)
+    assert sysmem.darwin_available_estimate({"free_mb": 1.0}) is None
+
+
+def test_load_average_and_footprint_elsewhere() -> None:
+    assert sysmem.load_average()["load_1m"] >= 0
+    if sys.platform != "darwin":
+        assert sysmem.footprint_once(os.getpid()) == {}
+    assert "load_1m" in sysmem.snapshot()

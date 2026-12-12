@@ -11,6 +11,18 @@ and blends on its own clock, and blinking is a third, independent layer on
 top. ``skin_painter`` is the QPainter backend that draws them. Everything is
 vector-drawn in logical pixels with antialiasing, so Qt renders it sharply at
 any device pixel ratio, including Retina.
+
+Phase 5C.1: words are no longer drawn here. The break offer's drawn label
+became a separate speech-bubble window (``moyena.ui.speech_bubble``); while a
+bubble speaks, ``speech_expression`` overrides the state's expression with
+the one the line asks for (from the same 12; never during a drag or sleep).
+
+Phase 5C.2: ``reactions`` (``moyena.character.reactions``) layers Moyena's
+short reactions around the bubble on top of all that: a wind-up before a
+proactive bubble and a reaction to each answer. They are composed after the
+pose blend and the expression blend, so a reaction moves exactly as timed.
+They stop by themselves and are never drawn during a drag or sleep. With no
+reaction playing, a frame is drawn exactly as before.
 """
 
 from __future__ import annotations
@@ -35,7 +47,14 @@ from moyena.appearance.schema import Face, Skin
 from moyena.appearance.skins import DEFAULT_SKIN, SKINS
 from moyena.character.ambient import AmbientView
 from moyena.character.behaviours import pose_of
-from moyena.character.pose import BREATH_PERIOD, Pose, breath, smoothstep
+from moyena.character.pose import BREATH_AMPLITUDE, BREATH_PERIOD, Pose, breath, smoothstep
+from moyena.character.reactions import (
+    MAX_SQUASH,
+    REDUCED_FACE_SECONDS,
+    CharacterReactions,
+    apply_to_face,
+    apply_to_pose,
+)
 from moyena.core.events import Awareness, CharacterState
 from moyena.ui.skin_painter import LOOK_TRAVEL, SkinArt, draw_face
 
@@ -51,7 +70,6 @@ __all__ = [
     "pose_for",
 ]
 
-OUTLINE = QColor(40, 70, 66)  # speech bubble
 CAMERA_ON = QColor(52, 199, 89)  # green: the camera is in use
 CAMERA_PROBLEM = QColor(255, 159, 10)  # amber: camera enabled but not working
 
@@ -63,6 +81,20 @@ BLEND_SECONDS = 0.15  # pose blend on every behaviour or state switch (120-200 m
 # both the pose and the expression blends finish.
 SETTLE_SECONDS = max(BLEND_SECONDS, EXPRESSION_BLEND_SECONDS)
 LID_SECONDS = 0.09  # eyes closed by a behaviour (doze, sleep) shut or open over this
+# States whose face is never replaced by a speech bubble's expression.
+_OWN_FACE = frozenset({CharacterState.DRAGGING, CharacterState.SLEEPING})
+# Offers that sway while they wait: period (s), depth, gaze. The check-in
+# (Phase 5C.1) sways less and glances towards its bubble.
+_OFFER_SWAY: dict[CharacterState, tuple[float, float, float]] = {
+    CharacterState.SUGGESTING_BREAK: (3.0, 0.02, 0.0),
+    CharacterState.CHECKING_IN: (3.6, 0.012, 0.2),
+}
+# Phase 5C.2: the widest a reaction makes the body, on top of the widest
+# breath or offer sway under it. ``hit_rect`` keeps this much room at the
+# sides, so the bubble's window, which keeps clear of it, never covers the
+# body while it squashes.
+_BASE_SQUASH = 1.0 + max(BREATH_AMPLITUDE, *(d for _, d, _ in _OFFER_SWAY.values()))
+_REACTION_SQUASH = _BASE_SQUASH * MAX_SQUASH - 1.0
 
 
 def pose_for(
@@ -85,10 +117,11 @@ def pose_for(
         p = reaction_progress
         bob = abs(math.sin(p * math.pi * 2.0)) * (1.0 - p)
         return Pose(bob * BOUNCE_FRACTION * 0.45, 1.0 - bob * 0.03, "happy")
-    if state is CharacterState.SUGGESTING_BREAK:
+    if state in _OFFER_SWAY:
         # A slow, calm sway: noticeable without being insistent.
-        sway = math.sin(t * 2.0 * math.pi / 3.0) * 0.02
-        return Pose(0.0, 1.0 + sway, "open")
+        period, depth, look = _OFFER_SWAY[state]
+        sway = math.sin(t * 2.0 * math.pi / period) * depth
+        return Pose(0.0, 1.0 + sway, "open", look=look)
     if state is CharacterState.REACTING:
         p = reaction_progress
         hop = math.sin(min(p * 2.0, 1.0) * math.pi)  # one hop in the first half
@@ -176,6 +209,25 @@ class CharacterRenderer:
         self._state_since = 0.0
         self.expression = Expression.NEUTRAL  # last expression drawn by the overlay
         self.closure = 0.0  # last eyelid closure drawn by the overlay (blink layer)
+        # Phase 5C.1: the expression a speech bubble's line asks for, while it shows.
+        self.speech_expression: Expression | None = None
+        # Phase 5C.2: short reactions around the bubble (wind-up, answers).
+        self.reactions = CharacterReactions()
+        self.pose_drawn: Pose | None = None  # last pose drawn by the overlay, reactions included
+
+    def set_motion_preferences(
+        self, *, calm: bool | None = None, reduced: bool | None = None, quiet: bool | None = None
+    ) -> None:
+        """Calm mode, the system's Reduce Motion and quiet mode, for the
+        reactions. With Reduce Motion, expressions also change within
+        ``REDUCED_FACE_SECONDS``. None keeps a value."""
+        self.reactions.set_preferences(calm=calm, reduced=reduced, quiet=quiet)
+        if reduced is not None:
+            self.expressions.duration = (
+                min(REDUCED_FACE_SECONDS, EXPRESSION_BLEND_SECONDS)
+                if reduced
+                else EXPRESSION_BLEND_SECONDS
+            )
 
     @property
     def skin(self) -> Skin:
@@ -193,9 +245,17 @@ class CharacterRenderer:
         bh = height * shape.height
         return QRectF((width - bw) / 2.0, height - bh - height * 0.06, bw, bh)
 
+    def hit_rect(self, width: float, height: float) -> QRectF:
+        """Where the character takes clicks: its body at rest and, above it,
+        the room it hops into (``BOUNCE_FRACTION`` of the window's height),
+        and at the sides the room a reaction's squash widens it into. The
+        speech bubble's window keeps clear of all of it."""
+        body = self.body_rect(width, height)
+        side = body.width() * _REACTION_SQUASH * self._art.skin.deformation.squash_gain / 2.0
+        return body.adjusted(-side, -height * BOUNCE_FRACTION, side, 0)
+
     def hit_test(self, x: float, y: float, width: float, height: float) -> bool:
-        r = self.body_rect(width, height).adjusted(0, -height * BOUNCE_FRACTION, 0, 0)
-        return r.contains(QPointF(x, y))
+        return self.hit_rect(width, height).contains(QPointF(x, y))
 
     def paint(
         self,
@@ -214,26 +274,38 @@ class CharacterRenderer:
         revision) poses and expressions blend across switches and the eyes
         blink; without it (icons) they do not."""
         live = key is not None
-        pose = pose_for(state, t, reaction_progress, ambient)
+        # Phase 5C.2: reactions, never over a drag or sleep, nor on icons.
+        reacting = live and state not in _OWN_FACE
+        if reacting and self.reactions.holds(state, key):
+            pose = Pose(0.0, 1.0 + breath(t), "open")  # an answer's reaction, not the click hop
+        else:
+            pose = pose_for(state, t, reaction_progress, ambient)
+        frames = self.reactions.frames() if reacting else ()
         if live:
             pose = self.blender.pose(key, pose, t)
             if state is not self._state:
                 self._state, self._state_since = state, t
+        for frame in frames:
+            pose = apply_to_pose(pose, frame)
+        if live:
+            self.pose_drawn = pose
         since = t - self._state_since if live else 0.0
         behaviour = ambient.id if ambient is not None else None
         expression = expression_for(state, behaviour, reaction_progress, since)
+        if self.speech_expression is not None and state not in _OWN_FACE:
+            expression = self.speech_expression
         if live:
             face = self.expressions.face(expression, t)
             self.expression = expression
         else:
             face = FACES[expression]
         face = apply_pose_eyes(face, pose.eyes, expression)
+        for frame in frames:
+            face = apply_to_face(face, frame)
         closure = self._closure(pose, ambient, t, live)
         if live:
             self.closure = closure
         self.draw(painter, width, height, pose, face, closure=closure)
-        if state is CharacterState.SUGGESTING_BREAK:
-            self._bubble(painter, self._body(width, height, pose), height, "break?")
         self._badge(painter, width, height, awareness)
 
     def _closure(self, pose: Pose, ambient: AmbientView | None, t: float, live: bool) -> float:
@@ -292,21 +364,6 @@ class CharacterRenderer:
         draw_face(
             painter, art, body, face, look=pose.look, closure=closure, height=height, width=width
         )
-
-    def _bubble(self, painter: QPainter, body: QRectF, height: float, text: str) -> None:
-        """A small speech bubble above the character's head."""
-        font = QFont()
-        font.setPixelSize(max(8, int(height * 0.11)))
-        font.setBold(True)
-        painter.setFont(font)
-        w = body.width() * 0.62
-        h = height * 0.17
-        box = QRectF(body.center().x() - w / 2.0, max(1.0, body.top() - h * 1.15), w, h)
-        painter.setPen(QPen(OUTLINE, max(1.0, height / 80.0)))
-        painter.setBrush(QColor(255, 255, 255, 235))
-        painter.drawRoundedRect(box, h * 0.4, h * 0.4)
-        painter.setPen(OUTLINE)
-        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
     def _badge(self, painter: QPainter, width: float, height: float, awareness: Awareness) -> None:
         """Camera indicator in the top-right corner. Green whenever the camera is

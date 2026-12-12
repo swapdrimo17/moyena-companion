@@ -84,6 +84,8 @@ def test_perception_settings_round_trip(tmp_path: Path) -> None:
             capture_width=1280,
             capture_height=720,
             capture_fps=15,
+            process_fps=20,
+            away_fps=8,
             model_path='~/models/"x"\\face.task',
             diagnostics=True,
         )
@@ -99,6 +101,14 @@ def test_invalid_perception_values_fall_back(tmp_path: Path) -> None:
         'diagnostics = "yes"\nenabled = true\n'
     )
     assert cfg.load(path).perception == cfg.PerceptionSettings()
+
+
+def test_configs_saved_before_away_fps_keep_their_settings(tmp_path: Path) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text("[perception]\nprocess_fps = 20\n")
+    assert cfg.load(path).perception == cfg.PerceptionSettings(process_fps=20, away_fps=5)
+    path.write_text("[perception]\naway_fps = 1\n")  # gaps would break continuity
+    assert cfg.load(path).perception.away_fps == 5
 
 
 def test_camera_is_never_enabled_from_config() -> None:
@@ -148,14 +158,23 @@ def test_invalid_companion_values_fall_back(
 
 
 def test_preferences_store_nothing_about_the_user(tmp_path: Path) -> None:
-    """Only the three preference keys exist in [companion]; no measurement,
-    baseline or camera-on flag can be written to the config."""
+    """Only preference keys exist in [companion] (Phase 5C.1 adds the four
+    check-in preferences); no measurement, baseline, camera-on flag or
+    feedback the user gave on a bubble can be written to the config."""
     path = tmp_path / "c.toml"
     cfg.save(cfg.Config().with_companion(quiet_mode=True), path)
     text = path.read_text()
     section = text.split("[companion]")[1]
     keys = {ln.split("=")[0].strip() for ln in section.splitlines() if "=" in ln}
-    assert keys == {"quiet_mode", "break_reminder", "break_reminder_minutes"}
+    assert keys == {
+        "quiet_mode",
+        "break_reminder",
+        "break_reminder_minutes",
+        "check_ins",
+        "check_in_minutes",
+        "do_not_disturb_minutes",
+        "remind_later_minutes",
+    }
     for word in ("ear", "blink", "baseline", "camera_enabled", "enabled ="):
         assert word not in section.replace("break_reminder", "")
 

@@ -108,6 +108,24 @@ class DecisionKind(Enum):
     GREET = "greet"
     STAY_QUIET = "stay_quiet"  # user idle or away: no reactions at all
     SUGGEST_BREAK = "suggest_break"
+    CHECK_IN = "check_in"  # Phase 5C.1: a short check-in bubble with options
+
+
+class Topic(Enum):
+    """Phase 5C.1: what a proactive request is about. The dialogue catalogue
+    picks the words for it; the policy only decides whether and when.
+
+    Words must stay accurate: computer activity is not proof of work, a quiet
+    computer is not proof that anyone left, and only the camera can confirm
+    a return (GREET_RETURN)."""
+
+    GREET_RETURN = "greet_return"  # camera saw the user leave and come back
+    GREET_RESUMED = "greet_resumed"  # unlocked or woke after a long gap
+    CHECK_IN_ACTIVE = "check_in_active"  # active for ``check_in_after``
+    CHECK_IN_RESUMED = "check_in_resumed"  # input again after extended inactivity
+    BREAK_SESSION = "break_session"  # active for ``session_limit``
+    BREAK_FATIGUE = "break_fatigue"  # camera fatigue evidence (wording claims nothing)
+    BREAK_REMINDER = "break_reminder"  # the user asked to be reminded later
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,8 +145,9 @@ class BehaviourDecision:
     # acknowledges, and which attempt this is (> 1 when retried after "busy").
     request_id: int | None = None
     attempt: int = 0
+    topic: Topic | None = None  # Phase 5C.1: set on every proactive decision
 
     @property
     def proactive(self) -> bool:
         """True for decisions that make the character do something."""
-        return self.kind in (DecisionKind.GREET, DecisionKind.SUGGEST_BREAK)
+        return self.kind in (DecisionKind.GREET, DecisionKind.SUGGEST_BREAK, DecisionKind.CHECK_IN)

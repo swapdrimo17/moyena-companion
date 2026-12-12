@@ -45,10 +45,35 @@ Privacy: a decision's ``reason`` (and a request's) is categorical, such as
 "fatigue evidence elevated", and may be logged. The evidence behind it, with
 its measurements, goes only into ``decision.detail`` for the on-screen
 diagnostics, and is never stored in the interaction ledger.
+
+Phase 5C.1, proactive dialogue. The policy still decides whether and when;
+the dialogue catalogue only supplies the words for a request's ``topic``.
+* CHECK_IN (topic CHECK_IN_ACTIVE) once the computer has been in continuous
+  use for ``check_in_after`` (25 min), once per session episode, only before
+  the break offer is due. Computer activity is not proof of work, and the
+  words say "active", never "working".
+* CHECK_IN (topic CHECK_IN_RESUMED) when input comes back after
+  ``extended_inactivity`` without any. Not a greeting: nobody is said to have
+  left (reading without typing looks the same). A lock, sleep or camera
+  return in that stretch is greeted instead, never both.
+* The 60-minute break offer is the session break above (``session_limit``).
+* ``frequency``: "off" stops check-ins (greetings and break offers keep their
+  own switches: quiet mode and break reminders); "fewer" doubles every
+  cooldown; "normal" keeps them.
+* Every request is revalidated just before it is shown (``revalidate``):
+  quiet mode, pause, hide, don't-disturb, a locked screen, the user no longer
+  present or active, or the episode over, and it is CANCELLED instead.
+* Only an explicit click on an option is feedback (``feedback``), with
+  session-only, bounded effects: don't disturb holds everything proactive for
+  ``do_not_disturb``; remind me later offers the break again after
+  ``remind_later`` (at most ``max_reminders`` per episode); the rest are
+  acknowledged and passed to the ``FeedbackSink``. A bubble ignored until it
+  times out ends COMPLETED: no snooze, no preference, nothing recorded.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, replace
 
 from moyena.character.interactions import (
@@ -57,6 +82,13 @@ from moyena.character.interactions import (
     InteractionLedger,
     InteractionOutcome,
     InteractionRequest,
+)
+from moyena.dialogue.feedback import (
+    REPLIES_FOR,
+    FeedbackRecord,
+    FeedbackSink,
+    NullFeedbackSink,
+    Reply,
 )
 from moyena.state.schema import (
     ActivityState,
@@ -67,7 +99,13 @@ from moyena.state.schema import (
     GreetTrigger,
     HumanState,
     PresenceState,
+    Topic,
 )
+
+# Phase 5C.1: how often Moyena speaks up on its own. "off" stops check-ins;
+# "fewer" scales every cooldown by this factor.
+FREQUENCIES: tuple[str, ...] = ("off", "fewer", "normal")
+FREQUENCY_SCALE: dict[str, float] = {"off": 1.0, "fewer": 2.0, "normal": 1.0}
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,16 +124,46 @@ class PolicyConfig:
     break_request_ttl: float = 600.0
     delivery_attempts: int = 3  # first try included
     retry_interval: float = 15.0  # at least this long between attempts
+    # Phase 5C.1: check-ins, frequency and feedback (see the module docstring).
+    check_in_after: float = 1500.0  # 25 min of continuous computer activity
+    check_in_cooldown: float = 1800.0
+    check_in_request_ttl: float = 60.0
+    extended_inactivity: float = 900.0  # no input this long, then input: "hello again"
+    resumed_window: float = 30.0  # how long after the input returns that may still be said
+    frequency: str = "normal"  # one of FREQUENCIES
+    do_not_disturb: float = 3600.0
+    remind_later: float = 600.0
+    max_reminders: int = 2  # "remind me later" re-offers per break episode
 
 
-_NAMES = {InteractionKind.GREET: "greet", InteractionKind.SUGGEST_BREAK: "break"}
+_CANCELLED = InteractionOutcome.CANCELLED
+
+_NAMES = {
+    InteractionKind.GREET: "greet",
+    InteractionKind.SUGGEST_BREAK: "break",
+    InteractionKind.CHECK_IN: "check-in",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _Reminder:
+    """A break offer the user asked to see again ("remind me later")."""
+
+    episode: tuple[str, float]
+    due: float
+    count: int  # reminders asked for in this episode, this one included
 
 
 class BehaviourPolicy:
-    def __init__(self, config: PolicyConfig | None = None) -> None:
+    def __init__(
+        self, config: PolicyConfig | None = None, *, feedback: FeedbackSink | None = None
+    ) -> None:
         self.config = config or PolicyConfig()
+        if self.config.frequency not in FREQUENCIES:
+            raise ValueError(f"frequency must be one of {FREQUENCIES}")
         self.quiet = False
         self.interactions = InteractionLedger()
+        self.feedback_sink: FeedbackSink = feedback or NullFeedbackSink()
         self.reset()
 
     def reset(self) -> None:
@@ -107,12 +175,13 @@ class BehaviourPolicy:
         self._last_greet: float | None = None
         self._last_break: float | None = None
         self._snoozed_until: float | None = None
-        # Break episodes already spoken for, one entry per episode kind
-        # ("fatigue", "session"): the start time of the latest one offered.
+        # Episodes already spoken for, one entry per episode kind ("fatigue",
+        # "session"; Phase 5C.1 adds "check_in" and "resumed"): the start time
+        # of the latest one offered.
         # An episode key is (kind, start) and starts only move forward, so an
         # episode that started at or before the stored time is either that
         # episode or one that has already ended; neither is offered again.
-        # Two entries at most, however long the app runs.
+        # Four entries at most, however long the app runs.
         self._offered_until: dict[str, float] = {}
         self._session_start: float | None = None
         self._inactive_since: float | None = None
@@ -120,6 +189,16 @@ class BehaviourPolicy:
         self._paused = False
         self._hidden = False
         self._greet_trigger: GreetTrigger | None = None  # of the pending greet request
+        # Phase 5C.1
+        self._last_check_in: float | None = None
+        self._dnd_until: float | None = None  # "don't disturb", session-only
+        self._reminder: _Reminder | None = None
+        self._reminders_used: tuple[tuple[str, float], int] | None = None  # (episode, count)
+        # The inactive stretch that just ended: (start, length, ended at).
+        self._resumed: tuple[float, float, float] | None = None
+        # The measured detail behind the open check-in, for the diagnostics only.
+        self._check_in_detail = ""
+        self._answered: deque[int] = deque(maxlen=32)  # request ids given feedback
         for req in self.interactions.undelivered():
             self.interactions.record(req.id, InteractionOutcome.CANCELLED, req.created_at, "reset")
 
@@ -146,14 +225,55 @@ class BehaviourPolicy:
         """The user dismissed a suggestion: no break suggestions for a while."""
         self._snoozed_until = now + self.config.dismiss_snooze
 
-    def _blocked(self) -> str | None:
+    def set_frequency(self, level: str) -> None:
+        """Phase 5C.1: "off", "fewer" or "normal" (see FREQUENCIES)."""
+        if level not in FREQUENCIES:
+            raise ValueError(f"frequency must be one of {FREQUENCIES}")
+        self.config = replace(self.config, frequency=level)
+
+    def set_check_in(self, minutes: float) -> None:
+        """Phase 5C.1: the check-in threshold, in minutes of continuous activity."""
+        self.config = replace(self.config, check_in_after=minutes * 60.0)
+
+    def set_dialogue_preferences(
+        self,
+        *,
+        frequency: str,
+        check_in_minutes: float,
+        do_not_disturb_minutes: float,
+        remind_later_minutes: float,
+    ) -> None:
+        """Phase 5C.1: apply the user's check-in preferences (from the config)."""
+        self.set_frequency(frequency)
+        self.config = replace(
+            self.config,
+            check_in_after=check_in_minutes * 60.0,
+            do_not_disturb=do_not_disturb_minutes * 60.0,
+            remind_later=remind_later_minutes * 60.0,
+        )
+
+    def do_not_disturb_left(self, now: float) -> float:
+        """Seconds of "don't disturb" left (0 when off)."""
+        if self._dnd_until is None:
+            return 0.0
+        return max(0.0, self._dnd_until - now)
+
+    def end_do_not_disturb(self) -> None:
+        self._dnd_until = None
+
+    def _blocked(self, now: float) -> str | None:
         if self.quiet:
             return "quiet mode"
         if self._paused:
             return "app paused"
         if self._hidden:
             return "app hidden"
+        if self.do_not_disturb_left(now) > 0:
+            return "don't disturb"
         return None
+
+    def _scaled(self, seconds: float) -> float:
+        return seconds * FREQUENCY_SCALE[self.config.frequency]
 
     # -- delivery acknowledgement -------------------------------------------
 
@@ -172,9 +292,13 @@ class BehaviourPolicy:
             # Delivered: the cooldown starts now, at presentation.
             if req.kind is InteractionKind.GREET:
                 self._last_greet = now
+            elif req.kind is InteractionKind.CHECK_IN:
+                self._last_check_in = now
             else:
                 self._last_break = now
-        elif outcome is InteractionOutcome.DISMISSED:
+        elif outcome is InteractionOutcome.DISMISSED and req.kind is InteractionKind.SUGGEST_BREAK:
+            # Closing a break offer means "not now". Closing a check-in is not
+            # an answer: the cooldown already runs, nothing else happens.
             self.dismiss(now)
         elif outcome is InteractionOutcome.REJECTED:
             if req.attempts >= self.config.delivery_attempts:
@@ -213,6 +337,12 @@ class BehaviourPolicy:
                 self._close(req, InteractionOutcome.EXPIRED, now, "not shown in time")
             elif self.quiet:
                 self._close(req, InteractionOutcome.CANCELLED, now, "quiet mode")
+            elif self.do_not_disturb_left(now) > 0:
+                self._close(req, InteractionOutcome.CANCELLED, now, "don't disturb")
+            elif req.kind is InteractionKind.CHECK_IN:
+                why = self._check_in_invalid(req, s, presence, computer)
+                if why is not None:
+                    self._close(req, InteractionOutcome.CANCELLED, now, why)
             elif req.kind is InteractionKind.GREET:
                 if (
                     presence != PresenceState.PRESENT.value
@@ -276,11 +406,18 @@ class BehaviourPolicy:
         for name, last, length in (
             ("greet", self._last_greet, c.greet_cooldown),
             ("break", self._last_break, c.break_cooldown),
+            ("check_in", self._last_check_in, c.check_in_cooldown),
         ):
-            if last is not None and now - last < length:
-                out[name] = round(length - (now - last), 1)
+            scaled = self._scaled(length)
+            if last is not None and now - last < scaled:
+                out[name] = round(scaled - (now - last), 1)
         if self._snoozed_until is not None and now < self._snoozed_until:
             out["dismissed"] = round(self._snoozed_until - now, 1)
+        dnd = self.do_not_disturb_left(now)
+        if dnd > 0:
+            out["do_not_disturb"] = round(dnd, 1)
+        if self._reminder is not None:
+            out["reminder"] = round(max(0.0, self._reminder.due - now), 1)
         return out
 
     def _track_session(self, s: HumanState) -> None:
@@ -291,8 +428,11 @@ class BehaviourPolicy:
         )
         if engaged:
             if self._inactive_since is not None:
-                if now - self._inactive_since >= self.config.break_resets_session:
+                gap = now - self._inactive_since
+                if gap >= self.config.break_resets_session:
                     self._session_start = None  # that pause was a real break
+                if gap >= self.config.extended_inactivity:
+                    self._resumed = (self._inactive_since, gap, now)  # Phase 5C.1
                 self._inactive_since = None
             if self._session_start is None:
                 self._session_start = now
@@ -301,8 +441,9 @@ class BehaviourPolicy:
 
     # -- decision ----------------------------------------------------------
 
-    def decide(self, s: HumanState) -> BehaviourDecision:  # noqa: PLR0912, PLR0915 (flat rule list)
+    def decide(self, s: HumanState) -> BehaviourDecision:  # noqa: PLR0911, PLR0912, PLR0915 (flat rule list)
         now = s.timestamp
+        self._last_state = s
         self._track_session(s)
         presence = s.presence.state
         if presence == PresenceState.ABSENT.value and self._absent_since is None:
@@ -313,14 +454,17 @@ class BehaviourPolicy:
             self._unavailable_since = s.computer.since
         suppressed: list[str] = []
         cooldowns = self.cooldowns(now)
-        blocked = self._blocked()
+        blocked = self._blocked(now)
         self._maintain_requests(s, presence, computer)
+        if self._resumed is not None and now - self._resumed[2] > self.config.resumed_window:
+            self._resumed = None
 
         # 1. Greeting after a confirmed return. An UNKNOWN stretch in between
         #    does not end an episode; the user must be PRESENT again, and for a
         #    resumed session the computer must be available again.
         greet = self._greeting(s, presence, computer, suppressed)
         if greet is not None:
+            self._resumed = None  # one hello per return: the greeting covers it
             trigger, gap, episode = greet
             if self._greeted_absence == episode:
                 suppressed.append("greet: already greeted for this return")
@@ -339,12 +483,18 @@ class BehaviourPolicy:
                     if trigger is GreetTrigger.VISUAL_RETURN
                     else "with the computer locked or asleep"
                 )
+                topic = (
+                    Topic.GREET_RETURN
+                    if trigger is GreetTrigger.VISUAL_RETURN
+                    else Topic.GREET_RESUMED
+                )
                 req = self.interactions.issue(
                     InteractionKind.GREET,
                     f"user back after being {what}",
                     ("greet", episode),
                     now,
                     self.config.greet_request_ttl,
+                    topic=topic.value,
                 )
                 self._greet_trigger = trigger
                 return self._request(
@@ -366,6 +516,9 @@ class BehaviourPolicy:
 
         # 3. Optional break suggestion on sustained evidence.
         reason, episode_key = self._break_reason(s)
+        rem = self._reminder
+        if rem is not None and rem.episode != episode_key:
+            self._reminder = rem = None  # that episode is over: nothing to remind of
         if reason is not None and episode_key is not None:
             if self._pending(InteractionKind.SUGGEST_BREAK) is not None:
                 retry = self._retry(InteractionKind.SUGGEST_BREAK, now, blocked, suppressed)
@@ -373,6 +526,30 @@ class BehaviourPolicy:
                     detail = self._break_detail(s)
                     return self._request(
                         DecisionKind.SUGGEST_BREAK, retry, now, suppressed, detail=detail
+                    )
+            elif rem is not None:
+                # The user asked for this one: no cooldown, but every other rule.
+                if now < rem.due:
+                    suppressed.append(f"break: reminder in {rem.due - now:.0f} s")
+                elif blocked:
+                    suppressed.append(f"break: reminder held, {blocked}")
+                elif "dismissed" in cooldowns:
+                    suppressed.append(f"break: dismissed, {cooldowns['dismissed']:.0f} s left")
+                elif presence != PresenceState.PRESENT.value:
+                    suppressed.append("break: reminder held, presence not confirmed")
+                else:
+                    self._reminder = None
+                    req = self.interactions.issue(
+                        InteractionKind.SUGGEST_BREAK,
+                        f"reminder the user asked for ({reason})",
+                        episode_key,
+                        now,
+                        self.config.break_request_ttl,
+                        topic=Topic.BREAK_REMINDER.value,
+                    )
+                    detail = self._break_detail(s)
+                    return self._request(
+                        DecisionKind.SUGGEST_BREAK, req, now, suppressed, detail=detail
                     )
             elif self._already_offered(episode_key):
                 suppressed.append("break: already suggested for this episode")
@@ -386,17 +563,27 @@ class BehaviourPolicy:
                 suppressed.append("break: presence not confirmed")
             else:
                 self._offered_until[episode_key[0]] = episode_key[1]  # spoken for
+                topic = Topic.BREAK_SESSION if episode_key[0] == "session" else Topic.BREAK_FATIGUE
                 req = self.interactions.issue(
                     InteractionKind.SUGGEST_BREAK,
                     reason,
                     episode_key,
                     now,
                     self.config.break_request_ttl,
+                    topic=topic.value,
                 )
                 detail = self._break_detail(s)
                 return self._request(
                     DecisionKind.SUGGEST_BREAK, req, now, suppressed, detail=detail
                 )
+
+        # 4. Phase 5C.1: a check-in after sustained activity, or when input
+        #    returns after a long quiet stretch.
+        check = self._check_in(s, presence, blocked, cooldowns, suppressed)
+        if check is not None:
+            return self._request(
+                DecisionKind.CHECK_IN, check, now, suppressed, detail=self._check_in_detail
+            )
         if s.fatigue.state == FatigueEvidence.INSUFFICIENT.value:
             why = "nothing to do (fatigue evidence insufficient)"
         else:
@@ -463,6 +650,182 @@ class BehaviourPolicy:
             return "active without a break", ("session", self._session_start)
         return None, None
 
+    # -- Phase 5C.1: check-ins ----------------------------------------------
+
+    def _check_in_candidate(
+        self, s: HumanState
+    ) -> tuple[Topic, tuple[str, float], str, str] | None:
+        """The check-in warranted now, before any rule that may hold it back:
+        its topic, episode, categorical reason and (diagnostics only) detail."""
+        c = self.config
+        now = s.timestamp
+        if self._resumed is not None:
+            start, gap, _ended = self._resumed
+            return (
+                Topic.CHECK_IN_RESUMED,
+                ("resumed", start),
+                "input again after a long stretch without any",
+                f"input again after {gap / 60:.0f} min without any",
+            )
+        session = self.session_seconds(now)
+        before_break = not c.session_reminder or session < c.session_limit
+        if self._session_start is not None and session >= c.check_in_after and before_break:
+            return (
+                Topic.CHECK_IN_ACTIVE,
+                ("check_in", self._session_start),
+                "computer in continuous use",
+                f"computer active for {session / 60:.0f} min",
+            )
+        return None
+
+    def _check_in(
+        self,
+        s: HumanState,
+        presence: str,
+        blocked: str | None,
+        cooldowns: dict[str, float],
+        suppressed: list[str],
+    ) -> InteractionRequest | None:
+        now = s.timestamp
+        name = _NAMES[InteractionKind.CHECK_IN]
+        if self._pending(InteractionKind.CHECK_IN) is not None:
+            return self._retry(InteractionKind.CHECK_IN, now, blocked, suppressed)
+        found = self._check_in_candidate(s)
+        if found is None:
+            return None
+        topic, episode, reason, detail = found
+        if topic is Topic.CHECK_IN_RESUMED:
+            self._resumed = None  # said or not, this return is handled now
+        if self.config.frequency == "off":
+            suppressed.append(f"{name}: check-ins off")
+        elif self._already_offered(episode):
+            suppressed.append(f"{name}: already checked in for this episode")
+        elif blocked:
+            suppressed.append(f"{name}: {blocked}")
+        elif "check_in" in cooldowns:
+            suppressed.append(f"{name}: cooldown {cooldowns['check_in']:.0f} s")
+        elif presence != PresenceState.PRESENT.value:
+            suppressed.append(f"{name}: presence not confirmed")
+        elif s.activity.state != ActivityState.ACTIVE.value:
+            suppressed.append(f"{name}: computer not active")
+        else:
+            self._offered_until[episode[0]] = episode[1]  # spoken for
+            self._check_in_detail = detail  # shown with this request's retries too
+            return self.interactions.issue(
+                InteractionKind.CHECK_IN,
+                reason,
+                episode,
+                now,
+                self.config.check_in_request_ttl,
+                topic=topic.value,
+            )
+        return None
+
+    def _check_in_invalid(
+        self, req: InteractionRequest, s: HumanState, presence: str, computer: str
+    ) -> str | None:
+        """Why a check-in request no longer fits the moment, or None."""
+        if self.config.frequency == "off":
+            return "check-ins off"
+        if computer == ComputerState.LOCKED.value:
+            return "screen locked"
+        if (
+            presence != PresenceState.PRESENT.value
+            or s.activity.state != ActivityState.ACTIVE.value
+        ):
+            return "user no longer active"
+        if req.topic == Topic.CHECK_IN_ACTIVE.value and req.episode != (
+            "check_in",
+            self._session_start,
+        ):
+            return "session over"
+        return None
+
+    # -- Phase 5C.1: revalidation and feedback --------------------------------
+
+    def revalidate(self, request_id: int, now: float) -> str | None:
+        """Check a request once more right before it is shown. Returns None if
+        it may be shown; otherwise why not, and the request is closed
+        (CANCELLED, or EXPIRED when too late) so it is never shown later."""
+        req = self.interactions.get(request_id)
+        if req is None or not req.undelivered:
+            return "not pending"
+        why = self._invalid(req, now)
+        if why is not None:
+            outcome = InteractionOutcome.EXPIRED if why == "too late" else _CANCELLED
+            self._close(req, outcome, now, f"revalidated: {why}")
+        return why
+
+    def _invalid(self, req: InteractionRequest, now: float) -> str | None:  # noqa: PLR0911 (rule list)
+        blocked = self._blocked(now)
+        if blocked:
+            return blocked
+        if now >= req.expires_at:
+            return "too late"
+        s = self._last_state
+        if s is None:
+            return None
+        presence = s.presence.state
+        computer = s.computer.state if s.computer is not None else ComputerState.UNKNOWN.value
+        if req.kind is InteractionKind.CHECK_IN:
+            return self._check_in_invalid(req, s, presence, computer)
+        if computer == ComputerState.LOCKED.value:
+            return "screen locked"
+        if presence != PresenceState.PRESENT.value:
+            return "user not present"
+        if req.kind is InteractionKind.SUGGEST_BREAK:
+            if s.activity.state != ActivityState.ACTIVE.value:
+                return "user no longer active"
+            if self._break_reason(s)[1] != req.episode:
+                return "break episode over"
+        return None
+
+    def reminders_left(self, request_id: int) -> int:
+        """How many more "remind me later" re-offers this break episode allows."""
+        req = self.interactions.get(request_id)
+        if req is None or req.kind is not InteractionKind.SUGGEST_BREAK:
+            return 0
+        used = self._reminders_used
+        count = used[1] if used is not None and used[0] == req.episode else 0
+        return max(0, self.config.max_reminders - count)
+
+    def accepts(self, request_id: int, reply: Reply) -> bool:
+        """Whether ``feedback`` would take ``reply`` for this request now: it
+        was shown, is not yet answered, and the reply fits its kind. Changes
+        nothing, so the bubble can check before the character reacts."""
+        req = self.interactions.get(request_id)
+        if req is None or request_id in self._answered:
+            return False
+        if req.status not in (InteractionOutcome.DISPLAYED, InteractionOutcome.ANSWERED):
+            return False
+        return reply in REPLIES_FOR[req.kind]
+
+    def feedback(self, request_id: int, reply: Reply, now: float) -> bool:
+        """The user clicked ``reply`` on a request's bubble. Applies its
+        session-only effect and passes it to the feedback sink. Returns False
+        (and does nothing) unless ``accepts`` holds."""
+        if not self.accepts(request_id, reply):
+            return False
+        req = self.interactions.get(request_id)
+        assert req is not None
+        self._answered.append(request_id)
+        c = self.config
+        if reply is Reply.DONT_DISTURB:
+            self._dnd_until = now + c.do_not_disturb
+            self._reminder = None
+            for pending in self.interactions.undelivered():
+                self._close(pending, _CANCELLED, now, "don't disturb")
+        elif reply is Reply.REMIND_LATER:
+            left = self.reminders_left(request_id)
+            if left > 0:
+                count = c.max_reminders - left + 1
+                self._reminders_used = (req.episode, count)
+                self._reminder = _Reminder(req.episode, now + c.remind_later, count)
+        elif reply in (Reply.TAKE_BREAK, Reply.SKIP):
+            self._reminder = None
+        self.feedback_sink.record(FeedbackRecord(now, req.id, req.kind, req.topic, reply))
+        return True
+
     def _request(
         self,
         kind: DecisionKind,
@@ -499,4 +862,5 @@ class BehaviourPolicy:
             detail=detail,
             request_id=None if req is None else req.id,
             attempt=0 if req is None else req.attempts,
+            topic=Topic(req.topic) if req is not None and req.topic else None,
         )

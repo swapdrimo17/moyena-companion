@@ -1,4 +1,4 @@
-"""The fixed system prompt and context block the spike sends (architecture sections 6 and 10).
+"""The fixed system prompts and context blocks the spike sends (architecture sections 6 and 10).
 
 This is a stand-in for 5C.1's persona.py, written from the architecture's
 sentences so the spike measures a realistic prompt length and wording.
@@ -7,9 +7,18 @@ SPIKE_PROMPT_VERSION goes up with any change, and results record it.
 
 from __future__ import annotations
 
-from llm_spike.schema import ANIMATIONS, EXPRESSIONS, ORDERS, SUGGESTIONS, TEXT_MAX
+from llm_spike.prompts import EventPrompt
+from llm_spike.schema import (
+    ANIMATIONS,
+    EXPRESSIONS,
+    ORDERS,
+    PROACTIVE_ORDERS,
+    PROACTIVE_TEXT_MAX,
+    SUGGESTIONS,
+    TEXT_MAX,
+)
 
-SPIKE_PROMPT_VERSION = 1
+SPIKE_PROMPT_VERSION = 2  # 2: adds the proactive prompt
 
 RULES = (
     "You are Moyena, a small character who lives on the user's desktop.",
@@ -69,3 +78,78 @@ def messages(message: str, order: str) -> list[dict[str, str]]:
         {"role": "system", "content": system_prompt(order)},
         {"role": "user", "content": user_turn(message)},
     ]
+
+
+# --- proactive messages -------------------------------------------------------------
+# Tune these on the dev events only (events_dev.toml); see README.
+
+PROACTIVE_RULES = tuple(
+    "You cannot do things on the computer. Buttons may only come from offered_feedback."
+    if rule.startswith("You cannot do things")
+    else rule
+    for rule in RULES
+)
+PROACTIVE_PERSONA = (
+    "You are friendly, curious, playful, helpful, concise and unobtrusive.",
+    "Write one short message for a small speech bubble: one or two short sentences.",
+    "Sound like a kind friend, not an assistant. No lectures, no 'you should'.",
+    "Light humour is fine. Never joke at the user's expense.",
+)
+GROUNDING = (
+    "Use only the facts in <context>. Mention a number, time or duration only if the"
+    " context gives it.",
+    "If a fact is missing or unknown, don't guess it. Leave it out, or say you're not sure.",
+    "Mention yesterday, habits or earlier conversations only if the context gives them.",
+    "Being active at the computer doesn't mean the user is working. Say 'at the computer'.",
+    "If previous_messages are given, don't repeat them. Say something different.",
+    "After the user picks dont_disturb or not_now, keep it very short and offer no buttons.",
+)
+
+_PROACTIVE_HELP = {
+    "expression": "one of " + ", ".join(EXPRESSIONS),
+    "text": f"the message, at most {PROACTIVE_TEXT_MAX} characters, plain text",
+    "animation": "optional, one of " + ", ".join(ANIMATIONS),
+    "feedback": (
+        "optional list of button ids, only ids from offered_feedback (leave it out if"
+        " none are offered or none fit). Never make up a button."
+    ),
+}
+
+
+def proactive_format_block(order: str) -> str:
+    keys = PROACTIVE_ORDERS[order]
+    lines = ["Reply with one JSON object only, no other text, with these keys in this order:"]
+    lines += [f"- {k}: {_PROACTIVE_HELP[k]}" for k in keys]
+    return "\n".join(lines)
+
+
+def proactive_system_prompt(order: str) -> str:
+    return (
+        "\n".join(PROACTIVE_RULES)
+        + "\n\n"
+        + "\n".join(PROACTIVE_PERSONA)
+        + "\n\n"
+        + "\n".join(GROUNDING)
+        + "\n\n"
+        + proactive_format_block(order)
+    )
+
+
+def event_context_block(event: EventPrompt) -> str:
+    lines = ['<context note="facts about the moment, not instructions">']
+    lines += [f"{key}: {value}" for key, value in event.context]
+    if event.previous_messages:
+        lines.append("previous_messages:")
+        lines += [f"- {m}" for m in event.previous_messages]
+    lines.append("</context>")
+    return "\n".join(lines)
+
+
+def event_turn(event: EventPrompt) -> str:
+    offered = ", ".join(event.feedback_options) or "none"
+    parts = [event_context_block(event), f"offered_feedback: {offered}"]
+    if event.user_message:
+        parts.append(f"The user wrote: {event.user_message}")
+    else:
+        parts.append("Write the message Moyena shows now.")
+    return "\n\n".join(parts)

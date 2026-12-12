@@ -71,7 +71,7 @@ def test_row_is_consistent_with_priorities(key: tuple[S, Trigger]) -> None:
 
 def test_higher_modes_are_never_entered_from_lower_by_proactive_triggers() -> None:
     for state in S:
-        for trigger in (Trigger.GREET, Trigger.SUGGEST_BREAK):
+        for trigger in (Trigger.GREET, Trigger.SUGGEST_BREAK, Trigger.CHECK_IN):
             rule = TABLE[(state, trigger)]
             assert rule.refused is (state is not S.IDLE), (state, trigger)
 
@@ -105,6 +105,7 @@ _ENTER: dict[S, list[str]] = {
     S.SUGGESTING_BREAK: ["suggest_break"],
     S.DRAGGING: ["begin_drag"],
     S.SLEEPING: ["set_paused_true"],
+    S.CHECKING_IN: ["check_in"],
 }
 
 _FIRE = {
@@ -116,6 +117,8 @@ _FIRE = {
     Trigger.DRAG_END: "end_drag",
     Trigger.PAUSE: "set_paused_true",
     Trigger.RESUME: "set_paused_false",
+    Trigger.CHECK_IN: "check_in",
+    Trigger.ANSWER: "answer",
 }
 
 
@@ -146,7 +149,7 @@ def test_model_applies_each_row(state: S, trigger: Trigger) -> None:
 def test_deadline_rows_via_update() -> None:
     clock = FakeClock()
     model = CharacterModel(EventBus(), clock=clock, suggestion_duration=5.0)
-    for name in ("click", "greet", "suggest_break"):
+    for name in ("click", "greet", "suggest_break", "check_in"):
         _call(model, name)
         assert model.state in TIMED
         deadline = model.next_deadline()

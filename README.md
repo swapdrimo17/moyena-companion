@@ -12,7 +12,6 @@
 
 <p align="center">
   <img src="docs/media/moyena-demo.gif" width="760" alt="Moyena asks whether you are still working, offers three replies, then answers and fades away.">
-  <br><sub>The storybook speech bubble shown here is in final review and lands in the next release.</sub>
 </p>
 
 Moyena is a little jelly character that lives on your Mac's desktop. It breathes, blinks, looks around and dozes off. It can tell when you have been at the screen for a long stretch and offer a break in a small speech bubble; with the camera turned on, it also notices when you look tired. All of it runs on your Mac.
@@ -22,7 +21,8 @@ Moyena is a little jelly character that lives on your Mac's desktop. It breathes
 - **Lives on your desktop.** An always-on-top character you can drag anywhere. It reacts when clicked, stays over full-screen apps and every Space, and remembers where you put it.
 - **Has a face of its own.** Expressions come from what it is doing (curious, sleepy, playful, excited) and never mirror yours. Four looks, with Jelly Mochi as the default.
 - **Notices, if you let it.** With the camera turned on, it tracks presence, eye opening, blinks and head pose using MediaPipe face landmarks, on-device.
-- **Offers a break.** From system idle time alone (no keystrokes, no window titles), it knows how long you have been at it. With the camera on, it also weighs signs of tiredness against your own baseline. It asks in a small speech bubble and takes "no" for an answer. A storybook bubble with one-tap replies is in final review.
+- **Offers a break.** From system idle time alone (no keystrokes, no window titles), it knows how long you have been at it. With the camera on, it also weighs signs of tiredness against your own baseline. It asks in a storybook speech bubble with one-tap replies (take a break, remind me later, skip) and takes "no" for an answer.
+- **Checks in, gently.** After a long stretch of computer use, or when input resumes after a long quiet spell, it may check in through the same bubble. Check-ins can be made less frequent or turned off, and *Don't disturb* holds everything for a while.
 - **Stays out of the way.** Calm Mode, Quiet Mode, pause, hide. Optional short rolls along the screen are off by default and stop the moment you type.
 
 ## Quick start
@@ -61,7 +61,7 @@ Events, lifecycle and configuration import no Qt and are tested without a displa
 
 ## Roadmap
 
-- **Now:** proactive speech bubbles with reply buttons, in final review.
+- **Done:** proactive speech bubbles with reply buttons, for break offers, reminders and check-ins.
 - **Next:** local conversation with a small on-device model (Qwen). A test harness is built; the model has not been run yet.
 - **Later:** private, on-device memory of your routines so suggestions fit your day. Designed; not built.
 
@@ -76,6 +76,10 @@ uv run mypy          # strict type check
 ## Credits
 
 - Face landmarks: Google MediaPipe Face Landmarker, Apache License 2.0. Downloaded at setup, not stored here.
+- Fonts for the speech bubble, both SIL Open Font License 1.1 and shipped with the package:
+  - Fraunces (variable: weight, optical size, SOFT and WONK; from the Google Fonts repository), copyright 2018 The Fraunces Project Authors, for the message. Font and licence in `src/moyena/assets/fonts/fraunces/`.
+  - Nunito (variable weight), copyright 2014 The Nunito Project Authors, for the answers. Font and licence in `src/moyena/assets/fonts/`.
+  - If either cannot be loaded, the bubble falls back to a system serif (the message) or a rounded system font (the answers).
 
 ## License
 

@@ -22,6 +22,7 @@ class CharacterState(Enum):
     SLEEPING = "sleeping"
     GREETING = "greeting"  # brief acknowledgement that the user arrived
     SUGGESTING_BREAK = "suggesting_break"  # optional, dismissible break offer
+    CHECKING_IN = "checking_in"  # Phase 5C.1: a short check-in bubble with options
 
 
 class Awareness(Enum):
@@ -43,6 +44,7 @@ class ExitCause(Enum):
     INTERRUPTED = "interrupted"  # cut off by a higher-priority mode (drag, pause, click)
     DISMISSED = "dismissed"  # the user dismissed it (break offer)
     CANCELLED = "cancelled"  # withdrawn without the user acting (e.g. nobody left to greet)
+    ANSWERED = "answered"  # Phase 5C.1: the user clicked one of the bubble's options
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,3 +80,10 @@ class PositionChanged(Event):
 @dataclass(frozen=True, slots=True)
 class QuitRequested(Event):
     reason: str = "user"
+
+
+@dataclass(frozen=True, slots=True)
+class ReduceMotionChanged(Event):
+    """The system's Reduce Motion setting (macOS accessibility) changed."""
+
+    enabled: bool

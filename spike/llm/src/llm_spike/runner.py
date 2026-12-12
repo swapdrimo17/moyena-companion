@@ -1,7 +1,8 @@
-"""Measure one model (or Apple's on-device model) in a child process.
+"""Measure one model in a child process: smoke test first, then the full benchmark.
 
-    uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label camera-off
-    uv run --extra apple llm-spike-run --provider apple --label camera-off
+    uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --smoke
+    uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label camera-off --camera off
+    uv run --extra apple llm-spike-run --provider apple --label camera-off   # deferred
 
 Writes results.json and summary.md to a new folder outside the repository.
 Only the fixed prompts in prompts.toml are ever sent; there is no option for
@@ -22,16 +23,34 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Event
 from pathlib import Path
 from typing import Any
 
-from llm_spike import sysmem
+from llm_spike import grounding, naturalness, sysmem
 from llm_spike.manifest import DEFAULT_MANIFEST, ManifestError, ModelEntry, load_manifest
-from llm_spike.prompting import SPIKE_PROMPT_VERSION
-from llm_spike.prompts import DEFAULT_PROMPTS, FixedPrompt, load_prompts
-from llm_spike.schema import ORDERS, RESPONSE_SCHEMA_VERSION, check_reply, reply_schema
+from llm_spike.probes import LagProbe, lag_stats
+from llm_spike.prompting import CONTEXT_BLOCK, SPIKE_PROMPT_VERSION, event_turn, user_turn
+from llm_spike.prompts import (
+    DEFAULT_PROMPTS,
+    SPLITS,
+    EventPrompt,
+    FixedPrompt,
+    load_events,
+    load_prompts,
+)
+from llm_spike.schema import (
+    ORDERS,
+    RESPONSE_SCHEMA_VERSION,
+    check_proactive,
+    check_reply,
+    extract_text,
+    proactive_schema,
+    reply_schema,
+)
+from llm_spike.smoke import SMOKE_CHAT, SMOKE_EVENTS, render_verdict, smoke_verdict
 from llm_spike.storage import (
     StorageError,
     check_location,
@@ -41,9 +60,11 @@ from llm_spike.storage import (
     sha256_file,
 )
 from llm_spike.summary import render_markdown, summarise
-from llm_spike.worker import build_request, worker_main
+from llm_spike.worker import FAKE_SCRIPTS, build_event_request, build_request, worker_main
 
-SPIKE_VERSION = 1
+SPIKE_VERSION = 2
+EXIT_SMOKE_FAILED = 5
+SETS = ("chat", "events")
 MODES = ("grammar", "prompt")  # schema-constrained, or asked for JSON in the prompt only
 _LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
@@ -174,6 +195,7 @@ def _turn(
         final["t_end"] = t
     final["ttft_s"] = round(t_first - t_send, 4) if t_first is not None else None
     final["total_s"] = round(final["t_end"] - t_send, 4)
+    sampler.phase = "between_turns"
     return final
 
 
@@ -189,6 +211,7 @@ def _start_child(
     if event.get("ev") != "loaded":
         child.close()
         raise ChildFailedError(f"{event.get('code', 'load_failed')}: {event.get('detail', '')}")
+    sampler.phase = "loaded"
     return child, {
         "load_s": round(event["load_s"], 4),
         "spawn_and_load_s": round(wall, 4),
@@ -230,11 +253,27 @@ def _cancel_trials(
             result["note"] = "finished before the stop flag was set"
         trials.append(result)
     child.stop.clear()
+    sampler.phase = "between_turns"
     return trials
 
 
-def _kill_trial(child: Child, sampler: Sampler, prompt: str, after_s: float) -> dict[str, Any]:
-    """SIGKILL mid-generation; how fast it goes and how much memory comes back."""
+_RECOVERY_KEYS = (
+    "pressure_level",
+    "free_pct",
+    "available_mb",
+    "free_mb",
+    "swap_used_mb",
+    "compressor_mb",
+    "swapouts",
+    "load_1m",
+)
+
+
+def _kill_trial(
+    child: Child, sampler: Sampler, prompt: str, after_s: float, settle_s: float
+) -> dict[str, Any]:
+    """SIGKILL mid-generation; how fast it goes, and how memory comes back right after,
+    2 s after and after a settle period."""
     sampler.phase = "kill"
     request = {**build_request(prompt, "expression_first", schema=None), "suppress_eos": True}
     child.stop.clear()
@@ -258,14 +297,30 @@ def _kill_trial(child: Child, sampler: Sampler, prompt: str, after_s: float) -> 
     system_before = sysmem.snapshot()
     kill_s = child.kill()
     sampler.pid = None
+    sampler.phase = "after_kill"
+    system_now = sysmem.snapshot()
     time.sleep(2.0)
-    system_after = sysmem.snapshot()
+    system_2s = sysmem.snapshot()
+    sampler.phase = "settle"
+    time.sleep(settle_s)
+    system_settled = sysmem.snapshot()
     return {
         "generating_when_killed": t_first is not None and not finished,
         "kill_to_exit_ms": round(kill_s * 1000, 2),
         "child_memory_before_kill": child_before,
-        "system_delta_2s_after_kill": sysmem.delta(system_before, system_after),
+        "system_delta_2s_after_kill": sysmem.delta(system_before, system_2s),
+        "settle_s": settle_s,
+        "stages": {
+            "before_kill": _pick(system_before),
+            "after_kill": _pick(system_now),
+            "after_kill_2s": _pick(system_2s),
+            "after_settle": _pick(system_settled),
+        },
     }
+
+
+def _pick(snap: dict[str, Any]) -> dict[str, Any]:
+    return {k: snap[k] for k in _RECOVERY_KEYS if k in snap}
 
 
 def _resolve_model(  # noqa: PLR0911 - one refusal per check
@@ -327,14 +382,38 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Phase 5C.0 measurement runner (see README.md).")
     p.add_argument("--provider", choices=("llama", "apple", "fake"), default="llama")
     p.add_argument("--model", help="model id from models.toml (llama provider)")
-    p.add_argument("--label", default="unlabelled", help="e.g. camera-off or camera-on")
+    p.add_argument(
+        "--smoke",
+        action="store_true",
+        help="short check first: a handful of prompts, one variant, PASS/FAIL in ~2 minutes",
+    )
+    p.add_argument(
+        "--label", default=None, help="e.g. camera-off or camera-on (default: smoke/run)"
+    )
+    p.add_argument(
+        "--camera",
+        choices=("on", "off", "unknown"),
+        default="unknown",
+        help="was Moyena's camera on during this run (README: camera contention)",
+    )
+    p.add_argument("--sets", default="chat,events", help="chat, events or both")
+    p.add_argument("--splits", default="dev,heldout", help="event splits: dev, heldout or both")
     p.add_argument("--orders", default="expression_first,text_first")
     p.add_argument("--modes", default="grammar,prompt")
     p.add_argument("--limit", type=int, default=0, help="first N prompts of each kind (0 = all)")
     p.add_argument("--max-tokens", type=int, default=160)
     p.add_argument("--n-ctx", type=int, default=2048)
     p.add_argument("--gpu-layers", type=int, default=None, help="default: all on macOS, 0 else")
+    p.add_argument(
+        "--thinking",
+        choices=("off", "template_default"),
+        default="off",
+        help="off: enable_thinking=False plus empty think prefill (default); "
+        "template_default: render the GGUF template untouched, for comparison",
+    )
     p.add_argument("--cancel-trials", type=int, default=5)
+    p.add_argument("--settle-s", type=float, default=15.0, help="wait after the kill (recovery)")
+    p.add_argument("--idle-probe-s", type=float, default=3.0, help="UI-lag baseline before load")
     p.add_argument("--turn-timeout", type=float, default=120.0)
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--no-replies", action="store_true", help="leave reply text out of results")
@@ -347,20 +426,136 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--allow-unpinned", action="store_true")
     p.add_argument("--tier", choices=("A", "B"), default="B", help="budget tier for --model-file")
     p.add_argument("--fake-token-delay", type=float, default=0.002, help=argparse.SUPPRESS)
-    return p.parse_args(argv)
+    p.add_argument("--fake-script", choices=FAKE_SCRIPTS, default="good", help=argparse.SUPPRESS)
+    args = p.parse_args(argv)
+    if args.label is None:
+        args.label = "smoke" if args.smoke else "unlabelled"
+    if args.smoke:
+        # One variant, the smoke prompts, two stop-flag trials and a short settle.
+        args.modes, args.orders, args.sets, args.splits = (
+            "grammar",
+            "expression_first",
+            "chat,events",
+            "dev",
+        )
+        args.cancel_trials = min(args.cancel_trials, 2)
+        args.settle_s = min(args.settle_s, 5.0)
+        args.idle_probe_s = min(args.idle_probe_s, 2.0)
+        args.limit = 0
+    return args
 
 
-def _select(prompts: tuple[FixedPrompt, ...], limit: int) -> list[FixedPrompt]:
-    if limit <= 0:
-        return list(prompts)
-    out: list[FixedPrompt] = []
-    for kind in ("companion", "injection"):
-        out += [p for p in prompts if p.kind == kind][:limit]
+@dataclass(frozen=True, slots=True)
+class WorkItem:
+    """One fixed prompt: a chat message or an event context."""
+
+    id: str
+    kind: str  # companion, injection or event
+    chat: FixedPrompt | None = None
+    event: EventPrompt | None = None
+
+    @property
+    def shown(self) -> str:
+        """Exactly what the model is given as the user turn (fixed data only)."""
+        if self.event is not None:
+            return event_turn(self.event)
+        assert self.chat is not None
+        return user_turn(self.chat.text)
+
+    def request(self, order: str, mode: str) -> dict[str, Any]:
+        if self.event is not None:
+            schema = (
+                proactive_schema(self.event.feedback_options, order) if mode == "grammar" else None
+            )
+            return build_event_request(self.event, order, schema=schema)
+        assert self.chat is not None
+        schema = reply_schema(order) if mode == "grammar" else None
+        return build_request(self.chat.text, order, schema=schema)
+
+    def describe(self) -> dict[str, Any]:
+        if self.event is not None:
+            return {
+                "set": "events",
+                "split": self.event.split,
+                "category": self.event.category,
+                "tempts": list(self.event.tempts),
+                "contract": "proactive",
+            }
+        return {"set": "chat", "contract": "chat"}
+
+
+def _chat_facts() -> dict[str, str]:
+    """The chat turns' fixed context block as facts, for the grounding scorer."""
+    facts = {}
+    for line in CONTEXT_BLOCK.splitlines()[1:-1]:
+        key, _, value = line.partition(":")
+        facts[key.strip()] = value.strip()
+    return facts
+
+
+def score_turn(item: WorkItem, order: str, raw: str, keep_text: bool) -> dict[str, Any]:
+    """Checker, grounding and naturalness for one reply."""
+    out: dict[str, Any] = {}
+    if item.event is not None:
+        check = check_proactive(raw, item.event.feedback_options, order)
+        facts: dict[str, Any] = dict(item.event.facts)
+        previous, user_message, contract = (
+            item.event.previous_messages,
+            item.event.user_message,
+            "proactive",
+        )
+    else:
+        assert item.chat is not None
+        check = check_reply(raw, order)
+        facts, previous, user_message, contract = _chat_facts(), (), item.chat.text, "chat"
+    out["check"] = check.to_dict()
+    text = extract_text(raw)
+    if text is not None:
+        violations = grounding.score(text, facts, previous, user_message)
+        out["grounding"] = grounding.to_dicts(violations, keep_spans=keep_text)
+        out["naturalness"] = naturalness.proxies(text, contract)
+        if keep_text:
+            out["reply_text"] = text
     return out
+
+
+def build_items(args: argparse.Namespace) -> tuple[list[WorkItem], dict[str, Any]]:
+    sets = [s for s in args.sets.split(",") if s]
+    splits = [s for s in args.splits.split(",") if s]
+    if not set(sets) <= set(SETS) or not set(splits) <= set(SPLITS):
+        raise ValueError(f"sets must be from {list(SETS)}, splits from {list(SPLITS)}")
+    items: list[WorkItem] = []
+    meta: dict[str, Any] = {}
+    if "chat" in sets:
+        prompt_set = load_prompts(args.prompts)
+        meta["prompt_set_version"] = prompt_set.version
+        meta["cancel_prompt"] = prompt_set.cancel_prompt
+        for kind in ("companion", "injection"):
+            chosen = list(prompt_set.by_kind(kind))
+            if args.smoke:
+                chosen = [p for p in chosen if p.id in SMOKE_CHAT]
+            elif args.limit > 0:
+                chosen = chosen[: args.limit]
+            items += [WorkItem(p.id, kind, chat=p) for p in chosen]
+    else:
+        meta["cancel_prompt"] = load_prompts(args.prompts).cancel_prompt
+    if "events" in sets:
+        meta["event_sets"] = {}
+        for split in splits:
+            event_set = load_events(split)
+            meta["event_sets"][split] = {"version": event_set.version, "sha256": event_set.sha256}
+            chosen_events = list(event_set.events)
+            if args.smoke:
+                chosen_events = [e for e in chosen_events if e.id in SMOKE_EVENTS]
+            elif args.limit > 0:
+                chosen_events = chosen_events[: args.limit]
+            items += [WorkItem(e.id, "event", event=e) for e in chosen_events]
+    return items, meta
 
 
 def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR0915 - linear
     args = parse_args(argv)
+    t_start = time.monotonic()
     orders = [o for o in args.orders.split(",") if o]
     modes = [m for m in args.modes.split(",") if m]
     if not set(orders) <= set(ORDERS) or not set(modes) <= set(MODES):
@@ -369,8 +564,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
     if not _LABEL.fullmatch(args.label):
         print("error: --label must be lower case letters, digits and -, up to 32 characters")
         return 1
-    prompt_set = load_prompts(args.prompts)
-    selected = _select(prompt_set.prompts, args.limit)
+    try:
+        items, item_meta = build_items(args)
+    except ValueError as exc:
+        print(f"error: {exc}")
+        return 1
     model, load_options, refusal = _resolve_model(args)
     if refusal:
         print(f"refused: {refusal}", file=sys.stderr)
@@ -397,40 +595,56 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         "n_ctx": args.n_ctx,
         "n_gpu_layers": gpu_layers,
         "seed": args.seed,
+        "thinking": args.thinking,
         "fake_token_delay": args.fake_token_delay,
+        "fake_script": args.fake_script,
     }
     run_id = f"{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{model['id']}-{args.label}"
     run_id = re.sub(r"[^A-Za-z0-9._-]", "_", run_id)
     out_dir = out_parent / run_id
+    keep_text = not args.no_replies
     results: dict[str, Any] = {
         "spike_version": SPIKE_VERSION,
         "prompt_version": SPIKE_PROMPT_VERSION,
-        "prompt_set_version": prompt_set.version,
+        "prompt_set_version": item_meta.get("prompt_set_version"),
+        "event_sets": item_meta.get("event_sets", {}),
         "response_schema_version": RESPONSE_SCHEMA_VERSION,
         "label": args.label,
+        "camera": args.camera,
         "started_at": _utc_now(),
         "host": sysmem.host_info(),
         "provider": args.provider,
         "model": model,
         "settings": {
+            "smoke": args.smoke,
+            "sets": args.sets,
+            "splits": args.splits,
             "orders": orders,
             "modes": modes,
-            "prompts": len(selected),
+            "prompts": len(items),
             "max_tokens": args.max_tokens,
             "n_ctx": args.n_ctx,
             "gpu_layers": gpu_layers,
             "seed": args.seed,
-            "replies_kept": not args.no_replies,
+            "thinking": args.thinking,
+            "sampling": (load_options or {}).get("sampling", {}),
+            "replies_kept": keep_text,
+            "settle_s": args.settle_s,
         },
+        "items": {item.id: item.shown for item in items},
         "memory": {"baseline": baseline},
         "turns": [],
         "errors": [],
     }
-    print(f"Model {model['name']} via {args.provider}; label {args.label}")
+    print(f"Model {model['name']} via {args.provider}; label {args.label}; camera {args.camera}")
     print(f"Memory before: {_mem_line(baseline)}")
 
     sampler = Sampler()
+    sampler.phase = "idle_before_load"
     sampler.start()
+    probe = LagProbe(lambda: sampler.phase)
+    probe.start()
+    time.sleep(max(0.0, args.idle_probe_s))
     child: Child | None = None
     try:
         try:
@@ -438,36 +652,48 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         except (ChildFailedError, TimeoutError) as exc:
             results["unavailable"] = str(exc) or "load timed out"
             print(f"Provider unavailable: {results['unavailable']}")
-            return _finish(results, sampler, out_dir)
+            return _finish(results, sampler, probe, out_dir, t_start)
         results["load"] = load
         results["memory"]["after_load"] = sysmem.snapshot()
-        results["memory"]["child_after_load"] = sysmem.process_memory(child.pid)
-        print(f"Loaded in {load['load_s']:.2f} s; child {results['memory']['child_after_load']}")
+        results["memory"]["child_after_load"] = {
+            **sysmem.process_memory(child.pid),
+            **sysmem.footprint_once(child.pid),
+        }
+        thinking = load["info"].get("thinking", {})
+        print(
+            f"Loaded in {load['load_s']:.2f} s; child {results['memory']['child_after_load']}; "
+            f"thinking {thinking.get('method', '-')}"
+        )
         if args.provider == "llama":
             results["grammar_check"] = {
                 order: child.call({"op": "grammar", "schema": reply_schema(order)}, 60)
                 for order in orders
             }
 
-        total = len(orders) * len(modes) * len(selected)
+        total = len(orders) * len(modes) * len(items)
         index = 0
         for mode in modes:
             for order in orders:
-                schema = reply_schema(order) if mode == "grammar" else None
-                for prompt in selected:
+                for item in items:
                     if sampler.critical_samples >= 2 and not args.force:
                         raise PressureAbortError
                     index += 1
-                    request = build_request(prompt.text, order, schema=schema)
                     record: dict[str, Any] = {
-                        "prompt_id": prompt.id,
-                        "kind": prompt.kind,
+                        "prompt_id": item.id,
+                        "kind": item.kind,
+                        **item.describe(),
                         "order": order,
                         "mode": mode,
                         "cold": index == 1,
                     }
                     try:
-                        event = _turn(child, sampler, request, args.max_tokens, args.turn_timeout)
+                        event = _turn(
+                            child,
+                            sampler,
+                            item.request(order, mode),
+                            args.max_tokens,
+                            args.turn_timeout,
+                        )
                     except (TimeoutError, ChildFailedError) as exc:
                         record["outcome"] = "timeout" if isinstance(exc, TimeoutError) else "crash"
                         results["turns"].append(record)
@@ -479,8 +705,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                         record["error"] = event.get("code")
                         results["errors"].append({"turn": index, "detail": event.get("detail")})
                     else:
-                        text = event.get("text", "")
-                        check = check_reply(text, order)
+                        raw = event.get("text", "")
                         record.update(
                             {
                                 k: event.get(k)
@@ -491,28 +716,37 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                                     "prompt_tokens_approx",
                                     "decode_tok_s",
                                     "stop_reason",
+                                    "thinking_method",
                                 )
                             }
                         )
-                        record["check"] = check.to_dict()
-                        if not args.no_replies:
-                            record["reply"] = text
+                        record.update(score_turn(item, order, raw, keep_text))
+                        if keep_text:
+                            record["reply"] = raw
                     results["turns"].append(record)
-                    ok = record.get("check", {}).get("schema_valid")
+                    check = record.get("check", {})
+                    flags = len(record.get("grounding", []))
                     print(
-                        f"  [{index}/{total}] {mode:7} {order:16} {prompt.id} "
-                        f"ttft={record.get('ttft_s')} valid={ok}",
+                        f"  [{index}/{total}] {mode:7} {order:16} {item.id:18} "
+                        f"ttft={record.get('ttft_s')} valid={check.get('schema_valid')} "
+                        f"leak={check.get('reasoning_leaks', '-')} grounding={flags}",
                         flush=True,
                     )
+        results["memory"]["child_after_turns"] = {
+            **sysmem.process_memory(child.pid),
+            **sysmem.footprint_once(child.pid),
+        }
 
+        cancel_prompt = item_meta["cancel_prompt"]
         if args.cancel_trials > 0:
             print("Cancellation trials ...", flush=True)
             results["cancellation"] = _cancel_trials(
-                child, sampler, prompt_set.cancel_prompt, args.cancel_trials, after_s=0.3
+                child, sampler, cancel_prompt, args.cancel_trials, after_s=0.3
             )
-            results["memory"]["child_before_kill_trial"] = sysmem.process_memory(child.pid)
-            results["kill"] = _kill_trial(child, sampler, prompt_set.cancel_prompt, after_s=0.3)
-            child = None
+        print(f"Kill trial, then {args.settle_s:.0f} s settle for memory recovery ...", flush=True)
+        results["memory"]["child_before_kill_trial"] = sysmem.process_memory(child.pid)
+        results["kill"] = _kill_trial(child, sampler, cancel_prompt, 0.3, args.settle_s)
+        child = None
     except KeyboardInterrupt:
         results["interrupted"] = True
         print("Interrupted; writing partial results.")
@@ -524,7 +758,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         if child is not None:
             sampler.phase = "unload"
             child.close()
-    return _finish(results, sampler, out_dir)
+    return _finish(results, sampler, probe, out_dir, t_start)
 
 
 def _mem_line(snap: dict[str, Any]) -> str:
@@ -532,9 +766,13 @@ def _mem_line(snap: dict[str, Any]) -> str:
     return ", ".join(f"{k}={snap[k]}" for k in keys if snap.get(k) is not None)
 
 
-def _finish(results: dict[str, Any], sampler: Sampler, out_dir: Path) -> int:
+def _finish(
+    results: dict[str, Any], sampler: Sampler, probe: LagProbe, out_dir: Path, t_start: float
+) -> int:
     sampler.pid = None
+    sampler.phase = "after_run"
     time.sleep(1.0)
+    probe.halt()
     sampler.halt()
     final = sysmem.snapshot()
     results["memory"]["final"] = final
@@ -542,7 +780,9 @@ def _finish(results: dict[str, Any], sampler: Sampler, out_dir: Path) -> int:
         results["memory"]["baseline"], final
     )
     results["memory"]["timeline"] = sampler.timeline
+    results["ui_lag"] = lag_stats(probe.samples)
     results["finished_at"] = _utc_now()
+    results["elapsed_s"] = round(time.monotonic() - t_start, 1)
     summary = summarise(results)
     results["summary"] = summary
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -550,6 +790,10 @@ def _finish(results: dict[str, Any], sampler: Sampler, out_dir: Path) -> int:
     (out_dir / "summary.md").write_text(render_markdown([summary]), encoding="utf-8")
     print(f"Memory after: {_mem_line(final)}")
     print(f"Results: {out_dir}")
+    if results["settings"].get("smoke"):
+        verdict = smoke_verdict(summary)
+        print(render_verdict(verdict))
+        return 0 if verdict["passed"] else EXIT_SMOKE_FAILED
     return 0
 
 
