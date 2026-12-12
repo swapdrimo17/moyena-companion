@@ -71,9 +71,12 @@ the dialogue catalogue only supplies the words for a request's ``topic``.
 * Only an explicit click on an option is feedback (``feedback``), with
   session-only, bounded effects: don't disturb holds everything proactive for
   ``do_not_disturb``; remind me later offers the break again after
-  ``remind_later`` (at most ``max_reminders`` per episode); the rest are
-  acknowledged and passed to the ``FeedbackSink``. A bubble ignored until it
-  times out ends COMPLETED: no snooze, no preference, nothing recorded.
+  ``remind_later`` (at most ``max_reminders`` per episode); "skip" is the
+  same "not now" as closing the break offer: break offers wait
+  ``dismiss_snooze``. The rest are acknowledged and passed to the
+  ``FeedbackSink``. No reply changes a setting or outlives the session. A
+  bubble ignored until it times out ends COMPLETED: no snooze, no
+  preference, nothing recorded.
 """
 
 from __future__ import annotations
@@ -136,7 +139,7 @@ class PolicyConfig:
     session_reminder: bool = True  # the time-on-task reminder (user preference)
     break_resets_session: float = 300.0  # an idle/away stretch this long is a break
     break_cooldown: float = 1800.0
-    dismiss_snooze: float = 3600.0
+    dismiss_snooze: float = 3600.0  # "not now" (Skip, or closing the offer): no break offers
     # Delivery of proactive requests (Phase 4): see the module docstring.
     greet_request_ttl: float = 60.0  # a greeting later than this is no longer a welcome
     break_request_ttl: float = 600.0
@@ -256,7 +259,9 @@ class BehaviourPolicy:
         self._hidden = hidden
 
     def dismiss(self, now: float) -> None:
-        """The user dismissed a suggestion: no break suggestions for a while."""
+        """The user said "not now" to a break offer (closed it, or Skip): no
+        break offers for ``dismiss_snooze``. Session-only: no setting,
+        frequency or preference changes, and nothing is saved."""
         self._snoozed_until = now + self.config.dismiss_snooze
 
     def set_frequency(self, level: str) -> None:
@@ -968,7 +973,12 @@ class BehaviourPolicy:
                 count = c.max_reminders - left + 1
                 self._reminders_used = (req.episode, count)
                 self._reminder = _Reminder(req.episode, now + c.remind_later, count)
-        elif reply in (Reply.TAKE_BREAK, Reply.SKIP):
+        elif reply is Reply.SKIP:
+            # "Not now", exactly like closing the offer: the same snooze, and
+            # no preference change (only the session's own state is touched).
+            self._reminder = None
+            self.dismiss(now)
+        elif reply is Reply.TAKE_BREAK:
             self._reminder = None
         self.feedback_sink.record(FeedbackRecord(now, req.id, req.kind, req.topic, reply))
         return True

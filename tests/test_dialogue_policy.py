@@ -329,16 +329,25 @@ def test_remind_me_later_offers_again_after_the_snooze_and_is_bounded() -> None:
     assert run(pol, third[0].timestamp + 1, third[0].timestamp + 60 * MIN) == []  # ...no more
 
 
-def test_take_a_break_and_skip_end_the_offer_without_a_snooze() -> None:
-    for reply in (Reply.TAKE_BREAK, Reply.SKIP):
-        pol = BehaviourPolicy(PolicyConfig(frequency="off"))
-        offer = run(pol, 0.0, 61 * MIN)[0]
-        rid = show(pol, offer, offer.timestamp)
-        assert pol.feedback(rid, reply, offer.timestamp + 1)
-        cd = pol.cooldowns(offer.timestamp + 2)
-        assert "dismissed" not in cd and "reminder" not in cd and "break" in cd
-        # Same episode: never offered again.
-        assert run(pol, offer.timestamp + 2, offer.timestamp + 90 * MIN) == []
+def test_take_a_break_ends_the_offer_without_a_snooze() -> None:
+    pol = BehaviourPolicy(PolicyConfig(frequency="off"))
+    offer = run(pol, 0.0, 61 * MIN)[0]
+    rid = show(pol, offer, offer.timestamp)
+    assert pol.feedback(rid, Reply.TAKE_BREAK, offer.timestamp + 1)
+    cd = pol.cooldowns(offer.timestamp + 2)
+    assert "dismissed" not in cd and "reminder" not in cd and "break" in cd
+    # Same episode: never offered again.
+    assert run(pol, offer.timestamp + 2, offer.timestamp + 90 * MIN) == []
+
+
+def test_skip_is_not_now_like_closing_the_offer() -> None:
+    pol = BehaviourPolicy(PolicyConfig(frequency="off"))
+    offer = run(pol, 0.0, 61 * MIN)[0]
+    rid = show(pol, offer, offer.timestamp)
+    assert pol.feedback(rid, Reply.SKIP, offer.timestamp + 1)
+    cd = pol.cooldowns(offer.timestamp + 1)
+    assert cd["dismissed"] == PolicyConfig().dismiss_snooze and "reminder" not in cd
+    assert run(pol, offer.timestamp + 2, offer.timestamp + 90 * MIN) == []
 
 
 # -- revalidation ------------------------------------------------------------------------
@@ -653,3 +662,43 @@ def test_the_spacing_reasons_are_categorical() -> None:
     pol.set_paused(False)
     for d in [pol.decide(human(59 * MIN + 10 * i)) for i in range(12)]:
         assert not any(ch.isdigit() for ch in d.reason)
+
+
+# -- Skip and closing a break offer: the same "not now", nothing permanent ---------------
+
+
+@pytest.mark.parametrize("how", ["skip", "close"])
+def test_skip_and_closing_the_offer_hold_break_offers_for_the_same_hour(how: str) -> None:
+    cfg = PolicyConfig(frequency="off", session_limit=20 * MIN, break_cooldown=0.0)
+    sink = ListSink()
+    pol = BehaviourPolicy(cfg, feedback=sink)
+    offer = run(pol, 0.0, 21 * MIN)[0]
+    rid = show(pol, offer, offer.timestamp)
+    said = offer.timestamp + 1
+    if how == "skip":
+        assert pol.feedback(rid, Reply.SKIP, said)
+        assert pol.acknowledge(rid, OC.ANSWERED, said)
+    else:
+        assert pol.acknowledge(rid, OC.DISMISSED, said)
+    assert pol.cooldowns(said)["dismissed"] == cfg.dismiss_snooze == 60 * MIN
+    # A real break (6 min idle), then a new 20-minute session: its offer waits
+    # for the hour to pass, and comes as soon as it has.
+    run(pol, 21 * MIN, 27 * MIN, activity="idle")
+    found = run(pol, 27 * MIN, said + 62 * MIN)
+    assert [d.kind for d in found] == [DecisionKind.SUGGEST_BREAK]
+    assert said + 60 * MIN <= found[0].timestamp < said + 60 * MIN + 10
+    # Neither is a preference: no setting changed, nothing kept but the click.
+    assert pol.config == cfg and not pol.quiet
+    assert pol.do_not_disturb_left(said) == 0
+    assert [r.reply for r in sink.records] == ([Reply.SKIP] if how == "skip" else [])
+
+
+def test_skip_and_close_are_session_only() -> None:
+    """Nothing about a "not now" outlives the session: a reset forgets it."""
+    pol = BehaviourPolicy(PolicyConfig(frequency="off"))
+    offer = run(pol, 0.0, 61 * MIN)[0]
+    rid = show(pol, offer, offer.timestamp)
+    assert pol.feedback(rid, Reply.SKIP, offer.timestamp + 1)
+    pol.reset()
+    assert "dismissed" not in pol.cooldowns(offer.timestamp + 2)
+    assert pol.config == PolicyConfig(frequency="off")
