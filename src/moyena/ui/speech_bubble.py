@@ -55,6 +55,15 @@ moment the bubble is dismissed, and it takes no clicks while it folds away.
 An answer is recorded on the press (``replied``); the acknowledgement that
 the app shows next replaces the question visually ``HANDOFF_MS`` later, so
 the press can be seen.
+
+Its entrance does little in the moment it appears, so the character's
+frames are not held up: the entrance's first frame (nothing visible yet)
+paints no page; the page is painted on the next turn of the event loop and
+its tail on the first visible frame; the settled mask is worked out when the
+page stops moving (the window is whole until then). What only the first
+bubble would pay (the native window, the fonts' metrics, the first page and
+mask painted) is done once, a moment after start-up, in small steps on idle
+turns of the event loop (``prewarm_soon``).
 """
 
 from __future__ import annotations
@@ -79,6 +88,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QBitmap,
+    QCloseEvent,
     QColor,
     QFont,
     QFontInfo,
@@ -99,7 +109,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from moyena.character.movement import Rect, Size
-from moyena.dialogue.catalogue import plain_text
+from moyena.dialogue.catalogue import REPLY_LABELS, plain_text
 from moyena.dialogue.feedback import Reply
 from moyena.dialogue.placement import Placement, Side, place_bubble
 from moyena.ui import bubble_motion as bm
@@ -174,6 +184,25 @@ MASK_ALPHA = 8  # of 255: the mask keeps everything at least this opaque
 MASK_GROW = 1.6  # px around the drawn shapes: their ink and antialiasing
 QWIDGETSIZE_MAX = (1 << 24) - 1  # Qt's limit for a widget's size
 PEAK = bm.peak_size()  # the entrance's largest size (the spring's overshoot)
+
+# The warm-up after start-up (``SpeechBubble.prewarm_soon``): a sample line
+# with a lead-in and answers, measured in every printable character.
+WARM_DELAY_MS = 1500  # after start-up: its first frames and the launch are done
+WARM_BUDGET_MS = 200.0  # stop there, even on a slow machine
+WARM_STEPS = (
+    "window",
+    "metrics:message",
+    "metrics:lead",
+    "metrics:label",
+    "lettering",
+    "page",
+    "mask",
+)
+WARM_TEXT, WARM_LEAD = "Psst\u2026 still with me? It\u2019s been 25 minutes.", "Psst\u2026"
+WARM_REPLIES = tuple(
+    (r, REPLY_LABELS[r]) for r in (Reply.STILL_WORKING, Reply.TAKE_BREAK, Reply.REMIND_LATER)
+)
+WARM_GLYPHS = "".join(chr(c) for c in range(32, 127)) + "\u2019\u2026\u201c\u201d"
 
 # Motion (``moyena.ui.bubble_motion``).
 ENTER_MS = bm.enter_ms(bm.Motion.NORMAL)
@@ -342,6 +371,7 @@ class SpeechBubble(QWidget):
         self.mask_builds = 0
         self._mask_key: tuple[object, ...] | None = None
         self._settled_mask = QRegion()
+        self._mask_stale = False  # _settled_mask is out of date (see _settled)
         self._timer = QTimer(self)  # the bubble's own timeout
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._on_timeout)
@@ -372,6 +402,20 @@ class SpeechBubble(QWidget):
         self._handoff.timeout.connect(self._swap)
         self._paint_text = True  # previews and checks may leave the text out
         self.paints = 0
+        # An entrance's page, painted on its own turn of the event loop
+        # (``_prepare_page``).
+        self._prep_timer = QTimer(self)
+        self._prep_timer.setSingleShot(True)
+        self._prep_timer.setInterval(0)
+        self._prep_timer.timeout.connect(self._prepare_page)
+        # The one-off warm-up after start-up (``prewarm_soon``).
+        self._warm_timer = QTimer(self)
+        self._warm_timer.setSingleShot(True)
+        self._warm_timer.timeout.connect(self._warm_step)
+        self._warm_steps: list[str] = []  # still to do
+        self.warmed: dict[str, float] = {}  # step -> ms it took
+        self._warm_started = False
+        self._warm_content: _Content | None = None
         if QGuiApplication.instance() is not None:
             QGuiApplication.styleHints().colorSchemeChanged.connect(self._on_scheme)
 
@@ -429,6 +473,8 @@ class SpeechBubble(QWidget):
         resume = self._look if self._exiting and self.isVisible() else None
         self._exiting = False
         self._set_content(content)
+        if entering:
+            self._about_to_enter()
         self.follow(anchor, areas, clear)
         self.update()
         if entering:
@@ -712,10 +758,24 @@ class SpeechBubble(QWidget):
         key = (self.size(), self._plan, self._origin().toTuple(), self.tail())
         if key == self._mask_key:
             return False
-        self._settled_mask = self.window_mask()
         self._mask_key = key
-        self.setMask(self._motion_mask() if self._moving() else self._settled_mask)
+        self._mask_stale = True
+        if self._moving():
+            # The whole window while the page moves: the settled mask is
+            # worked out when it is next needed (the motion's end), not in
+            # the same moment as the window appearing and its first paint.
+            self.setMask(self._motion_mask())
+        else:
+            self.setMask(self._settled())
         return True
+
+    def _settled(self) -> QRegion:
+        """The settled mask (``window_mask``), worked out again only if what
+        it covers changed since."""
+        if self._mask_stale:
+            self._settled_mask = self.window_mask()
+            self._mask_stale = False
+        return self._settled_mask
 
     def window_mask(self) -> QRegion:
         """Where the window is, in window coordinates: every logical pixel
@@ -766,19 +826,25 @@ class SpeechBubble(QWidget):
             make_non_activating(win)
             float_above_all_spaces(win, self._mode)
 
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._warm_timer.stop()  # the app is quitting: no warm-up after that
+        self._warm_steps = []
+        super().closeEvent(event)
+
     def hideEvent(self, event: QHideEvent) -> None:  # noqa: N802
         # However it was hidden (dismissed, closed, the app quitting), nothing
         # keeps running for it.
         self._anim.stop()
         self._press_anim.stop()
         self._handoff.stop()
+        self._prep_timer.stop()
         self._pending = None
         self._exiting = self._swapping = self._entering = False
         self._look = bm.SETTLED
         self._pressed = None
         self._press = bm.RELEASED
-        if not self._settled_mask.isEmpty():
-            self.setMask(self._settled_mask)
+        if self._mask_stale or not self._settled_mask.isEmpty():
+            self.setMask(self._settled())
         super().hideEvent(event)
 
     # -- theme --------------------------------------------------------------------------
@@ -806,6 +872,12 @@ class SpeechBubble(QWidget):
         self._anim.setDuration(max(1, round(ms)))
         self._anim.start()
 
+    def _about_to_enter(self) -> None:
+        """The entrance starts right after this placement: the page will
+        move, so placing it sets the motion's mask (``_update_mask``)."""
+        self._motion = self.motion
+        self._entering = self.animate
+
     def _enter(self, resume: bm.Look | None) -> None:
         self._motion = self.motion
         if not self.animate:
@@ -817,6 +889,14 @@ class SpeechBubble(QWidget):
         if self._moving():
             self.setMask(self._motion_mask())
         self._play(bm.enter_ms(self._motion, resume))
+        self._prep_timer.start()
+
+    def _prepare_page(self) -> None:
+        """The page without its tail (``_body_for``), painted between the
+        window appearing and the entrance's first visible frame (which adds
+        the tail), so neither moment does all of the painting."""
+        if self.isVisible() and self._entering:
+            self._body_for(self.devicePixelRatioF())
 
     def _leave(self) -> None:
         self._pending = None
@@ -833,7 +913,7 @@ class SpeechBubble(QWidget):
 
     def _fold(self) -> None:
         self._entering = False
-        self.setMask(self._motion_mask() if self._moving() else self._settled_mask)
+        self.setMask(self._motion_mask() if self._moving() else self._settled())
         self._leave_from = self._look
         self._play(bm.leave_ms(self._motion, self._look))
 
@@ -864,12 +944,13 @@ class SpeechBubble(QWidget):
             pending, self._pending = self._pending, None
             if pending is not None:
                 self._set_content(pending.content)
+                self._about_to_enter()
                 self.follow(pending.anchor, pending.areas, pending.clear)
                 self._enter(None)
             return
         self._entering = False
         self._look = bm.SETTLED
-        self.setMask(self._settled_mask)
+        self.setMask(self._settled())
         self.update()
 
     def _on_press_tick(self, value: object) -> None:
@@ -897,6 +978,101 @@ class SpeechBubble(QWidget):
                 self._anim.setCurrentTime(self._anim.duration())
             if not self.animating:
                 return
+
+    # -- warm-up ------------------------------------------------------------------------
+
+    def prewarm_soon(self, delay_ms: int = WARM_DELAY_MS) -> None:
+        """Once per bubble, ``delay_ms`` after start-up: do ahead of time the
+        work a first bubble would otherwise do in the moment it appears
+        (the native window, the fonts' metrics, the first page and mask
+        painted), so that moment does not hold up the
+        character's frames. Small steps, one per turn of the event loop,
+        within ``WARM_BUDGET_MS`` in all; nothing is kept but what Qt and
+        the window system cache themselves, and nothing is shown. Skipped
+        if a bubble shows first (it does the work itself then)."""
+        if self._warm_started:
+            return
+        self._warm_started = True
+        self._warm_steps = list(WARM_STEPS)
+        self._warm_timer.start(max(0, delay_ms))
+
+    @property
+    def warming(self) -> bool:
+        return self._warm_timer.isActive()
+
+    def _warm_step(self) -> None:
+        if not self._warm_steps:
+            return
+        if self.isVisible():
+            self._warm_steps = []  # too late: a bubble is doing the work itself
+            self._warm_content = None
+            return
+        step = self._warm_steps.pop(0)
+        t0 = time.perf_counter()
+        try:
+            self._warm(step)
+        except Exception:  # never let a warm-up break the app
+            log.exception("Bubble warm-up step %s failed", step)
+            self._warm_steps = []
+        self.warmed[step] = (time.perf_counter() - t0) * 1000.0
+        if sum(self.warmed.values()) >= WARM_BUDGET_MS:
+            self._warm_steps = []  # time is up (a slow machine): never retried
+        if self._warm_steps:
+            self._warm_timer.start(0)  # the next step, on the next turn of the loop
+        else:
+            self._warm_content = None
+            log.debug("Bubble warmed up: %s", self.warmed)
+
+    def _warm(self, step: str) -> None:
+        """One step of the warm-up (``WARM_STEPS``)."""
+        fonts = {"message": self._font, "lead": self._lead_font, "label": self._chip_font}
+        kind, _, which = step.partition(":")
+        if kind == "window":
+            # The native window, created but not shown: never ordered front,
+            # made key or activating (only showing it could do that).
+            self.winId()
+        elif kind == "metrics":
+            QFontMetricsF(fonts[which]).horizontalAdvance(WARM_GLYPHS)
+        elif kind == "lettering":
+            self._warm_content = self._compose(
+                WARM_TEXT, WARM_LEAD, WARM_REPLIES, BubbleTone.CHECK_IN
+            )
+        elif kind == "page":
+            self._warm_paint()
+        elif kind == "mask" and self._warm_content is not None:
+            p = self._warm_content.plan
+            _region(_raster(silhouette(p), QRect(0, 0, *p.size), grow=MASK_GROW))
+
+    def _warm_paint(self) -> None:
+        """Paint the sample page with its tail, and its answers' plates and
+        icons, into a throwaway image at the screen's pixel ratio: what Qt
+        sets up the first time it paints these (paths, gradients). No text:
+        how Core Text renders a glyph can depend on what it rendered before,
+        so the bubble's text is first drawn where it always was."""
+        content = self._warm_content
+        if content is None:
+            return
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        dpr = screen.devicePixelRatio() if screen is not None else 1.0
+        p_ = content.plan
+        w, h = p_.size
+        img = QImage(round(w * dpr), round(h * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        img.fill(Qt.GlobalColor.transparent)
+        pal = palette_for(content.tone, self.dark)
+        x, y, pw, ph = p_.page
+        root = (x + pw, y + ph * 0.6)
+        tail = Tail(root, (w - 1.0, root[1] + CURL), (1.0, 0.0)).path()
+        painter = QPainter(img)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            paint_page(painter, p_, self.dark, tail)
+            for i, ((reply, _), box) in enumerate(zip(content.replies, p_.answers, strict=True)):
+                r = QRectF(*box)
+                paint_plate(painter, r, pal, primary=i == 0, hover=False, tint=0, glow=0, depth=0)
+                paint_icon(painter, reply, r.center(), pal.accent)
+        finally:
+            painter.end()
 
     # -- painting -------------------------------------------------------------------------
 
@@ -976,9 +1152,11 @@ class SpeechBubble(QWidget):
         motion's look (scaled about the tail's tip, the width ahead of the
         height while it unfolds)."""
         look = self._look
-        backdrop = self._backdrop_for(dpr)
         if look.opacity <= 0.0:
+            # Nothing shows (an entrance's very first frame): the page is
+            # painted for the next one, not in the moment the window appears.
             return
+        backdrop = self._backdrop_for(dpr)
         if look != bm.SETTLED:
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             painter.setOpacity(look.opacity)
