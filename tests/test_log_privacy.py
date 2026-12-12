@@ -485,7 +485,11 @@ def test_the_speech_bubble_logs_no_measurement_and_none_of_its_words(
     for _make, topic, reason in DIALOGUE_DECISIONS:
         assert f": {topic.value} (" in text
         assert f"({reason})" in text
-    assert "answered: " in text and "hidden: " in text
+    assert "answered" in text and "hidden: " in text
+    # The reply itself is the user's answer about themselves: never on disk.
+    answered = [line for line in text.splitlines() if " answered" in line]
+    assert answered
+    assert not [line for line in answered for reply in Reply if reply.value in line]
     assert "Character busy (" in text
     assert "Not shown, check_in no longer fits: quiet mode" in text
     assert [line for line in text.splitlines() if MEASUREMENT.search(line)] == []

@@ -291,10 +291,12 @@ class SpeechController(QObject):
             return
         self._renderer.reactions.answered(reply)  # her hop, nod or settle
         accepted = self._policy.feedback(spoken.request_id, reply, self._clock())
+        # Which reply was chosen is the user's own answer about themselves
+        # ("just browsing", "still working"), so the log records only that
+        # one was given. The file outlives the session; the answer must not.
         log.info(
-            "Bubble #%d answered: %s%s",
+            "Bubble #%d answered%s",
             spoken.request_id,
-            reply.value,
             "" if accepted else " (not applied)",
         )
         ack = self.chooser.acknowledgement(reply)
