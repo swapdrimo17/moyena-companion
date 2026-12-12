@@ -2,9 +2,12 @@
 
 A. Proactive offers are held while reliable camera observations confirm that
    the user has left; without a camera opinion the activity-based rules apply
-   unchanged.
+   unchanged. An offer on screen is taken down only after a sustained absence
+   (``camera_withdraw_after``), never for a look away, and nothing a camera
+   hold ends counts as offered: it comes back, one bubble at a time.
 B. Everything camera-derived is forgotten in the same event that ends the
-   camera (off, failed, isolation lost); computer-activity information stays.
+   camera (off, failed, isolation lost), the presence verdict included;
+   computer-activity information stays.
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ from moyena.interpretation.presence import Presence
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
 from moyena.perception.schema import CameraState, ObservationStatus
 from moyena.state.activity import ActivitySample, SleepDetector
-from moyena.state.engine import HumanStateEngine
+from moyena.state.engine import EngineOutput, HumanStateEngine
 from moyena.state.events import BehaviourDecided, HumanStateUpdated, OfferWithdrawn
 from moyena.state.policy import BehaviourPolicy, PolicyConfig
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
@@ -41,6 +44,7 @@ from tests.test_log_privacy import MEASUREMENT
 
 OC = InteractionOutcome
 AWAY = "user away (camera)"
+HOLD = PolicyConfig().camera_withdraw_after
 
 
 class Sink:
@@ -69,13 +73,13 @@ def checking_policy(sink: Sink | None = None) -> BehaviourPolicy:
 def test_nothing_proactive_starts_while_the_camera_confirms_absence() -> None:
     pol = checking_policy()
     pol.decide(human(T0))
-    pol.set_camera_away(True)
+    pol.set_camera_away(T0)
     for t in range(60, 120, 10):
         d = pol.decide(human(T0 + t))
         assert (d.kind, d.reason) == (DecisionKind.STAY_QUIET, AWAY)
     assert pol.interactions.snapshot().open == ()
     # The user is back: normal behaviour resumes, one offer, no burst.
-    pol.set_camera_away(False)
+    pol.set_camera_away(None)
     decisions = [pol.decide(human(T0 + 120 + t)) for t in range(0, 60, 10)]
     assert [d.kind for d in decisions if d.proactive] == [DecisionKind.CHECK_IN]
 
@@ -83,11 +87,11 @@ def test_nothing_proactive_starts_while_the_camera_confirms_absence() -> None:
 def test_a_greeting_and_a_break_offer_are_held_too() -> None:
     pol = BehaviourPolicy()
     pol.decide(human(T0, "absent", T0, "idle"))
-    pol.set_camera_away(True)
+    pol.set_camera_away(T0)
     d = pol.decide(human(T0 + 200, "present", T0 + 200))
     assert d.kind is not DecisionKind.GREET and "greet: user away (camera)" in d.suppressed
     pol = BehaviourPolicy()
-    pol.set_camera_away(True)
+    pol.set_camera_away(T0)
     d = pol.decide(fatigue(T0 + 100))
     assert (d.kind, d.reason) == (DecisionKind.STAY_QUIET, AWAY)
 
@@ -98,53 +102,154 @@ def test_an_offer_on_screen_is_withdrawn_not_answered_and_not_dismissed() -> Non
     d = check_in(pol)
     pol.acknowledge(rid(d), OC.DISPLAYED, d.timestamp)
     assert pol.withdrawals(d.timestamp) == []  # nothing while the camera has no opinion
-    pol.set_camera_away(True)
-    assert pol.withdrawals(d.timestamp + 1) == [(rid(d), AWAY)]
+    pol.set_camera_away(d.timestamp)
+    assert pol.withdrawals(d.timestamp + HOLD - 1) == []  # not for a short absence
+    assert pol.withdrawals(d.timestamp + HOLD) == [(rid(d), AWAY)]
     assert status(pol, rid(d)) is OC.CANCELLED
-    assert pol.withdrawals(d.timestamp + 2) == []  # once
+    assert pol.withdrawals(d.timestamp + HOLD + 1) == []  # once
     # The character's own report that follows is ignored, and so is a late click.
-    assert not pol.acknowledge(rid(d), OC.CANCELLED, d.timestamp + 1)
-    assert not pol.acknowledge(rid(d), OC.DISMISSED, d.timestamp + 1)
+    later = d.timestamp + HOLD + 1
+    assert not pol.acknowledge(rid(d), OC.CANCELLED, later)
+    assert not pol.acknowledge(rid(d), OC.DISMISSED, later)
     assert not pol.accepts(rid(d), Reply.SKIP)
-    assert not pol.feedback(rid(d), Reply.SKIP, d.timestamp + 1)
+    assert not pol.feedback(rid(d), Reply.SKIP, later)
     assert sink.records == []
-    assert "dismissed" not in pol.cooldowns(d.timestamp + 1)
+    assert "dismissed" not in pol.cooldowns(later)
 
 
 def test_a_break_offer_on_screen_is_withdrawn_without_a_snooze() -> None:
     pol = BehaviourPolicy()
     d = break_request(pol)
     pol.acknowledge(rid(d), OC.DISPLAYED, d.timestamp)
-    pol.set_camera_away(True)
-    assert pol.withdrawals(d.timestamp + 1) == [(rid(d), AWAY)]
-    assert "dismissed" not in pol.cooldowns(d.timestamp + 1)
+    pol.set_camera_away(d.timestamp)
+    assert pol.withdrawals(d.timestamp + HOLD) == [(rid(d), AWAY)]
+    assert "dismissed" not in pol.cooldowns(d.timestamp + HOLD)
 
 
 def test_a_greeting_on_screen_is_left_alone() -> None:
     pol = BehaviourPolicy()
     d = greet_request(pol)
     pol.acknowledge(rid(d), OC.DISPLAYED, d.timestamp)
-    pol.set_camera_away(True)
-    assert pol.withdrawals(d.timestamp + 1) == []
+    pol.set_camera_away(d.timestamp)
+    assert pol.withdrawals(d.timestamp + 10 * HOLD) == []
     assert status(pol, rid(d)) is OC.DISPLAYED
 
 
-def test_a_pending_request_is_revalidated_away_and_never_held_over() -> None:
+def test_the_hold_takes_the_time_the_absence_began() -> None:
+    with pytest.raises(TypeError):
+        BehaviourPolicy().set_camera_away(True)
+
+
+@pytest.mark.parametrize("kind", ["check-in", "break"])
+def test_a_look_away_leaves_an_offer_on_screen(kind: str) -> None:
+    """B1: eight seconds out of view is not leaving."""
+    pol = checking_policy() if kind == "check-in" else BehaviourPolicy()
+    d = check_in(pol) if kind == "check-in" else break_request(pol)
+    pol.acknowledge(rid(d), OC.DISPLAYED, d.timestamp)
+    pol.set_camera_away(d.timestamp + 1)
+    for t in range(1, 9):
+        assert pol.withdrawals(d.timestamp + t) == []
+    pol.set_camera_away(None)  # a face again
+    assert pol.withdrawals(d.timestamp + 60) == []
+    assert status(pol, rid(d)) is OC.DISPLAYED
+
+
+@pytest.mark.parametrize("kind", ["check-in", "break"])
+def test_a_withdrawn_offer_is_not_spent_and_comes_back(kind: str) -> None:
+    """B1: taken down by the camera, not answered by the user: the episode is
+    not offered, no cooldown runs, and the same offer comes back once."""
+    check = kind == "check-in"
+    pol = checking_policy() if check else BehaviourPolicy(PolicyConfig(frequency="off"))
+    d = check_in(pol) if check else break_request(pol)
+    pol.acknowledge(rid(d), OC.DISPLAYED, d.timestamp)
+    away = d.timestamp + 1
+    pol.set_camera_away(away)
+    assert pol.withdrawals(away + HOLD) == [(rid(d), AWAY)]
+    now = away + 2 * HOLD
+    assert pol.offered_episodes() == {}
+    assert set(pol.cooldowns(now)) <= {"bubble_gap"}
+    pol.set_camera_away(None)  # back
+    state = human if check else fatigue
+    back = [pol.decide(state(now + t)) for t in range(0, 1800, 10)]  # before the hour
+    offers = [x for x in back if x.proactive]
+    assert [x.kind for x in offers] == [d.kind] and offers[0].topic == d.topic
+    assert offers[0].timestamp == now  # at once, not after a cooldown
+    assert pol.offered_episodes() != {}  # this time it is spoken for
+
+
+def test_a_withdrawn_reminder_is_due_again() -> None:
+    pol = BehaviourPolicy(PolicyConfig(remind_later=60.0))
+    d = break_request(pol)
+    pol.acknowledge(rid(d), OC.DISPLAYED, d.timestamp)
+    assert pol.feedback(rid(d), Reply.REMIND_LATER, d.timestamp + 1)
+    pol.acknowledge(rid(d), OC.ANSWERED, d.timestamp + 1)
+    r = pol.decide(fatigue(d.timestamp + 61))
+    assert r.topic is Topic.BREAK_REMINDER
+    pol.acknowledge(rid(r), OC.DISPLAYED, r.timestamp)
+    pol.set_camera_away(r.timestamp)
+    assert pol.withdrawals(r.timestamp + HOLD) == [(rid(r), AWAY)]
+    pol.set_camera_away(None)
+    again = pol.decide(fatigue(r.timestamp + HOLD + 10))
+    assert again.topic is Topic.BREAK_REMINDER and again.request_id != r.request_id
+
+
+def test_a_pending_request_is_revalidated_away_and_offered_on_the_return() -> None:
+    """B2: a request the camera cancels before it is shown is not spent."""
     pol = checking_policy()
     d = check_in(pol)
-    pol.set_camera_away(True)
+    pol.set_camera_away(d.timestamp)
     assert pol.revalidate(rid(d), d.timestamp) == AWAY
     assert status(pol, rid(d)) is OC.CANCELLED
+    pol.set_camera_away(None)
+    again = pol.decide(human(d.timestamp + 8))
+    assert again.kind is DecisionKind.CHECK_IN and again.request_id != d.request_id
 
     pol = checking_policy()
     d = check_in(pol)
     pol.acknowledge(rid(d), OC.REJECTED, d.timestamp, "busy")
-    pol.set_camera_away(True)
-    pol.decide(human(d.timestamp + 20))
+    pol.set_camera_away(d.timestamp + 1)
+    pol.decide(human(d.timestamp + 4))
     assert status(pol, rid(d)) is OC.CANCELLED  # no retry waits for the return
-    pol.set_camera_away(False)
-    later = [pol.decide(human(d.timestamp + 20 + t)) for t in range(10, 120, 10)]
-    assert not any(x.proactive for x in later)  # that episode was spoken for
+    pol.set_camera_away(None)
+    later = [pol.decide(human(d.timestamp + 9 + t)) for t in range(0, 1800, 10)]
+    assert [x.kind for x in later if x.proactive] == [DecisionKind.CHECK_IN]  # once
+
+
+def test_a_pending_break_offer_is_offered_on_the_return() -> None:
+    pol = BehaviourPolicy(PolicyConfig(frequency="off"))
+    d = break_request(pol)
+    pol.acknowledge(rid(d), OC.REJECTED, d.timestamp, "busy")
+    pol.set_camera_away(d.timestamp + 1)
+    assert pol.decide(fatigue(d.timestamp + 4)).reason == AWAY
+    assert status(pol, rid(d)) is OC.CANCELLED
+    pol.set_camera_away(None)
+    later = [pol.decide(fatigue(d.timestamp + 9 + t)) for t in range(0, 3600, 10)]
+    offers = [x for x in later if x.proactive]
+    assert [x.topic for x in offers] == [Topic.BREAK_FATIGUE]
+    assert offers[0].timestamp == d.timestamp + 9
+
+
+def test_a_pending_greeting_is_offered_on_the_return() -> None:
+    pol = BehaviourPolicy()
+    d = greet_request(pol)
+    pol.set_camera_away(d.timestamp + 1)
+    pol.decide(human(d.timestamp + 4, "present", d.timestamp))
+    assert status(pol, rid(d)) is OC.CANCELLED
+    pol.set_camera_away(None)
+    later = [pol.decide(human(d.timestamp + 9 + t, "present", d.timestamp)) for t in range(60)]
+    assert [x.kind for x in later if x.proactive] == [DecisionKind.GREET]
+
+
+def test_on_the_return_a_check_in_comes_before_a_greeting() -> None:
+    """One bubble on a return, the higher one: break offer, check-in, greeting."""
+    pol = BehaviourPolicy(PolicyConfig(check_in_after=60.0, min_absence=30.0))
+    pol.decide(human(T0))
+    pol.decide(human(T0 + 30, "absent", T0 + 30, "idle"))
+    back = T0 + 100
+    decisions = [pol.decide(human(back + t, "present", back)) for t in range(0, 1200, 10)]
+    offers = [x for x in decisions if x.proactive]
+    assert [x.kind for x in offers] == [DecisionKind.CHECK_IN]
+    assert "greet: a check-in comes first" in decisions[0].suppressed
 
 
 # -- A. what counts as a reliable camera opinion ------------------------------------
@@ -228,6 +333,91 @@ def test_with_the_camera_off_the_activity_rules_are_unchanged() -> None:
     assert len(offers) == 1 and 190 <= offers[0][0] < 250  # idle input does not hold it
 
 
+# -- A. end to end: the real presence logic, the policy and a character ---------------
+
+
+class Acted(HumanStateEngine):
+    """An engine followed, after every tick, by the character's part as the
+    app plays it: withdrawals first, then a proactive decision is revalidated
+    and shown (or rejected while busy); an offer left alone closes after
+    ``on_screen`` seconds."""
+
+    def __init__(self, config: PolicyConfig, busy_until: float = 0.0) -> None:
+        super().__init__(
+            policy=BehaviourPolicy(config), activity_available=True, lock_available=True
+        )
+        self.busy_until = busy_until
+        self.on_screen: dict[int, float] = {}
+        self.shown: list[tuple[float, Topic | None]] = []
+        self.withdrawn: list[float] = []
+        self.away: list[float] = []  # ticks on which the camera hold was on
+
+    def tick(self, now: float) -> EngineOutput:
+        out = super().tick(now)
+        pol = self.policy
+        if pol._camera_away:
+            self.away.append(now)
+        for request_id, _why in pol.withdrawals(now):
+            self.withdrawn.append(now)
+            self.on_screen.pop(request_id, None)
+        for request_id, shown in list(self.on_screen.items()):
+            if now - shown >= 40.0:
+                pol.acknowledge(request_id, OC.COMPLETED, now)
+                del self.on_screen[request_id]
+        d = out.decision
+        if d.proactive and d.request_id is not None:
+            if now < self.busy_until or self.on_screen:
+                pol.acknowledge(d.request_id, OC.REJECTED, now, "busy")
+            elif pol.revalidate(d.request_id, now) is None:
+                pol.acknowledge(d.request_id, OC.ACCEPTED, now)
+                pol.acknowledge(d.request_id, OC.DISPLAYED, now)
+                self.on_screen[d.request_id] = now
+                self.shown.append((now, d.topic))
+        return out
+
+
+START = 1000.0
+BREAK_ONLY = PolicyConfig(session_limit=120.0, frequency="off")
+
+
+def test_a_look_away_leaves_the_break_offer_up_and_it_is_not_lost() -> None:
+    """B1 as reviewed: the offer goes up, the user turns away for eight seconds.
+    The hold engages, yet the offer stays up until its own timeout."""
+    eng = Acted(BREAK_ONLY)
+    drive(eng, Generator([Phase(Kind.WORK, 125), Phase(Kind.AWAY, 8), Phase(Kind.WORK, 3600)]))
+    assert eng.away, "the camera hold engaged during the look away"
+    assert eng.withdrawn == []
+    assert [topic for _t, topic in eng.shown] == [Topic.BREAK_SESSION]
+
+
+def test_a_break_offer_withdrawn_for_a_real_absence_is_offered_again_on_the_return() -> None:
+    eng = Acted(BREAK_ONLY)
+    drive(eng, Generator([Phase(Kind.WORK, 125), Phase(Kind.AWAY, 100), Phase(Kind.WORK, 600)]))
+    assert len(eng.withdrawn) == 1
+    back = START + 225
+    assert [topic for _t, topic in eng.shown] == [Topic.BREAK_SESSION] * 2
+    assert back <= eng.shown[1][0] < back + 5  # on the return, and only once
+
+
+def test_a_look_away_does_not_lose_an_offer_waiting_to_be_shown() -> None:
+    """B2: the character is busy when the offer comes; the user turns away
+    for eight seconds. The offer is shown once they are back."""
+    eng = Acted(BREAK_ONLY, busy_until=START + 128)
+    drive(eng, Generator([Phase(Kind.WORK, 125), Phase(Kind.AWAY, 8), Phase(Kind.WORK, 3600)]))
+    assert eng.away and eng.withdrawn == []
+    assert [topic for _t, topic in eng.shown] == [Topic.BREAK_SESSION]
+    assert eng.shown[0][0] < START + 140  # as soon as the user is back
+
+
+def test_one_bubble_on_the_return_the_check_in_before_the_greeting() -> None:
+    """A check-in on screen is withdrawn for a real absence long enough to be
+    greeted. On the return only the check-in comes, then nothing for a while."""
+    eng = Acted(PolicyConfig(check_in_after=120.0, min_absence=30.0))
+    drive(eng, Generator([Phase(Kind.WORK, 125), Phase(Kind.AWAY, 100), Phase(Kind.WORK, 900)]))
+    assert len(eng.withdrawn) == 1
+    assert [topic for _t, topic in eng.shown] == [Topic.CHECK_IN_ACTIVE] * 2
+
+
 # -- the state controller and the app ------------------------------------------------
 
 
@@ -293,11 +483,43 @@ def test_the_controller_withdraws_an_offer_when_the_camera_sees_nobody() -> None
     c.observe(ObservationStatus.NO_FACE)
     assert c.withdrawn() == []  # takes effect on the tick, where recent input is known
     c.tick()
-    assert c.withdrawn() == [(d.request_id, AWAY)]
+    assert c.policy._camera_away  # nothing new starts from here
     assert c.state.last is not None and c.state.last.decision.reason == AWAY
+    for _ in range(int(HOLD) - 1):  # but the offer on screen stays a while
+        c.tick()
+        assert c.withdrawn() == []
+    c.tick()
+    assert c.withdrawn() == [(d.request_id, AWAY)]
     c.absent = False
     c.observe(ObservationStatus.POOR_TRACKING)  # a face: the hold ends with this observation
     assert not c.policy._camera_away
+
+
+def test_input_or_a_face_starts_the_withdrawal_wait_over() -> None:
+    c = Controller(PolicyConfig(check_in_after=30.0))
+    c.camera(CameraState.DISABLED, CameraState.ACTIVE)
+    c.state.engine.on_camera_presence(Presence.ABSENT)
+    decided = Recorder(c.bus, BehaviourDecided)
+    while not decided.events:
+        c.tick(5.0)
+    d = decided.events[0]
+    assert isinstance(d, BehaviourDecided) and d.request_id is not None
+    c.policy.acknowledge(d.request_id, OC.DISPLAYED, c.clock())
+    c.activity.idle, c.absent = 10.0, True
+    for _ in range(int(HOLD) - 5):
+        c.tick()
+    c.activity.idle = 0.0  # a key press
+    c.tick()
+    c.activity.idle = 10.0
+    for _ in range(int(HOLD) - 5):
+        c.tick()
+    c.absent = False  # a glance back at the screen
+    c.observe(ObservationStatus.POOR_TRACKING)
+    c.absent = True
+    for _ in range(int(HOLD) - 1):
+        c.tick()
+    assert c.withdrawn() == []
+    assert status(c.policy, d.request_id) is OC.DISPLAYED
 
 
 @pytest.fixture
@@ -391,6 +613,73 @@ def test_a_camera_absence_is_forgotten_when_the_camera_ends() -> None:
     assert "presence: absent -> unknown (camera off)" in rest[0].transitions
 
 
+@pytest.mark.parametrize("ending", [CameraState.DISABLED, CameraState.ISOLATION_UNAVAILABLE])
+def test_a_camera_seen_presence_ends_with_the_camera(ending: CameraState) -> None:
+    """R6: reading, face in view, no input for a while. The face was all that
+    kept presence PRESENT, so it goes at once, as input alone would say."""
+    eng = HumanStateEngine(activity_available=True, lock_available=True)
+    out = drive(eng, Generator([Phase(Kind.WORK, 60), Phase(Kind.READING, 40)])).outputs
+    last = out[-1]
+    assert last.state.presence.state == "present"
+    assert last.state.presence.evidence == ("face in view",)
+    now = last.state.timestamp
+    activity, computer = eng.activity.state, eng.computer.state
+    session = eng.policy.session_seconds(now)
+    eng.on_camera_state(ending, now)
+    assert eng.presence.state.value == "unknown"
+    p = eng._previous.presence if eng._previous is not None else None
+    assert p is not None and p.state == "unknown" and p.evidence == ()
+    assert p.transition_reason == p.transition_detail == "present -> unknown (camera off)"
+    assert eng.policy._last_state is eng._previous
+    assert (eng.activity.state, eng.computer.state) == (activity, computer)
+    assert eng.policy.session_seconds(now) == session
+    nxt = eng.tick(now + 1)
+    assert nxt.state.presence.state == "unknown"
+    assert "presence: present -> unknown (camera off)" in nxt.transitions
+    for text in (*nxt.transitions, *nxt.transition_details, *nxt.state.presence.evidence):
+        assert "face" not in text
+
+
+def test_presence_from_input_outlives_the_camera_without_its_face() -> None:
+    eng = HumanStateEngine(activity_available=True, lock_available=True)
+    out = drive(eng, Generator([Phase(Kind.WORK, 60)])).outputs
+    now = out[-1].state.timestamp
+    eng.on_activity(ActivitySample(now, 1.0, False))  # typing right now
+    eng.on_camera_state(CameraState.DISABLED, now)
+    assert eng._previous is not None
+    p = eng._previous.presence
+    assert p.state == "present" and p.since == out[-1].state.presence.since
+    assert p.transition_reason == "present (camera off)" and p.evidence == ()
+    nxt = eng.tick(now + 1)
+    assert nxt.state.presence.state == "present"
+    assert not any(t.startswith("presence:") for t in nxt.transitions)
+
+
+@pytest.mark.parametrize("ending", [CameraState.DISABLED, CameraState.ISOLATION_UNAVAILABLE])
+def test_in_the_app_camera_presence_ends_with_the_camera(ending: CameraState) -> None:
+    c = Controller()
+    c.camera(CameraState.DISABLED, CameraState.ACTIVE)
+    c.state.engine.on_camera_presence(Presence.PRESENT)
+    c.activity.idle = 20.0  # reading
+    for _ in range(3):
+        c.tick()
+    before = c.state.last
+    assert before is not None and before.state.presence.evidence == ("face in view",)
+    c.camera(CameraState.ACTIVE, ending)
+    after = c.state.last
+    assert after is not None and after is not before
+    p = after.state.presence
+    assert p.state == "unknown" and p.evidence == ()
+    texts = (*after.transitions, *after.transition_details, p.transition_reason or "")
+    assert not any("face" in t for t in texts)
+    assert after.state.activity == before.state.activity
+    assert after.state.computer == before.state.computer
+    c.tick()
+    assert c.state.last is not None and c.state.last.state.presence.state == "unknown"
+    assert "presence: present -> unknown (camera off)" in c.state.last.transitions
+    c.state.stop()
+
+
 # -- the app: the bubble goes with the withdrawn offer --------------------------------
 
 
@@ -428,7 +717,7 @@ def show_offer(app: MoyenaApp, topic: Topic, episode: str) -> int:
 def test_the_app_takes_down_an_offer_when_the_camera_sees_nobody(app: MoyenaApp) -> None:
     policy = app.state.engine.policy
     request_id = show_offer(app, Topic.CHECK_IN_ACTIVE, "check_in")
-    policy.set_camera_away(True)
+    policy.set_camera_away(T0)
     app.state._withdraw()
     assert app.model.state is not CharacterState.CHECKING_IN
     assert app.speech.spoken is None
