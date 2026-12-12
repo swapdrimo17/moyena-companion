@@ -57,6 +57,7 @@ _CLINGING = "a an the to for of and or in on at with by from your my our when so
 CLINGING = frozenset(_CLINGING.split())
 COMFORTABLE = 230.0  # px: a line longer than this reads slowly
 BRUTE_WORDS = 16  # more words than this: fill lines instead of trying every break
+ADVANCES_KEPT = 1024  # words whose advance is remembered (the catalogue has far fewer)
 
 _APOSTROPHE = re.compile(r"(?<=\w)'(?=\w)")
 
@@ -170,9 +171,22 @@ class Lettering:
     def __init__(self, body: QFont, lead: QFont, leading: float) -> None:
         self.body, self.lead_font, self.leading = body, lead, leading
         self._fm = (QFontMetricsF(body), QFontMetricsF(lead))
+        # Each word's advance, asked of Qt once: trying every way of breaking
+        # a line measures the same words many times over.
+        self._advances: dict[tuple[str, bool], float] = {}
 
     def fm(self, lead: bool) -> QFontMetricsF:
         return self._fm[1] if lead else self._fm[0]
+
+    def advance(self, word: str, lead: bool) -> float:
+        """``word``'s advance in the body (or the lead-in's) font."""
+        key = (word, lead)
+        found = self._advances.get(key)
+        if found is None:
+            if len(self._advances) >= ADVANCES_KEPT:
+                self._advances.clear()
+            found = self._advances[key] = self.fm(lead).horizontalAdvance(word)
+        return found
 
     def tokens(self, text: str, lead: str) -> list[Token]:
         if lead and text.startswith(lead):
@@ -183,8 +197,7 @@ class Lettering:
     def width(self, line: Sequence[Token]) -> float:
         total = 0.0
         for i, (word, lead) in enumerate(line):
-            fm = self.fm(lead)
-            total += fm.horizontalAdvance(word) + (fm.horizontalAdvance(" ") if i else 0.0)
+            total += self.advance(word, lead) + (self.advance(" ", lead) if i else 0.0)
         return total
 
     def _greedy(self, tokens: Sequence[Token], limit: float) -> list[list[Token]]:
