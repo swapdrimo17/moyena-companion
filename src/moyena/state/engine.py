@@ -18,7 +18,10 @@ nobody is in view, the policy holds every proactive behaviour. Only a reliable
 opinion counts: the camera running unobstructed, absence confirmed (not one
 missed face), and no keyboard or mouse input for ``input_present`` seconds,
 since input outranks the camera. Anything else leaves the policy to the
-activity-based rules, exactly as with the camera off.
+activity-based rules, exactly as with the camera off. The policy is told
+since when the absence has held without a break (a face, input or any camera
+change starts it over), so it can wait longer before taking down an offer
+already on screen (``PolicyConfig.camera_withdraw_after``).
 
 ``EngineOutput.transitions`` is categorical and safe to log;
 ``transition_details`` holds the facts with their numbers for the on-screen
@@ -117,6 +120,7 @@ class HumanStateEngine:
         self._camera_state = CameraState.DISABLED
         self._camera_presence = Presence.DISABLED
         self._absence_confirmed = False  # see on_camera_absence()
+        self._away_since: float | None = None  # reliable camera absence, unbroken
         self._obstructed = False
         self._locked: bool | None = None
         self._last_wake: float | None = None
@@ -130,7 +134,8 @@ class HumanStateEngine:
         """A camera state in ``CAMERA_OFF`` forgets the camera's data at once."""
         self._camera_state = state
         self._absence_confirmed = False  # the presence logic starts over
-        self.policy.set_camera_away(False)
+        self._away_since = None
+        self.policy.set_camera_away(None)
         if state is not CameraState.ACTIVE:
             self._obstructed = False
         if state in CAMERA_OFF:
@@ -145,7 +150,8 @@ class HumanStateEngine:
         known."""
         self._absence_confirmed = confirmed
         if not confirmed:
-            self.policy.set_camera_away(False)
+            self._away_since = None
+            self.policy.set_camera_away(None)
 
     def on_observation(self, obs: PerceptionObservation) -> None:
         if obs.status is ObservationStatus.CAMERA_OBSTRUCTED:
@@ -194,6 +200,7 @@ class HumanStateEngine:
         self.baseline.reset()
         self.fatigue.reset()
         self._absence_confirmed = False
+        self._away_since = None
         if self._camera_presence not in (Presence.DISABLED, Presence.UNAVAILABLE):
             off = self._camera_state is CameraState.DISABLED
             self._camera_presence = Presence.DISABLED if off else Presence.UNAVAILABLE
@@ -271,7 +278,11 @@ class HumanStateEngine:
             self.on_system(SystemEvent(SystemEventKind.WOKE, now, now - self._last_tick))
         self._last_tick = now
         evidence = self.evidence.snapshot(now)
-        self.policy.set_camera_away(self._camera_away(evidence.seconds_since_input))
+        if not self._camera_away(evidence.seconds_since_input):
+            self._away_since = None
+        elif self._away_since is None:
+            self._away_since = now
+        self.policy.set_camera_away(self._away_since)
         self.baseline.add_minute(now, evidence.windows[60])
         baseline = self.baseline.snapshot(now)
         sensors = self.sensors()
