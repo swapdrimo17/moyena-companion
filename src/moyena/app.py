@@ -305,6 +305,9 @@ class MoyenaApp:
         self._refresh_menu()
         self._watch_switches()
         self._watch_display_options()
+        # Once, when the start-up is over: the first speech bubble's one-off
+        # set-up, so it does not hold up her frames when it appears.
+        self.speech.bubble.prewarm_soon()
         log.info("Moyena started at (%d, %d)", self.overlay.x(), self.overlay.y())
 
     def run(self, on_started: Callable[[], None] | None = None) -> int:
