@@ -61,10 +61,12 @@ the dialogue catalogue only supplies the words for a request's ``topic``.
   own switches: quiet mode and break reminders); "fewer" doubles every
   cooldown; "normal" keeps them.
 * Spacing between bubbles of different kinds (greeting, check-in, break
-  offer): see ``_held_for_others``. Break offers come first; check-ins and
-  greetings wait ``bubble_gap`` after another kind's bubble has closed, and
-  never start when a break offer is due within that gap. Bubbles of the same
-  kind keep their own cooldowns.
+  offer): see ``_held_for_others``. Every bubble waits ``bubble_gap`` after a
+  shown bubble of another kind has closed, however it closed (the policy's
+  own withdrawals included). Break offers come first: check-ins and greetings
+  never start when a break offer is due within that gap, and a break offer
+  held by the gap keeps its episode and follows as soon as the gap is over.
+  Bubbles of the same kind keep their own cooldowns.
 * Every request is revalidated just before it is shown (``revalidate``):
   quiet mode, pause, hide, don't-disturb, a locked screen, the user no longer
   present or active, or the episode over, and it is CANCELLED instead.
@@ -425,7 +427,13 @@ class BehaviourPolicy:
     def _close(
         self, req: InteractionRequest, outcome: InteractionOutcome, now: float, why: str
     ) -> None:
-        self.interactions.record(req.id, outcome, now, why)
+        """The policy ends a request itself. One that was on screen (taken
+        down by ``withdrawals`` or ``forget_camera_data``) closes now for the
+        spacing: the character's later acknowledgement of it is ignored, the
+        request being finished already. One never shown starts no gap."""
+        closed = self.interactions.record(req.id, outcome, now, why)
+        if closed is not None:
+            self._track_bubble(closed, outcome, now)
         if req.kind is InteractionKind.GREET:
             self._greet_trigger = None
 
@@ -470,8 +478,8 @@ class BehaviourPolicy:
         state: HumanState | None = None,
     ) -> InteractionRequest | None:
         """Issue a pending, rejected request again if the rules allow it now.
-        With ``state``, a check-in or greeting also waits for the spacing
-        after other bubbles (``_held_for_others``)."""
+        With ``state``, it also waits for the spacing after other bubbles
+        (``_held_for_others``)."""
         req = self._pending(kind)
         if req is None:
             return None
@@ -639,8 +647,9 @@ class BehaviourPolicy:
         if rem is not None and rem.episode != episode_key:
             self._reminder = rem = None  # that episode is over: nothing to remind of
         if reason is not None and episode_key is not None:
+            held = self._held_for_others(InteractionKind.SUGGEST_BREAK, s)
             if self._pending(InteractionKind.SUGGEST_BREAK) is not None:
-                retry = self._retry(InteractionKind.SUGGEST_BREAK, now, blocked, suppressed)
+                retry = self._retry(InteractionKind.SUGGEST_BREAK, now, blocked, suppressed, s)
                 if retry is not None:
                     detail = self._break_detail(s)
                     return self._request(
@@ -656,6 +665,8 @@ class BehaviourPolicy:
                     suppressed.append(f"break: dismissed, {cooldowns['dismissed']:.0f} s left")
                 elif presence != PresenceState.PRESENT.value:
                     suppressed.append("break: reminder held, presence not confirmed")
+                elif held is not None:
+                    suppressed.append(f"break: reminder held, {held}")
                 else:
                     self._reminder = None
                     self._yield_to_break(now)
@@ -681,6 +692,9 @@ class BehaviourPolicy:
                 suppressed.append(f"break: cooldown {cooldowns['break']:.0f} s")
             elif presence != PresenceState.PRESENT.value:
                 suppressed.append("break: presence not confirmed")
+            elif held is not None:
+                # Delayed, not lost: the episode is not spoken for yet.
+                suppressed.append(f"break: {held}")
             else:
                 self._offered_until[episode_key[0]] = episode_key[1]  # spoken for
                 self._yield_to_break(now)
@@ -867,22 +881,27 @@ class BehaviourPolicy:
     # -- spacing between bubbles of different kinds ---------------------------
     #
     # The rule (break offers first, then check-ins, then greetings):
-    # 1. A check-in or greeting waits until ``bubble_gap`` (plus WORDS_LINGER)
-    #    has passed since a bubble of another kind closed; while that bubble
-    #    is on screen the gap has not started. Measured from the close, not
-    #    from when it was shown, so the user always has the full gap free of
-    #    bubbles, however long the earlier one stayed up.
+    # 1. A bubble waits until ``bubble_gap`` (plus WORDS_LINGER) has passed
+    #    since a shown bubble of another kind closed, however it closed (the
+    #    character reported it, or the policy withdrew it: ``_close``); while
+    #    that bubble is on screen the gap has not started. Measured from the
+    #    close, not from when it was shown, so the user always has the full
+    #    gap free of bubbles, however long the earlier one stayed up. A
+    #    request that was never shown starts no gap.
     # 2. A check-in or greeting never starts while a break offer is pending,
     #    due, or foreseeably due before the check-in or greeting could be
     #    over and the gap passed (a session about to reach ``session_limit``,
     #    a "remind me later" about to come due, fatigue evidence about to
     #    count). Being that early, it is skipped, not moved.
-    # 3. A break offer never waits for the gap: it is shown when its own
-    #    rules allow, and an undelivered check-in or greeting gives way to it.
-    #    Rule 2 means no check-in or greeting stands in front of a break offer
-    #    that could be foreseen; only one that could not (fatigue evidence
-    #    that turns elevated right after a check-in) follows sooner than the
-    #    gap.
+    # 3. A break offer (a reminder too, and a retry) also waits for rule 1's
+    #    gap after a shown bubble of another kind. It is only delayed, never
+    #    lost: its episode is not spoken for until it is issued, so it is
+    #    issued on the first tick after the gap, if its own rules still allow
+    #    it, and revalidated as usual. When it is issued, an undelivered
+    #    check-in or greeting gives way to it. Rule 2 means no check-in or
+    #    greeting stands in front of a break offer that could be foreseen, so
+    #    only one that could not (fatigue evidence that turns elevated right
+    #    after a check-in) is delayed.
     # Bubbles of the same kind keep their own cooldowns.
 
     def _gap_left(self, kind: InteractionKind | None, now: float) -> float:
@@ -927,13 +946,14 @@ class BehaviourPolicy:
         return any(max(d, snoozed, cooled) <= horizon for d in due)
 
     def _held_for_others(self, kind: InteractionKind, s: HumanState) -> str | None:
-        """Why a check-in or greeting must not start now because of another
-        kind of bubble, or None. Categorical text first; the seconds left are
-        for the diagnostics panel only (``suppressed`` is never logged)."""
+        """Why a bubble of ``kind`` must not start now because of another kind
+        of bubble, or None. Categorical text first; the seconds left are for
+        the diagnostics panel only (``suppressed`` is never logged)."""
         c = self.config
-        ttl = c.greet_request_ttl if kind is InteractionKind.GREET else c.check_in_request_ttl
-        if self._break_ahead(s, c.bubble_gap + ttl + ON_SCREEN + WORDS_LINGER):
-            return "a break offer comes first"
+        if kind is not InteractionKind.SUGGEST_BREAK:
+            ttl = c.greet_request_ttl if kind is InteractionKind.GREET else c.check_in_request_ttl
+            if self._break_ahead(s, c.bubble_gap + ttl + ON_SCREEN + WORDS_LINGER):
+                return "a break offer comes first"
         left = self._gap_left(kind, s.timestamp)
         if left > 0:
             return f"spacing after another bubble, {left:.0f} s left"
