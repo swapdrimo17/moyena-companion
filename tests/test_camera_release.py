@@ -4,7 +4,8 @@ A. Proactive offers are held while reliable camera observations confirm that
    the user has left; without a camera opinion the activity-based rules apply
    unchanged.
 B. Everything camera-derived is forgotten in the same event that ends the
-   camera (off, failed, isolation lost); computer-activity information stays.
+   camera (off, failed, isolation lost), the presence verdict included;
+   computer-activity information stays.
 """
 
 from __future__ import annotations
@@ -389,6 +390,73 @@ def test_a_camera_absence_is_forgotten_when_the_camera_ends() -> None:
     ).outputs
     assert not any(o.decision.kind is DecisionKind.GREET for o in rest)
     assert "presence: absent -> unknown (camera off)" in rest[0].transitions
+
+
+@pytest.mark.parametrize("ending", [CameraState.DISABLED, CameraState.ISOLATION_UNAVAILABLE])
+def test_a_camera_seen_presence_ends_with_the_camera(ending: CameraState) -> None:
+    """R6: reading, face in view, no input for a while. The face was all that
+    kept presence PRESENT, so it goes at once, as input alone would say."""
+    eng = HumanStateEngine(activity_available=True, lock_available=True)
+    out = drive(eng, Generator([Phase(Kind.WORK, 60), Phase(Kind.READING, 40)])).outputs
+    last = out[-1]
+    assert last.state.presence.state == "present"
+    assert last.state.presence.evidence == ("face in view",)
+    now = last.state.timestamp
+    activity, computer = eng.activity.state, eng.computer.state
+    session = eng.policy.session_seconds(now)
+    eng.on_camera_state(ending, now)
+    assert eng.presence.state.value == "unknown"
+    p = eng._previous.presence if eng._previous is not None else None
+    assert p is not None and p.state == "unknown" and p.evidence == ()
+    assert p.transition_reason == p.transition_detail == "present -> unknown (camera off)"
+    assert eng.policy._last_state is eng._previous
+    assert (eng.activity.state, eng.computer.state) == (activity, computer)
+    assert eng.policy.session_seconds(now) == session
+    nxt = eng.tick(now + 1)
+    assert nxt.state.presence.state == "unknown"
+    assert "presence: present -> unknown (camera off)" in nxt.transitions
+    for text in (*nxt.transitions, *nxt.transition_details, *nxt.state.presence.evidence):
+        assert "face" not in text
+
+
+def test_presence_from_input_outlives_the_camera_without_its_face() -> None:
+    eng = HumanStateEngine(activity_available=True, lock_available=True)
+    out = drive(eng, Generator([Phase(Kind.WORK, 60)])).outputs
+    now = out[-1].state.timestamp
+    eng.on_activity(ActivitySample(now, 1.0, False))  # typing right now
+    eng.on_camera_state(CameraState.DISABLED, now)
+    assert eng._previous is not None
+    p = eng._previous.presence
+    assert p.state == "present" and p.since == out[-1].state.presence.since
+    assert p.transition_reason == "present (camera off)" and p.evidence == ()
+    nxt = eng.tick(now + 1)
+    assert nxt.state.presence.state == "present"
+    assert not any(t.startswith("presence:") for t in nxt.transitions)
+
+
+@pytest.mark.parametrize("ending", [CameraState.DISABLED, CameraState.ISOLATION_UNAVAILABLE])
+def test_in_the_app_camera_presence_ends_with_the_camera(ending: CameraState) -> None:
+    c = Controller()
+    c.camera(CameraState.DISABLED, CameraState.ACTIVE)
+    c.state.engine.on_camera_presence(Presence.PRESENT)
+    c.activity.idle = 20.0  # reading
+    for _ in range(3):
+        c.tick()
+    before = c.state.last
+    assert before is not None and before.state.presence.evidence == ("face in view",)
+    c.camera(CameraState.ACTIVE, ending)
+    after = c.state.last
+    assert after is not None and after is not before
+    p = after.state.presence
+    assert p.state == "unknown" and p.evidence == ()
+    texts = (*after.transitions, *after.transition_details, p.transition_reason or "")
+    assert not any("face" in t for t in texts)
+    assert after.state.activity == before.state.activity
+    assert after.state.computer == before.state.computer
+    c.tick()
+    assert c.state.last is not None and c.state.last.state.presence.state == "unknown"
+    assert "presence: present -> unknown (camera off)" in c.state.last.transitions
+    c.state.stop()
 
 
 # -- the app: the bubble goes with the withdrawn offer --------------------------------
