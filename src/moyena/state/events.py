@@ -29,3 +29,14 @@ class BehaviourDecided(Event):
     @property
     def request_id(self) -> int | None:
         return self.decision.request_id
+
+
+@dataclass(frozen=True, slots=True)
+class OfferWithdrawn(Event):
+    """An offer on screen lost its basis (the camera confirms the user left)
+    and must be taken down.
+    The policy has already closed the request CANCELLED: not an answer, not a
+    dismissal. ``reason`` is categorical and may be logged."""
+
+    request_id: int
+    reason: str

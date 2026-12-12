@@ -235,7 +235,8 @@ class Run:
 
 def drive(engine: HumanStateEngine, items: Iterator[Item] | Generator) -> Run:
     """Feed a generated sequence to the engine the way the app does: camera
-    presence comes from the real ``PresenceTracker``; one tick per second."""
+    presence and confirmed absence come from the real ``PresenceTracker``;
+    one tick per second."""
     bus = EventBus()
     tracker = PresenceTracker(bus)
     tracker.attach()
@@ -247,6 +248,7 @@ def drive(engine: HumanStateEngine, items: Iterator[Item] | Generator) -> Run:
             assert isinstance(payload, PerceptionObservation)
             bus.publish(payload)
             engine.on_observation(payload)
+            engine.on_camera_absence(tracker.absence_confirmed)
         elif kind == "activity":
             assert isinstance(payload, ActivitySample)
             engine.on_activity(payload)

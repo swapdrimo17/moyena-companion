@@ -8,7 +8,16 @@ Privacy: everything the camera contributed (the camera evidence windows and
 the personal baseline) is forgotten as soon as the camera is turned off, so
 no biometric measurement outlives the camera session. Computer-activity
 evidence (idle time) is kept, so time-on-task break offers work with the
-camera off. ``EngineOutput.transitions`` is categorical and safe to log;
+camera off.
+
+Camera absence (``on_camera_absence``): while the presence logic confirms that
+nobody is in view, the policy holds every proactive behaviour. Only a reliable
+opinion counts: the camera running unobstructed, absence confirmed (not one
+missed face), and no keyboard or mouse input for ``input_present`` seconds,
+since input outranks the camera. Anything else leaves the policy to the
+activity-based rules, exactly as with the camera off.
+
+``EngineOutput.transitions`` is categorical and safe to log;
 ``transition_details`` holds the facts with their numbers for the on-screen
 diagnostics only.
 """
@@ -95,6 +104,7 @@ class HumanStateEngine:
         self._lock_sensor = SensorStatus.AVAILABLE if lock_available else SensorStatus.UNAVAILABLE
         self._camera_state = CameraState.DISABLED
         self._camera_presence = Presence.DISABLED
+        self._absence_confirmed = False  # see on_camera_absence()
         self._obstructed = False
         self._locked: bool | None = None
         self._last_wake: float | None = None
@@ -106,6 +116,8 @@ class HumanStateEngine:
 
     def on_camera_state(self, state: CameraState) -> None:
         self._camera_state = state
+        self._absence_confirmed = False  # the presence logic starts over
+        self.policy.set_camera_away(False)
         if state is not CameraState.ACTIVE:
             self._obstructed = False
         if state in _CAMERA_OFF:
@@ -113,6 +125,14 @@ class HumanStateEngine:
 
     def on_camera_presence(self, presence: Presence) -> None:
         self._camera_presence = presence
+
+    def on_camera_absence(self, confirmed: bool) -> None:
+        """The presence logic's ``absence_confirmed``. A hold is lifted at
+        once; a new one takes effect on the next tick, where recent input is
+        known."""
+        self._absence_confirmed = confirmed
+        if not confirmed:
+            self.policy.set_camera_away(False)
 
     def on_observation(self, obs: PerceptionObservation) -> None:
         if obs.status is ObservationStatus.CAMERA_OBSTRUCTED:
@@ -168,6 +188,7 @@ class HumanStateEngine:
             self.on_system(SystemEvent(SystemEventKind.WOKE, now, now - self._last_tick))
         self._last_tick = now
         evidence = self.evidence.snapshot(now)
+        self.policy.set_camera_away(self._camera_away(evidence.seconds_since_input))
         self.baseline.add_minute(now, evidence.windows[60])
         baseline = self.baseline.snapshot(now)
         sensors = self.sensors()
@@ -220,4 +241,17 @@ class HumanStateEngine:
             session_seconds=self.policy.session_seconds(now),
             transitions=tuple(transitions),
             transition_details=tuple(details),
+        )
+
+    def _camera_away(self, seconds_since_input: float | None) -> bool:
+        """Reliable camera observations confirm that nobody is there."""
+        return (
+            self._absence_confirmed
+            and self._camera_state is CameraState.ACTIVE
+            and not self._obstructed
+            and self._camera_presence is Presence.ABSENT
+            and (
+                seconds_since_input is None
+                or seconds_since_input >= self.presence.config.input_present
+            )
         )
