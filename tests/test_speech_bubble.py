@@ -30,7 +30,7 @@ from moyena.appearance.expressions import Expression
 from moyena.character.interactions import InteractionKind, InteractionOutcome
 from moyena.character.movement import Rect
 from moyena.core.events import CharacterState
-from moyena.dialogue.catalogue import ACKNOWLEDGEMENTS, CATALOGUE, Durations, render
+from moyena.dialogue.catalogue import ACKNOWLEDGEMENTS, CATALOGUE, Durations, placeholders, render
 from moyena.dialogue.feedback import Reply
 from moyena.dialogue.placement import GAP
 from moyena.state.events import BehaviourDecided
@@ -499,9 +499,10 @@ def test_a_check_in_shows_words_options_and_its_expression(app: MoyenaApp) -> No
     assert status(app, rid) is OC.DISPLAYED
     spoken = app.speech.spoken
     assert spoken is not None and spoken.showing is Showing.OFFER
-    # One of the topic's lines, with the configured 25 minutes filled in.
-    lines = CATALOGUE[Topic.CHECK_IN_ACTIVE]
-    assert spoken.text in {render(x, Durations(check_in=25)) for x in lines}
+    # One of the topic's lines. No activity was measured here, so the time is
+    # uncertain and the line names none (never the 25 minutes of the setting).
+    lines = [x for x in CATALOGUE[Topic.CHECK_IN_ACTIVE] if not placeholders(x.text)]
+    assert spoken.text in {render(x, Durations(check_in=None)) for x in lines}
     assert [c.label for c in app.speech.bubble.chips] == [
         "Still working",
         "Just browsing",

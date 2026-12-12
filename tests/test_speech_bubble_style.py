@@ -894,7 +894,9 @@ def test_every_catalogue_line_fits_and_stays_in_proportion(qt: QApplication) -> 
     # Moyena's body.
     body_h = CharacterRenderer().body_rect(102, 120).height()
     bubble = SpeechBubble(animate=False)
-    longest = Durations(check_in=117, session=173, snooze=59, quiet=479)
+    # The longest phrases: the measured time up to ``ELAPSED_LIMIT`` (rounded
+    # down to five minutes), the settings' bounds for the others.
+    longest = Durations(check_in=235, session=235, snooze=59, quiet=479)
     long_lines: list[str] = []
     for durations in (Durations(), longest):
         for line, replies, tone in _all_lines():
@@ -931,7 +933,7 @@ def test_every_catalogue_line_fits_and_stays_in_proportion(qt: QApplication) -> 
                 drawn = drawn.united(path.boundingRect())
             assert drawn.height() <= 1.5 * body_h, (text, drawn.height(), body_h)
             assert bubble.width() <= 440, text
-    # Three lines beside answers only for the longest durations ("2 hours 53
+    # Three lines beside answers only for the longest durations ("3 hours 55
     # minutes").
     assert all("hour" in x for x in long_lines), long_lines
     bubble.close()

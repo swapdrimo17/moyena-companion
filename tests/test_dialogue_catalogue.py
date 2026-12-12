@@ -14,6 +14,8 @@ from moyena.character.interactions import InteractionKind
 from moyena.dialogue.catalogue import (
     ACKNOWLEDGEMENTS,
     CATALOGUE,
+    ELAPSED_FIELDS,
+    ELAPSED_LIMIT,
     MAX_LABEL,
     MAX_LINE,
     REPLY_LABELS,
@@ -21,7 +23,9 @@ from moyena.dialogue.catalogue import (
     Line,
     LineChooser,
     duration_phrase,
+    elapsed_minutes,
     lead_in,
+    placeholders,
     plain_text,
     render,
 )
@@ -45,9 +49,9 @@ GROUPS: list[tuple[object, tuple[Line, ...]]] = [*CATALOGUE.items(), *ACKNOWLEDG
 # Rarer topics have fewer variants; every other topic and reply is a main one.
 SMALL = {Topic.CHECK_IN_RESUMED, Topic.BREAK_FATIGUE, Topic.BREAK_REMINDER}
 
-# The duration each topic or reply really has: the setting that just applied
-# (the check-in or break threshold) or the one the click just started
-# (remind me later, don't disturb). Everything else names no time.
+# The duration each topic or reply really has: the activity time measured
+# when the check-in or break offer shows, or the setting the click just
+# started (remind me later, don't disturb). Everything else names no time.
 PLACEHOLDERS: dict[object, set[str]] = {
     Topic.CHECK_IN_ACTIVE: {"minutes"},
     Topic.BREAK_SESSION: {"duration"},
@@ -55,10 +59,9 @@ PLACEHOLDERS: dict[object, set[str]] = {
     Reply.DONT_DISTURB: {"quiet"},
 }
 
-# The user setting behind each ``Durations`` field (``SpeechController.durations``).
+# The user setting behind each settings-based ``Durations`` field
+# (``SpeechController.durations``). ``check_in`` and ``session`` are measured.
 SETTING_OF = {
-    "check_in": "check_in_minutes",
-    "session": "break_reminder_minutes",
     "snooze": "remind_later_minutes",
     "quiet": "do_not_disturb_minutes",
 }
@@ -70,7 +73,18 @@ def _longest(setting: str) -> int:
     return max(range(int(lo), int(hi) + 1), key=lambda m: (len(duration_phrase(m)), m))
 
 
-LONGEST = Durations(**{field: _longest(key) for field, key in SETTING_OF.items()})
+def _longest_elapsed() -> int:
+    """The measured time with the longest phrase a line may say (the largest
+    of ties), over every second of a day."""
+    said = {elapsed_minutes(t, 0.0) for t in range(1, 24 * 3600, 7)}
+    return max((m for m in said if m is not None), key=lambda m: (len(duration_phrase(m)), m))
+
+
+LONGEST = Durations(
+    check_in=_longest_elapsed(),
+    session=_longest_elapsed(),
+    **{field: _longest(key) for field, key in SETTING_OF.items()},
+)
 SETTINGS = [Durations(), Durations(5, 15, 5, 10), Durations(120, 240, 60, 480), LONGEST]
 
 # Things Moyena cannot know. Computer activity is not proof of work, and
@@ -231,7 +245,7 @@ def test_wording_claims_nothing_moyena_cannot_know(key: object, line: Line) -> N
 
 
 @pytest.mark.parametrize(("key", "line"), [*ALL_LINES, *ALL_ACKS], ids=lambda x: str(x)[:40])
-def test_numbers_come_only_from_the_settings(key: object, line: Line) -> None:
+def test_numbers_come_only_through_placeholders(key: object, line: Line) -> None:
     assert not re.search(r"\d", line.text), line.text
     bare = re.sub(r"\{\w*\}", " ", line.text).lower()
     assert not re.search(NUMBER_WORDS, bare), line.text
@@ -242,7 +256,7 @@ def test_numbers_come_only_from_the_settings(key: object, line: Line) -> None:
     assert _fields(line.text) <= PLACEHOLDERS.get(key, set()), line.text
 
 
-def test_the_settings_fill_the_durations() -> None:
+def test_the_placeholders_fill_the_durations() -> None:
     for key, (name, field) in {
         Topic.CHECK_IN_ACTIVE: ("minutes", "check_in"),
         Topic.BREAK_SESSION: ("duration", "session"),
@@ -274,10 +288,12 @@ def test_the_settings_fill_the_durations() -> None:
     )
 
 
-def test_the_longest_settings_still_fit() -> None:
+def test_the_longest_durations_still_fit() -> None:
+    # The elapsed times are measured, rounded down to five minutes past an
+    # hour, and never said past ``ELAPSED_LIMIT``.
     assert LONGEST.values() == {
-        "minutes": "1 hour 59 minutes",
-        "duration": "3 hours 59 minutes",
+        "minutes": "3 hours 55 minutes",
+        "duration": "3 hours 55 minutes",
         "snooze": "59 minutes",
         "quiet": "7 hours 59 minutes",
     }
@@ -297,6 +313,58 @@ def test_lead_ins_are_how_the_line_starts(key: object, line: Line) -> None:
     assert line.lead == plain_text(line.lead)
     for durations in (Durations(), Durations(check_in=480, session=480, snooze=480, quiet=480)):
         assert lead_in(line, render(line, durations)) == line.lead
+
+
+def test_every_topic_with_an_elapsed_time_can_also_leave_it_out() -> None:
+    """When the measured time is uncertain the line names none, so a topic
+    with ``{minutes}`` or ``{duration}`` keeps at least two variants without
+    it (never the same one twice in a row)."""
+    named = {
+        key: [x for x in lines if placeholders(x.text) & ELAPSED_FIELDS] for key, lines in GROUPS
+    }
+    assert {k for k, v in named.items() if v} == {Topic.CHECK_IN_ACTIVE, Topic.BREAK_SESSION}
+    for topic in (Topic.CHECK_IN_ACTIVE, Topic.BREAK_SESSION):
+        lines = CATALOGUE[topic]
+        assert len(lines) - len(named[topic]) >= 2, topic
+        chooser = LineChooser(seed=11)
+        picks = [chooser.choose(topic, ELAPSED_FIELDS) for _ in range(60)]
+        assert all(not placeholders(x.text) & ELAPSED_FIELDS for x in picks)
+        assert all(a is not b for a, b in itertools.pairwise(picks))
+        # The time can be left out of the render too: nothing to fill in.
+        unsure = Durations(check_in=None, session=None)
+        assert all("{" not in render(x, unsure) for x in picks)
+        assert {x.text for x in picks} == {x.text for x in lines if x not in named[topic]}
+        # Sure of the time: any variant, with or without it.
+        assert {chooser.choose(topic).text for _ in range(200)} == {x.text for x in lines}
+
+
+def test_elapsed_minutes_round_down_and_stay_quiet_when_unsure() -> None:
+    m = 60.0
+    # Whole minutes below an hour, rounded down.
+    assert elapsed_minutes(25 * m, 25 * m) == 25
+    assert elapsed_minutes(30 * m + 59, 25 * m) == 30
+    assert elapsed_minutes(59 * m + 59.9, 25 * m) == 59
+    # From an hour on, down to five minutes.
+    assert elapsed_minutes(60 * m, 60 * m) == 60
+    assert elapsed_minutes(64 * m + 59, 60 * m) == 60
+    assert elapsed_minutes(87 * m, 60 * m) == 85
+    assert elapsed_minutes(90 * m + 1, 60 * m) == 90
+    assert elapsed_minutes(239 * m, 60 * m) == 235
+    assert elapsed_minutes(ELAPSED_LIMIT * m + 299, 60 * m) == ELAPSED_LIMIT
+    assert duration_phrase(elapsed_minutes(87 * m, 60 * m) or 0) == "1 hour 25 minutes"
+    # Never more than was measured.
+    for seconds in range(1500, ELAPSED_LIMIT * 60 + 1, 13):
+        said = elapsed_minutes(float(seconds), 1500.0)
+        assert said is not None and said * 60 <= seconds, seconds
+    # Uncertain: no session, less than the threshold, or too long to trust.
+    assert elapsed_minutes(None, 25 * m) is None
+    assert elapsed_minutes(0.0, 25 * m) is None
+    assert elapsed_minutes(0.0, 0.0) is None
+    assert elapsed_minutes(-5.0, 0.0) is None
+    assert elapsed_minutes(30.0, 0.0) is None  # under a minute
+    assert elapsed_minutes(24 * m + 59, 25 * m) is None
+    assert elapsed_minutes(ELAPSED_LIMIT * m + 300, 60 * m) is None
+    assert elapsed_minutes(8 * 60 * m, 60 * m) is None
 
 
 def test_some_lines_of_every_kind_have_a_lead_in() -> None:
