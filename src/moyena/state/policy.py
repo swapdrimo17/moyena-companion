@@ -425,7 +425,13 @@ class BehaviourPolicy:
     def _close(
         self, req: InteractionRequest, outcome: InteractionOutcome, now: float, why: str
     ) -> None:
-        self.interactions.record(req.id, outcome, now, why)
+        """The policy ends a request itself. One that was on screen (taken
+        down by ``withdrawals`` or ``forget_camera_data``) closes now for the
+        spacing: the character's later acknowledgement of it is ignored, the
+        request being finished already. One never shown starts no gap."""
+        closed = self.interactions.record(req.id, outcome, now, why)
+        if closed is not None:
+            self._track_bubble(closed, outcome, now)
         if req.kind is InteractionKind.GREET:
             self._greet_trigger = None
 
@@ -868,10 +874,12 @@ class BehaviourPolicy:
     #
     # The rule (break offers first, then check-ins, then greetings):
     # 1. A check-in or greeting waits until ``bubble_gap`` (plus WORDS_LINGER)
-    #    has passed since a bubble of another kind closed; while that bubble
-    #    is on screen the gap has not started. Measured from the close, not
-    #    from when it was shown, so the user always has the full gap free of
-    #    bubbles, however long the earlier one stayed up.
+    #    has passed since a shown bubble of another kind closed, however it
+    #    closed (the character reported it, or the policy withdrew it:
+    #    ``_close``); while that bubble is on screen the gap has not started.
+    #    Measured from the close, not from when it was shown, so the user
+    #    always has the full gap free of bubbles, however long the earlier
+    #    one stayed up. A request that was never shown starts no gap.
     # 2. A check-in or greeting never starts while a break offer is pending,
     #    due, or foreseeably due before the check-in or greeting could be
     #    over and the gap passed (a session about to reach ``session_limit``,

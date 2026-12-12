@@ -643,6 +643,59 @@ def test_the_greeting_gives_way_to_a_reminder_due_soon() -> None:
     assert found[0].timestamp - due < 10
 
 
+def test_a_check_in_withdrawn_by_the_camera_closes_for_the_spacing() -> None:
+    """The reported bug: a check-in on screen is withdrawn when the camera sees
+    the user leave. Its close counts for the gap, so the greeting on a return
+    400 s later is not lost to a bubble the policy thinks is still up."""
+    pol = BehaviourPolicy()
+    check = run(pol, 0.0, 26 * MIN)[0]
+    rid = show(pol, check, check.timestamp)
+    left = check.timestamp + 10
+    pol.set_camera_away(True)
+    pol.decide(human(left, presence="absent", activity="idle", psince=left))
+    assert pol.withdrawals(left) == [(rid, "user away (camera)")]
+    assert status(pol, rid) is OC.CANCELLED
+    assert not pol.acknowledge(rid, OC.CANCELLED, left + 1)  # the app's late word
+    assert pol.cooldowns(left + 1)["bubble_gap"] == GAP + 10 - 1
+    back = left + 400
+    run(pol, left + 10, back, presence="absent", activity="idle", psince=left)
+    pol.set_camera_away(False)
+    assert "bubble_gap" not in pol.cooldowns(back)
+    d = pol.decide(human(back, psince=back))
+    assert d.kind is DecisionKind.GREET
+
+
+def test_a_fatigue_offer_withdrawn_when_the_camera_ends_closes_for_the_spacing() -> None:
+    pol = BehaviourPolicy(PolicyConfig(check_in_after=14 * MIN))
+    since = 10 * MIN
+    offer = run(pol, 0.0, 12 * MIN, fatigue="elevated", fsince=since)[0]
+    assert offer.topic is Topic.BREAK_FATIGUE
+    rid = show(pol, offer, offer.timestamp)
+    off = offer.timestamp + 20
+    pol.forget_camera_data(off, human(off))
+    assert pol.withdrawals(off) == [(rid, "camera off")]
+    assert pol.cooldowns(off + 1)["bubble_gap"] == GAP + 10 - 1
+    # The check-in (due at 14:00) follows the gap after the withdrawal.
+    found = run(pol, off + 10, 30 * MIN)
+    assert [d.kind for d in found] == [DecisionKind.CHECK_IN]
+    assert off + 10 + GAP <= found[0].timestamp < off + 10 + GAP + 10
+
+
+@pytest.mark.parametrize("how", ["camera away", "camera off"])
+def test_a_request_never_shown_starts_no_gap(how: str) -> None:
+    pol = BehaviourPolicy()
+    if how == "camera away":
+        d = run(pol, 0.0, 26 * MIN)[0]  # a check-in, requested only
+        pol.set_camera_away(True)
+        pol.decide(human(d.timestamp + 10, presence="absent", psince=d.timestamp + 10))
+    else:
+        d = run(pol, 0.0, 12 * MIN, fatigue="elevated", fsince=10 * MIN)[0]
+        pol.forget_camera_data(d.timestamp + 10, human(d.timestamp + 10))
+    assert status(pol, d.request_id or 0) is OC.CANCELLED
+    assert pol.withdrawals(d.timestamp + 10) == []
+    assert "bubble_gap" not in pol.cooldowns(d.timestamp + 11)
+
+
 def test_same_kind_keeps_its_own_cooldown_and_a_zero_gap_turns_spacing_off() -> None:
     pol = BehaviourPolicy(PolicyConfig(bubble_gap=0.0))
     check = run(pol, 0.0, 26 * MIN)[0]
