@@ -146,3 +146,13 @@ def test_real_manifest_provenance_is_populated() -> None:
 def test_provenance_rules(overrides: dict[str, object], message: str) -> None:
     with pytest.raises(ManifestError, match=message):
         parse_manifest(entry(**overrides))
+
+
+def test_top_k_is_an_integer() -> None:
+    """llama-cpp-python passes top_k to a C int; 20.0 raises a ctypes TypeError."""
+    for m in load_manifest().values():
+        if "top_k" in m.sampling:
+            assert type(m.sampling["top_k"]) is int, m.id
+        for key, value in m.sampling.items():
+            if key != "top_k":
+                assert type(value) is float, (m.id, key)
