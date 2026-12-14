@@ -134,6 +134,41 @@ class PresenceEstimator:
     def reset(self) -> None:
         self._t = _Tracked("presence", PresenceState.UNKNOWN.value)
 
+    def forget_camera(self, ctx: Context) -> Estimate:
+        """The camera ended (``ctx`` has no camera). Whatever it said goes at
+        once, without the usual hold: a face in view no longer keeps the user
+        PRESENT, and only the camera can say ABSENT. Presence becomes what
+        keyboard and mouse input alone say now, with a categorical reason and
+        no evidence text; the next ``update`` carries on from there."""
+        old, v = self._t.state, self._verdict(ctx)
+        if self._t.since is None:  # never estimated: nothing to forget
+            return Estimate("presence", old, (), 0.0, Reliability.LOW, ctx.now, ctx.now)
+        t = _Tracked("presence", v.state)
+        if v.state != old:
+            t.since = ctx.now
+            t.reason = f"{old} -> {v.state} (camera off)"
+        else:
+            t.since = self._t.since
+            # Whatever reason it had may have been the camera's.
+            kept = self._t.reason
+            if kept is not None and not kept.endswith("(camera off)"):
+                kept = f"{old} (camera off)"
+            t.reason = kept
+        t.detail = t.reason  # categorical either way
+        self._t = t
+        return Estimate(
+            dimension="presence",
+            state=v.state,
+            evidence=(),
+            coverage=0.0,
+            reliability=v.reliability,
+            timestamp=ctx.now,
+            since=t.since,
+            abstain_reason="camera off" if v.abstain else None,
+            transition_reason=t.reason,
+            transition_detail=t.detail,
+        )
+
     def _verdict(self, ctx: Context) -> _Verdict:
         c = self.config
         idle = ctx.evidence.seconds_since_input

@@ -5,7 +5,10 @@ until it times out, closed with a click on its text, withdrawn by quiet mode
 or cut off by a drag is not an answer and is never recorded as one.
 
 In Phase 5C.1 feedback is session-only: its effects (``BehaviourPolicy.feedback``)
-last at most a bounded time and never change a setting. ``FeedbackSink`` is
+last at most a bounded time and never change a setting. "Skip" on a break
+offer means "not now", exactly like closing the offer with a click: both
+hold break offers for the same ``dismiss_snooze`` (an hour), and neither is
+a preference. ``FeedbackSink`` is
 the seam for Phase 6A memory; the default ``NullFeedbackSink`` keeps nothing.
 A record holds ids only (never words shown or typed), so a future sink cannot
 store text it was never given.
@@ -28,7 +31,7 @@ class Reply(Enum):
     DONT_DISTURB = "dont_disturb"
     TAKE_BREAK = "take_break"
     REMIND_LATER = "remind_later"
-    SKIP = "skip"
+    SKIP = "skip"  # "not now": the same snooze as closing the break offer
 
 
 # Which replies make sense for which kind of request. The policy refuses any

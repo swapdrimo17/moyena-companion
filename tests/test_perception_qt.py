@@ -18,9 +18,12 @@ from PySide6.QtCore import QCoreApplication
 
 from moyena.app import MoyenaApp, create_qt_app
 from moyena.config import PerceptionSettings
+from moyena.core.event_bus import EventBus
 from moyena.core.events import Awareness, CharacterState
-from moyena.interpretation.presence import Presence
+from moyena.core.lifecycle import Lifecycle
+from moyena.interpretation.presence import Presence, PresenceTracker
 from moyena.perception.camera import OpenOutcome
+from moyena.perception.engine import EngineStats
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
 from moyena.perception.macos_camera import CameraAuthorization
 from moyena.perception.schema import CameraState, LandmarkResult, ObservationStatus
@@ -250,6 +253,162 @@ def test_confirmed_absence_slows_the_model_and_a_face_restores_it(tmp_path: Path
         assert skipped() == before
     finally:
         rig.app.lifecycle.stop()
+
+
+def test_the_away_rate_and_the_policy_hold_follow_the_same_confirmed_absence(
+    tmp_path: Path,
+) -> None:
+    """Item 7 on the Fix A path: the confirmation that slows the model is the
+    one that holds proactive offers, and the first face result lifts both."""
+    rig = Rig(tmp_path, read_delay=0.04)
+    try:
+        face = True
+        rig.script = lambda _n: result(make_face()) if face else result()
+        rig.app.presence.absent_after = 1.0
+        policy = rig.app.state.engine.policy
+        rig.enable_and_wait_present()
+        face = False
+        pump(lambda: rig.app.presence.absence_confirmed)
+        rig.app.state.tick()  # no idle time here: the camera alone decides
+        assert policy._camera_away
+        assert rig.app.state.last is not None
+        assert rig.app.state.last.decision.reason == "user away (camera)"
+        face = True
+        pump(lambda: rig.observations[-1].status is ObservationStatus.VALID)
+        assert not rig.app.presence.absence_confirmed
+        assert not policy._camera_away  # lifted with that result, before any tick
+    finally:
+        rig.app.lifecycle.stop()
+
+
+class FakeEngine:
+    """Stands in for ``PerceptionEngine``: records what the controller tells it."""
+
+    isolation_failure: str | None = None
+    workers_finished = True
+    camera_released = True
+
+    def __init__(self) -> None:
+        self.absence: list[float | None] = []
+        self.stopped = False
+
+    def set_absence(self, confirmed_at: float | None) -> None:
+        self.absence.append(confirmed_at)
+
+    def stats(self) -> EngineStats:
+        return EngineStats(0, 0, 0, 0, 0)
+
+    def request_stop(self, on_finished: Callable[[], None] | None = None) -> None:
+        self.stopped = True
+        if on_finished is not None:
+            on_finished()
+
+    def finish_stop(self) -> bool:
+        return True
+
+
+class FakeSession:
+    """A controller with a fake engine, the real presence logic, and results
+    delivered by hand with their own timestamps (a fake clock)."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        create_qt_app([])
+        self.bus = EventBus()
+        self.lifecycle = Lifecycle(self.bus)
+        self.lifecycle.start()
+        self.presence = PresenceTracker(self.bus)
+        self.presence.attach()
+        self.controller = PerceptionController(
+            self.bus,
+            self.lifecycle,
+            PerceptionSettings(),
+            tmp_path / "unused.task",
+            camera_factory=FakeCamera,
+            extractor_factory=FakeExtractor,
+            absence_confirmed=lambda: self.presence.absence_confirmed,
+        )
+        self.engine = FakeEngine()
+        self.controller._engine = self.engine  # type: ignore[assignment]
+        self.controller._generation = 1
+        self.controller._set_camera_state(
+            CameraStateChanged(CameraState.DISABLED, CameraState.ACTIVE)
+        )
+        self.t = 100.0
+
+    def deliver(self, status: ObservationStatus, seconds: float = 0.1) -> None:
+        self.t += seconds
+        self.controller._post_observation(1, PerceptionObservation(status, self.t))
+        self.controller._deliver_observation()
+
+    def close(self) -> None:
+        self.controller._watchdog.stop()
+        self.presence.detach()
+        self.controller.shutdown()
+        self.lifecycle.stop()
+
+
+@pytest.fixture
+def session(tmp_path: Path) -> Iterator[FakeSession]:
+    s = FakeSession(tmp_path)
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+def test_slow_down_engages_on_confirmed_absence_only(session: FakeSession) -> None:
+    session.deliver(ObservationStatus.POOR_TRACKING)  # someone there
+    for _ in range(29):  # 2.9 s without a face: not yet confirmed
+        session.deliver(ObservationStatus.NO_FACE)
+    assert set(session.engine.absence) == {None}
+    for _ in range(3):  # 3.1 s
+        session.deliver(ObservationStatus.NO_FACE)
+    assert session.engine.absence[-1] == pytest.approx(session.t)  # confirmed: slow down
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        ObservationStatus.POOR_TRACKING,  # the first face result, of any quality
+        ObservationStatus.UNUSABLE_FRAME,  # no evidence: no confirmed absence either
+        ObservationStatus.CAMERA_OBSTRUCTED,
+    ],
+)
+def test_full_rate_returns_with_the_first_result_that_is_not_an_absence(
+    session: FakeSession, status: ObservationStatus
+) -> None:
+    for _ in range(40):
+        session.deliver(ObservationStatus.NO_FACE)
+    assert session.engine.absence[-1] is not None
+    session.deliver(status)
+    assert session.engine.absence[-1] is None
+
+
+@pytest.mark.parametrize(
+    "state", [CameraState.ISOLATION_UNAVAILABLE, CameraState.RECONNECTING, CameraState.UNAVAILABLE]
+)
+def test_slow_down_is_off_once_the_camera_stops_delivering(
+    session: FakeSession, state: CameraState
+) -> None:
+    for _ in range(40):
+        session.deliver(ObservationStatus.NO_FACE)
+    session.controller._post_observation(1, PerceptionObservation(ObservationStatus.NO_FACE, 999.0))
+    session.controller._deliver_camera_state((1, CameraStateChanged(CameraState.ACTIVE, state)))
+    assert session.engine.absence[-1] is None
+    assert not session.presence.absence_confirmed
+    assert session.controller._pending is None  # the result from before is dropped
+
+
+def test_slow_down_is_off_when_the_camera_is_turned_off(session: FakeSession) -> None:
+    for _ in range(40):
+        session.deliver(ObservationStatus.NO_FACE)
+    session.controller.set_enabled(True)
+    session.controller.set_enabled(False)  # the user turns the camera off
+    assert session.engine.stopped and not session.controller.running
+    assert not session.presence.absence_confirmed
+    calls = len(session.engine.absence)
+    session.deliver(ObservationStatus.NO_FACE)  # a late result from that session
+    assert len(session.engine.absence) == calls  # dropped: nothing is slowed any more
 
 
 def test_quit_releases_camera_and_joins_workers(rig: Rig) -> None:

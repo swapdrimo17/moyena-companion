@@ -190,6 +190,10 @@ class InteractionLedger:
             r for r in self._requests.values() if r.undelivered and (kind is None or r.kind is kind)
         ]
 
+    def displayed(self) -> list[InteractionRequest]:
+        """Requests on screen now: DISPLAYED and not yet ended."""
+        return [r for r in self._requests.values() if r.status is _O.DISPLAYED]
+
     @property
     def log(self) -> tuple[LedgerEntry, ...]:
         return tuple(self._log)

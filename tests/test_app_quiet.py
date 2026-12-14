@@ -1,7 +1,9 @@
 """App: turning quiet mode on withdraws a break offer on screen.
 
 Withdrawal is not the user saying "not now": the request ends CANCELLED and
-the dismissal snooze is not applied. A click on the offer still dismisses it.
+the dismissal snooze is not applied. A click on the offer still dismisses it,
+and "Skip" is the same "not now": both hold break offers for the same hour,
+for this session only, and neither touches a setting or the config file.
 """
 
 from __future__ import annotations
@@ -9,6 +11,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Iterator
+from inspect import signature
 from pathlib import Path
 
 import pytest
@@ -18,9 +21,13 @@ pytest.importorskip("PySide6.QtWidgets")
 
 from moyena.app import MoyenaApp, create_qt_app
 from moyena.character.interactions import InteractionKind, InteractionOutcome
+from moyena.character.state import CharacterModel
 from moyena.core.events import CharacterState
+from moyena.dialogue.feedback import Reply
 from moyena.state.events import BehaviourDecided
+from moyena.state.policy import ON_SCREEN, WORDS_LINGER, PolicyConfig
 from moyena.state.schema import BehaviourDecision, DecisionKind
+from moyena.ui import speech
 
 
 @pytest.fixture
@@ -82,3 +89,38 @@ def test_quiet_mode_keeps_direct_interaction_and_drops_the_arrival(app: MoyenaAp
     assert app.model.state is CharacterState.DRAGGING
     app.model.end_drag()
     assert app.model.state is CharacterState.IDLE
+
+
+@pytest.mark.parametrize("how", ["skip", "click"])
+def test_skip_and_a_click_are_the_same_not_now_and_change_no_preference(
+    app: MoyenaApp, how: str
+) -> None:
+    config_file = app.config_path
+    before = config_file.read_bytes() if config_file.exists() else None
+    settings = app.config
+    policy = app.state.engine.policy
+    policy_config = policy.config
+    rid = show_offer(app)
+    if how == "skip":
+        app.speech._on_reply(Reply.SKIP)
+        assert status(app, rid) is InteractionOutcome.ANSWERED
+    else:
+        app._on_click()
+        assert status(app, rid) is InteractionOutcome.DISMISSED
+    left = policy.cooldowns(time.monotonic())["dismissed"]
+    assert PolicyConfig().dismiss_snooze - 5 < left <= PolicyConfig().dismiss_snooze
+    # Not a preference: nothing saved, no setting or frequency changed.
+    assert app.config == settings
+    assert policy.config == policy_config
+    assert policy.config.frequency == "normal" and not policy.quiet
+    assert (config_file.read_bytes() if config_file.exists() else None) == before
+
+
+def test_the_spacing_allows_for_words_that_stay_up_after_a_bubble_ends() -> None:
+    """The policy counts the gap from WORDS_LINGER after a bubble ended, and
+    looks ahead ON_SCREEN for an offer: both must cover the bubble's times."""
+    assert speech.ACK_SECONDS <= WORDS_LINGER
+    assert speech.LINGER_MAX <= WORDS_LINGER
+    params = signature(CharacterModel).parameters
+    for name in ("suggestion_duration", "check_in_duration"):
+        assert params[name].default <= ON_SCREEN

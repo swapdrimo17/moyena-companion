@@ -513,11 +513,18 @@ class DaySimulation:
         if index != self.hour.index:
             self._close_hour()
             self.hour = Hour(index)
+        self.engine.on_camera_absence(self.tracker.absence_confirmed)
         out = self.engine.tick(t)
         self.hour.human_transitions += len(out.transitions)
         self.bus.publish(HumanStateUpdated(out))
+        self._withdraw(t)
         if out.decision.proactive:
             self.bus.publish(BehaviourDecided(out.decision))
+
+    def _withdraw(self, t: float) -> None:
+        """As the app does on ``OfferWithdrawn``: the offer ends CANCELLED."""
+        if self.policy.withdrawals(t) and self.model.withdraw_suggestion():
+            self.sync()
 
     def _close_hour(self) -> None:
         if self._ambient_since is not None:
@@ -556,11 +563,13 @@ class DaySimulation:
                 assert isinstance(payload, PerceptionObservation)
                 self.bus.publish(payload)
                 self.engine.on_observation(payload)
+                self.engine.on_camera_absence(self.tracker.absence_confirmed)
             elif kind == "camera":
                 assert isinstance(payload, CameraState)
                 self.bus.publish(CameraStateChanged(self.camera_state, payload))
-                self.engine.on_camera_state(payload)
+                self.engine.on_camera_state(payload, self.clock.now)
                 self.camera_state = payload
+                self._withdraw(self.clock.now)
         self._close_hour()
         self.reactions.detach()
         self.tracker.detach()

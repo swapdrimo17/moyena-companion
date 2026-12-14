@@ -49,7 +49,15 @@ from moyena.core.events import (
     PausedChanged,
     VisibilityChanged,
 )
-from moyena.dialogue.catalogue import REPLY_LABELS, Durations, LineChooser, lead_in, render
+from moyena.dialogue.catalogue import (
+    ELAPSED_FIELDS,
+    REPLY_LABELS,
+    Durations,
+    LineChooser,
+    elapsed_minutes,
+    lead_in,
+    render,
+)
 from moyena.dialogue.feedback import Reply
 from moyena.state.policy import BehaviourPolicy
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
@@ -175,11 +183,31 @@ class SpeechController(QObject):
         self.hide("quit")
         self.bubble.close()
 
-    def durations(self) -> Durations:
+    def elapsed(self, topic: Topic) -> int | None:
+        """How long the user has been active, in minutes, for a topic that
+        says so (a check-in after ``check_in_after``, a break offer after
+        ``session_limit``): the policy's own session measure now, as the
+        bubble shows, so a bubble held back by a cooldown, quiet time or a
+        pause still says the real time. None when the topic names no time or
+        the figure is uncertain (``elapsed_minutes`` has the rule); then the
+        line names none. Never logged."""
+        c = self._policy.config
+        threshold = {
+            Topic.CHECK_IN_ACTIVE: c.check_in_after,
+            Topic.BREAK_SESSION: c.session_limit,
+        }.get(topic)
+        if threshold is None:
+            return None
+        return elapsed_minutes(self._policy.session_seconds(self._clock()), threshold)
+
+    def durations(self, elapsed: int | None = None) -> Durations:
+        """The placeholders' minutes: the measured ``elapsed`` time for
+        ``{minutes}`` and ``{duration}`` (None: no line may name it), the
+        settings for ``{snooze}`` and ``{quiet}``."""
         c = self._policy.config
         return Durations(
-            check_in=c.check_in_after / 60.0,
-            session=c.session_limit / 60.0,
+            check_in=elapsed,
+            session=elapsed,
             snooze=c.remind_later / 60.0,
             quiet=c.do_not_disturb / 60.0,
         )
@@ -192,8 +220,10 @@ class SpeechController(QObject):
         topic = decision.topic or _DEFAULT_TOPIC.get(decision.kind)
         if topic is None:
             return
-        line = self.chooser.choose(topic)
-        text = render(line, self.durations())
+        elapsed = self.elapsed(topic)
+        # Unsure how long it has been: a line that names no time.
+        line = self.chooser.choose(topic, ELAPSED_FIELDS if elapsed is None else frozenset())
+        text = render(line, self.durations(elapsed))
         lead = lead_in(line, text)
         rid = decision.request_id
         replies = line.replies
