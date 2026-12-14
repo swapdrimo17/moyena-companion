@@ -19,6 +19,7 @@ _URL = re.compile(
 )
 _TIERS = ("A", "B")
 _SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty")
+_INT_SAMPLING_KEYS = frozenset({"top_k"})
 # Provenance a verified entry must carry, each with where it was read (see models.toml).
 PROVENANCE_FIELDS = (
     "publisher",
@@ -54,7 +55,7 @@ class ModelEntry:
     verified_source: str = ""
     base_model: str = ""
     notes: str = ""
-    sampling: dict[str, float] = field(default_factory=dict)
+    sampling: dict[str, float | int] = field(default_factory=dict)
     publisher: str = ""  # owner of the GGUF repository
     base_publisher: str = ""  # owner of the base model
     licence_id: str = ""  # the Hugging Face licence tag of the GGUF repository at `revision`
@@ -95,6 +96,23 @@ def _str(raw: dict[str, Any], key: str, where: str, *, required: bool = True) ->
     return value
 
 
+def _sampling(sampling_raw: object, where: str) -> dict[str, float | int]:
+    if not isinstance(sampling_raw, dict):
+        raise ManifestError(f"{where}: sampling must be a table")
+    sampling: dict[str, float | int] = {}
+    for key, value in sampling_raw.items():
+        if key not in _SAMPLING_KEYS or not isinstance(value, int | float):
+            raise ManifestError(f"{where}: bad sampling key {key!r}")
+        if key in _INT_SAMPLING_KEYS:
+            # llama.cpp's sampler takes top_k as a C int; a float raises a ctypes TypeError.
+            if isinstance(value, bool) or not float(value).is_integer():
+                raise ManifestError(f"{where}: {key} must be a whole number")
+            sampling[key] = int(value)
+        else:
+            sampling[key] = float(value)
+    return sampling
+
+
 def parse_entry(raw: dict[str, Any], index: int) -> ModelEntry:  # noqa: PLR0912 - flat checks
     where = f"model[{index}]"
     model_id = _str(raw, "id", where)
@@ -130,14 +148,7 @@ def parse_entry(raw: dict[str, Any], index: int) -> ModelEntry:  # noqa: PLR0912
         raise ManifestError(f"{where}: url does not match repo, revision and filename")
     if not filename.endswith(".gguf"):
         raise ManifestError(f"{where}: filename must be a .gguf file")
-    sampling_raw = raw.get("sampling", {})
-    if not isinstance(sampling_raw, dict):
-        raise ManifestError(f"{where}: sampling must be a table")
-    sampling: dict[str, float] = {}
-    for key, value in sampling_raw.items():
-        if key not in _SAMPLING_KEYS or not isinstance(value, int | float):
-            raise ManifestError(f"{where}: bad sampling key {key!r}")
-        sampling[key] = float(value)
+    sampling = _sampling(raw.get("sampling", {}), where)
     provenance = {key: _str(raw, key, where, required=verified) for key in PROVENANCE_FIELDS}
     if verified and provenance["publisher"] != repo.split("/")[0]:
         raise ManifestError(f"{where}: publisher must be the owner of repo {repo!r}")

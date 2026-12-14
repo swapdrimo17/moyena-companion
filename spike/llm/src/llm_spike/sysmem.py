@@ -45,6 +45,11 @@ _VM_STAT_COUNTS = {
 }
 
 
+def _is_darwin() -> bool:
+    """A call, not a literal comparison, so mypy checks both branches on every platform."""
+    return sys.platform == "darwin"
+
+
 def _sh(cmd: list[str], timeout: float = 10) -> str:
     try:
         return subprocess.run(
@@ -196,7 +201,7 @@ def _read(path: str) -> str:
 def pressure_and_swap() -> dict[str, Any]:
     """Cheap reading for the sampler: pressure level and swap in use."""
     out: dict[str, Any]
-    if sys.platform == "darwin":
+    if _is_darwin():
         out = {
             "pressure_level": parse_pressure_level(
                 _sh(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"])
@@ -215,7 +220,7 @@ def pressure_and_swap() -> dict[str, Any]:
 def snapshot() -> dict[str, Any]:
     """Full system memory reading for before/after comparisons."""
     out: dict[str, Any] = {"platform": sys.platform}
-    if sys.platform == "darwin":
+    if _is_darwin():
         mem = _sh(["sysctl", "-n", "hw.memsize"]).strip()
         if mem.isdigit():
             out["ram_mb"] = round(int(mem) / MB, 1)
@@ -291,7 +296,7 @@ def _darwin_rusage(pid: int) -> dict[str, float]:
 
 def process_memory(pid: int) -> dict[str, float]:
     """Memory of one process (the child). Empty if it has exited."""
-    if sys.platform == "darwin":
+    if _is_darwin():
         out = _darwin_rusage(pid)
         if not out:
             rss = _sh(["ps", "-o", "rss=", "-p", str(pid)]).strip()

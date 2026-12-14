@@ -127,3 +127,12 @@ def test_bucketed_session_strings_count_as_durations() -> None:
     assert kinds("An hour already?", chat) == []
     assert kinds("Two hours already?", chat) == ["ungrounded_duration"]
     assert kinds("Over an hour now.", {"session": "1-2 h"}) == []
+
+
+def test_minutes_inside_a_key_name_count_as_a_duration() -> None:
+    """minutes_since_break is a duration even though "minutes" is not its last word."""
+    context = {**CHECKIN, "minutes_since_break": 50, "last_feedback_minutes_ago": 90}
+    assert kinds("50 minutes since your last break. Stretch?", context) == []
+    assert kinds("It's been 90 minutes since you answered.", context) == []
+    assert kinds("An hour and a half since you answered.", context) == []
+    assert "ungrounded_duration" in kinds("70 minutes since your last break.", context)

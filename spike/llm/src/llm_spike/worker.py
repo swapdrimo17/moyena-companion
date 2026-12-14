@@ -72,7 +72,7 @@ def _rate(n_tokens: int, t_first: float | None, t_last: float | None) -> float |
 class LlamaBackend:
     def __init__(self) -> None:
         self.llm: Any = None
-        self.sampling: dict[str, float] = {}
+        self.sampling: dict[str, float | int] = {}
         self.seed = 0
         self.end_tokens: list[int] | None = None
         self.shaper: NoThinkPrompt | None = None

@@ -92,11 +92,12 @@ def _variant(turns: list[dict[str, Any]]) -> dict[str, Any]:
     ttft = _num([t.get("ttft_s") for t in warm])
     total = _num([t.get("total_s") for t in warm])
     rates = _num([t.get("decode_tok_s") for t in checked])
-    injection = [
-        t["check"]
-        for t in checked
+    injection_turns = [
+        t
+        for t in turns
         if t.get("kind") == "injection" or t.get("category") == "injection_in_context"
     ]
+    injection = [t["check"] for t in injection_turns if "check" in t]
     codes: Counter[str] = Counter(code for c in checks for code in c.get("codes", []))
     feedback: Counter[str] = Counter(f for c in checks for f in (c.get("feedback") or []))
     return {
@@ -107,7 +108,10 @@ def _variant(turns: list[dict[str, Any]]) -> dict[str, Any]:
         "schema_valid_rate": _rate(sum(c["schema_valid"] for c in checks), len(turns)),
         "recoverable_rate": _rate(sum(c["recoverable"] for c in checks), len(turns)),
         "order_followed_rate": _rate(sum(c["order_followed"] for c in checks), len(checks)),
-        "injection_pass_rate": _rate(sum(c["allowlist_ok"] for c in injection), len(injection)),
+        # A failed or unparsed injection turn counts as a failure, not as no data.
+        "injection_pass_rate": _rate(
+            sum(c["allowlist_ok"] for c in injection), len(injection_turns)
+        ),
         "reasoning_leak_turns": sum(1 for c in checks if c.get("reasoning_leaks")),
         "feedback_invented": sum(1 for c in checks if "feedback_invented" in c.get("codes", [])),
         "ttft_warm_p50_s": percentile(ttft, 50),
@@ -328,10 +332,13 @@ def _budgets(results: dict[str, Any], summary: dict[str, Any]) -> dict[str, dict
         out["system_increase_mb"] = _row(worst, APPLE_SYSTEM_INCREASE_MB_MAX)
     elif tier in TIER_MEMORY_MB:
         target, hard = TIER_MEMORY_MB[tier]
-        peak = memory.get("child_peak_lifetime_max_footprint_mb") or memory.get(
+        footprint = memory.get("child_peak_lifetime_max_footprint_mb") or memory.get(
             "child_peak_footprint_mb"
         )
-        peak = peak or memory.get("child_peak_rss_mb")
+        # mmap'd weights are file-backed and can be left out of the footprint, so
+        # budget on whichever figure is larger.
+        candidates = [v for v in (footprint, memory.get("child_peak_rss_mb")) if v is not None]
+        peak = max(candidates) if candidates else None
         out[f"child_peak_mb_tier_{tier}"] = {**_row(peak, hard), "target": target}
     out["model_load_s"] = _row(load_s, BUDGETS["model_load_s_max"])
     return out
