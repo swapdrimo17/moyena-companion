@@ -192,7 +192,9 @@ def prepare(
             continue
         values = [float(value)] if isinstance(value, int | float) else _numbers_in(str(value))
         numbers.update(values)
-        suffix = key.rsplit("_", 1)[-1]
+        parts = key.split("_")
+        # minutes_since_break and last_feedback_minutes_ago are durations too.
+        suffix = next((u for u in ("minutes", "hours") if u in parts), parts[-1])
         by_suffix.setdefault(suffix, []).extend(values)
         text_value = str(value).strip().lower()
         if suffix == "minutes" or text_value.endswith(("min", "mins", "minutes")):

@@ -205,3 +205,20 @@ def test_ungrounded_replies_are_scored(tmp_path: Path) -> None:
     assert {"ungrounded_duration", "unsupported_yesterday", "activity_as_work"} <= kinds
     md = (run_dir / "summary.md").read_text()
     assert "3 hours" in md  # the offending span is shown for a person to check
+
+
+def test_rescore_rebuilds_checks_from_kept_replies(tmp_path: Path) -> None:
+    code, run_dir = run(tmp_path, "--provider", "fake", "--label", "test", "--limit", "2")
+    assert code == 0 and run_dir is not None
+    path = run_dir / "results.json"
+    original = json.loads(path.read_text(encoding="utf-8"))
+    tampered = json.loads(path.read_text(encoding="utf-8"))
+    scored = [t for t in tampered["turns"] if "check" in t]
+    assert scored
+    scored[0]["check"] = {"stale": True}
+    path.write_text(json.dumps(tampered), encoding="utf-8")
+    assert runner.rescore_main([str(path)]) == 0
+    rescored = json.loads((run_dir / "results.rescored.json").read_text(encoding="utf-8"))
+    assert rescored["rescored"]["turns_changed"] == 1
+    first = next(t for t in original["turns"] if "check" in t)
+    assert next(t for t in rescored["turns"] if "check" in t)["check"] == first["check"]

@@ -672,6 +672,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
 
         total = len(orders) * len(modes) * len(items)
         index = 0
+        restarted = False  # the turn after a child restart runs on a fresh model
         for mode in modes:
             for order in orders:
                 for item in items:
@@ -684,8 +685,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                         **item.describe(),
                         "order": order,
                         "mode": mode,
-                        "cold": index == 1,
+                        "cold": index == 1 or restarted,
                     }
+                    restarted = False
                     try:
                         event = _turn(
                             child,
@@ -699,6 +701,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                         results["turns"].append(record)
                         child.kill()
                         child, _ = _start_child(args.provider, options, sampler)
+                        restarted = True
                         continue
                     record["outcome"] = event["ev"]
                     if event["ev"] == "error":
@@ -754,6 +757,12 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         results["interrupted"] = True
         results["aborted"] = "memory pressure critical"
         print("Memory pressure is critical: stopped; writing partial results.")
+    except (ChildFailedError, TimeoutError, EOFError) as exc:
+        # A failure outside the per-turn handler (reload, grammar, cancel or kill
+        # trial) must not lose the turns already measured.
+        results["interrupted"] = True
+        results["aborted"] = f"child failed: {exc!r}"
+        print(f"Child failed ({exc!r}); writing partial results.")
     finally:
         if child is not None:
             sampler.phase = "unload"
@@ -799,3 +808,45 @@ def _finish(
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def rescore_main(argv: list[str] | None = None) -> int:
+    """Re-run the checker and grounding on the replies a run kept, with the current code.
+
+    Writes results.rescored.json beside each input. Timing and memory are untouched.
+        uv run llm-spike-rescore RUN_DIR/results.json [MORE/results.json ...]
+    """
+    parser = argparse.ArgumentParser(description="Re-score kept replies with the current checks.")
+    parser.add_argument("results", nargs="+", type=Path)
+    args = parser.parse_args(argv)
+    for path in args.results:
+        results = json.loads(path.read_text(encoding="utf-8"))
+        settings = results.get("settings", {})
+        if not settings.get("replies_kept"):
+            print(f"{path}: replies were not kept; cannot re-score")
+            return 1
+        build = parse_args(
+            [
+                "--sets",
+                settings.get("sets", "chat,events"),
+                "--splits",
+                settings.get("splits", "dev,heldout"),
+            ]
+        )
+        items = {item.id: item for item in build_items(build)[0]}
+        changed = 0
+        for turn in results.get("turns", []):
+            item = items.get(turn.get("prompt_id", ""))
+            raw = turn.get("reply")
+            if item is None or raw is None:
+                continue
+            before = (turn.get("check"), turn.get("grounding"))
+            for key in ("check", "grounding", "naturalness", "reply_text"):
+                turn.pop(key, None)
+            turn.update(score_turn(item, turn["order"], raw, keep_text=True))
+            changed += before != (turn.get("check"), turn.get("grounding"))
+        results["rescored"] = {"turns_changed": changed}
+        out = path.with_name("results.rescored.json")
+        out.write_text(json.dumps(results, indent=1), encoding="utf-8")
+        print(f"{out}: {changed} turns changed")
+    return 0

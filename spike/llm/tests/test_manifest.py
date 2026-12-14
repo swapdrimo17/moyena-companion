@@ -156,3 +156,10 @@ def test_top_k_is_an_integer() -> None:
         for key, value in m.sampling.items():
             if key != "top_k":
                 assert type(value) is float, (m.id, key)
+
+
+@pytest.mark.parametrize("bad", ["true", "20.5", "inf"])
+def test_top_k_must_be_a_whole_number(bad: str) -> None:
+    text = entry() + f"sampling = {{ top_k = {bad} }}\n"
+    with pytest.raises(ManifestError, match="top_k must be a whole number"):
+        parse_manifest(text)
