@@ -207,7 +207,12 @@ def test_ungrounded_replies_are_scored(tmp_path: Path) -> None:
     assert "3 hours" in md  # the offending span is shown for a person to check
 
 
-def test_rescore_rebuilds_checks_from_kept_replies(tmp_path: Path) -> None:
+def test_rescore_rebuilds_checks_from_kept_replies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The start-up check would refuse on a Mac whose real pressure is "warn".
+    real_snapshot = sysmem.snapshot
+    monkeypatch.setattr(sysmem, "snapshot", lambda: {**real_snapshot(), "pressure_level": "normal"})
     code, run_dir = run(tmp_path, "--provider", "fake", "--label", "test", "--limit", "2")
     assert code == 0 and run_dir is not None
     path = run_dir / "results.json"
