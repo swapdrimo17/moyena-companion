@@ -602,3 +602,20 @@ def test_recovery_after_unload_is_none_when_unmeasured() -> None:
     data = results()
     data["unload"] = {"how": "kill", "recovery_window": {"start_t": 0.0, "end_t": 9.0}}
     assert summarise(data)["recovery"]["recover_s"] is None
+
+
+def test_run_level_latency_swap_growth_and_pressure_time_are_named() -> None:
+    s = summarise(results())
+    # Warm turns only (the cold first turn is left out), every variant together.
+    assert s["totals"]["total_warm_p50_s"] == pytest.approx(1.5)
+    assert s["totals"]["total_warm_p95_s"] == pytest.approx(2.1)
+    m = s["memory"]
+    assert m["swap_used_max_increase_mb"] == 200.0  # 6200 at most, 6000 before the load
+    # Too few timed samples for pressure time: the keys are there, and None.
+    for key in ("longest_critical_s", "seconds_at_warn", "seconds_at_critical"):
+        assert key in m and m[key] is None
+    md = render_markdown([s])
+    assert "| Total p50 / p95 s |" in md and "| 1.5 / 2.1 |" in md
+    data = results()
+    data["memory"]["baseline"].pop("swap_used_mb")
+    assert summarise(data)["memory"]["swap_used_max_increase_mb"] is None

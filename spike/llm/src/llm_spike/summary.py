@@ -348,6 +348,11 @@ def _memory(results: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0912 - flat
     swaps = _num([row.get("swap_used_mb") for row in timeline])
     if swaps:
         out["swap_used_max_mb"] = max(swaps)
+    # Swap growth: the most swap in use during the run over the pre-load figure.
+    base_swap = _first(_num([memory.get("baseline", {}).get("swap_used_mb")]))
+    out["swap_used_max_increase_mb"] = (
+        round(max(swaps) - base_swap, 1) if swaps and base_swap is not None else None
+    )
     levels = [row.get("pressure_level") for row in timeline if row.get("pressure_level")]
     if levels:
         out["pressure_max"] = max(levels, key=lambda lv: PRESSURE_RANK.get(lv, -1))
@@ -500,6 +505,11 @@ def model_memory(results: dict[str, Any]) -> dict[str, Any]:
     out["min_free_pct"] = min(free) if free else None
     out["max_free_pct_drop"] = (
         round(base_free - min(free), 1) if free and base_free is not None else None
+    )
+    out.update(
+        dict.fromkeys(
+            ("longest_critical_s", "seconds_at_warn", "seconds_at_critical", "seconds_unknown")
+        )
     )
     out.update(pressure_time(rows))
     terms: dict[str, float] = {}
@@ -850,6 +860,8 @@ def summarise(results: dict[str, Any], *, gold_fn_rate: float | None = None) -> 
     checks = [t["check"] for t in turns if "check" in t]
     grammar_checks = [t["check"] for t in turns if "check" in t and t.get("mode") == "grammar"]
     grammar_turns = [t for t in turns if t.get("mode") == "grammar"]
+    # Whole-response latency (send to last token) over every warm turn, all variants.
+    warm_total = _num([t.get("total_s") for t in turns if "check" in t and not t.get("cold")])
     info = results.get("load", {}).get("info", {})
     thinking = dict(info.get("thinking", {}))
     thinking["turn_methods"] = dict(Counter(t.get("thinking_method") or "-" for t in turns))
@@ -909,6 +921,8 @@ def summarise(results: dict[str, Any], *, gold_fn_rate: float | None = None) -> 
             "schema_valid_rate_grammar": _rate(
                 sum(c["schema_valid"] for c in grammar_checks), len(grammar_turns)
             ),
+            "total_warm_p50_s": percentile(warm_total, 50),
+            "total_warm_p95_s": percentile(warm_total, 95),
         },
         "grounding": _grounding(turns),
         "display": _display(turns),
@@ -1048,11 +1062,11 @@ def _per_model(full: list[dict[str, Any]]) -> list[str]:
     lines = [
         "## 3. Per-model results",
         "",
-        "| Run | Load s | Cold 1st token s | TTFT p50 / p95 s | tok/s "
+        "| Run | Load s | Cold 1st token s | TTFT p50 / p95 s | Total p50 / p95 s | tok/s "
         "| Chat valid (grammar / prompt) "
         "| Proactive valid (grammar / prompt) | Leaks | Buttons invented (grammar / all) "
         "| Grounding dev / held-out | Injection pass | Peak model MB | UI tick max ms |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for s in full:
         b = s["budgets"]
@@ -1075,6 +1089,8 @@ def _per_model(full: list[dict[str, Any]]) -> list[str]:
             f"| {_fmt(b.get('cold_first_token_s', {}).get('value'))} "
             f"| {_fmt(b.get('ttft_warm_p50_s', {}).get('value'))} / "
             f"{_fmt(b.get('ttft_warm_p95_s', {}).get('value'))} "
+            f"| {_fmt(s['totals'].get('total_warm_p50_s'))} / "
+            f"{_fmt(s['totals'].get('total_warm_p95_s'))} "
             f"| {_fmt(b.get('decode_tok_s', {}).get('value'))} "
             f"| {valid('chat', 'grammar')} / {valid('chat', 'prompt')} "
             f"| {valid('proactive', 'grammar')} / {valid('proactive', 'prompt')} "
@@ -1408,6 +1424,10 @@ def _model_memory_md(mem: dict[str, Any]) -> list[str]:
         f"{_fmt(mem.get('longest_critical_s'))} s; {_fmt(mem.get('seconds_at_warn'))} s at warn, "
         f"{_fmt(mem.get('seconds_at_critical'))} s at critical, "
         f"{_fmt(mem.get('seconds_unknown'))} s unknown; sampled at {_fmt(mem.get('sample_hz'))} Hz",
+        f"- Swap: growth {_fmt(mem.get('swap_used_max_increase_mb'))} MB at most over the "
+        f"pre-load figure (peak {_fmt(mem.get('swap_used_max_mb'))} MB in use); after the "
+        f"load {_fmt(mem.get('load_delta_swap_used_mb'))} MB, at the end "
+        f"{_fmt(mem.get('run_delta_swap_used_mb'))} MB",
     ]
 
 
