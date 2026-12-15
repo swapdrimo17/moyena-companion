@@ -425,3 +425,17 @@ def test_pressure_time_ignores_sampler_gaps() -> None:
     assert out["longest_critical_s"] == pytest.approx(1.2)  # 1.0 s cap + 0.2 s
     assert out["seconds_unknown"] == pytest.approx(0.2)
     assert pressure_time(rows[:1]) == {}
+
+
+def test_backend_and_threads_in_settings() -> None:
+    s = summarise(results(settings={"gpu_layers": 0, "threads": 4}))
+    # Older results have only gpu_layers: the backend is derived from it.
+    assert s["settings"]["backend"] == "cpu" and s["settings"]["n_gpu_layers"] == 0
+    assert s["settings"]["threads"] == 4 and s["settings"]["threads_batch"] is None
+    assert "backend **cpu** (n_gpu_layers 0); threads 4, batch threads default" in (
+        render_markdown([s])
+    )
+    s = summarise(results(settings={"n_gpu_layers": -1, "backend": "metal"}))
+    assert s["settings"]["backend"] == "metal"
+    unknown = summarise(results())["settings"]
+    assert unknown["backend"] is None and unknown["n_gpu_layers"] is None

@@ -358,6 +358,28 @@ def test_llama_kwargs_pass_only_given_settings() -> None:
         llama_kwargs({**base, "type_v": "q5_9"}, types)
 
 
+def test_llama_kwargs_pass_thread_counts_through() -> None:
+    from llm_spike.worker import BackendError, llama_kwargs  # noqa: PLC0415
+
+    types = {"f16": 1, "q8_0": 8, "q4_0": 2}
+    base = {"model_path": "m.gguf", "n_ctx": 2048, "n_gpu_layers": 0}
+    out = llama_kwargs({**base, "n_threads": "4", "n_threads_batch": 8}, types)
+    assert out["n_threads"] == 4 and out["n_threads_batch"] == 8 and out["n_gpu_layers"] == 0
+    # Not given (None): llama.cpp picks its own.
+    out = llama_kwargs({**base, "n_threads": None, "n_threads_batch": None}, types)
+    assert "n_threads" not in out and "n_threads_batch" not in out
+    for key in ("n_threads", "n_threads_batch"):
+        with pytest.raises(BackendError):
+            llama_kwargs({**base, key: 0}, types)
+
+
+def test_backend_label() -> None:
+    from llm_spike.worker import backend_label  # noqa: PLC0415
+
+    assert backend_label(0) == "cpu"
+    assert backend_label(-1) == "metal" and backend_label(99) == "metal"
+
+
 class _Replies:
     """A ChildLike that answers `unload` with a fixed event."""
 

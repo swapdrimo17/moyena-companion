@@ -75,6 +75,7 @@ from llm_spike.validator import Verdict, validate
 from llm_spike.worker import (
     FAKE_SCRIPTS,
     KV_TYPES,
+    backend_label,
     build_event_request,
     build_request,
     worker_main,
@@ -594,6 +595,40 @@ def _resolve_model(  # noqa: PLR0911 - one refusal per check
     return desc, {"model_path": str(path), "sampling": entry.sampling}, None
 
 
+def thread_count(text: str, cpu_count: int | None = None) -> int:
+    """`--threads` and `--threads-batch`: a whole number from 1 to the machine's CPU count."""
+    limit = cpu_count if cpu_count is not None else os.cpu_count()
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a whole number: {text!r}") from None
+    if value < 1 or (limit is not None and value > limit):
+        raise argparse.ArgumentTypeError(f"must be between 1 and {limit} (the CPU count)")
+    return value
+
+
+def _add_backend_args(p: argparse.ArgumentParser) -> None:
+    """Where llama.cpp runs: Metal or CPU-only, and with how many threads."""
+    p.add_argument(
+        "--gpu-layers",
+        type=int,
+        default=None,
+        help="layers offloaded to Metal; 0 runs CPU-only (default: all on macOS, 0 else)",
+    )
+    p.add_argument(
+        "--threads",
+        type=thread_count,
+        default=None,
+        help="llama.cpp threads for generation, 1 to the CPU count (default: llama.cpp's)",
+    )
+    p.add_argument(
+        "--threads-batch",
+        type=thread_count,
+        default=None,
+        help="llama.cpp threads for prompt processing, 1 to the CPU count (default: llama.cpp's)",
+    )
+
+
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Phase 5C.0 measurement runner (see README.md).")
     p.add_argument("--provider", choices=("llama", "apple", "fake"), default="llama")
@@ -652,7 +687,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="run although the pressure level cannot be read (no watchdog protection): "
         "off macOS, or when the kernel stops answering",
     )
-    p.add_argument("--gpu-layers", type=int, default=None, help="default: all on macOS, 0 else")
+    _add_backend_args(p)
     p.add_argument(
         "--thinking",
         choices=("off", "template_default"),
@@ -1014,6 +1049,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         "type_v": args.kv_type,
         "metal_residency": args.metal_residency,
         "n_gpu_layers": gpu_layers,
+        "n_threads": args.threads,
+        "n_threads_batch": args.threads_batch,
         "seed": args.seed,
         "thinking": args.thinking,
         "fake_token_delay": args.fake_token_delay,
@@ -1054,6 +1091,10 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             "metal_residency": args.metal_residency,
             "watchdog_grace_s": args.watchdog_grace_s,
             "gpu_layers": gpu_layers,
+            "n_gpu_layers": gpu_layers,
+            "backend": backend_label(gpu_layers),
+            "threads": args.threads,
+            "threads_batch": args.threads_batch,
             "seed": args.seed,
             "thinking": args.thinking,
             "sampling": (load_options or {}).get("sampling", {}),
@@ -1085,6 +1126,10 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
     if refusals:
         return _refused(results, refusals, out_dir, t_start)
     print(f"Model {model['name']} via {args.provider}; label {args.label}; camera {args.camera}")
+    print(
+        f"Backend {backend_label(gpu_layers)} (n_gpu_layers {gpu_layers}); threads "
+        f"{args.threads or 'default'}, batch threads {args.threads_batch or 'default'}"
+    )
     print(f"Memory before: {_mem_line(baseline)}")
 
     sampler = Sampler()

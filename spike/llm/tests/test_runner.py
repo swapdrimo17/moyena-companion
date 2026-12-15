@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import threading
@@ -857,3 +858,78 @@ def test_idle_gap_records_gguf_residency_before_the_turn(
         child.close()
     assert out[0]["gguf_resident_before"] == {"pct": 25.0, "mb": 0.2}
     assert out[0]["outcome"] == "done"
+
+
+# --- CPU-only options ----------------------------------------------------------------
+
+
+def test_thread_flags_are_validated() -> None:
+    assert runner.thread_count("4", cpu_count=8) == 4
+    assert runner.thread_count("8", cpu_count=8) == 8
+    for bad in ("0", "-1", "9", "four", "2.5"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            runner.thread_count(bad, cpu_count=8)
+    args = runner.parse_args(["--threads", "1", "--threads-batch", "1"])
+    assert args.threads == 1 and args.threads_batch == 1
+    defaults = runner.parse_args([])
+    assert defaults.threads is None and defaults.threads_batch is None
+    too_many = str((os.cpu_count() or 1) + 1)
+    for flag in ("--threads", "--threads-batch"):
+        with pytest.raises(SystemExit):
+            runner.parse_args([flag, too_many])
+        with pytest.raises(SystemExit):
+            runner.parse_args([flag, "0"])
+
+
+def test_cpu_only_settings_reach_the_child_and_the_summary(tmp_path: Path) -> None:
+    code, run_dir = run(
+        tmp_path,
+        "--provider",
+        "fake",
+        "--limit",
+        "1",
+        "--force",
+        "--gpu-layers",
+        "0",
+        "--threads",
+        "1",
+        "--threads-batch",
+        "1",
+        *ONE_VARIANT,
+    )
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    settings = data["settings"]
+    assert settings["backend"] == "cpu" and settings["n_gpu_layers"] == 0
+    assert settings["threads"] == 1 and settings["threads_batch"] == 1
+    # The child got them as llama.cpp options and reports them back.
+    info = data["load"]["info"]
+    assert info["settings"]["n_threads"] == 1 and info["settings"]["n_threads_batch"] == 1
+    assert info["backend"] == "cpu" and info["n_gpu_layers"] == 0
+    summary = data["summary"]
+    assert summary["settings"]["backend"] == "cpu"
+    assert summary["settings"]["threads"] == 1 and summary["settings"]["threads_batch"] == 1
+    assert summary["runtime"]["n_threads"] == 1 and summary["runtime"]["backend"] == "cpu"
+    md = (run_dir / "summary.md").read_text()
+    assert "backend **cpu** (n_gpu_layers 0); threads 1, batch threads 1" in md
+
+
+def test_metal_is_the_backend_with_offloaded_layers(tmp_path: Path) -> None:
+    code, run_dir = run(
+        tmp_path,
+        "--provider",
+        "fake",
+        "--limit",
+        "1",
+        "--force",
+        "--gpu-layers",
+        "-1",
+        *ONE_VARIANT,
+    )
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    assert data["settings"]["backend"] == "metal"
+    assert data["settings"]["threads"] is None and data["settings"]["threads_batch"] is None
+    assert "threads" not in str(data["load"]["info"]["settings"])
+    md = (run_dir / "summary.md").read_text()
+    assert "backend **metal** (n_gpu_layers -1); threads default, batch threads default" in md

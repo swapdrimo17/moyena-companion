@@ -66,7 +66,23 @@ class Backend(Protocol):
 # Optional llama.cpp load settings the parent may pass (memory experiments, lifecycle.py).
 # KV cache types by name, so the parent never needs the runtime's enum values.
 KV_TYPES = ("f16", "q8_0", "q4_0")
-LLAMA_OPTIONAL = ("n_batch", "n_ubatch", "flash_attn", "use_mmap", "use_mlock", "type_k", "type_v")
+LLAMA_OPTIONAL = (
+    "n_batch",
+    "n_ubatch",
+    "flash_attn",
+    "use_mmap",
+    "use_mlock",
+    "type_k",
+    "type_v",
+    "n_threads",
+    "n_threads_batch",
+)
+THREAD_OPTIONS = ("n_threads", "n_threads_batch")
+
+
+def backend_label(n_gpu_layers: int) -> str:
+    """ "cpu" when no layer is offloaded to the GPU, else "metal"."""
+    return "cpu" if int(n_gpu_layers) == 0 else "metal"
 
 
 def llama_kwargs(options: dict[str, Any], ggml_types: dict[str, int]) -> dict[str, Any]:
@@ -86,6 +102,10 @@ def llama_kwargs(options: dict[str, Any], ggml_types: dict[str, int]) -> dict[st
             kwargs[key] = ggml_types[value]
         elif key in ("flash_attn", "use_mmap", "use_mlock"):
             kwargs[key] = bool(value)
+        elif key in THREAD_OPTIONS:
+            if int(value) < 1:
+                raise BackendError("bad_option", f"{key} must be at least 1")
+            kwargs[key] = int(value)
         else:
             kwargs[key] = int(value)
     return kwargs
@@ -140,6 +160,11 @@ class LlamaBackend:
             "gpu_offload_supported": bool(llama_cpp.llama_supports_gpu_offload()),
             "n_ctx": self.llm.n_ctx(),
             "settings": {k: options[k] for k in LLAMA_OPTIONAL if options.get(k) is not None},
+            "n_gpu_layers": kwargs["n_gpu_layers"],
+            "backend": backend_label(kwargs["n_gpu_layers"]),
+            # What the runtime uses (its own default when the option was not given).
+            "n_threads": getattr(self.llm, "n_threads", None),
+            "n_threads_batch": getattr(self.llm, "n_threads_batch", None),
             "metal_residency": os.environ.get("GGML_METAL_NO_RESIDENCY") != "1",
             "architecture": meta.get("general.architecture", ""),
             "has_chat_template": "tokenizer.chat_template" in meta,
@@ -449,9 +474,15 @@ class FakeBackend:
                 self.ballast[offset] = 1  # touch every page so it counts
         time.sleep(float(options.get("fake_load_s", 0.05)))
         self.loaded = True
+        n_gpu_layers = int(options.get("n_gpu_layers", 0))
         return {
             "runtime": "fake",
             "runtime_version": "0",
+            "settings": {k: options[k] for k in LLAMA_OPTIONAL if options.get(k) is not None},
+            "n_gpu_layers": n_gpu_layers,
+            "backend": backend_label(n_gpu_layers),
+            "n_threads": options.get("n_threads"),
+            "n_threads_batch": options.get("n_threads_batch"),
             "thinking": {"mode": "off", "method": "not_applicable", "prompt_tail": ""},
         }
 

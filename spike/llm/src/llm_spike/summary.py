@@ -658,6 +658,29 @@ def _acceptance(display: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
+_SETTINGS = ("smoke", "sets", "splits", "modes", "orders", "thinking", "sampling")
+_BACKEND_SETTINGS = ("backend", "n_gpu_layers", "threads", "threads_batch")
+
+
+def _settings(settings: dict[str, Any]) -> dict[str, Any]:
+    """The run's settings for the report, with the backend (cpu or metal) and threads.
+    Older results have only `gpu_layers`: the backend is derived from it."""
+    out = {k: settings.get(k) for k in _SETTINGS}
+    layers = settings.get("n_gpu_layers", settings.get("gpu_layers"))
+    backend = settings.get("backend")
+    if backend is None and isinstance(layers, int):
+        backend = "cpu" if layers == 0 else "metal"
+    out.update(
+        {
+            "backend": backend,
+            "n_gpu_layers": layers,
+            "threads": settings.get("threads"),
+            "threads_batch": settings.get("threads_batch"),
+        }
+    )
+    return out
+
+
 def summarise(results: dict[str, Any], *, gold_fn_rate: float | None = None) -> dict[str, Any]:
     """One run's summary. `gold_fn_rate` is the validator's false-negative rate on an
     independent gold set; with it, the displayed unsupported rate is estimated."""
@@ -710,10 +733,7 @@ def summarise(results: dict[str, Any], *, gold_fn_rate: float | None = None) -> 
             if k in results
         },
         "event_sets": results.get("event_sets", {}),
-        "settings": {
-            k: results.get("settings", {}).get(k)
-            for k in ("smoke", "sets", "splits", "modes", "orders", "thinking", "sampling")
-        },
+        "settings": _settings(results.get("settings", {})),
         "runtime": {k: v for k, v in info.items() if k != "thinking"},
         "thinking": thinking,
         "load_s": results.get("load", {}).get("load_s"),
@@ -795,6 +815,20 @@ def _title(s: dict[str, Any]) -> str:
     return f"{s['model'].get('id')} `{s['label']}`"
 
 
+def _backend_line(s: dict[str, Any]) -> str:
+    """Backend and threads, for the report's header: `default` is llama.cpp's own choice."""
+    st = s["settings"]
+
+    def threads(value: Any) -> str:
+        return "default" if value is None else str(value)
+
+    return (
+        f"- {_title(s)}: backend **{st.get('backend') or '-'}** "
+        f"(n_gpu_layers {_fmt(st.get('n_gpu_layers'))}); threads {threads(st.get('threads'))}, "
+        f"batch threads {threads(st.get('threads_batch'))}"
+    )
+
+
 def _setup(summaries: list[dict[str, Any]]) -> list[str]:
     lines = ["## 1. Setup", ""]
     hosts = {json.dumps(s["host"], sort_keys=True) for s in summaries}
@@ -820,7 +854,9 @@ def _setup(summaries: list[dict[str, Any]]) -> list[str]:
     lines.append("")
     for s in summaries:
         sets = {k: v.get("sha256", "")[:12] for k, v in s["event_sets"].items()}
-        settings = {k: v for k, v in s["settings"].items() if k != "sampling"}
+        settings = {
+            k: v for k, v in s["settings"].items() if k != "sampling" and k not in _BACKEND_SETTINGS
+        }
         lines.append(
             f"- {_title(s)}: versions {_fmt(s['versions'])}; event sets {_fmt(sets)}; "
             f"settings {_fmt(settings)}; sampling {_fmt(s['settings'].get('sampling'))}"
@@ -1307,6 +1343,7 @@ def render_markdown(summaries: list[dict[str, Any]]) -> str:
     if not full:
         full = [s for s in summaries if not s["unavailable"]]
     lines = ["# LLM spike summary (Phase 5C.0)", ""]
+    lines += [*(_backend_line(s) for s in summaries), ""]
     lines += _setup(summaries)
     for s in summaries:
         if s.get("refused"):
