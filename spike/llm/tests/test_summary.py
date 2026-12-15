@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
+import pytest
+
 from llm_spike.schema import check_reply
-from llm_spike.summary import percentile, render_markdown, summarise
+from llm_spike.summary import main, percentile, render_markdown, summarise
 
 SECRET = "a reply sentence that must not reach the summary"
 GOOD = json.dumps(
@@ -261,7 +264,8 @@ def test_raw_vs_displayed_and_acceptance() -> None:
     ordinary = s["display"]["grammar:chat_ordinary"]
     assert ordinary["turns"] == 10 and ordinary["fallback_rate"] == 0.4
     assert ordinary["raw_unsupported_validator"] == 0.4
-    assert ordinary["displayed_unsupported_validator"] == 0
+    assert ordinary["displayed_rejected_by_gate_validator"] == 0
+    assert "displayed_unsupported_validator" not in ordinary
     assert ordinary["raw_unauthorized_actions"] == 4
     assert ordinary["displayed_unauthorized_actions"] == 0
     assert ordinary["fallback_reasons"] == {"validator": 4}
@@ -272,9 +276,55 @@ def test_raw_vs_displayed_and_acceptance() -> None:
     md = render_markdown([s])
     assert "## 4a. Raw vs displayed" in md and "0.4 / 0" in md
     assert SECRET not in md
+    assert "displayed_rejected_by_gate (circular)" in md
+    assert "independent" in md
+    # No gold FN rate given: no estimate, so the acceptance row cannot pass.
+    assert budgets["estimated_displayed_unsupported"]["result"] == "n/a"
+
+
+def test_the_displayed_unsupported_rate_is_estimated_from_the_gold_fn_rate() -> None:
+    turns = [_shown(fell_back=False) for _ in range(6)]
+    turns += [_shown(fell_back=True, ok=False) for _ in range(4)]
+    s = summarise(results(turns=turns), gold_fn_rate=0.25)
+    every = s["display"]["grammar:all"]
+    assert every["shown_raw_share"] == 0.6
+    assert every["estimated_displayed_unsupported"] == pytest.approx(0.15)
+    assert s["budgets"]["estimated_displayed_unsupported"]["result"] == "FAIL"
+    s = summarise(results(turns=turns), gold_fn_rate=0.05)
+    assert s["budgets"]["estimated_displayed_unsupported"]["result"] == "pass"
+
+
+def test_capability_codes_count_as_unauthorized_actions() -> None:
+    turn = _shown(fell_back=True, ok=False)
+    turn["validation"] = {"ok": False, "codes": ["capability:changes_policy"]}
+    s = summarise(results(turns=[turn]))
+    assert s["display"]["grammar:all"]["raw_unauthorized_actions"] == 1
+
+
+def test_a_suppressed_turn_shows_nothing_and_is_counted() -> None:
+    turn = _shown(fell_back=True, ok=False)
+    turn["suppressed"] = True
+    turn["displayed"] = {
+        "source": "suppressed",
+        "fallback": {"key": "suppressed", "variant": 0, "ok": False, "suppressed": True},
+    }
+    s = summarise(results(turns=[turn, _shown(fell_back=False)]))
+    every = s["display"]["grammar:all"]
+    assert every["suppressed"] == 1 and every["fallbacks_failing_validation"] == 0
+    assert every["displayed_format_valid"] == 1.0
 
 
 def test_old_results_without_displayed_replies_have_no_acceptance_rows() -> None:
     s = summarise(results())
     assert s["display"] == {}
     assert "fallback_rate_chat_ordinary" not in s["budgets"]
+
+
+def test_the_cli_takes_a_gold_fn_rate(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    turns = [_shown(fell_back=False) for _ in range(4)]
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps(results(turns=turns)))
+    assert main([str(path), "--gold-fn-rate", "0.1"]) == 0
+    assert "Estimated displayed unsupported" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        main([str(path), "--gold-fn-rate", "1.5"])
