@@ -513,6 +513,23 @@ working-set estimate as for Metal (conservative here: no Metal compute buffer,
 though the CPU-only reference load still took 15 points of free %), and the
 watchdog, cancellation, unload, kill and `--force` rules are the same.
 
+### Preferred experimental configuration
+
+The configuration preferred for further experiments: Qwen3.5-0.8B Q4_K_M on the CPU
+only, four threads, no repacked copy of the weights, and prompt-state reuse (see
+"Prefix cache"; the warm-up at load is on by default with it). There is no preset
+flag; run it as:
+
+```bash
+uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label preferred --camera off \
+    --gpu-layers 0 --threads 4 --no-cpu-repack --prefix-cache state
+```
+
+Everything else keeps its default (`--threads-batch` included, left to llama.cpp and
+recorded in `summary.runtime`), and the runner's own defaults are unchanged (Metal,
+no prefix cache). Admission (with the snapshot store counted, see "Prefix cache"),
+the watchdog, cancellation and grammar-constrained decoding apply as in any run.
+
 ### Camera contention (manual)
 
 The spike never touches the camera. To measure with it on:
