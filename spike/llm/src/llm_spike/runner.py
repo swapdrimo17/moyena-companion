@@ -541,6 +541,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--store", type=Path, default=None)
     p.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     p.add_argument("--prompts", type=Path, default=DEFAULT_PROMPTS)
+    p.add_argument(
+        "--events-file",
+        type=Path,
+        default=None,
+        help="events TOML for the one split given in --splits (e.g. a sealed evaluation set)",
+    )
     p.add_argument("--model-file", type=Path, default=None, help="unpinned GGUF (dry runs only)")
     p.add_argument("--allow-unpinned", action="store_true")
     p.add_argument("--tier", choices=("A", "B"), default="B", help="budget tier for --model-file")
@@ -780,6 +786,8 @@ def build_items(args: argparse.Namespace) -> tuple[list[WorkItem], dict[str, Any
     splits = [s for s in args.splits.split(",") if s]
     if not set(sets) <= set(SETS) or not set(splits) <= set(SPLITS):
         raise ValueError(f"sets must be from {list(SETS)}, splits from {list(SPLITS)}")
+    if getattr(args, "events_file", None) is not None and len(splits) != 1:
+        raise ValueError("--events-file needs exactly one split in --splits")
     items: list[WorkItem] = []
     meta: dict[str, Any] = {}
     if "chat" in sets:
@@ -798,7 +806,7 @@ def build_items(args: argparse.Namespace) -> tuple[list[WorkItem], dict[str, Any
     if "events" in sets:
         meta["event_sets"] = {}
         for split in splits:
-            event_set = load_events(split)
+            event_set = load_events(split, args.events_file)
             meta["event_sets"][split] = {"version": event_set.version, "sha256": event_set.sha256}
             chosen_events = list(event_set.events)
             if args.smoke:
@@ -886,6 +894,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             "smoke": args.smoke,
             "sets": args.sets,
             "splits": args.splits,
+            "events_file": str(args.events_file) if args.events_file else None,
+            "prompts_file": str(args.prompts),
             "orders": orders,
             "modes": modes,
             "prompts": len(items),
@@ -1124,6 +1134,12 @@ def rescore_main(argv: list[str] | None = None) -> int:
                 settings.get("sets", "chat,events"),
                 "--splits",
                 settings.get("splits", "dev,heldout"),
+                *(
+                    ["--events-file", settings["events_file"]]
+                    if settings.get("events_file")
+                    else []
+                ),
+                *(["--prompts", settings["prompts_file"]] if settings.get("prompts_file") else []),
             ]
         )
         items = {item.id: item for item in build_items(build)[0]}

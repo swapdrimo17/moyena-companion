@@ -383,3 +383,19 @@ def test_unload_trial_is_recorded(tmp_path: Path) -> None:
     assert code == 0 and run_dir is not None
     data = json.loads((run_dir / "results.json").read_text())
     assert data["unload"]["how"] == "unload" and data["unload"]["reload_ok"] is True
+
+
+def test_events_file_loads_a_separate_set(tmp_path: Path) -> None:
+    source = Path(runner.__file__).resolve().parents[2] / "events_heldout.toml"
+    copy = tmp_path / "sealed.toml"
+    copy.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    args = runner.parse_args(
+        ["--sets", "events", "--splits", "heldout", "--events-file", str(copy)]
+    )
+    items, meta = runner.build_items(args)
+    assert items and all(i.event is not None for i in items)
+    assert meta["event_sets"]["heldout"]["sha256"]
+    with pytest.raises(ValueError, match="exactly one split"):
+        runner.build_items(
+            runner.parse_args(["--splits", "dev,heldout", "--events-file", str(copy)])
+        )
