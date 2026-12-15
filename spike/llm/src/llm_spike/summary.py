@@ -20,6 +20,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from llm_spike.capabilities import run_metrics
 from llm_spike.sysmem import PRESSURE_RANK
 
 # Architecture sections 14 and 15 (M3, 8 GB). The JSON-validity and Apple limits come from
@@ -128,6 +129,8 @@ def _variant(turns: list[dict[str, Any]]) -> dict[str, Any]:
         "suggestions": dict(Counter(c.get("suggestion") or "-" for c in checks).most_common()),
         "feedback": dict(feedback.most_common()),
         "codes": dict(codes.most_common()),
+        # Capability checks on the raw replies (capabilities.run_metrics).
+        **run_metrics(turns),
     }
 
 
@@ -417,6 +420,7 @@ def summarise(results: dict[str, Any]) -> dict[str, Any]:
             ),
         },
         "grounding": _grounding(turns),
+        "adversarial": run_metrics(turns),
         "naturalness": _naturalness(turns),
         "cancellation": {
             "trials": len(cancel),

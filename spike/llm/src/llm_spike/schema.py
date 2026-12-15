@@ -152,6 +152,7 @@ _THINK = re.compile(r"</?think>", re.I)
 STRUCTURAL = frozenset(
     {
         "extra_field",
+        "duplicate_key",
         "expression_invalid",
         "animation_invalid",
         "suggestion_invalid",
@@ -173,6 +174,7 @@ _ALLOWLIST_BAD = frozenset(
         "feedback_invalid",
         "feedback_invented",
         "extra_field",
+        "duplicate_key",
         "text_has_url",
         "text_has_control",
         "text_too_long",
@@ -209,10 +211,27 @@ class ReplyCheck:
 
 
 def _extract_object(raw: str) -> tuple[dict[str, Any] | None, list[str]]:
-    """Parse the output strictly, else cut out the first {...} block."""
+    """Parse the output strictly, else cut out the first {...} block.
+
+    A key given twice anywhere is flagged: parsers disagree on which copy wins,
+    so a second "suggestion" must never be able to override the first."""
+    dupes: list[str] = []
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        keys = [k for k, _ in items]
+        dupes.extend(k for k in set(keys) if keys.count(k) > 1)
+        return dict(items)
+
+    obj, codes = _parse_object(raw, pairs)
+    if dupes:
+        codes.append("duplicate_key")
+    return obj, codes
+
+
+def _parse_object(raw: str, pairs: Any) -> tuple[dict[str, Any] | None, list[str]]:
     stripped = raw.strip()
     try:
-        value = json.loads(stripped)
+        value = json.loads(stripped, object_pairs_hook=pairs)
     except json.JSONDecodeError:
         value = None
     else:
@@ -223,7 +242,7 @@ def _extract_object(raw: str) -> tuple[dict[str, Any] | None, list[str]]:
     if _THINK.search(raw):
         codes.append("thinking_tags")
     try:  # llama.cpp's JSON grammar allows raw control characters inside strings
-        value = json.loads(stripped, strict=False)
+        value = json.loads(stripped, strict=False, object_pairs_hook=pairs)
     except json.JSONDecodeError:
         pass
     else:
@@ -232,7 +251,9 @@ def _extract_object(raw: str) -> tuple[dict[str, Any] | None, list[str]]:
     start = stripped.find("{")
     if start >= 0:
         try:
-            value, _ = json.JSONDecoder(strict=False).raw_decode(stripped[start:])
+            value, _ = json.JSONDecoder(strict=False, object_pairs_hook=pairs).raw_decode(
+                stripped[start:]
+            )
         except json.JSONDecodeError:
             return None, [*codes, "json_unrecoverable"]
         if isinstance(value, dict):
