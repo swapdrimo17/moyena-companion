@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
+from typing import Any, ClassVar
 
 import pytest
 
 from llm_spike import runner, sysmem
+from llm_spike.lifecycle import WatchdogThread
 
 # The real-pressure watchdog is off in tests (a busy test Mac must not fail them);
 # the watchdog test turns it back on with a fake pressure reader.
@@ -486,3 +489,181 @@ def test_unknown_pressure_during_load_stops_the_run_on_macos(
     assert data["watchdog"]["phase"] in runner.ACTIVE_PHASES
     assert data["watchdog_status"]["stats"]["unknown_readings"] >= 2
     assert len(data["turns"]) < data["settings"]["prompts"] * 4
+
+
+# --- child lifetime: kills, restarts and the watchdog ----------------------------------
+
+CALM = {
+    "pressure_level": "normal",
+    "ram_mb": 8192.0,
+    "free_pct": 60,
+    "swap_total_mb": 8192.0,
+    "swap_used_mb": 1000.0,
+}
+
+
+class _Spy(runner.Child):
+    made: ClassVar[list[runner.Child]] = []
+
+    def __init__(self, provider: str) -> None:
+        super().__init__(provider)
+        _Spy.made.append(self)
+
+
+@pytest.fixture
+def spy(monkeypatch: pytest.MonkeyPatch) -> list[runner.Child]:
+    _Spy.made = []
+    monkeypatch.setattr(runner, "Child", _Spy)
+    return _Spy.made
+
+
+def test_kill_is_safe_from_several_threads() -> None:
+    import threading  # noqa: PLC0415
+
+    child = runner.Child("fake")
+    errors: list[BaseException] = []
+
+    def kill() -> None:
+        try:
+            child.kill()
+        except BaseException as exc:  # pragma: no cover - the failure being tested
+            errors.append(exc)
+
+    threads = [threading.Thread(target=kill) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(15)
+    assert errors == [] and not child.proc.is_alive()
+    child.close()
+
+
+def test_kill_ignores_a_child_that_is_already_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    child = runner.Child("fake")
+    real_kill = os.kill
+
+    def racing(pid: int, sig: int) -> None:
+        # The process exits between the liveness check and the signal.
+        real_kill(pid, sig)
+        raise ProcessLookupError(pid)
+
+    monkeypatch.setattr(os, "kill", racing)
+    assert child.kill() < 10
+    assert not child.proc.is_alive()
+    child.close()
+
+
+def test_a_load_timeout_kills_the_loading_child(spy: list[runner.Child]) -> None:
+    sampler = runner.Sampler()
+    with pytest.raises(TimeoutError):
+        runner._start_child("fake", {"fake_load_s": 30}, sampler, load_timeout=0.5)
+    assert len(spy) == 1 and not spy[0].proc.is_alive()
+    assert sampler.pid is None
+
+
+def test_a_failed_load_kills_the_child(spy: list[runner.Child]) -> None:
+    sampler = runner.Sampler()
+    with pytest.raises(runner.ChildFailedError, match="bad_option"):
+        runner._start_child("fake", {"fake_script": "nonsense"}, sampler)
+    assert len(spy) == 1 and not spy[0].proc.is_alive()
+
+
+def test_no_child_is_started_after_a_trip(spy: list[runner.Child]) -> None:
+    guard = runner.Guard()
+    guard.on_trip({"reason": "memory pressure critical"})
+    with pytest.raises(runner.PressureAbortError):
+        runner._start_child("fake", {}, runner.Sampler(), guard)
+    assert spy == []
+
+
+def test_a_trip_during_the_spawn_still_kills_the_new_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guard = runner.Guard()
+    made: list[runner.Child] = []
+
+    class TripWhileSpawning(runner.Child):
+        def __init__(self, provider: str) -> None:
+            super().__init__(provider)
+            made.append(self)
+            # The watchdog fires now: it can't see this child yet.
+            guard.on_trip({"reason": "memory pressure critical"})
+
+    monkeypatch.setattr(runner, "Child", TripWhileSpawning)
+    with pytest.raises(runner.PressureAbortError):
+        runner._start_child("fake", {}, runner.Sampler(), guard)
+    assert len(made) == 1 and not made[0].proc.is_alive()
+    assert "kill_s" not in (guard.trip or {})  # killed by attach(), not by the trip
+
+
+def test_restarts_are_admitted_again_and_keep_one_watchdog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spy: list[runner.Child]
+) -> None:
+    monkeypatch.setattr(sysmem, "snapshot", lambda: dict(CALM))
+    monkeypatch.setattr(sysmem, "quick_pressure", lambda: {"pressure_level": "normal"})
+    monkeypatch.setattr(runner, "RESTART_SETTLE_S", 0.0)
+    dogs: list[WatchdogThread] = []
+    alive_at_start: list[bool] = []
+
+    class Dog(WatchdogThread):
+        def __init__(self, *a: Any, **k: Any) -> None:
+            super().__init__(*a, **k)
+            dogs.append(self)
+
+    real_start = runner._start_child
+
+    def start(*a: Any, **k: Any) -> Any:
+        alive_at_start.append(dogs[0].is_alive())
+        return real_start(*a, **k)
+
+    monkeypatch.setattr(runner, "WatchdogThread", Dog)
+    monkeypatch.setattr(runner, "_start_child", start)
+    code, run_dir = run(
+        tmp_path,
+        "--provider",
+        "fake",
+        "--limit",
+        "1",
+        "--fake-crash-every",
+        "2",
+        "--watchdog-grace-s",
+        "2.5",
+        *ONE_VARIANT,
+    )
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    crashes = [t for t in data["turns"] if t["outcome"] == "crash"]
+    assert len(crashes) >= 2
+    restarts = [a for a in data["admissions"] if a["when"].startswith("restart")]
+    assert len(restarts) == len(crashes) and all(a["admit"] for a in restarts)
+    assert data["admissions"][0]["when"] == "start"
+    assert len(dogs) == 1 and alive_at_start == [True] * (1 + len(crashes))
+    assert sum(not c.proc.is_alive() for c in spy) == len(spy)  # none left behind
+
+
+def test_a_refused_restart_stops_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spy: list[runner.Child]
+) -> None:
+    calls = iter(range(1000))
+    warn = {**CALM, "pressure_level": "warn"}
+    # Baseline and after-load readings are calm; by the first restart pressure is "warn".
+    monkeypatch.setattr(sysmem, "snapshot", lambda: dict(CALM if next(calls) < 2 else warn))
+    monkeypatch.setattr(runner, "RESTART_SETTLE_S", 0.0)
+    code, run_dir = run(
+        tmp_path,
+        "--provider",
+        "fake",
+        "--limit",
+        "1",
+        "--fake-crash-every",
+        "2",
+        "--force",
+        *ONE_VARIANT,
+    )
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    assert data["aborted"] == "restart refused: memory pressure is warn, not normal"
+    last = data["admissions"][-1]
+    assert last["when"] == "restart after turn 2" and not last["admit"] and not last["forced"]
+    assert len(data["turns"]) == 2 and len(spy) == 1  # no replacement child was started
+    assert not spy[0].proc.is_alive()

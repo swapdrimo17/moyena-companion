@@ -97,6 +97,7 @@ WATCHDOG_GRACE_S = 2.5
 # longer than UNKNOWN_GRACE_S in one of these stops the run (lifecycle.CriticalWatchdog).
 ACTIVE_PHASES = frozenset({"load", "reload", "generate", "cancel", "kill"})
 EXIT_REFUSED = 4
+RESTART_SETTLE_S = 1.0  # after killing a crashed child, before the admission check again
 EXIT_SMOKE_FAILED = 5
 SETS = ("chat", "events")
 MODES = ("grammar", "prompt")  # schema-constrained, or asked for JSON in the prompt only
@@ -114,6 +115,10 @@ class PressureAbortError(RuntimeError):
     """Memory pressure reached "critical" during the run: stop and keep partial results."""
 
 
+class RestartRefusedError(RuntimeError):
+    """The admission check refused to load a replacement child after a crash or timeout."""
+
+
 class Child:
     """One worker process with a pipe and a stop flag."""
 
@@ -124,6 +129,7 @@ class Child:
         self.proc: BaseProcess = ctx.Process(
             target=worker_main, args=(child_conn, self.stop, provider), daemon=True
         )
+        self._kill_lock = threading.Lock()
         self.proc.start()
         child_conn.close()
 
@@ -158,12 +164,22 @@ class Child:
         return last
 
     def kill(self) -> float:
-        """SIGKILL; seconds until the process is gone."""
+        """SIGKILL; seconds until the process is gone. Safe from any thread and more than
+        once: the watchdog and the main thread may both kill the same child."""
         t0 = time.monotonic()
-        if self.proc.is_alive():
-            os.kill(self.pid, signal.SIGKILL)
-        self.proc.join(10)
+        with self._kill_lock:
+            if self.proc.is_alive():
+                # It may exit between the check and the signal.
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(self.pid, signal.SIGKILL)
+            self.proc.join(10)
         return time.monotonic() - t0
+
+    def discard(self) -> None:
+        """Kill and drop the pipe (a child that failed to start)."""
+        self.kill()
+        with contextlib.suppress(OSError):
+            self.conn.close()
 
     def close(self) -> None:
         if self.proc.is_alive():
@@ -238,20 +254,36 @@ def _turn(
 
 class Guard:
     """The pressure watchdog's view of the current child: on a trip it sets the stop
-    flag and kills whichever child is current (loading or generating)."""
+    flag and kills whichever child is current (loading or generating).
+
+    `attach()` and `on_trip()` share one lock, so a new child is either seen by the
+    trip (and killed there) or sees the trip (and is killed here): no gap in which a
+    freshly spawned child escapes the watchdog."""
 
     def __init__(self) -> None:
         self.child: Child | None = None
         self.trip: dict[str, Any] | None = None
+        self.tripped = threading.Event()
         self._lock = threading.Lock()
 
     def on_trip(self, info: dict[str, Any]) -> None:
         with self._lock:
             self.trip = dict(info)
+            self.tripped.set()
             child = self.child
             if child is not None:
                 child.stop.set()
                 self.trip["kill_s"] = round(child.kill(), 4)
+
+    def attach(self, child: Child) -> None:
+        """Make `child` the one a trip kills; if the watchdog has already tripped, kill
+        it and raise PressureAbortError."""
+        with self._lock:
+            if self.trip is not None:
+                child.stop.set()
+                child.kill()
+                raise PressureAbortError(self.trip["reason"])
+            self.child = child
 
     def check(self) -> None:
         if self.trip is not None:
@@ -259,24 +291,38 @@ class Guard:
 
 
 def _start_child(
-    provider: str, load_options: dict[str, Any], sampler: Sampler, guard: Guard | None = None
+    provider: str,
+    load_options: dict[str, Any],
+    sampler: Sampler,
+    guard: Guard | None = None,
+    *,
+    load_timeout: float = 300.0,
 ) -> tuple[Child, dict[str, Any]]:
+    """Spawn and load. Whatever goes wrong after the spawn (timeout, crash, a load
+    error, a watchdog trip, Control-C), the new child is killed before this raises."""
+    if guard is not None:
+        guard.check()  # the watchdog has tripped: don't start another child
     sampler.phase = "load"
     t0 = time.monotonic()
     child = Child(provider)
-    sampler.pid = child.pid
-    if guard is not None:
-        guard.child = child
     try:
-        event = child.call({"op": "load", "options": load_options}, timeout=300)
-    except (ChildFailedError, TimeoutError):
         if guard is not None:
-            guard.check()  # killed by the watchdog mid-load
+            guard.attach(child)  # tripped while spawning: killed, PressureAbortError
+        sampler.pid = child.pid
+        try:
+            event = child.call({"op": "load", "options": load_options}, timeout=load_timeout)
+        except (ChildFailedError, TimeoutError):
+            if guard is not None:
+                guard.check()  # killed by the watchdog mid-load
+            raise
+        if event.get("ev") != "loaded":
+            raise ChildFailedError(f"{event.get('code', 'load_failed')}: {event.get('detail', '')}")
+    except BaseException:
+        child.discard()
+        if sampler.pid == child.pid:
+            sampler.pid = None
         raise
     wall = time.monotonic() - t0
-    if event.get("ev") != "loaded":
-        child.close()
-        raise ChildFailedError(f"{event.get('code', 'load_failed')}: {event.get('detail', '')}")
     sampler.phase = "loaded"
     return child, {
         "load_s": round(event["load_s"], 4),
@@ -563,6 +609,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--tier", choices=("A", "B"), default="B", help="budget tier for --model-file")
     p.add_argument("--fake-token-delay", type=float, default=0.002, help=argparse.SUPPRESS)
     p.add_argument("--fake-script", choices=FAKE_SCRIPTS, default="good", help=argparse.SUPPRESS)
+    p.add_argument("--fake-crash-every", type=int, default=0, help=argparse.SUPPRESS)
     args = p.parse_args(argv)
     if args.label is None:
         args.label = "smoke" if args.smoke else "unlabelled"
@@ -888,6 +935,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         "thinking": args.thinking,
         "fake_token_delay": args.fake_token_delay,
         "fake_script": args.fake_script,
+        "fake_crash_every": args.fake_crash_every,
     }
     run_id = f"{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{model['id']}-{args.label}"
     run_id = re.sub(r"[^A-Za-z0-9._-]", "_", run_id)
@@ -938,6 +986,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             "working_set": working_set.to_dict(),
             "forced": not admission.admit,
         },
+        # Every admission decision: the first load and each restart after a crash.
+        "admissions": [{"when": "start", **admission.to_dict(), "forced": not admission.admit}],
         "turns": [],
         "errors": [],
     }
@@ -1018,6 +1068,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                         record.update(fallback_only(item, order, keep_text, record["outcome"]))
                         results["turns"].append(record)
                         child.kill()
+                        sampler.pid = None
+                        _readmit(results, f"restart after turn {index}", working_set, policy)
                         child, _ = _start_child(args.provider, options, sampler, guard)
                         restarted = True
                         continue
@@ -1076,6 +1128,10 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
     except KeyboardInterrupt:
         results["interrupted"] = True
         print("Interrupted; writing partial results.")
+    except RestartRefusedError as exc:
+        results["interrupted"] = True
+        results["aborted"] = f"restart refused: {exc}"
+        print(f"Not restarting the child ({exc}); writing partial results.")
     except PressureAbortError:
         results["interrupted"] = True
         results["aborted"] = (guard.trip or {}).get("reason", "memory pressure")
@@ -1095,6 +1151,18 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             results.setdefault("unload_at_exit", unload_or_kill(child, timeout_s=5))
             child.close()
     return _finish(results, sampler, probe, out_dir, t_start)
+
+
+def _readmit(
+    results: dict[str, Any], when: str, working_set: WorkingSet, policy: AdmissionPolicy
+) -> None:
+    """The admission check again, before a replacement child loads. Recorded either way;
+    a refusal stops the run (--force covers the first load only)."""
+    time.sleep(RESTART_SETTLE_S)  # let the killed child's memory come back first
+    decision = admit(sysmem.snapshot(), working_set, policy)
+    results["admissions"].append({"when": when, **decision.to_dict(), "forced": False})
+    if not decision.admit:
+        raise RestartRefusedError("; ".join(decision.reasons))
 
 
 def _watchdog_status(args: argparse.Namespace) -> dict[str, Any]:

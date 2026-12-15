@@ -580,7 +580,10 @@ swap mid-load). A swap total of 0 means no swap file exists yet, which passes;
 missing swap figures refuse the load (the check fails closed). With the new default the working set is ~780 MB: it needs about
 41 % free on an 8 GB Mac; the old default (~1,150 MB) needs about 49 %. Every
 failed check is listed in the refusal; `--force` overrides and the results
-record the decision.
+record the decision. After a turn crashes or times out, the child is killed
+and the check runs again (1 s later) before a replacement loads; if it refuses,
+the run stops there with partial results (`--force` covers the first load
+only). Every decision, refusals included, is listed in `admissions`.
 
 **Watchdog.** During load and generation the parent reads the pressure level
 4 times a second; if it stays "critical" for 2.5 s it sets the stop flag and

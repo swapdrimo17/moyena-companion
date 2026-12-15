@@ -423,16 +423,20 @@ class FakeBackend:
 
     `fake_script` picks a misbehaviour for tests: leak (reasoning before the JSON),
     invent (a feedback button that was not offered), ungrounded (a made-up duration
-    and yesterday claim), garbage (no JSON at all)."""
+    and yesterday claim), garbage (no JSON at all). `fake_crash_every` N makes the
+    process exit abruptly on every Nth generate (a crash, for the restart path)."""
 
     def __init__(self) -> None:
         self.delay = 0.002
         self.script = "good"
         self.ballast: mmap.mmap | None = None
+        self.crash_every = 0
+        self.generated = 0
 
     def load(self, options: dict[str, Any]) -> dict[str, Any]:
         self.delay = float(options.get("fake_token_delay", 0.002))
         self.script = str(options.get("fake_script", "good"))
+        self.crash_every = int(options.get("fake_crash_every", 0))
         if self.script not in FAKE_SCRIPTS:
             raise BackendError("bad_option", f"fake_script must be one of {FAKE_SCRIPTS}")
         # Optional stand-in for weights, so unload has something measurable to free.
@@ -492,6 +496,10 @@ class FakeBackend:
         return body
 
     def generate(self, req: dict[str, Any], stop: Event, emit: Emit) -> dict[str, Any]:
+        self.generated += 1
+        if self.crash_every and self.generated % self.crash_every == 0:
+            emit({"ev": "first_token"})
+            os._exit(70)  # no reply, no clean shutdown: what a runtime crash looks like
         reply = self._reply(req)
         pieces = [reply[i : i + 4] for i in range(0, len(reply), 4)][: int(req["max_tokens"])]
         out: list[str] = []
