@@ -440,8 +440,11 @@ uv run llm-spike-fetch qwen3.5-0.8b-q4km --yes
 # 2. Smoke test: prints SMOKE PASS or SMOKE FAIL and the key numbers (under ~2 min)
 uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --smoke --camera off
 
-# 3. Full 0.8B benchmark (only after SMOKE PASS)
-uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label camera-off --camera off
+# 3. Full 0.8B benchmark (only after SMOKE PASS), with the idle-gap trial.
+#    No --force or --force-unknown-pressure: a refusal (exit code 4) means wait
+#    for "normal" pressure and enough free memory, then run again.
+uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label camera-off --camera off \
+    --idle-gaps 30,120
 
 # 4. Fetch Qwen3.5-2B
 uv run llm-spike-fetch qwen3.5-2b-q4km --verify-remote
