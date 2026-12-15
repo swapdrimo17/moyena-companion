@@ -42,14 +42,17 @@ and nothing a user types is ever logged.
 | Cancellation | Stop flag set mid-reply, then time until the child confirms (5 trials). Then `SIGKILL` mid-reply: time until the process is gone |
 | UI responsiveness | A 10 ms tick in the parent process (a thread; no Qt) while the child loads and generates: p50, p95 and max lateness per phase, and ticks over the 100 ms budget |
 | Camera contention | Manual (see below): the run is labelled `--camera on` or `off`; the script records load average and memory pressure before, during and after |
-| Memory recovery | System free memory, pressure and swap before load, after load, before the kill, right after, 2 s after, and after a settle period (15 s) |
+| CPU | The child's user plus system CPU time (`proc_pid_rusage`, converted from Mach time units with `mach_timebase_info`; `/proc/PID/stat` on Linux) and the system's CPU ticks (`host_statistics` HOST_CPU_LOAD_INFO; `/proc/stat` on Linux), sampled with memory at 5 Hz: the child's CPU % of one core per turn (CPU time / wall time of the turn) and over ~1 s windows from the load on (mean, p95, max), and the system's busy % over all CPUs (mean, max). In `summary.cpu` and the report's CPU section |
+| Memory recovery | System free memory, pressure and swap before load, after load, before the kill, right after, 2 s after, and after a settle period (15 s). After the unload trial: wired memory and free % 2 s after the unload against the pre-load figures, and the seconds until they were back near them (`summary.recovery`) |
 
 Results go to a new folder outside the repository (on macOS
 `~/Library/Application Support/Moyena/llm-spike-results/`): `results.json`
 with every number and the replies to the fixed prompts (`--no-replies` leaves
 them out), and `summary.md`, laid out like the planned spike report:
 setup, smoke, per-model table, grounding failures with examples, naturalness,
-cancellation, UI lag, camera contention, memory recovery, verdict criteria.
+cancellation, UI lag, CPU, camera contention, memory recovery, verdict criteria.
+The header line of `summary.md` gives each run's backend (`cpu` or `metal`),
+n_gpu_layers and thread counts.
 
 ## Thinking (how it is kept off)
 
@@ -464,6 +467,32 @@ If `summary.md` shows `Metal False` under Setup (or the smoke test fails with
 "built without Metal"), rebuild:
 `CMAKE_ARGS="-DGGML_METAL=on" uv sync --extra llama --reinstall-package llama-cpp-python`.
 
+### CPU-only comparison (optional)
+
+`--gpu-layers 0` keeps every layer on the CPU (no Metal buffers). `--threads`
+and `--threads-batch` set llama.cpp's threads for generation and for prompt
+processing (1 to the CPU count; without them llama.cpp picks its own, which
+`summary.runtime` records). The results record `backend` (`cpu` when
+n_gpu_layers is 0, else `metal`), `n_gpu_layers`, `threads` and
+`threads_batch`; compare the runs' CPU sections, speed and memory. The M3 has
+4 performance and 4 efficiency cores. After the Metal run of the same model:
+
+```bash
+uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label cpu-t2 --camera off \
+    --gpu-layers 0 --threads 2 --threads-batch 4
+uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label cpu-t4 --camera off \
+    --gpu-layers 0 --threads 4 --threads-batch 4
+uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label cpu-t8 --camera off \
+    --gpu-layers 0 --threads 8 --threads-batch 8
+uv run llm-spike-summarise RUN_METAL/results.json RUN_T2/results.json RUN_T4/results.json \
+    RUN_T8/results.json > cpu-vs-metal.md
+```
+
+Nothing else changes for CPU runs: the admission check uses the same
+working-set estimate as for Metal (conservative here: no Metal compute buffer,
+though the CPU-only reference load still took 15 points of free %), and the
+watchdog, cancellation, unload, kill and `--force` rules are the same.
+
 ### Camera contention (manual)
 
 The spike never touches the camera. To measure with it on:
@@ -618,6 +647,12 @@ N idle seconds (measured: fired at 5.0-5.1 s, confirmed in ~50 ms) and kills if
 the child doesn't confirm in 5 s. SIGKILL mid-load takes 3-12 ms (one 173 ms
 outlier while pages were coming in); killed 0.5 s into the load, before Metal
 allocates, the system barely moves (free % -1 to -3 points).
+In the benchmark's unload trial the runner reads the system 2 s after the
+unload, then waits (up to 10 s in all) until the 5 Hz samples show wired memory
+within 100 MB and the free % within 5 points of the pre-load figures, and only
+then reloads. The summary's `recovery` block gives
+`wired_after_unload_delta_mb` and `free_pct_after_unload` (2 s after),
+`free_pct_baseline`, and `recover_s` (None if it never got that close).
 
 **Peak model memory** (the 1 GB tier B and 2 GB tier A budget row). The
 child's footprint misses most of what a load costs (Metal's buffers are wired;
@@ -672,6 +707,8 @@ this model (only 6 of 24 layers keep a KV cache).
 | `--settle-s` | 15 | Wait after the kill before the last memory reading |
 | `--no-replies` | off | Leave reply text (and grounding spans) out of the results |
 | `--n-batch`, `--n-ubatch` | 512, 128 | llama.cpp batch and micro-batch; the micro-batch sizes the Metal compute buffer (see "Memory safety") |
+| `--gpu-layers` | all on macOS, 0 elsewhere | Layers offloaded to Metal; `0` runs CPU-only (backend `cpu`) |
+| `--threads`, `--threads-batch` | llama.cpp's | Threads for generation and for prompt processing, 1 to the CPU count |
 | `--metal-residency` | off | llama.cpp's Metal residency sets (wire the GPU buffers); `--metal-residency` restores the 5C.0 behaviour |
 | `--flash-attn`, `--kv-type` | off, `f16` | Measured, no memory gain for this model |
 | `--watchdog-grace-s` | 2.5 | Kill the child when pressure stays critical this long; 0 turns the watchdog off |
