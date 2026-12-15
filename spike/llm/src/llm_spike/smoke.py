@@ -40,8 +40,10 @@ def smoke_verdict(summary: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0912 -
     if totals.get("feedback_invented_grammar"):
         failures.append("a feedback button outside the offered set got through the grammar")
     if summary.get("provider") == "llama":
-        if summary.get("host", {}).get("system") == "Darwin" and not runtime.get(
-            "gpu_offload_supported"
+        if (
+            summary.get("host", {}).get("system") == "Darwin"
+            and runtime.get("backend") != "cpu"  # CPU-only has no Metal device on purpose
+            and not runtime.get("gpu_offload_supported")
         ):
             failures.append("llama.cpp was built without Metal (gpu_offload_supported False)")
         if thinking.get("method") in (None, "", "no_template"):

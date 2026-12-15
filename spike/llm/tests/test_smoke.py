@@ -113,3 +113,8 @@ def test_hard_failures(overrides: dict[str, Any], reason: str) -> None:
     verdict = smoke_verdict(summary(**overrides))
     assert not verdict["passed"]
     assert any(reason in f for f in verdict["failures"])
+
+
+def test_a_cpu_only_run_needs_no_metal() -> None:
+    verdict = smoke_verdict(summary(runtime={"gpu_offload_supported": False, "backend": "cpu"}))
+    assert not any("without Metal" in f for f in verdict["failures"])

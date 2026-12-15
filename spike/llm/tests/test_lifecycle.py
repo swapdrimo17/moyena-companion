@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Iterator
 from typing import Any
@@ -365,6 +366,10 @@ def test_llama_kwargs_pass_thread_counts_through() -> None:
     base = {"model_path": "m.gguf", "n_ctx": 2048, "n_gpu_layers": 0}
     out = llama_kwargs({**base, "n_threads": "4", "n_threads_batch": 8}, types)
     assert out["n_threads"] == 4 and out["n_threads_batch"] == 8 and out["n_gpu_layers"] == 0
+    # CPU-only keeps the KV cache and batched ops off the GPU as well.
+    assert out["offload_kqv"] is False and out["op_offload"] is False
+    metal = llama_kwargs({**base, "n_gpu_layers": -1}, types)
+    assert "offload_kqv" not in metal and "op_offload" not in metal
     # Not given (None): llama.cpp picks its own.
     out = llama_kwargs({**base, "n_threads": None, "n_threads_batch": None}, types)
     assert "n_threads" not in out and "n_threads_batch" not in out
@@ -438,3 +443,31 @@ def test_a_loaded_fake_without_ballast_unloads() -> None:
         assert lifecycle.unload_or_kill(child, timeout_s=10)["how"] == "kill"
     finally:
         child.close()
+
+
+def test_a_cpu_only_child_creates_no_metal_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The env switch is set before llama_cpp is imported (the import here fails on
+    purpose, so no runtime is loaded)."""
+    import builtins  # noqa: PLC0415
+
+    from llm_spike.worker import BackendError, LlamaBackend  # noqa: PLC0415
+
+    monkeypatch.delenv("GGML_METAL_DEVICES", raising=False)
+    real_import = builtins.__import__
+    seen: dict[str, str | None] = {}
+
+    def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "llama_cpp":
+            seen["env"] = os.environ.get("GGML_METAL_DEVICES")
+            raise ImportError("not in this test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    with pytest.raises(BackendError):
+        LlamaBackend().load({"model_path": "m.gguf", "n_ctx": 2048, "n_gpu_layers": 0})
+    assert seen["env"] == "0"
+    monkeypatch.delenv("GGML_METAL_DEVICES", raising=False)
+    seen.clear()
+    with pytest.raises(BackendError):
+        LlamaBackend().load({"model_path": "m.gguf", "n_ctx": 2048, "n_gpu_layers": -1})
+    assert seen["env"] is None

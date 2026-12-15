@@ -108,6 +108,11 @@ def llama_kwargs(options: dict[str, Any], ggml_types: dict[str, int]) -> dict[st
             kwargs[key] = int(value)
         else:
             kwargs[key] = int(value)
+    if backend_label(kwargs["n_gpu_layers"]) == "cpu":
+        # With no layers offloaded llama.cpp would still put the KV cache and large
+        # batched ops (prompt processing) on the GPU: keep those on the CPU too.
+        kwargs["offload_kqv"] = False
+        kwargs["op_offload"] = False
     return kwargs
 
 
@@ -139,6 +144,10 @@ class LlamaBackend:
             # ggml reads this once, when the Metal device is first set up (the first
             # load in this process): the GPU buffers are then not wired between uses.
             os.environ["GGML_METAL_NO_RESIDENCY"] = "1"
+        if backend_label(int(options["n_gpu_layers"])) == "cpu":
+            # CPU-only: ggml registers no Metal device at all (read when the runtime
+            # starts, so before the import below), so nothing of ours is on the GPU.
+            os.environ["GGML_METAL_DEVICES"] = "0"
         try:
             import llama_cpp  # noqa: PLC0415 - only the child imports the runtime
         except ImportError as exc:
@@ -166,6 +175,9 @@ class LlamaBackend:
             "n_threads": getattr(self.llm, "n_threads", None),
             "n_threads_batch": getattr(self.llm, "n_threads_batch", None),
             "metal_residency": os.environ.get("GGML_METAL_NO_RESIDENCY") != "1",
+            "metal_device": os.environ.get("GGML_METAL_DEVICES") != "0",
+            "offload_kqv": kwargs.get("offload_kqv", True),
+            "op_offload": kwargs.get("op_offload", True),
             "architecture": meta.get("general.architecture", ""),
             "has_chat_template": "tokenizer.chat_template" in meta,
             "thinking": self._install_no_think(meta, str(options.get("thinking", "off"))),
