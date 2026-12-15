@@ -119,6 +119,10 @@ class RestartRefusedError(RuntimeError):
     """The admission check refused to load a replacement child after a crash or timeout."""
 
 
+class _NotLoadedError(Exception):
+    """The first load failed (provider unavailable): skip to writing the results."""
+
+
 class Child:
     """One worker process with a pipe and a stop flag."""
 
@@ -911,13 +915,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         working_set = WorkingSet(0.0, 0.0, 0.0, 0.0)
         policy = AdmissionPolicy(min_swap_free_mb=0, min_free_pct_after=-100)
     admission = admit(baseline, working_set, policy)
-    if not admission.admit and not args.force:
-        print(f"{admission.explain()}. Close heavy apps and wait, or use --force.", file=sys.stderr)
-        return EXIT_REFUSED
+    forced = not admission.admit and args.force
     watch = _watchdog_status(args)
-    if watch["refusal"]:
-        print(f"refused: {watch['refusal']}", file=sys.stderr)
-        return EXIT_REFUSED
     gpu_layers = args.gpu_layers
     if gpu_layers is None:
         gpu_layers = -1 if sys.platform == "darwin" else 0
@@ -984,13 +983,22 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         "admission": {
             **admission.to_dict(),
             "working_set": working_set.to_dict(),
-            "forced": not admission.admit,
+            "forced": forced,
         },
         # Every admission decision: the first load and each restart after a crash.
-        "admissions": [{"when": "start", **admission.to_dict(), "forced": not admission.admit}],
+        "admissions": [{"when": "start", **admission.to_dict(), "forced": forced}],
         "turns": [],
         "errors": [],
     }
+    refusals: list[str] = []
+    if not admission.admit and not args.force:
+        refusals += [f"admission: {r}" for r in admission.reasons]
+        print(f"{admission.explain()}. Close heavy apps and wait, or use --force.", file=sys.stderr)
+    if watch["refusal"]:
+        refusals.append(watch["refusal"])
+        print(f"refused: {watch['refusal']}", file=sys.stderr)
+    if refusals:
+        return _refused(results, refusals, out_dir, t_start)
     print(f"Model {model['name']} via {args.provider}; label {args.label}; camera {args.camera}")
     print(f"Memory before: {_mem_line(baseline)}")
 
@@ -1013,13 +1021,14 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         watchdog.start()
     time.sleep(max(0.0, args.idle_probe_s))
     child: Child | None = None
+    failure: BaseException | None = None
     try:
         try:
             child, load = _start_child(args.provider, options, sampler, guard)
         except (ChildFailedError, TimeoutError) as exc:
             results["unavailable"] = str(exc) or "load timed out"
             print(f"Provider unavailable: {results['unavailable']}")
-            return _finish(results, sampler, probe, out_dir, t_start)
+            raise _NotLoadedError from exc
         results["load"] = load
         results["memory"]["after_load"] = sysmem.snapshot()
         results["memory"]["child_after_load"] = {
@@ -1125,6 +1134,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         results["memory"]["child_before_kill_trial"] = sysmem.process_memory(child.pid)
         results["kill"] = _kill_trial(child, sampler, cancel_prompt, 0.3, args.settle_s)
         child = None
+    except _NotLoadedError:
+        pass
     except KeyboardInterrupt:
         results["interrupted"] = True
         print("Interrupted; writing partial results.")
@@ -1133,19 +1144,32 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         results["aborted"] = f"restart refused: {exc}"
         print(f"Not restarting the child ({exc}); writing partial results.")
     except PressureAbortError:
-        results["interrupted"] = True
-        results["aborted"] = (guard.trip or {}).get("reason", "memory pressure")
-        results["watchdog"] = guard.trip
-        print(f"Watchdog stopped the run ({guard.trip}): child killed; writing partial results.")
-    except (ChildFailedError, TimeoutError, EOFError) as exc:
+        pass  # attributed below, from guard.trip
+    except (ChildFailedError, OSError, EOFError) as exc:
         # A failure outside the per-turn handler (reload, grammar, cancel or kill
-        # trial) must not lose the turns already measured.
-        results["interrupted"] = True
-        results["aborted"] = f"child failed: {exc!r}"
-        print(f"Child failed ({exc!r}); writing partial results.")
+        # trial) must not lose the turns already measured. OSError covers a broken
+        # pipe to a child that is already gone (and TimeoutError).
+        failure = exc
     finally:
         watchdog.halt()
         results["watchdog_status"]["stats"] = watchdog.stats()
+        # Whatever the main thread saw (a dead pipe in the grammar check, a cancel or
+        # kill trial cut short), a trip means the watchdog killed the child.
+        results["watchdog"] = guard.trip
+        if guard.trip is not None:
+            results["interrupted"] = True
+            results["aborted"] = guard.trip.get("reason", "memory pressure")
+            results["aborted_by"] = "watchdog"
+            if failure is not None:
+                results["failure_after_trip"] = repr(failure)
+            print(
+                f"Watchdog stopped the run ({guard.trip}): child killed; writing partial results."
+            )
+        elif failure is not None:
+            results["interrupted"] = True
+            results["aborted"] = f"child failed: {failure!r}"
+            results["aborted_by"] = "child"
+            print(f"Child failed ({failure!r}); writing partial results.")
         if child is not None and child.proc.is_alive():
             sampler.phase = "unload"
             results.setdefault("unload_at_exit", unload_or_kill(child, timeout_s=5))
@@ -1194,6 +1218,26 @@ def _mem_line(snap: dict[str, Any]) -> str:
     return ", ".join(f"{k}={snap[k]}" for k in keys if snap.get(k) is not None)
 
 
+def _refused(results: dict[str, Any], reasons: list[str], out_dir: Path, t_start: float) -> int:
+    """Nothing was loaded: write results.json and summary.md with the reasons anyway, so
+    a refusal leaves the same trace as a run. Exit code 4."""
+    results["refused"] = {"reasons": reasons}
+    results["finished_at"] = _utc_now()
+    results["elapsed_s"] = round(time.monotonic() - t_start, 1)
+    _write(results, out_dir)
+    print(f"Results (refused): {out_dir}", file=sys.stderr)
+    return EXIT_REFUSED
+
+
+def _write(results: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+    summary = summarise(results)
+    results["summary"] = summary
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "results.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
+    (out_dir / "summary.md").write_text(render_markdown([summary]), encoding="utf-8")
+    return summary
+
+
 def _finish(
     results: dict[str, Any], sampler: Sampler, probe: LagProbe, out_dir: Path, t_start: float
 ) -> int:
@@ -1211,11 +1255,7 @@ def _finish(
     results["ui_lag"] = lag_stats(probe.samples)
     results["finished_at"] = _utc_now()
     results["elapsed_s"] = round(time.monotonic() - t_start, 1)
-    summary = summarise(results)
-    results["summary"] = summary
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "results.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
-    (out_dir / "summary.md").write_text(render_markdown([summary]), encoding="utf-8")
+    summary = _write(results, out_dir)
     print(f"Memory after: {_mem_line(final)}")
     print(f"Results: {out_dir}")
     if results["settings"].get("smoke"):

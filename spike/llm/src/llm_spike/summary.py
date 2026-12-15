@@ -394,6 +394,35 @@ def _camera(results: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_ADMISSION_KEYS = (
+    "when",
+    "admit",
+    "forced",
+    "reasons",
+    "pressure_level",
+    "free_pct",
+    "predicted_free_pct_after",
+    "required_mb",
+    "swap_free_mb",
+)
+
+
+def _safety(results: dict[str, Any]) -> dict[str, Any]:
+    """Every admission decision, what the watchdog saw and did, and any refusal."""
+    admissions = results.get("admissions")
+    if admissions is None and results.get("admission"):  # results from before 5C.0.1 fixes
+        admissions = [{"when": "start", **results["admission"]}]
+    return {
+        "admissions": [{k: a.get(k) for k in _ADMISSION_KEYS if k in a} for a in admissions or []],
+        "watchdog_status": {
+            k: v for k, v in (results.get("watchdog_status") or {}).items() if k != "refusal"
+        },
+        "watchdog_trip": results.get("watchdog"),
+        "aborted_by": results.get("aborted_by"),
+        "refused": (results.get("refused") or {}).get("reasons"),
+    }
+
+
 def _check(value: float | None, limit: float, *, at_least: bool = False) -> str:
     if value is None:
         return "n/a"
@@ -547,7 +576,9 @@ def summarise(results: dict[str, Any], *, gold_fn_rate: float | None = None) -> 
             )
             if results.get("host", {}).get(k) is not None
         },
-        "unavailable": results.get("unavailable"),
+        "unavailable": results.get("unavailable")
+        or ("refused before loading" if results.get("refused") else None),
+        "refused": (results.get("refused") or {}).get("reasons"),
         "versions": {
             k: results.get(k)
             for k in (
@@ -611,6 +642,7 @@ def summarise(results: dict[str, Any], *, gold_fn_rate: float | None = None) -> 
         "errors": len(results.get("errors", [])),
         "interrupted": bool(results.get("interrupted")),
         "aborted": results.get("aborted"),
+        "safety": _safety(results),
     }
     _estimate(summary["display"], gold_fn_rate)
     summary["budgets"] = _budgets(results, summary) if not summary["unavailable"] else {}
@@ -1005,15 +1037,82 @@ def _recovery_md(full: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _yes(value: Any) -> str:
+    return "-" if value is None else ("yes" if value else "no")
+
+
+def _safety_md(summaries: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "## 10. Memory safety",
+        "",
+        "Every admission decision (the first load and each restart after a crash or "
+        "timeout; `forced` means --force loaded it despite a refusal), the pressure "
+        "watchdog, and why a run stopped.",
+        "",
+    ]
+    for s in summaries:
+        safety = s.get("safety") or {}
+        lines += [
+            f"### {_title(s)}",
+            "",
+            "| Decision | Admitted | Forced | Pressure | Free % | Free % after (predicted) "
+            "| Needs MB | Swap free MB | Reasons |",
+            "|---|---|---|---|---|---|---|---|---|",
+        ]
+        for a in safety.get("admissions", []):
+            reasons = _cell("; ".join(a.get("reasons") or [])) or "-"
+            lines.append(
+                f"| {a.get('when', '-')} | {_yes(a.get('admit'))} | {_yes(a.get('forced'))} "
+                f"| {_fmt(a.get('pressure_level'))} | {_fmt(a.get('free_pct'))} "
+                f"| {_fmt(a.get('predicted_free_pct_after'))} | {_fmt(a.get('required_mb'))} "
+                f"| {_fmt(a.get('swap_free_mb'))} | {reasons} |"
+            )
+        lines.append("")
+        if safety.get("refused"):
+            lines.append(
+                "- **Refused** (exit code 4, nothing loaded): "
+                + _cell("; ".join(safety["refused"]))
+            )
+        watch = safety.get("watchdog_status") or {}
+        if watch:
+            stats = watch.get("stats") or {}
+            counts = (
+                f"readings {_fmt(stats.get('readings'))}, unknown "
+                f"{_fmt(stats.get('unknown_readings'))}, critical "
+                f"{_fmt(stats.get('critical_readings'))}"
+            )
+            lines.append(
+                f"- Watchdog: {watch.get('status', '-')}, "
+                f"{'on' if watch.get('enabled') else 'off'}; critical grace "
+                f"{_fmt(watch.get('grace_s'))} s, unknown-pressure grace "
+                f"{_fmt(watch.get('unknown_grace_s'))} s; forced despite unknown pressure: "
+                f"{_yes(watch.get('forced_unknown_pressure'))}; {counts}"
+            )
+        trip = safety.get("watchdog_trip")
+        if trip:
+            held = trip.get("critical_for_s", trip.get("unknown_for_s"))
+            lines.append(
+                f"- **Stopped by the watchdog**: {trip.get('reason')} for {_fmt(held)} s "
+                f"in phase `{trip.get('phase')}`; child killed in {_fmt(trip.get('kill_s'))} s"
+            )
+        elif s.get("aborted"):
+            lines.append(f"- Stopped: {_cell(str(s['aborted']))}")
+        lines.append("")
+    return lines
+
+
 def _verdict_md(summaries: list[dict[str, Any]]) -> list[str]:
     lines = [
-        "## 10. Verdict criteria",
+        "## 11. Verdict criteria",
         "",
         "Budgets from the conversation design (sections 14 and 15), and the spike's proposed "
         "criteria (marked proposed) for the architect to confirm.",
         "",
     ]
     for s in summaries:
+        if s.get("refused"):
+            lines += [f"- {_title(s)}: **refused** ({_cell('; '.join(s['refused']))})", ""]
+            continue
         if s["unavailable"]:
             lines += [f"- {_title(s)}: **unavailable** ({s['unavailable']})", ""]
             continue
@@ -1043,7 +1142,9 @@ def render_markdown(summaries: list[dict[str, Any]]) -> str:
     lines = ["# LLM spike summary (Phase 5C.0)", ""]
     lines += _setup(summaries)
     for s in summaries:
-        if s["unavailable"]:
+        if s.get("refused"):
+            lines += [f"- **Refused:** {_title(s)}: {_cell('; '.join(s['refused']))}", ""]
+        elif s["unavailable"]:
             lines += [f"- **Unavailable:** {_title(s)}: {s['unavailable']}", ""]
     lines += _smoke(summaries)
     lines += _per_model(full)
@@ -1054,6 +1155,7 @@ def render_markdown(summaries: list[dict[str, Any]]) -> str:
     lines += _lag_md(full)
     lines += _camera_md(full)
     lines += _recovery_md(full)
+    lines += _safety_md(summaries)
     lines += _verdict_md(summaries)
     return "\n".join(lines) + "\n"
 

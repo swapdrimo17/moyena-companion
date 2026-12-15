@@ -229,6 +229,7 @@ def test_report_sections_and_extra_measures() -> None:
             "UI lag",
             "Camera contention",
             "Memory recovery",
+            "Memory safety",
             "Verdict criteria",
         ),
         start=1,

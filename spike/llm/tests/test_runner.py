@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, ClassVar
@@ -167,7 +168,7 @@ def test_critical_pressure_stops_the_run(tmp_path: Path, monkeypatch: pytest.Mon
     )
     assert code == 0 and run_dir is not None
     data = json.loads((run_dir / "results.json").read_text())
-    assert data["aborted"] == "memory pressure critical"
+    assert data["aborted"] == "memory pressure critical" and data["aborted_by"] == "watchdog"
     assert data["watchdog"]["critical_for_s"] >= 1 and data["watchdog"]["kill_s"] < 5
     assert 0 < len(data["turns"]) < data["settings"]["prompts"] * 4
     assert "**Interrupted** (memory pressure critical)" in (run_dir / "summary.md").read_text()
@@ -372,15 +373,28 @@ def test_admission_refuses_and_says_why(
     }
     monkeypatch.setattr(sysmem, "snapshot", lambda: dict(warn))
     code, run_dir = run(tmp_path, "--provider", "fake")
-    assert code == 4 and run_dir is None
+    assert code == 4 and run_dir is not None
     err = capsys.readouterr().err
     assert "refused: memory pressure is warn" in err and "--force" in err
+    # The refusal leaves results and a summary with the reasons; nothing was loaded.
+    data = json.loads((run_dir / "results.json").read_text())
+    assert data["refused"]["reasons"] == ["admission: memory pressure is warn, not normal"]
+    assert data["turns"] == [] and "load" not in data
+    assert data["admissions"] == [
+        {"when": "start", **{k: data["admission"][k] for k in data["admissions"][0] if k != "when"}}
+    ]
+    assert data["admissions"][0]["admit"] is False and data["admissions"][0]["forced"] is False
+    summary = (run_dir / "summary.md").read_text()
+    assert "**Refused:**" in summary and "memory pressure is warn, not normal" in summary
+    assert "| start | no | no | warn |" in summary
     # --force loads anyway and records the refusal it overrode.
     code, run_dir = run(tmp_path, "--provider", "fake", "--limit", "1", "--force")
     assert code == 0 and run_dir is not None
     data = json.loads((run_dir / "results.json").read_text())
     assert data["admission"]["admit"] is False and data["admission"]["forced"] is True
+    assert data["admissions"][0]["forced"] is True and "refused" not in data
     assert data["admission"]["working_set"]["total_mb"] == 0  # fake: no model to size
+    assert "| start | no | yes | warn |" in (run_dir / "summary.md").read_text()
 
 
 def test_unload_trial_is_recorded(tmp_path: Path) -> None:
@@ -416,9 +430,12 @@ def test_real_models_are_refused_where_pressure_cannot_be_read(
     gguf = tmp_path / "m.gguf"
     gguf.write_bytes(b"GGUF" + bytes(64))
     model = ("--model-file", str(gguf), "--allow-unpinned", "--force", "--limit", "1")
-    code, _ = run(tmp_path, *model)
-    assert code == runner.EXIT_REFUSED
+    code, run_dir = run(tmp_path, *model)
+    assert code == runner.EXIT_REFUSED and run_dir is not None
     assert "watchdog_unavailable" in capsys.readouterr().err
+    refused = json.loads((run_dir / "results.json").read_text())["refused"]["reasons"]
+    assert len(refused) == 1 and refused[0].startswith("watchdog_unavailable")
+    assert "watchdog_unavailable" in (run_dir / "summary.md").read_text()
     # Forced: it runs (here llama-cpp-python is missing, so the load is reported
     # unavailable) and the results say the watchdog could not protect it.
     code, run_dir = run(tmp_path, *model, "--force-unknown-pressure")
@@ -518,8 +535,6 @@ def spy(monkeypatch: pytest.MonkeyPatch) -> list[runner.Child]:
 
 
 def test_kill_is_safe_from_several_threads() -> None:
-    import threading  # noqa: PLC0415
-
     child = runner.Child("fake")
     errors: list[BaseException] = []
 
@@ -667,3 +682,51 @@ def test_a_refused_restart_stops_the_run(
     assert last["when"] == "restart after turn 2" and not last["admit"] and not last["forced"]
     assert len(data["turns"]) == 2 and len(spy) == 1  # no replacement child was started
     assert not spy[0].proc.is_alive()
+
+
+@pytest.mark.parametrize(
+    ("trial", "wait_s"),
+    [
+        ("_cancel_trials", 0.0),  # killed mid-trial: the stream ends (child exited)
+        ("_kill_trial", 1.5),  # killed before the trial: the pipe is already broken
+    ],
+)
+def test_a_watchdog_kill_outside_the_turns_is_the_watchdogs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trial: str, wait_s: float
+) -> None:
+    critical = threading.Event()
+    monkeypatch.setattr(
+        sysmem,
+        "quick_pressure",
+        lambda: {"pressure_level": "critical" if critical.is_set() else "normal"},
+    )
+    real = getattr(runner, trial)
+
+    def critical_from_now(*a: Any, **k: Any) -> Any:
+        critical.set()
+        time.sleep(wait_s)
+        return real(*a, **k)
+
+    monkeypatch.setattr(runner, trial, critical_from_now)
+    code, run_dir = run(
+        tmp_path,
+        "--provider",
+        "fake",
+        "--limit",
+        "1",
+        "--force",
+        "--modes",
+        "grammar",
+        "--orders",
+        "expression_first",
+        "--fake-token-delay",
+        "0.05",
+        "--watchdog-grace-s",
+        "0.5",
+    )
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    assert data["aborted"] == "memory pressure critical" and data["aborted_by"] == "watchdog"
+    assert data["watchdog"]["kill_s"] < 5 and "failure_after_trip" in data
+    assert len(data["turns"]) == 4  # the turns before it are kept
+    assert "**Stopped by the watchdog**" in (run_dir / "summary.md").read_text()

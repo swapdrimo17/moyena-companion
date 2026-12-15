@@ -583,7 +583,13 @@ failed check is listed in the refusal; `--force` overrides and the results
 record the decision. After a turn crashes or times out, the child is killed
 and the check runs again (1 s later) before a replacement loads; if it refuses,
 the run stops there with partial results (`--force` covers the first load
-only). Every decision, refusals included, is listed in `admissions`.
+only). Every decision, refusals included, is listed in `admissions` in
+results.json and in the summary's "Memory safety" section, with `forced` when
+`--force` overrode a refusal. A refusal before the first load still writes
+results.json and summary.md (the reasons, no turns) and exits with code 4.
+If the watchdog kills the child, the run is attributed to it (`aborted_by:
+watchdog`, the trip in `watchdog`) whatever the main thread was doing at the
+time: a turn, the grammar check, the cancel, unload or kill trial.
 
 **Watchdog.** During load and generation the parent reads the pressure level
 4 times a second; if it stays "critical" for 2.5 s it sets the stop flag and
