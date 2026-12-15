@@ -38,6 +38,7 @@ from llm_spike.storage import home_relative
 from llm_spike.summary import (
     cpu_use,
     percentile,
+    prefix_cache_stats,
     summarise,
     timeline_truncated,
     turn_failures,
@@ -138,8 +139,8 @@ def _int(value: Any) -> int | None:
 
 
 def run_settings(run: Run) -> dict[str, Any]:
-    """backend ("cpu" or "metal"), n_gpu_layers, n_threads, n_threads_batch and cpu_repack,
-    or None."""
+    """backend ("cpu" or "metal"), n_gpu_layers, n_threads, n_threads_batch, cpu_repack
+    and prefix_cache ("off" or "state"), or None."""
     layers = _int(_setting(run, "n_gpu_layers", "gpu_layers"))
     backend = _setting(run, "backend")
     if isinstance(backend, str) and backend.strip():
@@ -155,7 +156,18 @@ def run_settings(run: Run) -> dict[str, Any]:
         "n_threads": _int(_setting(run, "n_threads", "threads")),
         "n_threads_batch": _int(_setting(run, "n_threads_batch", "threads_batch")),
         "cpu_repack": _bool(_setting(run, "cpu_repack")),
+        "prefix_cache": _prefix_mode(run),
     }
+
+
+def _prefix_mode(run: Run) -> str | None:
+    """The run's --prefix-cache (its settings, else the child's load info)."""
+    for value in (_get(run.results, "settings", "prefix_cache"), _setting(run, "prefix_cache")):
+        if isinstance(value, str):
+            return value
+        if isinstance(_get(value, "mode"), str):
+            return str(value["mode"])
+    return None
 
 
 def _bool(value: Any) -> bool | None:
@@ -164,8 +176,8 @@ def _bool(value: Any) -> bool | None:
 
 def run_label(settings: dict[str, Any], camera: Any) -> str:
     """For example "Metal, camera off", "CPU 4 threads, camera on" or
-    "CPU 4 threads (batch 8), cpu_repack off, camera off" (only a setting that is off by
-    default is named)."""
+    "CPU 4 threads (batch 8), cpu_repack off, prefix cache, camera off" (only a setting
+    that differs from the default is named)."""
     backend = settings.get("backend")
     text = BACKEND_NAMES.get(backend, str(backend)) if backend else f"backend {DASH}"
     threads, batch = settings.get("n_threads"), settings.get("n_threads_batch")
@@ -175,6 +187,8 @@ def run_label(settings: dict[str, Any], camera: Any) -> str:
             text += f" (batch {batch})"
     if settings.get("cpu_repack") is False:
         text += ", cpu_repack off"
+    if settings.get("prefix_cache") == "state":
+        text += ", prefix cache"
     camera_text = camera if isinstance(camera, str) and camera else DASH
     return f"{text}, camera {camera_text}"
 
@@ -263,6 +277,29 @@ def _cpu(run: Run) -> dict[str, float | None]:
     return {key: _number(_get(cpu, key)) for key in CPU_METRICS}
 
 
+def _prefix(run: Run) -> dict[str, Any]:
+    """The prefix cache's figures, worked out again from the raw turns when the results
+    have them (so a run without the cache gets its prompt tokens per turn), else the
+    summary's `prefix_cache` block."""
+    turns = run.results.get("turns")
+    block = (
+        prefix_cache_stats(run.results)
+        if isinstance(turns, list) and turns
+        else _get(run.summary, "prefix_cache")
+    )
+    total = _number(_get(block, "snapshot_bytes_total"))
+    return {
+        "prefix_hit_rate": _number(_get(block, "hit_rate")),
+        "prefix_restore_p50_ms": _number(_get(block, "restore_ms_p50")),
+        "prefix_restore_max_ms": _number(_get(block, "restore_ms_max")),
+        "prefix_snapshot_mb": round(total / 1e6, 1) if total is not None else None,
+        "prefix_failures": _number(_get(block, "failures")),
+        "prefix_verify_failures": _number(_get(block, "verify", "failures")),
+        "prompt_tokens_evaluated_mean": _number(_get(block, "prompt_tokens_evaluated_mean")),
+        "prompt_tokens_full_mean": _number(_get(block, "prompt_tokens_full_mean")),
+    }
+
+
 def _quality(summary: dict[str, Any]) -> dict[str, Any]:
     display = _get(summary, "display")
     display = display if isinstance(display, dict) else {}
@@ -328,6 +365,7 @@ def run_metrics(run: Run) -> dict[str, Any]:
         },
         "ui_tick_max_ms": _ui_tick_max(s),
         "cancel_max_ms": _number(_get(s, "cancellation", "stop_latency_max_ms")),
+        **_prefix(run),
         **_quality(s),
     }
 
@@ -365,6 +403,12 @@ def _notes(run: Run, metrics: dict[str, Any]) -> list[str]:
         notes.append("interrupted")
     if s.get("aborted"):
         notes.append(f"aborted: {s['aborted']}")
+    verify_failed = int(metrics.get("prefix_verify_failures") or 0)
+    if verify_failed:
+        notes.append(f"**prefix cache verify failed on {verify_failed} turn(s)**")
+    cache = _get(s, "prefix_cache")
+    if _get(cache, "enabled") is False and _get(cache, "mode") == "state":
+        notes.append(f"prefix cache disabled: {_get(cache, 'disabled_reason')}")
     if run.recomputed:
         notes.append("summary recomputed")
     return notes
@@ -539,6 +583,14 @@ COLUMNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Recover s", ("recover_s",)),
     ("UI tick max ms", ("ui_tick_max_ms",)),
     ("Cancel max ms", ("cancel_max_ms",)),
+    ("Prefix hit rate", ("prefix_hit_rate",)),
+    ("Restore p50 / max ms", ("prefix_restore_p50_ms", "prefix_restore_max_ms")),
+    ("Snapshots MB", ("prefix_snapshot_mb",)),
+    ("Prefix failures", ("prefix_failures",)),
+    (
+        "Prompt tokens evaluated / whole per turn",
+        ("prompt_tokens_evaluated_mean", "prompt_tokens_full_mean"),
+    ),
     ("Format valid raw / shown", ("format_valid_raw", "format_valid_displayed")),
     ("Fallback rate", ("fallback_rate",)),
     ("Leaks raw / shown", ("reasoning_leaks_raw", "reasoning_leaks_displayed")),
@@ -639,6 +691,12 @@ def render_markdown(comparison: dict[str, Any]) -> str:
         "- Recovery after unload: the summary's `recovery` block.",
         "- UI tick: the budget row (generate phase, tick included). Cancel: stop-flag "
         "latency, worst trial.",
+        '- Prefix cache (`--prefix-cache state`, labelled "prefix cache"): hit rate over '
+        "the turns it ran on, restore time, the snapshot store's total MB, failures "
+        "(mismatch, restore failed, or generate() evaluating the whole prompt anyway; each "
+        "ran in full), and prompt tokens evaluated per turn against the whole prompt (equal "
+        "without the cache); worked out from the raw turns when the results have them. "
+        "A failed verify turn is flagged in Notes.",
         f"- Quality: `{QUALITY_MODE}:all` in the raw-vs-displayed block (raw and displayed "
         "format-valid rate, fallback rate, reasoning-leak turns).",
     ]

@@ -144,6 +144,7 @@ def test_full_summaries_are_read(tmp_path: Path) -> None:
         "n_threads": 4,
         "n_threads_batch": 4,
         "cpu_repack": None,
+        "prefix_cache": None,
     }
     m = metal["metrics"]
     assert m["load_s"] == 2.5  # spawn and load, as the budget row counts it

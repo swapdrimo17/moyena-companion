@@ -954,7 +954,15 @@ def _acceptance(display: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 _SETTINGS = ("smoke", "sets", "splits", "modes", "orders", "thinking", "sampling")
-_BACKEND_SETTINGS = ("backend", "n_gpu_layers", "threads", "threads_batch", "cpu_repack")
+_BACKEND_SETTINGS = (
+    "backend",
+    "n_gpu_layers",
+    "threads",
+    "threads_batch",
+    "cpu_repack",
+    "prefix_cache",
+    "prefix_cache_verify",
+)
 
 
 def _settings(settings: dict[str, Any]) -> dict[str, Any]:
@@ -971,11 +979,87 @@ def _settings(settings: dict[str, Any]) -> dict[str, Any]:
             "n_gpu_layers": layers,
             "threads": settings.get("threads"),
             "threads_batch": settings.get("threads_batch"),
-            # None in results from before --no-cpu-repack.
+            # None in results from before --no-cpu-repack and --prefix-cache.
             "cpu_repack": settings.get("cpu_repack"),
+            "prefix_cache": settings.get("prefix_cache"),
+            "prefix_cache_verify": settings.get("prefix_cache_verify"),
         }
     )
     return out
+
+
+PREFIX_OUTCOMES = ("hit", "miss_first", "mismatch", "restore_failed", "off")
+
+
+def _mean1(values: list[float]) -> float | None:
+    return round(statistics.fmean(values), 1) if values else None
+
+
+def _prefix_verify_stats(turns: list[dict[str, Any]], requested: Any) -> dict[str, Any]:
+    runs = [t["prefix_verify"] for t in turns if isinstance(t.get("prefix_verify"), dict)]
+    ran = [v for v in runs if v.get("ran")]
+    diffs = _num([v.get("logits_max_abs_diff") for v in ran])
+    return {
+        "requested": requested,
+        "turns": len(ran),
+        "not_run": len(runs) - len(ran),
+        "failures": sum(1 for v in ran if not v.get("ok")),
+        "text_mismatches": sum(
+            1 for v in ran if v.get("text_equal") is False or v.get("turn_text_equal") is False
+        ),
+        "logits_mismatches": sum(1 for v in ran if v.get("logits_ok") is False),
+        "logits_max_abs_diff": max(diffs) if diffs else None,
+        "canary_leaks": sum(1 for v in ran if v.get("canary_marker_in_output")),
+        "prefix_not_reused": sum(1 for v in ran if v.get("cached_reused_prefix") is False),
+    }
+
+
+def prefix_cache_stats(results: dict[str, Any]) -> dict[str, Any]:
+    """The prefix cache over a run's turns (runner --prefix-cache). Prompt tokens
+    evaluated per turn come from every turn with a figure, so a run without the cache
+    (the count is then the whole prompt, `prompt_tokens_approx`) compares with one that
+    has it."""
+    settings = results.get("settings") or {}
+    status = ((results.get("load") or {}).get("info") or {}).get("prefix_cache") or {}
+    turns = [t for t in results.get("turns", []) if isinstance(t, dict)]
+    caches = [t["prefix_cache"] for t in turns if isinstance(t.get("prefix_cache"), dict)]
+    outcomes: Counter[str] = Counter(str(c.get("outcome")) for c in caches)
+    tried = [c for c in caches if c.get("outcome") not in ("off", None)]
+    restore = _num([c.get("restore_ms") for c in tried if c.get("outcome") == "hit"])
+    evaluated: list[float] = []
+    full: list[float] = []
+    for t in turns:
+        raw = t.get("prefix_cache")
+        cache: dict[str, Any] = raw if isinstance(raw, dict) else {}
+        whole = cache.get("prompt_tokens")
+        whole = whole if _is_num(whole) else t.get("prompt_tokens_approx")
+        if not _is_num(whole):
+            continue
+        done = cache.get("prompt_tokens_evaluated")
+        full.append(float(whole))
+        evaluated.append(float(done) if _is_num(done) else float(whole))
+    not_reused = sum(1 for c in tried if c.get("prefix_reused") is False)
+    store = _num([c.get("store_bytes") for c in tried])
+    return {
+        "mode": settings.get("prefix_cache") or status.get("mode") or "off",
+        "enabled": status.get("enabled"),
+        "disabled_reason": status.get("reason") or None,
+        "turns": len(tried),
+        "outcomes": {k: outcomes[k] for k in PREFIX_OUTCOMES if outcomes[k]},
+        "hit_rate": _rate(outcomes["hit"], len(tried)),
+        "restore_ms_p50": percentile(restore, 50),
+        "restore_ms_max": max(restore) if restore else None,
+        "snapshot_bytes_total": int(max(store)) if store else None,
+        "snapshots": max((int(c.get("store_snapshots") or 0) for c in tried), default=None),
+        "evictions": max((int(c.get("evictions") or 0) for c in tried), default=None),
+        "mismatches": outcomes["mismatch"],
+        "restore_failures": outcomes["restore_failed"],
+        "prefix_not_reused": not_reused,
+        "failures": outcomes["mismatch"] + outcomes["restore_failed"] + not_reused,
+        "prompt_tokens_evaluated_mean": _mean1(evaluated),
+        "prompt_tokens_full_mean": _mean1(full),
+        "verify": _prefix_verify_stats(turns, settings.get("prefix_cache_verify")),
+    }
 
 
 def summarise(results: dict[str, Any], *, gold_fn_rate: float | None = None) -> dict[str, Any]:
@@ -1092,6 +1176,7 @@ def summarise(results: dict[str, Any], *, gold_fn_rate: float | None = None) -> 
         "aborted": results.get("aborted"),
         "safety": _safety(results),
         "idle_gaps": results.get("idle_gaps", []),
+        "prefix_cache": prefix_cache_stats(results),
     }
     _estimate(summary["display"], gold_fn_rate)
     summary["budgets"] = _budgets(results, summary) if not summary["unavailable"] else {}
@@ -1138,6 +1223,14 @@ def _backend_line(s: dict[str, Any]) -> str:
     repack = st.get("cpu_repack")
     if repack is not None:
         line += f"; cpu_repack {'on' if repack else '**off**'}"
+    mode = st.get("prefix_cache")
+    if mode == "state":
+        line += "; prefix cache **state**"
+        cache = s.get("prefix_cache") or {}
+        if cache.get("enabled") is False:
+            line += f" (disabled: {_cell(str(cache.get('disabled_reason') or '-'))})"
+    elif mode is not None:
+        line += f"; prefix cache {mode}"
     return line
 
 
@@ -1485,6 +1578,70 @@ def _lag_md(full: list[dict[str, Any]]) -> list[str]:
     return [*lines, ""]
 
 
+def _prefix_md(full: list[dict[str, Any]]) -> list[str]:
+    """Shown when any run used the prefix cache; the other runs give the without-cache
+    figures (prompt tokens evaluated per turn)."""
+    if not any((s.get("prefix_cache") or {}).get("mode") == "state" for s in full):
+        return []
+    lines = [
+        "## 3a. Prefix cache (experimental)",
+        "",
+        "Hit rate: restored turns over the turns the cache ran on (the first turn with each "
+        "system prompt takes the snapshot: miss_first). Restore ms: reset, state copy and "
+        "token record, inside TTFT. Snapshot MB: the store's total at its largest. "
+        "Failures: mismatch (the prompt's first ids differ from the snapshot's) + "
+        "restore_failed + turns where generate() still evaluated the whole prompt; each "
+        "ran in full. Prompt tokens per turn: evaluated (the suffix on a hit) and the whole "
+        "prompt (what a run without the cache evaluates).",
+        "",
+        "| Run | Mode | Hit rate | Outcomes | Restore p50 / max ms | Snapshots / MB "
+        "| Failures (mismatch / restore / not reused) | Prompt tokens evaluated / whole mean "
+        "| Verify turns / failures / text / logits max diff / canary leaks |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for s in full:
+        c = s.get("prefix_cache") or {}
+        v = c.get("verify") or {}
+        mb = c.get("snapshot_bytes_total")
+        mode = c.get("mode") or "-"
+        if c.get("enabled") is False:
+            mode += " (disabled)"
+        verify = "-"
+        if v.get("turns") or v.get("not_run"):
+            verify = (
+                f"{_fmt(v.get('turns'))} / {_fmt(v.get('failures'))} / "
+                f"{_fmt(v.get('text_mismatches'))} / {_fmt(v.get('logits_max_abs_diff'))} / "
+                f"{_fmt(v.get('canary_leaks'))}"
+            )
+        lines.append(
+            f"| {_title(s)} | {mode} | {_fmt(c.get('hit_rate'))} | {_fmt(c.get('outcomes'))} "
+            f"| {_fmt(c.get('restore_ms_p50'))} / {_fmt(c.get('restore_ms_max'))} "
+            f"| {_fmt(c.get('snapshots'))} / {_fmt(round(mb / 1e6, 1) if mb else None)} "
+            f"| {_fmt(c.get('failures'))} ({_fmt(c.get('mismatches'))} / "
+            f"{_fmt(c.get('restore_failures'))} / {_fmt(c.get('prefix_not_reused'))}) "
+            f"| {_fmt(c.get('prompt_tokens_evaluated_mean'))} / "
+            f"{_fmt(c.get('prompt_tokens_full_mean'))} | {verify} |"
+        )
+    lines.append("")
+    for s in full:
+        c = s.get("prefix_cache") or {}
+        if c.get("enabled") is False and c.get("mode") == "state":
+            lines.append(
+                f"- {_title(s)}: prefix cache disabled: "
+                f"{_cell(str(c.get('disabled_reason') or '-'))}"
+            )
+        v = c.get("verify") or {}
+        if v.get("failures") or v.get("not_run"):
+            lines.append(
+                f"- **{_title(s)}: verify failed on {_fmt(v.get('failures'))} turn(s)** "
+                f"(text {_fmt(v.get('text_mismatches'))}, logits "
+                f"{_fmt(v.get('logits_mismatches'))}, canary {_fmt(v.get('canary_leaks'))}, "
+                f"not reused {_fmt(v.get('prefix_not_reused'))}); not run on "
+                f"{_fmt(v.get('not_run'))}"
+            )
+    return [*lines, ""]
+
+
 def _cpu_md(full: list[dict[str, Any]]) -> list[str]:
     lines = [
         "## 7a. CPU",
@@ -1745,6 +1902,7 @@ def render_markdown(summaries: list[dict[str, Any]]) -> str:
             ]
     lines += _smoke(summaries)
     lines += _per_model(full)
+    lines += _prefix_md(full)
     lines += _grounding_md(full)
     lines += _display_md(full)
     lines += _naturalness_md(full)

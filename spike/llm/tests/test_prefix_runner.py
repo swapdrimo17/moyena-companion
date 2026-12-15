@@ -1,15 +1,48 @@
-"""--prefix-cache: flags, admission and (later) end to end."""
+"""--prefix-cache end to end with the fake backend, and its admission, summary and compare
+figures."""
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from llm_spike import runner
+from llm_spike.compare import compare, load_run, render_markdown, run_label
 from llm_spike.lifecycle import WorkingSet, expected_working_set
+from llm_spike.summary import prefix_cache_stats, summarise
+from llm_spike.summary import render_markdown as summary_md
 
 FAST = ("--settle-s", "0", "--idle-probe-s", "0", "--watchdog-grace-s", "0")
+
+
+def run(tmp_path: Path, *args: str) -> dict[str, Any]:
+    out = tmp_path / "results"
+    code = runner.main(
+        [
+            "--out",
+            str(out),
+            *FAST,
+            "--provider",
+            "fake",
+            "--force",
+            "--limit",
+            "1",
+            "--splits",
+            "dev",
+            "--cancel-trials",
+            "1",
+            *args,
+        ]
+    )
+    assert code == 0
+    folder = sorted(out.iterdir())[-1]
+    data: dict[str, Any] = json.loads((folder / "results.json").read_text())
+    data["_summary_md"] = (folder / "summary.md").read_text()
+    data["_folder"] = str(folder)
+    return data
 
 
 # --- flags ----------------------------------------------------------------------------
@@ -54,3 +87,204 @@ def test_reserve_from_the_largest_measured_snapshot() -> None:
         {"outcome": "crash"},
     ]
     assert runner.prefix_reserve_mb("state", turns) == 120.0
+
+
+# --- end to end -----------------------------------------------------------------------
+
+
+def test_fake_run_with_the_prefix_cache_and_verify(tmp_path: Path) -> None:
+    data = run(tmp_path, "--prefix-cache", "state", "--prefix-cache-verify", "3")
+    assert data["settings"]["prefix_cache"] == "state"
+    assert data["settings"]["prefix_cache_verify"] == 3
+    assert data["load"]["info"]["prefix_cache"]["enabled"] is True
+    turns = data["turns"]
+    outcomes = [t["prefix_cache"]["outcome"] for t in turns]
+    # One snapshot per (contract, order): the first turn of each takes it.
+    keys = [(t["contract"], t["order"]) for t in turns]
+    first = {k: keys.index(k) for k in set(keys)}
+    assert all(
+        (o == "miss_first") == (i == first[k])
+        for i, (o, k) in enumerate(zip(outcomes, keys, strict=True))
+    )
+    assert all(o in ("hit", "miss_first") for o in outcomes)
+    assert all(t["prefix_cache"]["prefix_reused"] for t in turns)
+    hit = next(t["prefix_cache"] for t in turns if t["prefix_cache"]["outcome"] == "hit")
+    assert hit["prompt_tokens_evaluated"] == hit["prompt_tokens"] - hit["prefix_tokens"]
+    assert hit["restore_ms"] is not None and hit["snapshot_bytes"] > 0
+    verified = [t for t in turns if "prefix_verify" in t]
+    assert len(verified) == 3 and verified == turns[:3]
+    assert all(v["prefix_verify"]["ran"] and v["prefix_verify"]["ok"] for v in verified)
+    assert data["admission"]["working_set"]["prefix_cache_mb"] == 0.0  # fake: no model
+    s = data["summary"]["prefix_cache"]
+    assert s["mode"] == "state" and s["enabled"] is True
+    assert s["hit_rate"] == pytest.approx(outcomes.count("hit") / len(turns), abs=1e-4)
+    assert s["snapshots"] == 4 and s["failures"] == 0
+    assert s["prompt_tokens_evaluated_mean"] < s["prompt_tokens_full_mean"]
+    assert s["verify"]["turns"] == 3 and s["verify"]["failures"] == 0
+    md = data["_summary_md"]
+    assert "## 3a. Prefix cache (experimental)" in md
+    assert "; prefix cache **state**" in md
+    # The trials after the turns run through the cache too.
+    assert all(c["outcome"] == "cancelled" for c in data["cancellation"])
+
+
+def test_fake_run_without_the_cache_is_unchanged(tmp_path: Path) -> None:
+    data = run(tmp_path)
+    assert {t["prefix_cache"]["outcome"] for t in data["turns"]} == {"off"}
+    assert not any("prefix_verify" in t for t in data["turns"])
+    s = data["summary"]["prefix_cache"]
+    assert s["mode"] == "off" and s["turns"] == 0 and s["hit_rate"] is None
+    assert s["prompt_tokens_evaluated_mean"] == s["prompt_tokens_full_mean"] is not None
+    assert "## 3a. Prefix cache" not in data["_summary_md"]
+    assert "; prefix cache off" in data["_summary_md"]
+
+
+def test_a_failing_restore_falls_back_on_every_turn(tmp_path: Path) -> None:
+    data = run(tmp_path, "--prefix-cache", "state", "--fake-prefix-fault", "restore_short")
+    outcomes = {t["prefix_cache"]["outcome"] for t in data["turns"]}
+    assert outcomes == {"miss_first", "restore_failed"}
+    assert all(t["outcome"] == "done" and t["check"]["schema_valid"] for t in data["turns"])
+    s = data["summary"]["prefix_cache"]
+    assert s["restore_failures"] == s["failures"] > 0 and s["hit_rate"] == 0.0
+
+
+def test_verify_catches_a_leaking_context(tmp_path: Path) -> None:
+    data = run(
+        tmp_path,
+        "--prefix-cache",
+        "state",
+        "--prefix-cache-verify",
+        "2",
+        "--fake-prefix-fault",
+        "leak",
+    )
+    verify = [t["prefix_verify"] for t in data["turns"] if "prefix_verify" in t]
+    assert len(verify) == 2 and all(v["ran"] and not v["ok"] for v in verify)
+    assert all(v["canary_marker_in_output"] for v in verify)
+    s = data["summary"]["prefix_cache"]["verify"]
+    assert s["failures"] == 2 and s["canary_leaks"] == 2
+    assert "verify failed on 2 turn(s)" in data["_summary_md"]
+    row = compare([load_run(Path(data["_folder"]))])["runs"][0]
+    assert "**prefix cache verify failed on 2 turn(s)**" in row["notes"]
+
+
+# --- summary and compare from recorded turns ------------------------------------------
+
+
+def _turn(outcome: str, **extra: Any) -> dict[str, Any]:
+    cache = {
+        "outcome": outcome,
+        "prefix_tokens": 600,
+        "prompt_tokens": 700,
+        "prompt_tokens_evaluated": 100 if outcome == "hit" else 700,
+        "restore_ms": 8.0 if outcome == "hit" else None,
+        "store_bytes": 27_400_000,
+        "store_snapshots": 1,
+        "evictions": 0,
+        **extra,
+    }
+    return {
+        "mode": "grammar",
+        "order": "text_first",
+        "prompt_tokens_approx": 700,
+        "prefix_cache": cache,
+    }
+
+
+def _results(turns: list[dict[str, Any]], **settings: Any) -> dict[str, Any]:
+    return {
+        "label": "t",
+        "provider": "llama",
+        "model": {"id": "m"},
+        "settings": {"backend": "cpu", "n_gpu_layers": 0, **settings},
+        "load": {"info": {"prefix_cache": {"mode": "state", "enabled": True, "reason": ""}}},
+        "turns": turns,
+    }
+
+
+def test_prefix_cache_stats() -> None:
+    turns = [
+        _turn("miss_first"),
+        _turn("hit"),
+        _turn("hit", restore_ms=20.0),
+        _turn("hit", prefix_reused=False, prompt_tokens_evaluated=700),
+        _turn("mismatch"),
+        _turn("restore_failed"),
+        {"mode": "grammar", "order": "text_first", "outcome": "crash"},
+    ]
+    turns[1]["prefix_verify"] = {
+        "ran": True,
+        "ok": True,
+        "logits_max_abs_diff": 0.0,
+        "text_equal": True,
+    }
+    turns[2]["prefix_verify"] = {
+        "ran": True,
+        "ok": False,
+        "logits_max_abs_diff": 0.01,
+        "logits_ok": False,
+        "text_equal": True,
+        "turn_text_equal": False,
+        "canary_marker_in_output": False,
+    }
+    turns[3]["prefix_verify"] = {"ran": False, "error": "timeout"}
+    s = prefix_cache_stats(_results(turns, prefix_cache="state", prefix_cache_verify=3))
+    assert s["mode"] == "state" and s["turns"] == 6
+    assert s["outcomes"] == {"hit": 3, "miss_first": 1, "mismatch": 1, "restore_failed": 1}
+    assert s["hit_rate"] == 0.5
+    assert s["restore_ms_p50"] == 8.0 and s["restore_ms_max"] == 20.0
+    assert s["snapshot_bytes_total"] == 27_400_000 and s["snapshots"] == 1
+    assert (s["mismatches"], s["restore_failures"], s["prefix_not_reused"]) == (1, 1, 1)
+    assert s["failures"] == 3
+    assert s["prompt_tokens_evaluated_mean"] == pytest.approx((100 * 2 + 700 * 4) / 6, abs=0.1)
+    assert s["prompt_tokens_full_mean"] == 700.0
+    v = s["verify"]
+    assert (v["requested"], v["turns"], v["not_run"], v["failures"]) == (3, 2, 1, 1)
+    assert v["text_mismatches"] == 1 and v["logits_mismatches"] == 1
+    assert v["logits_max_abs_diff"] == 0.01 and v["canary_leaks"] == 0
+
+
+def test_summary_section_and_disabled_reason() -> None:
+    results = _results([_turn("off")], prefix_cache="state")
+    results["load"]["info"]["prefix_cache"] = {
+        "mode": "state",
+        "enabled": False,
+        "reason": "llama-cpp-python 0.3.39 is not the pinned 0.3.38",
+    }
+    summary = summarise(results)
+    assert summary["prefix_cache"]["enabled"] is False
+    md = summary_md([summary])
+    assert "prefix cache **state** (disabled: llama-cpp-python 0.3.39" in md
+    assert "| state (disabled) |" in md
+
+
+def test_compare_labels_and_columns(tmp_path: Path) -> None:
+    assert (
+        run_label({"backend": "cpu", "n_threads": 4, "prefix_cache": "state"}, "off")
+        == "CPU 4 threads, prefix cache, camera off"
+    )
+    assert "prefix" not in run_label({"backend": "cpu", "prefix_cache": "off"}, "off")
+    folders = []
+    for name, turns, mode in (
+        ("off", [_turn("off", prompt_tokens=None, prompt_tokens_evaluated=None)], "off"),
+        ("on", [_turn("miss_first"), _turn("hit"), _turn("hit")], "state"),
+    ):
+        folder = tmp_path / name
+        folder.mkdir()
+        results = _results(turns, prefix_cache=mode, cpu_repack=False)
+        (folder / "results.json").write_text(json.dumps(results))
+        folders.append(folder)
+    out = compare([load_run(f) for f in folders])
+    off, on = out["runs"]
+    assert off["label"] == "CPU, cpu_repack off, camera unknown"
+    assert on["label"] == "CPU, cpu_repack off, prefix cache, camera unknown"
+    assert on["settings"]["prefix_cache"] == "state" and off["settings"]["prefix_cache"] == "off"
+    m = on["metrics"]
+    assert m["prefix_hit_rate"] == pytest.approx(0.6667, abs=1e-4)
+    assert m["prefix_restore_p50_ms"] == 8.0 and m["prefix_snapshot_mb"] == 27.4
+    assert m["prompt_tokens_evaluated_mean"] == 300.0 and m["prompt_tokens_full_mean"] == 700.0
+    assert off["metrics"]["prompt_tokens_evaluated_mean"] == 700.0
+    assert off["metrics"]["prefix_hit_rate"] is None
+    md = render_markdown(out)
+    assert "| Prefix hit rate | Restore p50 / max ms | Snapshots MB | Prefix failures |" in md
+    assert "| 0.667 | 8 / 8 | 27.4 | 0 | 300 / 700 |" in md
