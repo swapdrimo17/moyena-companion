@@ -50,6 +50,8 @@ def test_llama_runner_with_tiny_model(tmp_path: Path) -> None:
             "--out",
             str(out),
             "--force",
+            "--watchdog-grace-s",
+            "0",
         ]
     )
     assert code == 0

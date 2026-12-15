@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
 
 from llm_spike import runner, sysmem
 
-FAST = ("--settle-s", "0", "--idle-probe-s", "0")
+# The real-pressure watchdog is off in tests (a busy test Mac must not fail them);
+# the watchdog test turns it back on with a fake pressure reader.
+FAST = ("--settle-s", "0", "--idle-probe-s", "0", "--watchdog-grace-s", "0")
 
 
 def run(tmp_path: Path, *args: str) -> tuple[int, Path | None]:
@@ -137,15 +140,30 @@ def test_critical_pressure_stops_the_run(tmp_path: Path, monkeypatch: pytest.Mon
     # check (`snapshot()`) reads the pressure through `pressure_and_swap()` as
     # well, and would refuse to start, so it is pinned to "normal" here: this
     # test is about the mid-run stop, not the start-up refusal.
-    real_snapshot = sysmem.snapshot
-    monkeypatch.setattr(sysmem, "pressure_and_swap", lambda: {"pressure_level": "critical"})
-    monkeypatch.setattr(sysmem, "snapshot", lambda: {**real_snapshot(), "pressure_level": "normal"})
+    # The watchdog reads the kernel through `quick_pressure()`; here it says "critical"
+    # after a moment, so the run is mid-way when the grace period runs out.
+    t0 = time.monotonic()
+    monkeypatch.setattr(
+        sysmem,
+        "quick_pressure",
+        lambda: {"pressure_level": "critical" if time.monotonic() - t0 > 4 else "normal"},
+    )
     code, run_dir = run(
-        tmp_path, "--provider", "fake", "--fake-token-delay", "0.05", "--cancel-trials", "0"
+        tmp_path,
+        "--provider",
+        "fake",
+        "--fake-token-delay",
+        "0.05",
+        "--cancel-trials",
+        "0",
+        "--watchdog-grace-s",
+        "1",
+        "--force",
     )
     assert code == 0 and run_dir is not None
     data = json.loads((run_dir / "results.json").read_text())
     assert data["aborted"] == "memory pressure critical"
+    assert data["watchdog"]["critical_for_s"] >= 1 and data["watchdog"]["kill_s"] < 5
     assert 0 < len(data["turns"]) < data["settings"]["prompts"] * 4
     assert "**Interrupted** (memory pressure critical)" in (run_dir / "summary.md").read_text()
 
@@ -227,3 +245,35 @@ def test_rescore_rebuilds_checks_from_kept_replies(
     assert rescored["rescored"]["turns_changed"] == 1
     first = next(t for t in original["turns"] if "check" in t)
     assert next(t for t in rescored["turns"] if "check" in t)["check"] == first["check"]
+
+
+def test_admission_refuses_and_says_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    warn = {
+        "pressure_level": "warn",
+        "ram_mb": 8192.0,
+        "free_pct": 30,
+        "free_mb": 50.0,
+        "inactive_mb": 900.0,
+        "swap_total_mb": 8192.0,
+        "swap_used_mb": 7000.0,
+    }
+    monkeypatch.setattr(sysmem, "snapshot", lambda: dict(warn))
+    code, run_dir = run(tmp_path, "--provider", "fake")
+    assert code == 4 and run_dir is None
+    err = capsys.readouterr().err
+    assert "refused: memory pressure is warn" in err and "--force" in err
+    # --force loads anyway and records the refusal it overrode.
+    code, run_dir = run(tmp_path, "--provider", "fake", "--limit", "1", "--force")
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    assert data["admission"]["admit"] is False and data["admission"]["forced"] is True
+    assert data["admission"]["working_set"]["total_mb"] == 0  # fake: no model to size
+
+
+def test_unload_trial_is_recorded(tmp_path: Path) -> None:
+    code, run_dir = run(tmp_path, "--provider", "fake", "--limit", "1", "--force")
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    assert data["unload"]["how"] == "unload" and data["unload"]["reload_ok"] is True

@@ -30,6 +30,14 @@ from pathlib import Path
 from typing import Any
 
 from llm_spike import grounding, naturalness, sysmem
+from llm_spike.lifecycle import (
+    AdmissionPolicy,
+    WatchdogThread,
+    WorkingSet,
+    admit,
+    expected_working_set,
+    unload_or_kill,
+)
 from llm_spike.manifest import DEFAULT_MANIFEST, ManifestError, ModelEntry, load_manifest
 from llm_spike.probes import LagProbe, lag_stats
 from llm_spike.prompting import CONTEXT_BLOCK, SPIKE_PROMPT_VERSION, event_turn, user_turn
@@ -60,13 +68,31 @@ from llm_spike.storage import (
     sha256_file,
 )
 from llm_spike.summary import render_markdown, summarise
-from llm_spike.worker import FAKE_SCRIPTS, build_event_request, build_request, worker_main
+from llm_spike.worker import (
+    FAKE_SCRIPTS,
+    KV_TYPES,
+    build_event_request,
+    build_request,
+    worker_main,
+)
 
-SPIKE_VERSION = 2
+SPIKE_VERSION = 3
+# Load settings (README: Memory safety). n_ubatch sizes the Metal compute buffer.
+DEFAULT_LOAD: dict[str, Any] = {
+    "n_ctx": 2048,
+    "n_batch": 512,
+    "n_ubatch": 512,
+    "flash_attn": False,
+    "kv_type": "f16",
+}
+WATCHDOG_GRACE_S = 2.5
 EXIT_SMOKE_FAILED = 5
 SETS = ("chat", "events")
 MODES = ("grammar", "prompt")  # schema-constrained, or asked for JSON in the prompt only
 _LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+
+
+TERMINAL_EVENTS = ("loaded", "done", "cancelled", "error", "grammar", "unloaded", "bye")
 
 
 class ChildFailedError(RuntimeError):
@@ -110,7 +136,7 @@ class Child:
             except (EOFError, OSError) as exc:
                 raise ChildFailedError("child exited") from exc
             yield time.monotonic(), event
-            if event.get("ev") in ("loaded", "done", "cancelled", "error", "grammar", "bye"):
+            if event.get("ev") in TERMINAL_EVENTS:
                 return
 
     def call(self, msg: dict[str, Any], timeout: float) -> dict[str, Any]:
@@ -199,14 +225,43 @@ def _turn(
     return final
 
 
+class Guard:
+    """The pressure watchdog's view of the current child: on a trip it sets the stop
+    flag and kills whichever child is current (loading or generating)."""
+
+    def __init__(self) -> None:
+        self.child: Child | None = None
+        self.trip: dict[str, Any] | None = None
+        self._lock = threading.Lock()
+
+    def on_trip(self, info: dict[str, Any]) -> None:
+        with self._lock:
+            self.trip = dict(info)
+            child = self.child
+            if child is not None:
+                child.stop.set()
+                self.trip["kill_s"] = round(child.kill(), 4)
+
+    def check(self) -> None:
+        if self.trip is not None:
+            raise PressureAbortError(self.trip["reason"])
+
+
 def _start_child(
-    provider: str, load_options: dict[str, Any], sampler: Sampler
+    provider: str, load_options: dict[str, Any], sampler: Sampler, guard: Guard | None = None
 ) -> tuple[Child, dict[str, Any]]:
     sampler.phase = "load"
     t0 = time.monotonic()
     child = Child(provider)
     sampler.pid = child.pid
-    event = child.call({"op": "load", "options": load_options}, timeout=300)
+    if guard is not None:
+        guard.child = child
+    try:
+        event = child.call({"op": "load", "options": load_options}, timeout=300)
+    except (ChildFailedError, TimeoutError):
+        if guard is not None:
+            guard.check()  # killed by the watchdog mid-load
+        raise
     wall = time.monotonic() - t0
     if event.get("ev") != "loaded":
         child.close()
@@ -319,6 +374,33 @@ def _kill_trial(
     }
 
 
+def _unload_trial(
+    child: Child, sampler: Sampler, options: dict[str, Any], guard: Guard
+) -> dict[str, Any]:
+    """`unload` (time, memory returned, system 2 s later), then reload in the same
+    process: the warm-load time the app would see after an idle unload."""
+    sampler.phase = "unload"
+    before = sysmem.snapshot()
+    result = unload_or_kill(child, timeout_s=10)
+    time.sleep(2.0)
+    result["system_delta_2s"] = sysmem.delta(before, sysmem.snapshot())
+    if result["how"] != "unload":
+        return result
+    sampler.phase = "reload"
+    t0 = time.monotonic()
+    try:
+        event = child.call({"op": "load", "options": options}, timeout=300)
+    except (ChildFailedError, TimeoutError):
+        guard.check()
+        raise
+    result["reload_wall_s"] = round(time.monotonic() - t0, 4)
+    result["reload_ok"] = event.get("ev") == "loaded"
+    if not result["reload_ok"]:
+        raise ChildFailedError(f"reload after unload failed: {event.get('code')}")
+    sampler.phase = "between_turns"
+    return result
+
+
 def _pick(snap: dict[str, Any]) -> dict[str, Any]:
     return {k: snap[k] for k in _RECOVERY_KEYS if k in snap}
 
@@ -402,7 +484,28 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--modes", default="grammar,prompt")
     p.add_argument("--limit", type=int, default=0, help="first N prompts of each kind (0 = all)")
     p.add_argument("--max-tokens", type=int, default=160)
-    p.add_argument("--n-ctx", type=int, default=2048)
+    p.add_argument("--n-ctx", type=int, default=DEFAULT_LOAD["n_ctx"])
+    p.add_argument(
+        "--n-batch", type=int, default=DEFAULT_LOAD["n_batch"], help="llama.cpp logical batch"
+    )
+    p.add_argument(
+        "--n-ubatch",
+        type=int,
+        default=DEFAULT_LOAD["n_ubatch"],
+        help="llama.cpp micro-batch; sizes the Metal compute buffer (README: Memory safety)",
+    )
+    p.add_argument(
+        "--flash-attn",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_LOAD["flash_attn"],
+    )
+    p.add_argument("--kv-type", choices=KV_TYPES, default=DEFAULT_LOAD["kv_type"])
+    p.add_argument(
+        "--watchdog-grace-s",
+        type=float,
+        default=WATCHDOG_GRACE_S,
+        help="kill the child when pressure stays critical this long (0 = off)",
+    )
     p.add_argument("--gpu-layers", type=int, default=None, help="default: all on macOS, 0 else")
     p.add_argument(
         "--thinking",
@@ -417,7 +520,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--turn-timeout", type=float, default=120.0)
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--no-replies", action="store_true", help="leave reply text out of results")
-    p.add_argument("--force", action="store_true", help="run even if memory pressure is high")
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="load even if the admission check refuses (pressure, available memory, swap)",
+    )
     p.add_argument("--out", type=Path, default=None, help="parent folder for the results folder")
     p.add_argument("--store", type=Path, default=None)
     p.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
@@ -580,12 +687,17 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         return 3
 
     baseline = sysmem.snapshot()
-    level = baseline.get("pressure_level")
-    if level in ("warn", "critical") and not args.force:
-        print(
-            f"refused: memory pressure is {level}. Close heavy apps and wait, or use --force.",
-            file=sys.stderr,
+    if args.provider == "llama":
+        working_set = expected_working_set(
+            int(model.get("size") or 0), args.n_ctx, args.n_ubatch, args.kv_type
         )
+        policy = AdmissionPolicy()
+    else:  # no model file to size: only the pressure level counts (as before)
+        working_set = WorkingSet(0.0, 0.0, 0.0, 0.0)
+        policy = AdmissionPolicy(margin_mb=0, min_swap_free_mb=0, min_free_pct_after=0)
+    admission = admit(baseline, working_set, policy)
+    if not admission.admit and not args.force:
+        print(f"{admission.explain()}. Close heavy apps and wait, or use --force.", file=sys.stderr)
         return 4
     gpu_layers = args.gpu_layers
     if gpu_layers is None:
@@ -593,6 +705,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
     options: dict[str, Any] = {
         **(load_options or {}),
         "n_ctx": args.n_ctx,
+        "n_batch": args.n_batch,
+        "n_ubatch": args.n_ubatch,
+        "flash_attn": args.flash_attn,
+        "type_k": args.kv_type,
+        "type_v": args.kv_type,
         "n_gpu_layers": gpu_layers,
         "seed": args.seed,
         "thinking": args.thinking,
@@ -624,6 +741,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             "prompts": len(items),
             "max_tokens": args.max_tokens,
             "n_ctx": args.n_ctx,
+            "n_batch": args.n_batch,
+            "n_ubatch": args.n_ubatch,
+            "flash_attn": args.flash_attn,
+            "kv_type": args.kv_type,
+            "watchdog_grace_s": args.watchdog_grace_s,
             "gpu_layers": gpu_layers,
             "seed": args.seed,
             "thinking": args.thinking,
@@ -633,6 +755,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         },
         "items": {item.id: item.shown for item in items},
         "memory": {"baseline": baseline},
+        "admission": {
+            **admission.to_dict(),
+            "working_set": working_set.to_dict(),
+            "forced": not admission.admit,
+        },
         "turns": [],
         "errors": [],
     }
@@ -644,11 +771,21 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
     sampler.start()
     probe = LagProbe(lambda: sampler.phase)
     probe.start()
+    guard = Guard()
+    watchdog = WatchdogThread(
+        read=sysmem.quick_pressure,
+        on_trip=guard.on_trip,
+        grace_s=args.watchdog_grace_s,
+        phase=lambda: sampler.phase,
+    )
+    if args.watchdog_grace_s > 0:
+        watchdog.armed.set()
+        watchdog.start()
     time.sleep(max(0.0, args.idle_probe_s))
     child: Child | None = None
     try:
         try:
-            child, load = _start_child(args.provider, options, sampler)
+            child, load = _start_child(args.provider, options, sampler, guard)
         except (ChildFailedError, TimeoutError) as exc:
             results["unavailable"] = str(exc) or "load timed out"
             print(f"Provider unavailable: {results['unavailable']}")
@@ -676,8 +813,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         for mode in modes:
             for order in orders:
                 for item in items:
-                    if sampler.critical_samples >= 2 and not args.force:
-                        raise PressureAbortError
+                    guard.check()
                     index += 1
                     record: dict[str, Any] = {
                         "prompt_id": item.id,
@@ -697,10 +833,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                             args.turn_timeout,
                         )
                     except (TimeoutError, ChildFailedError) as exc:
+                        guard.check()  # killed by the watchdog: stop, don't reload
                         record["outcome"] = "timeout" if isinstance(exc, TimeoutError) else "crash"
                         results["turns"].append(record)
                         child.kill()
-                        child, _ = _start_child(args.provider, options, sampler)
+                        child, _ = _start_child(args.provider, options, sampler, guard)
                         restarted = True
                         continue
                     record["outcome"] = event["ev"]
@@ -746,6 +883,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             results["cancellation"] = _cancel_trials(
                 child, sampler, cancel_prompt, args.cancel_trials, after_s=0.3
             )
+        print("Unload trial (free the model, keep the process; then reload) ...", flush=True)
+        results["unload"] = _unload_trial(child, sampler, options, guard)
         print(f"Kill trial, then {args.settle_s:.0f} s settle for memory recovery ...", flush=True)
         results["memory"]["child_before_kill_trial"] = sysmem.process_memory(child.pid)
         results["kill"] = _kill_trial(child, sampler, cancel_prompt, 0.3, args.settle_s)
@@ -756,7 +895,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
     except PressureAbortError:
         results["interrupted"] = True
         results["aborted"] = "memory pressure critical"
-        print("Memory pressure is critical: stopped; writing partial results.")
+        results["watchdog"] = guard.trip
+        print(f"Memory pressure critical ({guard.trip}): child killed; writing partial results.")
     except (ChildFailedError, TimeoutError, EOFError) as exc:
         # A failure outside the per-turn handler (reload, grammar, cancel or kill
         # trial) must not lose the turns already measured.
@@ -764,8 +904,10 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         results["aborted"] = f"child failed: {exc!r}"
         print(f"Child failed ({exc!r}); writing partial results.")
     finally:
-        if child is not None:
+        watchdog.halt()
+        if child is not None and child.proc.is_alive():
             sampler.phase = "unload"
+            results.setdefault("unload_at_exit", unload_or_kill(child, timeout_s=5))
             child.close()
     return _finish(results, sampler, probe, out_dir, t_start)
 
