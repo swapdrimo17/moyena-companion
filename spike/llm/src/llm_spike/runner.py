@@ -32,6 +32,7 @@ from typing import Any
 from llm_spike import grounding, naturalness, sysmem
 from llm_spike.fallbacks import Fallback, chat_fallback, last_resort, proactive_fallback
 from llm_spike.lifecycle import (
+    UNKNOWN_GRACE_S,
     AdmissionPolicy,
     WatchdogThread,
     WorkingSet,
@@ -92,6 +93,10 @@ DEFAULT_LOAD: dict[str, Any] = {
     "metal_residency": False,
 }
 WATCHDOG_GRACE_S = 2.5
+# Phases in which a model is loading or generating: an unreadable pressure level for
+# longer than UNKNOWN_GRACE_S in one of these stops the run (lifecycle.CriticalWatchdog).
+ACTIVE_PHASES = frozenset({"load", "reload", "generate", "cancel", "kill"})
+EXIT_REFUSED = 4
 EXIT_SMOKE_FAILED = 5
 SETS = ("chat", "events")
 MODES = ("grammar", "prompt")  # schema-constrained, or asked for JSON in the prompt only
@@ -518,6 +523,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=WATCHDOG_GRACE_S,
         help="kill the child when pressure stays critical this long (0 = off)",
     )
+    p.add_argument(
+        "--force-unknown-pressure",
+        action="store_true",
+        help="run although the pressure level cannot be read (no watchdog protection): "
+        "off macOS, or when the kernel stops answering",
+    )
     p.add_argument("--gpu-layers", type=int, default=None, help="default: all on macOS, 0 else")
     p.add_argument(
         "--thinking",
@@ -855,7 +866,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
     admission = admit(baseline, working_set, policy)
     if not admission.admit and not args.force:
         print(f"{admission.explain()}. Close heavy apps and wait, or use --force.", file=sys.stderr)
-        return 4
+        return EXIT_REFUSED
+    watch = _watchdog_status(args)
+    if watch["refusal"]:
+        print(f"refused: {watch['refusal']}", file=sys.stderr)
+        return EXIT_REFUSED
     gpu_layers = args.gpu_layers
     if gpu_layers is None:
         gpu_layers = -1 if sys.platform == "darwin" else 0
@@ -916,6 +931,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         },
         "items": {item.id: item.shown for item in items},
         "memory": {"baseline": baseline},
+        "watchdog": None,
+        "watchdog_status": watch,
         "admission": {
             **admission.to_dict(),
             "working_set": working_set.to_dict(),
@@ -937,7 +954,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         read=sysmem.quick_pressure,
         on_trip=guard.on_trip,
         grace_s=args.watchdog_grace_s,
+        unknown_grace_s=watch["unknown_grace_s"],
         phase=lambda: sampler.phase,
+        active=lambda: sampler.phase in ACTIVE_PHASES,
     )
     if args.watchdog_grace_s > 0:
         watchdog.armed.set()
@@ -1059,9 +1078,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         print("Interrupted; writing partial results.")
     except PressureAbortError:
         results["interrupted"] = True
-        results["aborted"] = "memory pressure critical"
+        results["aborted"] = (guard.trip or {}).get("reason", "memory pressure")
         results["watchdog"] = guard.trip
-        print(f"Memory pressure critical ({guard.trip}): child killed; writing partial results.")
+        print(f"Watchdog stopped the run ({guard.trip}): child killed; writing partial results.")
     except (ChildFailedError, TimeoutError, EOFError) as exc:
         # A failure outside the per-turn handler (reload, grammar, cancel or kill
         # trial) must not lose the turns already measured.
@@ -1070,11 +1089,36 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         print(f"Child failed ({exc!r}); writing partial results.")
     finally:
         watchdog.halt()
+        results["watchdog_status"]["stats"] = watchdog.stats()
         if child is not None and child.proc.is_alive():
             sampler.phase = "unload"
             results.setdefault("unload_at_exit", unload_or_kill(child, timeout_s=5))
             child.close()
     return _finish(results, sampler, probe, out_dir, t_start)
+
+
+def _watchdog_status(args: argparse.Namespace) -> dict[str, Any]:
+    """Whether the pressure watchdog can protect this run, and how it treats unknown
+    readings. Off macOS the level can't be read at all ("watchdog_unavailable"): real
+    models are refused unless --force-unknown-pressure; the fake backend may run."""
+    readable = sysmem._is_darwin()
+    enabled = args.watchdog_grace_s > 0
+    forced = bool(args.force_unknown_pressure)
+    refusal = ""
+    if not readable and args.provider != "fake" and not forced:
+        refusal = (
+            "watchdog_unavailable: memory pressure cannot be read on this platform, so "
+            "nothing would stop a runaway load; use --force-unknown-pressure to run anyway"
+        )
+    return {
+        "status": "available" if readable else "watchdog_unavailable",
+        "enabled": enabled,
+        "grace_s": args.watchdog_grace_s if enabled else None,
+        # Off macOS every reading is unknown; tripping on that would stop every run.
+        "unknown_grace_s": UNKNOWN_GRACE_S if readable and not forced else None,
+        "forced_unknown_pressure": forced,
+        "refusal": refusal,
+    }
 
 
 def _mem_line(snap: dict[str, Any]) -> str:

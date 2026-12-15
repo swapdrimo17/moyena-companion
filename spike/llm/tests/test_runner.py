@@ -127,7 +127,9 @@ def test_apple_unavailable_is_reported_cleanly(tmp_path: Path) -> None:
         pass
     else:
         pytest.skip("apple-fm-sdk is installed here")
-    code, run_dir = run(tmp_path, "--provider", "apple", "--label", "test", "--force")
+    code, run_dir = run(
+        tmp_path, "--provider", "apple", "--label", "test", "--force", "--force-unknown-pressure"
+    )
     assert code == 0 and run_dir is not None
     data = json.loads((run_dir / "results.json").read_text())
     assert data["unavailable"].startswith("unavailable")
@@ -399,3 +401,88 @@ def test_events_file_loads_a_separate_set(tmp_path: Path) -> None:
         runner.build_items(
             runner.parse_args(["--splits", "dev,heldout", "--events-file", str(copy)])
         )
+
+
+# --- unknown pressure --------------------------------------------------------------
+
+
+def test_real_models_are_refused_where_pressure_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sysmem, "_is_darwin", lambda: False)
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"GGUF" + bytes(64))
+    model = ("--model-file", str(gguf), "--allow-unpinned", "--force", "--limit", "1")
+    code, _ = run(tmp_path, *model)
+    assert code == runner.EXIT_REFUSED
+    assert "watchdog_unavailable" in capsys.readouterr().err
+    # Forced: it runs (here llama-cpp-python is missing, so the load is reported
+    # unavailable) and the results say the watchdog could not protect it.
+    code, run_dir = run(tmp_path, *model, "--force-unknown-pressure")
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    status = data["watchdog_status"]
+    assert status["status"] == "watchdog_unavailable" and status["forced_unknown_pressure"]
+    assert status["unknown_grace_s"] is None
+
+
+def test_the_fake_backend_runs_without_a_pressure_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sysmem, "_is_darwin", lambda: False)
+    code, run_dir = run(
+        tmp_path,
+        "--provider",
+        "fake",
+        "--limit",
+        "1",
+        "--force",
+        "--watchdog-grace-s",
+        "0.5",
+        "--orders",
+        "expression_first",
+        "--modes",
+        "grammar",
+        "--cancel-trials",
+        "0",
+    )
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    status = data["watchdog_status"]
+    assert status["status"] == "watchdog_unavailable" and status["unknown_grace_s"] is None
+    assert status["stats"]["unknown_readings"] > 0 and status["stats"]["tripped"] is None
+    assert not data.get("aborted")
+
+
+def test_unknown_pressure_during_load_stops_the_run_on_macos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calm = {
+        "pressure_level": "normal",
+        "ram_mb": 8192.0,
+        "free_pct": 60,
+        "swap_total_mb": 0.0,
+        "swap_used_mb": 0.0,
+    }
+    monkeypatch.setattr(sysmem, "_is_darwin", lambda: True)
+    monkeypatch.setattr(sysmem, "snapshot", lambda: dict(calm))
+    monkeypatch.setattr(sysmem, "quick_pressure", dict)  # sysctl stopped answering
+    monkeypatch.setattr(runner, "UNKNOWN_GRACE_S", 0.5)
+    code, run_dir = run(
+        tmp_path,
+        "--provider",
+        "fake",
+        "--watchdog-grace-s",
+        "1",
+        "--fake-token-delay",
+        "0.05",
+        "--cancel-trials",
+        "0",
+    )
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    assert data["aborted"] == "memory pressure unknown"
+    assert data["watchdog"]["kind"] == "pressure_unknown"
+    assert data["watchdog"]["phase"] in runner.ACTIVE_PHASES
+    assert data["watchdog_status"]["stats"]["unknown_readings"] >= 2
+    assert len(data["turns"]) < data["settings"]["prompts"] * 4

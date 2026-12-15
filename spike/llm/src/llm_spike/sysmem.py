@@ -192,16 +192,54 @@ def sysctl_int(name: str) -> int | None:
 _libc: Any = None
 
 
+_PRESSURE_SYSCTLS = ("kern.memorystatus_vm_pressure_level", "kern.memorystatus_level")
+
+
+def parse_sysctl(text: str) -> dict[str, Any]:
+    """`sysctl NAME ...` output ("name: value" lines, macOS) into the snapshot keys:
+    pressure level, the kernel's free percentage, swap, page size and RAM."""
+    raw: dict[str, str] = {}
+    for line in text.splitlines():
+        name, sep, value = line.partition(":")
+        if sep:
+            raw[name.strip()] = value.strip()
+    out: dict[str, Any] = {}
+    level = raw.get("kern.memorystatus_vm_pressure_level", "")
+    if level.isdigit():
+        out["pressure_level"] = PRESSURE_LEVELS.get(int(level))
+    free = raw.get("kern.memorystatus_level", "")
+    if free.isdigit():
+        out["free_pct"] = int(free)
+    if "vm.swapusage" in raw:
+        out.update(parse_swapusage(raw["vm.swapusage"]))
+    for key in ("vm.pagesize", "hw.pagesize"):
+        if raw.get(key, "").isdigit():
+            out["page_size"] = int(raw[key])
+            break
+    if raw.get("hw.memsize", "").isdigit():
+        out["ram_mb"] = round(int(raw["hw.memsize"]) / MB, 1)
+    return out
+
+
 def quick_pressure() -> dict[str, Any]:
     """Pressure level and the kernel's free percentage (`memory_pressure`'s "free
-    percentage", kern.memorystatus_level) without a subprocess. Empty off macOS."""
+    percentage", kern.memorystatus_level), through libc; if that fails, through one
+    `sysctl` call. Empty off macOS, and the level is missing (unknown) if neither works:
+    the watchdog counts that and trips on a long stretch of it."""
     out: dict[str, Any] = {}
+    if not _is_darwin():
+        return out
     level = sysctl_int("kern.memorystatus_vm_pressure_level")
-    if level is not None:
-        out["pressure_level"] = PRESSURE_LEVELS.get(level)
+    if level is not None and level in PRESSURE_LEVELS:
+        out["pressure_level"] = PRESSURE_LEVELS[level]
     free = sysctl_int("kern.memorystatus_level")
     if free is not None:
         out["free_pct"] = free
+    if "pressure_level" not in out:
+        fallback = parse_sysctl(_sh(["sysctl", *_PRESSURE_SYSCTLS], timeout=2))
+        for key in ("pressure_level", "free_pct"):
+            if key not in out and fallback.get(key) is not None:
+                out[key] = fallback[key]
     return out
 
 

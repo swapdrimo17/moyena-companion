@@ -157,6 +157,75 @@ def test_watchdog_ignores_unknown_readings() -> None:
     assert dog.observe(1.0, "critical")
 
 
+def test_watchdog_trips_on_a_long_unknown_stretch_while_active() -> None:
+    dog = CriticalWatchdog(grace_s=2.5, unknown_grace_s=5.0)
+    for t in (0.0, 1.0, 2.0, 3.0, 4.0):
+        assert not dog.observe(t, None)
+    assert dog.observe(5.0, None)
+    assert dog.trip_kind == lifecycle.TRIP_UNKNOWN
+    assert dog.stats()["unknown_readings"] == 6 and dog.stats()["tripped"] == "pressure_unknown"
+
+
+def test_unknown_clock_resets_on_a_reading_or_when_idle() -> None:
+    dog = CriticalWatchdog(unknown_grace_s=1.0)
+    assert not dog.observe(0.0, None)
+    assert not dog.observe(0.75, "normal")  # a known reading resets
+    assert not dog.observe(1.0, None)
+    assert not dog.observe(1.5, None, active=False)  # no model working: resets
+    assert not dog.observe(2.0, None)
+    assert not dog.observe(2.75, None)
+    assert dog.observe(3.0, None)
+    assert dog.longest_unknown_s == pytest.approx(1.0)
+
+
+def test_unknown_readings_are_counted_even_when_they_cannot_trip() -> None:
+    dog = CriticalWatchdog(unknown_grace_s=None)
+    assert not any(dog.observe(float(t), None) for t in range(100))
+    assert dog.unknown_readings == 100 and not dog.tripped
+
+
+def test_watchdog_thread_trips_on_unknown_pressure() -> None:
+    clock = iter(i * 0.5 for i in range(1000))
+    trips: list[dict[str, Any]] = []
+    phases = iter(["idle"] * 20 + ["load"] * 1000)
+    thread = WatchdogThread(
+        read=dict,  # nothing readable, as when sysctl fails
+        on_trip=trips.append,
+        unknown_grace_s=2.0,
+        interval=0.001,
+        phase=lambda: "load",
+        active=lambda: next(phases) == "load",
+        clock=lambda: next(clock),
+    )
+    thread.armed.set()
+    thread.start()
+    thread.join(2)
+    assert len(trips) == 1
+    assert trips[0]["kind"] == "pressure_unknown" and trips[0]["unknown_for_s"] == 2.0
+    assert trips[0]["reason"] == "memory pressure unknown"
+    # The 20 idle readings were counted but did not start the clock.
+    assert thread.unknown_readings == 25
+
+
+def test_a_failing_reader_is_an_unknown_reading() -> None:
+    def broken() -> dict[str, Any]:
+        raise OSError("sysctl failed")
+
+    trips: list[dict[str, Any]] = []
+    clock = iter(i * 1.0 for i in range(1000))
+    thread = WatchdogThread(
+        read=broken,
+        on_trip=trips.append,
+        unknown_grace_s=3.0,
+        interval=0.001,
+        clock=lambda: next(clock),
+    )
+    thread.armed.set()
+    thread.start()
+    thread.join(2)
+    assert trips and trips[0]["kind"] == "pressure_unknown"
+
+
 def test_transient_spike_like_the_measured_load_does_not_trip() -> None:
     # A 1.5 s critical blip at 4 Hz, as seen right after a default load.
     dog = CriticalWatchdog(grace_s=2.5)
@@ -181,13 +250,18 @@ def test_watchdog_thread_calls_back_once() -> None:
     thread.join(2)
     assert len(trips) == 1
     assert trips[0]["phase"] == "generate" and trips[0]["critical_for_s"] == pytest.approx(0.75)
-    assert trips[0]["reason"] == "memory pressure critical"
+    assert trips[0]["reason"] == "memory pressure critical" and trips[0]["kind"] == "critical"
 
 
 def test_disarmed_watchdog_reads_nothing() -> None:
-    calls = []
+    calls: list[int] = []
+
+    def read() -> dict[str, Any]:
+        calls.append(1)
+        return {"pressure_level": "critical"}
+
     thread = WatchdogThread(
-        read=lambda: calls.append(1) or {"pressure_level": "critical"},
+        read=read,
         on_trip=lambda _: None,
         interval=0.001,
     )

@@ -586,7 +586,13 @@ record the decision.
 4 times a second; if it stays "critical" for 2.5 s it sets the stop flag and
 kills the child, and the results say when and why. 2.5 s is longer than the
 load blips seen in 5C.0 (single readings) and much shorter than the ~15 s the
-system took to recover then.
+system took to recover then. A level that can't be read (sysctl fails) is not
+taken as safe: unknown readings are counted in `watchdog_status`, and 5 s of
+them in a row during load or generation stop the run like "critical" does
+(`pressure_unknown`). Off macOS the level can never be read: the run records
+`watchdog_unavailable` and refuses a real model unless
+`--force-unknown-pressure` is given (the fake backend runs regardless).
+`--force-unknown-pressure` on macOS turns the unknown-pressure stop off.
 
 **Unload.** The worker's `unload` frees the model in 0.03-0.09 s and gives back
 the GPU memory at once: in the default trials wired memory fell by ~1 GB and
@@ -632,6 +638,7 @@ this model (only 6 of 24 layers keep a KV cache).
 | `--flash-attn`, `--kv-type` | off, `f16` | Measured, no memory gain for this model |
 | `--watchdog-grace-s` | 2.5 | Kill the child when pressure stays critical this long; 0 turns the watchdog off |
 | `--force` | off | Load even if the admission check refuses |
+| `--force-unknown-pressure` | off | Run although the pressure level can't be read (off macOS, or sysctl failing); the watchdog then can't protect the run |
 
 `--model-file PATH --allow-unpinned` runs any local GGUF without a manifest
 hash, marked `pinned: false` in the results. It exists for dry runs; don't

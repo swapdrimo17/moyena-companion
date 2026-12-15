@@ -7,7 +7,8 @@ runtime) so the same rules can later move into the app:
   of a given expected working set is safe now. It returns a structured
   decision with every reason it refuses.
 - `CriticalWatchdog` decides, from a stream of pressure readings, when
-  "critical" has lasted longer than a short grace period. `WatchdogThread`
+  "critical" has lasted longer than a short grace period, or when the level has
+  been unreadable for too long during load or generation. `WatchdogThread`
   polls the kernel and calls back once (the caller cancels and kills).
 - `unload_or_kill()` asks the child to free its model and falls back to SIGKILL
   if it doesn't confirm in time. `IdleUnloader` does that after N idle seconds.
@@ -231,40 +232,93 @@ def admit(
 # --- watchdog ------------------------------------------------------------------
 
 
+# Pressure that cannot be read is not safe: after this long without a reading during
+# load or generation, the watchdog trips as if pressure were critical.
+UNKNOWN_GRACE_S = 5.0
+TRIP_CRITICAL = "memory pressure critical"
+TRIP_UNKNOWN = "pressure_unknown"
+
+
 @dataclass(slots=True)
 class CriticalWatchdog:
-    """Trips once "critical" has been read continuously for `grace_s` seconds.
+    """Trips once "critical" has been read continuously for `grace_s` seconds, or once
+    the level has been unknown (None) continuously for `unknown_grace_s` seconds while
+    `active` (load or generation).
 
-    Any non-critical reading resets it. A reading of None (unknown) neither starts nor
-    resets the clock. After tripping it stays tripped."""
+    Any non-critical reading resets the critical clock; an unknown reading neither
+    starts nor resets it. Any known reading, or an inactive moment, resets the unknown
+    clock. `unknown_grace_s=None` only counts unknown readings (never trips on them).
+    After tripping it stays tripped; `trip_kind` says why."""
 
     grace_s: float = 2.5
+    unknown_grace_s: float | None = UNKNOWN_GRACE_S
     critical_since: float | None = None
+    unknown_since: float | None = None
     tripped_at: float | None = None
+    trip_kind: str | None = None
     longest_critical_s: float = 0.0
+    longest_unknown_s: float = 0.0
+    readings: int = 0
+    unknown_readings: int = 0
+    critical_readings: int = 0
 
-    def observe(self, t: float, level: str | None) -> bool:
+    def observe(self, t: float, level: str | None, *, active: bool = True) -> bool:
         if self.tripped_at is not None:
             return True
+        self.readings += 1
+        if level is None:
+            self.unknown_readings += 1
+            if not active or self.unknown_grace_s is None:
+                self.unknown_since = None
+                return False
+            if self.unknown_since is None:
+                self.unknown_since = t
+            held = t - self.unknown_since
+            self.longest_unknown_s = max(self.longest_unknown_s, held)
+            if held >= self.unknown_grace_s:
+                return self._trip(t, TRIP_UNKNOWN)
+            return False
+        self.unknown_since = None
         if level == "critical":
+            self.critical_readings += 1
             if self.critical_since is None:
                 self.critical_since = t
             held = t - self.critical_since
             self.longest_critical_s = max(self.longest_critical_s, held)
             if held >= self.grace_s:
-                self.tripped_at = t
-                return True
-        elif level is not None:
+                return self._trip(t, TRIP_CRITICAL)
+        else:
             self.critical_since = None
         return False
+
+    def _trip(self, t: float, kind: str) -> bool:
+        self.tripped_at = t
+        self.trip_kind = kind
+        return True
 
     @property
     def tripped(self) -> bool:
         return self.tripped_at is not None
 
+    def stats(self) -> dict[str, Any]:
+        return {
+            "grace_s": self.grace_s,
+            "unknown_grace_s": self.unknown_grace_s,
+            "readings": self.readings,
+            "unknown_readings": self.unknown_readings,
+            "critical_readings": self.critical_readings,
+            "longest_critical_s": round(self.longest_critical_s, 2),
+            "longest_unknown_s": round(self.longest_unknown_s, 2),
+            "tripped": self.trip_kind,
+        }
+
 
 class WatchdogThread(threading.Thread):
-    """Polls `read()` every `interval` s while armed; calls `on_trip(info)` once."""
+    """Polls `read()` every `interval` s while armed; calls `on_trip(info)` once.
+
+    `active()` says whether a model is loading or generating: only then does a
+    stretch of unknown readings count towards a trip. One thread serves the whole
+    run, whichever child is current (the callback finds the child)."""
 
     def __init__(
         self,
@@ -272,8 +326,10 @@ class WatchdogThread(threading.Thread):
         on_trip: Callable[[dict[str, Any]], None],
         *,
         grace_s: float = 2.5,
+        unknown_grace_s: float | None = UNKNOWN_GRACE_S,
         interval: float = 0.25,
         phase: Callable[[], str] = lambda: "",
+        active: Callable[[], bool] = lambda: True,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         super().__init__(daemon=True, name="pressure-watchdog")
@@ -281,31 +337,53 @@ class WatchdogThread(threading.Thread):
         self.on_trip = on_trip
         self.interval = interval
         self.phase = phase
+        self.active = active
         self.clock = clock
-        self.dog = CriticalWatchdog(grace_s=grace_s)
+        self.dog = CriticalWatchdog(grace_s=grace_s, unknown_grace_s=unknown_grace_s)
         self.armed = threading.Event()
         self.info: dict[str, Any] | None = None
-        self.critical_readings = 0
         self._halt = threading.Event()
+
+    @property
+    def critical_readings(self) -> int:
+        return self.dog.critical_readings
+
+    @property
+    def unknown_readings(self) -> int:
+        return self.dog.unknown_readings
 
     def run(self) -> None:
         while not self._halt.wait(self.interval):
             if not self.armed.is_set():
                 self.dog.critical_since = None
+                self.dog.unknown_since = None
                 continue
-            reading = self.read()
+            try:
+                reading = self.read()
+            except Exception:  # a failed read is an unknown reading, never a dead watchdog
+                reading = {}
             level = reading.get("pressure_level")
-            self.critical_readings += level == "critical"
-            if self.dog.observe(self.clock(), level) and self.info is None:
-                self.info = {
-                    "reason": "memory pressure critical",
-                    "critical_for_s": round(self.dog.longest_critical_s, 2),
-                    "grace_s": self.dog.grace_s,
-                    "phase": self.phase(),
-                    "reading": reading,
-                }
+            if self.dog.observe(self.clock(), level, active=self.active()) and self.info is None:
+                if self.dog.trip_kind == TRIP_UNKNOWN:
+                    self.info = {
+                        "reason": "memory pressure unknown",
+                        "kind": TRIP_UNKNOWN,
+                        "unknown_for_s": round(self.dog.longest_unknown_s, 2),
+                        "unknown_grace_s": self.dog.unknown_grace_s,
+                    }
+                else:
+                    self.info = {
+                        "reason": TRIP_CRITICAL,
+                        "kind": "critical",
+                        "critical_for_s": round(self.dog.longest_critical_s, 2),
+                        "grace_s": self.dog.grace_s,
+                    }
+                self.info |= {"phase": self.phase(), "reading": reading}
                 self.on_trip(self.info)
                 return
+
+    def stats(self) -> dict[str, Any]:
+        return self.dog.stats()
 
     def halt(self) -> None:
         self._halt.set()

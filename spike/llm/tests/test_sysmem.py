@@ -6,6 +6,8 @@ import json
 import os
 import sys
 
+import pytest
+
 from llm_spike import sysmem
 
 VM_STAT = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
@@ -120,3 +122,39 @@ def test_load_average_and_footprint_elsewhere() -> None:
     if sys.platform != "darwin":
         assert sysmem.footprint_once(os.getpid()) == {}
     assert "load_1m" in sysmem.snapshot()
+
+
+SYSCTL = """kern.memorystatus_vm_pressure_level: 2
+kern.memorystatus_level: 27
+vm.swapusage: total = 7168.00M  used = 6012.25M  free = 1155.75M  (encrypted)
+vm.pagesize: 16384
+hw.memsize: 8589934592
+"""
+
+
+def test_parse_sysctl() -> None:
+    assert sysmem.parse_sysctl(SYSCTL) == {
+        "pressure_level": "warn",
+        "free_pct": 27,
+        "swap_total_mb": 7168.0,
+        "swap_used_mb": 6012.2,
+        "page_size": 16384,
+        "ram_mb": 8192.0,
+    }
+    # An unknown level code is unknown, not a guess.
+    assert sysmem.parse_sysctl("kern.memorystatus_vm_pressure_level: 0")["pressure_level"] is None
+    assert sysmem.parse_sysctl("sysctl: unknown oid 'kern.memorystatus_level'") == {}
+
+
+def test_quick_pressure_is_empty_off_macos(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sysmem, "_is_darwin", lambda: False)
+    assert sysmem.quick_pressure() == {}
+
+
+def test_quick_pressure_falls_back_to_the_sysctl_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sysmem, "_is_darwin", lambda: True)
+    monkeypatch.setattr(sysmem, "sysctl_int", lambda name: None)  # libc call failed
+    monkeypatch.setattr(sysmem, "_sh", lambda cmd, timeout=10: SYSCTL)
+    assert sysmem.quick_pressure() == {"pressure_level": "warn", "free_pct": 27}
+    monkeypatch.setattr(sysmem, "_sh", lambda cmd, timeout=10: "")
+    assert "pressure_level" not in sysmem.quick_pressure()  # unknown, and says so
