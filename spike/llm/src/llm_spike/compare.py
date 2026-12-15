@@ -424,7 +424,8 @@ def assign_files(values: list[str], names: list[str], option: str) -> list[Path 
     for value in values:
         run, sep, rest = value.partition("=")
         if sep and run in names:
-            index, path = names.index(run), Path(rest)
+            # The shell leaves a ~ after "RUN=" alone.
+            index, path = names.index(run), Path(rest).expanduser()
         elif sep and not Path(value).exists():
             raise CompareError(f"{option} {value}: no run folder named {run!r}")
         else:

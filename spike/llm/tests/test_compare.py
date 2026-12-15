@@ -336,6 +336,7 @@ def test_assign_files_by_order_and_by_name(tmp_path: Path) -> None:
         Path("z.csv"),
     ]
     assert assign_files(["run-c=c.csv"], names, "--app") == [None, None, Path("c.csv")]
+    assert assign_files(["run-b=~/b.csv"], names, "--app")[1] == Path.home() / "b.csv"
     assert assign_files([], names, "--app") == [None, None, None]
     with pytest.raises(CompareError, match="more files than runs"):
         assign_files(["1", "2", "3", "4"], names, "--app")
