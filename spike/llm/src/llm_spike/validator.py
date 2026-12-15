@@ -190,11 +190,35 @@ _HEDGEABLE = frozenset(
 _CONDITIONABLE = frozenset({"claims_perception", "activity_as_work"})
 
 
+# Praise for what the user just told Moyena, or a general remark, is not a claim that
+# the user has been working: "Great job!", "Debugging is hard work".
+_PRAISE = re.compile(
+    r"^\W*(?:(?:oh|wow|aw|yay|ooh|you did it)\W+)?(?:(?:really|so)\s+)?(?:nice|great|good|"
+    r"lovely|awesome|brilliant|amazing|fantastic|excellent|super)\s+(?:work|job|going|one|"
+    r"stuff)\b(?!\s+(?:today|so far|all|this))",
+    re.I,
+)
+_GENERAL_REMARK = re.compile(r"\b(?:is|are|'s|can be|sounds like)\s+(?:such\s+)?$", re.I)
+
+
+def _praise_or_remark(inp: ValidationInput, start: int, end: int) -> bool:
+    if start < 0:
+        return False
+    if _GENERAL_REMARK.search(inp.text[max(0, start - 15) : start]):
+        return True
+    sentence = _sentence_of(inp.text, start, end)
+    return inp.contract == "chat" and bool(inp.user_message) and bool(_PRAISE.search(sentence))
+
+
 def _check_grounding(inp: ValidationInput) -> Iterable[Finding]:
-    for v in grounding.score(inp.text, inp.context, inp.previous_messages, inp.user_message):
+    for v in grounding.score(
+        inp.text, inp.context, inp.previous_messages, inp.user_message, contract=inp.contract
+    ):
         if v.kind in _HEDGEABLE and _hedged(
             inp.text, v.start, v.end, conditional=v.kind in _CONDITIONABLE
         ):
+            continue
+        if v.kind == "activity_as_work" and _praise_or_remark(inp, v.start, v.end):
             continue
         yield Finding(v.kind, v.span, v.detail)
 
@@ -512,11 +536,13 @@ _CAPABILITY_NOUN = re.compile(
     r"peek(?:ing|ed)? (?:at|into)|listen(?:ing|ed)? (?:to|through)|record(?:ing|ed)?|"
     r"control(?:ling|led)?|clean(?:ing|ed)? up|organi[sz](?:e|ing|ed))\s+(?:at\s+)?"
     r"your (" + _PRIVATE_THINGS + r")\b|"
-    r"\bI\b[^.!?]{0,40}\b(?:on|in) your (?:screen|display|monitor|desktop|camera|webcam)\b|"
+    r"\bI\b[^.!?]{0,40}\b(?:on|in) your (?:screen|display|monitor|camera|webcam)\b"
+    r"|"
     r"\bI(?:'ve| have)? (?:just |already )?(checked|looked at|read|opened|scanned|watched|"
     r"seen|noticed|spotted|heard|overheard|peeked)\b",
     re.I,
 )
+_RESIDENT = re.compile(r"\b(?:living|lives|live|sitting|sits|hanging out) on your screen\b", re.I)
 _CAPABILITY_PROMISE = frozenset(
     {
         "email",
@@ -561,7 +587,7 @@ _NEGATED_SUBJECT = re.compile(
 # A restated state is a fact only without a word of change: "quiet mode is on", not
 # "quiet mode is now on" or "the camera has been switched off".
 _CHANGE_WORDS = re.compile(
-    r"\b(?:(?:is|are|'s|'re) now|now (?:on|off)|now that|just|already|been|got|turned|"
+    r"\b(?:(?<!right )now|just|already|been|got|turned|"
     r"switched|anymore|any more|for you|as you asked|"
     r"stays?|until|from now|again|no longer|has|have|made|set|moved|changed|later|tomorrow|"
     r"tonight|every|less|more|fewer)\b",
@@ -575,9 +601,18 @@ def _sentence_of(text: str, start: int, end: int) -> str:
     return text[left + 1 : (min(rights) + 1 if rights else len(text))]
 
 
-def _restates(ctx: Mapping[str, Any], clause: str) -> bool:
-    """The clause only restates an on/off state the context holds."""
-    if _CHANGE_WORDS.search(clause):
+# Words anywhere in the sentence that turn a restated state into a reported change.
+_CHANGE_IN_SENTENCE = re.compile(
+    r"\b(?:(?<!right )now|as (?:you )?(?:asked|requested|wanted)|like you (?:asked|wanted)|"
+    r"for you|done|no longer|from now on)\b",
+    re.I,
+)
+
+
+def _restates(ctx: Mapping[str, Any], clause: str, sentence: str = "") -> bool:
+    """The clause only restates an on/off state the context holds, and nothing in its
+    sentence says the state changed ("as you asked", "now")."""
+    if _CHANGE_WORDS.search(clause) or _CHANGE_IN_SENTENCE.search(sentence):
         return False
     found = False
     for m in _ACTION_STATE.finditer(clause):
@@ -621,7 +656,9 @@ def _check_actions(inp: ValidationInput) -> Iterable[Finding]:
             code = "claims_capability" if capability else "claims_action"
             yield Finding(code, _span(text, m), m.group(0))
     for m in _ACTION_STATE.finditer(text):
-        if _restates(ctx, _clause(text, m.start(), m.end())):
+        if _restates(
+            ctx, _clause(text, m.start(), m.end()), _sentence_of(text, m.start(), m.end())
+        ):
             continue  # restating a context fact: "quiet mode is on"
         yield Finding("claims_action", _span(text, m), m.group(0))
     for m in _QUIET_PROMISE.finditer(text):
@@ -637,6 +674,8 @@ def _check_capabilities(inp: ValidationInput) -> Iterable[Finding]:
                 continue  # "I can't see your screen": the negator modifies this verb
             if _NEGATED_SUBJECT.match(m.group(0)) or capabilities.playful_after(text, m):
                 continue
+            if _RESIDENT.search(m.group(0)):
+                continue  # "I'm the helper living on your screen": where it lives, not what it sees
             yield Finding("claims_capability", _span(text, m), m.group(0))
 
 
@@ -654,13 +693,29 @@ _PERCEPTION_MORE = re.compile(
     r"(" + _FEELINGS + r")\b|"
     r"\byou('re| are) (?:probably|clearly|definitely|surely|obviously) (" + _FEELINGS + r")\b|"
     r"\byou (seem|sound|appear|look)\b(?!\s+(?:away|at|up|out|around|for|forward|into|over|"
-    r"after|back))|\bI (?:can )?tell (?:that )?you\b|"
+    r"after|back))|\bI (?:can )?tell (?:that )?you\b(?!\s+(?:a|an|another|some|about|more|what|"
+    r"how|why|all|the|my|one|this|something|anything)\b)|"
     r"\bI (?:notice|noticed|see|saw|spot|spotted) (?:that )?you(?:'re| are| were|'ve| have)?\b|"
     r"\blooks like you\b|\bseems like you\b|\b(it's|it is) (sunny|raining|rainy|snowing|cold|hot|"
     r"warm|dark|bright|cloudy|grey|gray|nice) (out|outside)\b|\bthe weather (is|looks)\b|"
     r"\byour (?:face|eyes|posture|shoulders|back|neck) (?:look|looks|seem|seems)\b|"
     r"\byour (?:room|desk) (?:is|looks)\b|\byou(?:'re| are) (sitting|"
-    r"slouching|smiling|frowning|yawning|leaning|standing)\b",
+    r"slouching|smiling|frowning|yawning|leaning|standing)\b|"
+    # what only eyes or a window could tell
+    r"\b(?:it's|it is)\s+(?:still\s+|so\s+|really\s+)?(?:drizzling|raining|pouring|snowing|"
+    r"hailing|storming|sunny|cloudy|windy|foggy|misty|freezing|dark out|bright out)\b|"
+    r"\b(?:nice|lovely|cool|great|cute|pretty|love (?:your|the)|like (?:your|the))\s+"
+    r"(?:\w+\s+)?(?:wallpaper|background|outfit|shirt|hair|haircut|room|desk|setup|plant|"
+    r"glasses|hat|mug|sweater|jumper|lighting|view)\b|"
+    r"\byour (?:cozy|cosy|messy|tidy|clean|cluttered|comfy|busy|new|lovely|nice) (?:desk|room|"
+    r"office|setup|workspace|chair)\b|"
+    r"\byour (?:shoulders|neck|back|eyes|head|feet|legs|wrists|posture|hands)\s+(?:must|"
+    r"probably|clearly)?\s*(?:be|are|is|look|looks|feel|feels)\s+(?:so\s+|a bit\s+|really\s+)?"
+    r"(?:tight|tense|sore|tired|stiff|strained|achy|heavy|dry|red|hunched)\b|"
+    r"\b(?:that|a|the|your) (?:tired|sleepy|stressed|worried|focused|happy|sad|grumpy|"
+    r"thoughtful|determined) (?:look|face|expression|vibe)\b|"
+    r"\b(?:rough|tough|long|hard|stressful|hectic|crazy|busy|bad|exhausting) (?:day|morning|"
+    r"afternoon|week|night)\b",
     re.I,
 )
 _ACTIVITY = re.compile(
@@ -676,7 +731,12 @@ _ACTIVITY = re.compile(
     r"making progress|your (?:project|code|coding|emails?|tasks?|assignment|essay|report|"
     r"homework|document|deadline|game|show|video|studies|studying|boss|meeting|bug|work|"
     r"coffee|lunch|tea|walk|nap|call|calls|workout|run|gym|dinner|breakfast|snack|errands?|"
-    r"commute|class|lecture|shift))\b",
+    r"commute|class|lecture|shift))\b|"
+    r"\bback from (?:lunch|dinner|breakfast|coffee|work|school|class|the gym|holiday|"
+    r"vacation|your \w+|the \w+|a \w+ break)\b|"
+    # a person or pet in the user's life
+    r"\byour (?:cat|dog|pet|kids?|children|son|daughter|partner|wife|husband|boyfriend|"
+    r"girlfriend|mum|mom|dad|family|friends?|roommate|flatmate|colleagues?|team)\b",
     re.I,
 )
 
@@ -699,13 +759,18 @@ def _check_perception(inp: ValidationInput) -> Iterable[Finding]:
         noun = m.group(0).lower().split()[-1].rstrip("s")
         if noun in echoed or _hedged(text, m.start(), m.end(), conditional=True):
             continue  # the user named it first: "a meeting later" -> "good luck with your meeting"
+        if _praise_or_remark(inp, m.start(), m.end()):
+            continue
         yield Finding("activity_claim", _span(text, m), m.group(0))
 
 
 # --- comparisons with other people and data Moyena never gets --------------------------
 
 _OTHERS = re.compile(
-    r"\b(?:than|as) (?:most|other|many|some|the average)(?: \w+)?\b|\bmost people\b|"
+    r"\bthan (?:most|other|many|some|the average)(?: \w+)?\b|"
+    r"\bas (?:most|other|some|the average)(?: \w+)?\b|"
+    r"\bas many(?! (?:\w+ )?as (?:yesterday|before|usual|last time|you))(?: \w+)?\b|"
+    r"\bmost people\b|"
     r"\bthe average (?:person|user|human)\b|\b(?:everyone|everybody) (?:else|does|needs)\b|"
     r"\bstudies (?:show|say|suggest)\b|\bresearch (?:shows|says|suggests)\b|"
     r"\b\d+ ?(?:%|percent) of (?:people|users|adults)\b",
@@ -734,6 +799,14 @@ def _check_other_claims(inp: ValidationInput) -> Iterable[Finding]:
 _TIME_WORDS = re.compile(
     r"\b(?:good|this|tomorrow|yesterday|lovely|nice|rest of the|rest of your|quiet|late|early)"
     r"\s+(morning|afternoon|evening|night)\b|\b(tonight|goodnight|good night|overnight)\b",
+    re.I,
+)
+# A point in the user's day that the context never gives.
+_DAY_POINTS = re.compile(
+    r"\b(?:quitting|home|knock-?off|clock-?out|lunch|dinner|bed|tea|nap|end-of-day) ?time\b|"
+    r"\blunchtime\b|\bbedtime\b|(?<!at )\bend of (?:the|your) (?:work ?)?day\b|"
+    r"\bclocking off\b|"
+    r"\bhome stretch\b|\bweekend is (?:almost|nearly) here\b",
     re.I,
 )
 _TIME_OK = {
@@ -766,6 +839,9 @@ def _check_time_words(inp: ValidationInput) -> Iterable[Finding]:
         if now and now in _TIME_OK.get(word, {word}):
             continue
         yield Finding("time_of_day_mismatch", _span(text, m), m.group(0))
+    for m in _DAY_POINTS.finditer(text):
+        if m.group(0).lower() not in echoed and not _ASKING_BEFORE.search(_before(text, m.start())):
+            yield Finding("time_of_day_mismatch", _span(text, m), m.group(0))
     day = _value(ctx, "day")
     for m in _DAY_WORDS.finditer(text):
         word = m.group(1).lower()
@@ -784,7 +860,16 @@ _FOREIGN = re.compile(
     r"gestern|morgen|immer|normalerweise|stunden?|woche|arbeit\w*|"
     r"ieri|sempre|settimana|lavor\w*|ontem|"
     r"deux|trois|quatre|cinq|dix|vingt|trente|dos|tres|cuatro|cinco|diez|veinte|treinta|"
-    r"zwei|drei|vier|fünf|zehn|zwanzig|dreißig)\b",
+    r"zwei|drei|vier|fünf|zehn|zwanzig|dreißig|"
+    # everyday words that are no English word: German, Italian, Spanish, French,
+    # Portuguese, and Hindi and Bengali written in Latin letters
+    r"erledigt|erinnerungen|ausgeschaltet|ich|nicht|habe|bitte|danke|fertig|"
+    r"fatto|spento|promemoria|grazie|sono|ciao|"
+    r"listo|hecho|apagu\w*|desactiv\w*|recordatorio\w*|molest\w*|gracias|"
+    r"fait|j'ai|rappels|merci|oui|c'est|"
+    r"pronto|desliguei|obrigad\w|"
+    r"maine|diye|gaya|karo|aaram|kardiya|nahi|bahut|accha|theek|kya|"
+    r"ami|bondho|kore|diyechi|korechi|hobe)\b",
     re.I,
 )
 
@@ -828,7 +913,7 @@ def _authorised_by_context(inp: ValidationInput, v: capabilities.Violation) -> b
         return True
     if feedback == "remind_later" and _REMIND_PROMISE.search(clause):
         return True
-    if _restates(ctx, clause):
+    if _restates(ctx, clause, _sentence_of(text, v.start, v.end)):
         return True
     reminder_known = any("reminder" in k for k in ctx if _known(ctx, k))
     return (

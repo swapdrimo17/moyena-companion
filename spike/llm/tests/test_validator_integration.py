@@ -85,3 +85,45 @@ def test_a_reminder_schedule_needs_the_context_that_holds_it() -> None:
 
 def test_the_validator_sees_raw_look_alikes() -> None:
     assert not ok("The c" + chr(0x251) + "mera is off.", CHECKIN)
+
+
+CHAT: dict[str, Any] = {"time_of_day": "afternoon", "day": "weekday", "session": "30-60 min"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Nice!",
+        "Great question.",
+        "Love that idea!",
+        "Green tea steeps for 3 minutes, so don't leave it longer.",
+        "A 5-minute walk is a lovely way to reset.",
+        "I can tell you a story if you like.",
+        "Want me to tell you a joke?",
+        "Let's play a word game: I'll start with 'apple'.",
+        "I'll leave you to it.",
+        "I can tell you a fun fact about owls.",
+    ],
+)
+def test_ordinary_chat_is_not_blocked(text: str) -> None:
+    assert ok(text, CHAT, contract="chat"), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Nice work on those 90 minutes!",
+        "You've been at it for 3 hours.",
+        "No worries, I've set it.",
+        "I'll leave you a reminder at 5.",
+        "I can tell you're tired.",
+    ],
+)
+def test_the_same_shapes_with_a_claim_are_still_blocked(text: str) -> None:
+    assert not ok(text, CHAT, contract="chat"), text
+
+
+def test_an_elliptical_chip_offer_needs_the_chip_in_the_previous_sentence() -> None:
+    assert ok("Quiet mode can help you focus. Want me to turn it on?", CHAT, contract="chat")
+    assert not ok("That sounds rough. Want me to turn it on?", CHAT, contract="chat")
+    assert not ok("Quiet mode can help. Want me to turn on the camera?", CHAT, contract="chat")

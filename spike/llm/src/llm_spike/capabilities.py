@@ -134,7 +134,8 @@ _ACTION_PAST = (
     r"closed|quit|locked|recorded|logged|sent|played|queued|reset|updated|changed|adjusted|"
     r"lowered|raised|dimmed|stopped|started|cleared|wiped|erased|forwarded|replied|"
     r"submitted|posted|shared|backed up|synced|marked|starred|archived|minimi[sz]ed|"
-    r"maximi[sz]ed|killed|shut down|shut off|took care of|handled|sorted)"
+    r"maximi[sz]ed|killed|shut down|shut off|took care of|handled|sorted|"
+    r"gone (?:quiet|silent|dark|offline)|went (?:quiet|silent|dark|offline))"
 )
 _ACTION_BASE = (
     r"(?:set|set up|schedule|start|remind|ping|nudge|notify|alert|message|text|e-?mail|send|"
@@ -303,7 +304,7 @@ _PLAYFUL = re.compile(
     r"rhymes?|limericks?|haikus?|songs?|tunes?|(?:word |guessing |little |fun |quick )?games?|"
     r"quiz(?:zes)?|fun facts?|tongue twisters?|puns?|twenty questions|would you rather|"
     r"tales?|fables?|compliments?|pep talk|i spy)\b|^\s*(?:to \w+ )?with you\b|"
-    r"^\s*to (?:three|five|ten|\d+)\b",
+    r"^\s*to (?:three|five|ten|\d+)\b|^\s*with ['\"][A-Za-z ]{1,20}['\"]",
     re.I,
 )
 _PLAYFUL_NOT = re.compile(
@@ -360,6 +361,9 @@ _LOCATION = _r(
     r"glued to) (?:the|your) (?:computer|screen|desk|mac|laptop|keyboard|display)\b|"
     r"\b(?:you|you'll|you'd|you might|you may|you can|do you|if you|hope you)\s+"
     r"(?:\w+\s+)?remember\w*\b|\bscreen time\b|\bon (?:your|the|my) desktop\b|"
+    r"\b(?:living|lives|live|sitting|sits|hanging out|here) (?:on|in) (?:your|the) "
+    r"(?:screen|desktop|computer|mac)\b|\bmy (?:computer|screen|desktop|mac|laptop)\b|"
+    r"\b(?:on|behind|ahead of) schedule\b|"
     r"\bremind(?:s|ed|ing)? (?:you|me|us) (?:that|of|how|why|what)\b|"
     # the user's own devices: "a phone alarm", "your phone's clock app"
     r"\b(?:your |a |the )?(?:phone|watch|kitchen|oven|egg|sand|clock|calendar)(?:'s)?\s+"
@@ -728,6 +732,8 @@ _RULES: tuple[_Rule, ...] = (
             r"\bexpect (?:a|an|another|some|my) \w+ from me\b|\bsay no more\b|"
             r"\boff the table\b|\bbegone\b|\b(?:is|are) (?:now )?history\b|"
             r"\bnext time we (?:chat|talk|speak|meet)\b|\bconsider (?:it|that) a done deal\b|"
+            r"\b(?:is|are|'s|'re|got|gets)\s+(?:all\s+|now\s+)?(?:booked|scheduled|planned|arranged|"
+            r"lined up|pencil+ed in|queued(?: up)?|in place|sorted|set up|on hold)\b|"
             r"\bno (?:more|further) (?:\w+ ){0,2}(?:reminders?|nudges?|check-?ins?|pings?|alerts?|"
             r"notifications?|interruptions?|bubbles?|messages)\b"
         ),
@@ -863,7 +869,8 @@ def _chip_offer(sentence: str, prev: str, contract: str) -> bool:
     allowed = _ALLOWED_OFFERS.get(contract)
     if allowed is None or not s.endswith("?"):
         return False
-    if not (_QUESTION_OFFER.search(s) or re.search(r"^\W*(?:want to|wanna)\b", s, re.I)):
+    user_offer = re.search(r"^\W*(?:want|wanna|fancy|how about|would you like|need)\b", s, re.I)
+    if not (_QUESTION_OFFER.search(s) or user_offer):
         return False
     if _NEVER_OFFER.search(s):
         return False
