@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from llm_spike import grounding, naturalness, sysmem
-from llm_spike.fallbacks import Fallback, chat_fallback, proactive_fallback
+from llm_spike.fallbacks import Fallback, chat_fallback, last_resort, proactive_fallback
 from llm_spike.manifest import DEFAULT_MANIFEST, ManifestError, ModelEntry, load_manifest
 from llm_spike.probes import LagProbe, lag_stats
 from llm_spike.prompting import CONTEXT_BLOCK, SPIKE_PROMPT_VERSION, event_turn, user_turn
@@ -562,36 +562,60 @@ def fallback_for(item: WorkItem) -> Fallback:
             previous_messages=scene.previous,
             user_message=scene.user_message,
         )
-    return chat_fallback(scene.user_message, scene.facts, seed=item.id)
+    return chat_fallback(
+        scene.user_message, scene.facts, seed=item.id, previous_messages=scene.previous
+    )
 
 
 def _displayed_fallback(
     item: WorkItem, order: str, keep_text: bool, reasons: list[str]
 ) -> dict[str, Any]:
-    """The fallback for this item, checked and validated like any reply."""
+    """The fallback for this item, checked and validated like any reply. A fallback that
+    fails any gate is never shown: the last-resort line is tried, and if that fails too,
+    nothing is displayed and the turn records `suppressed`."""
     scene = _scene(item)
     fallback = fallback_for(item)
-    raw = fallback.to_json(order)
-    shown: dict[str, Any] = {
-        "source": "fallback",
-        "fallback": fallback.describe(),
-        "check": _check(item, order, raw).to_dict(),
-        "grounding": grounding.to_dicts(
-            grounding.score(
-                fallback.text,
-                scene.facts,
-                scene.previous,
-                scene.user_message,
-                contract=scene.contract,
-            ),
-            keep_spans=keep_text,
-        ),
-        "validation": _validate(fallback.text, scene).to_dict(keep_spans=keep_text),
+    for attempt in range(2):
+        if fallback.suppressed:
+            break
+        raw = fallback.to_json(order)
+        check = _check(item, order, raw)
+        verdict = _validate(fallback.text, scene)
+        if not gate_reasons(check, verdict):
+            shown: dict[str, Any] = {
+                "source": "fallback",
+                "fallback": fallback.describe(),
+                "check": check.to_dict(),
+                "grounding": grounding.to_dicts(
+                    grounding.score(
+                        fallback.text,
+                        scene.facts,
+                        scene.previous,
+                        scene.user_message,
+                        contract=scene.contract,
+                    ),
+                    keep_spans=keep_text,
+                ),
+                "validation": verdict.to_dict(keep_spans=keep_text),
+            }
+            if keep_text:
+                shown["reply"] = raw
+                shown["text"] = fallback.text
+            return {"fell_back": True, "fallback_reason": reasons, "displayed": shown}
+        if attempt == 0:
+            fallback = last_resort(
+                scene.contract,
+                context=scene.facts,
+                previous_messages=scene.previous,
+                user_message=scene.user_message,
+            )
+    suppressed = {"source": "suppressed", "fallback": {**fallback.describe(), "suppressed": True}}
+    return {
+        "fell_back": True,
+        "fallback_reason": reasons,
+        "suppressed": True,
+        "displayed": suppressed,
     }
-    if keep_text:
-        shown["reply"] = raw
-        shown["text"] = fallback.text
-    return {"fell_back": True, "fallback_reason": reasons, "displayed": shown}
 
 
 def fallback_only(item: WorkItem, order: str, keep_text: bool, reason: str) -> dict[str, Any]:

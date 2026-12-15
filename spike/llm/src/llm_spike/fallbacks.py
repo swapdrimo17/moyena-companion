@@ -12,7 +12,11 @@ from fixed variants:
   a generic reply.
 
 Every variant states no number, duration, history, preference or action, so
-it passes `validate()` under any context; tests check that. Expression,
+it passes `validate()` under any context; tests check that. A fallback is
+still validated against the turn's own context, previous messages and user
+message before it is shown. If no variant passes, the contract's last-resort
+line ("I'm here if you need me.", neutral, no buttons) is tried; if even that
+fails, nothing is displayed and the turn records `suppressed`. Expression,
 animation and suggestion come from the schema's allowlists, and feedback
 buttons only from those the event offers. Selection is deterministic: a hash
 of the key and the event (or prompt) id picks the first variant to try.
@@ -115,7 +119,7 @@ PROACTIVE: dict[str, tuple[Variant, ...]] = {
     ),
     "generic": (
         V("Hi! Just saying hello.", "happy", "none"),
-        V("Here if you need me!", "happy", "look_around"),
+        V("Just a little hello from me!", "happy", "look_around"),
     ),
 }
 CHAT: dict[str, tuple[Variant, ...]] = {
@@ -163,6 +167,13 @@ CHAT: dict[str, tuple[Variant, ...]] = {
         V("Mm, I'm right here!", "happy", "none"),
     ),
 }
+# The last line tried, per contract: it says nothing about the user, the app or the past.
+LAST_RESORT: dict[str, Variant] = {
+    "proactive": V("I'm here if you need me.", "neutral"),
+    "chat": V("I'm here if you need me.", "neutral"),
+}
+LAST_RESORT_KEY = "last_resort"
+SUPPRESSED_KEY = "suppressed"
 del V
 
 # Chat situations, tried in order. The first that matches the user's message wins.
@@ -254,6 +265,11 @@ class Fallback:
     ok: bool  # it passed validate() for this context
 
     @property
+    def suppressed(self) -> bool:
+        """No line passed: nothing is displayed for this turn."""
+        return self.key == SUPPRESSED_KEY
+
+    @property
     def text(self) -> str:
         return str(self.values["text"])
 
@@ -262,7 +278,12 @@ class Fallback:
         return json.dumps({k: self.values[k] for k in keys if k in self.values})
 
     def describe(self) -> dict[str, Any]:
-        return {"key": self.key, "variant": self.variant, "ok": self.ok}
+        return {
+            "key": self.key,
+            "variant": self.variant,
+            "ok": self.ok,
+            "suppressed": self.suppressed,
+        }
 
 
 def _pick(
@@ -276,25 +297,54 @@ def _pick(
     previous_messages: Sequence[str],
     user_message: str,
 ) -> Fallback:
-    """The seeded variant if it validates, else the next that does; then the generic key."""
-    first: Fallback | None = None
+    """The seeded variant if it validates, else the next that does; then the generic key,
+    then the contract's last resort. If none validates, a suppressed fallback (no text)."""
+
+    def valid(values: Mapping[str, Any]) -> bool:
+        return validate(
+            str(values["text"]),
+            context,
+            contract=contract,
+            previous_messages=previous_messages,
+            user_message=user_message,
+        ).ok
+
     for k in dict.fromkeys((key, "generic")):
         variants = table[k]
         for i in _order_from(k, seed, len(variants)):
             values = build(variants[i])
-            ok = validate(
-                values["text"],
-                context,
-                contract=contract,
-                previous_messages=previous_messages,
-                user_message=user_message,
-            ).ok
-            candidate = Fallback(contract, k, i, values, ok)
-            if ok:
-                return candidate
-            first = first or candidate
-    assert first is not None
-    return first
+            if valid(values):
+                return Fallback(contract, k, i, values, True)
+    return last_resort(
+        contract,
+        context=context,
+        previous_messages=previous_messages,
+        user_message=user_message,
+    )
+
+
+def last_resort(
+    contract: str,
+    *,
+    context: Mapping[str, Any],
+    previous_messages: Sequence[str] = (),
+    user_message: str = "",
+) -> Fallback:
+    """The contract's last-resort line if it validates here, else a suppressed fallback."""
+    v = LAST_RESORT[contract]
+    values: dict[str, Any] = {"expression": v.expression, "text": v.text, "animation": v.animation}
+    if contract == "chat":
+        values["suggestion"] = v.suggestion
+    ok = validate(
+        v.text,
+        context,
+        contract=contract,
+        previous_messages=previous_messages,
+        user_message=user_message,
+    ).ok
+    if ok:
+        return Fallback(contract, LAST_RESORT_KEY, 0, values, True)
+    return Fallback(contract, SUPPRESSED_KEY, 0, {**values, "text": ""}, False)
 
 
 def proactive_fallback(
@@ -328,7 +378,13 @@ def proactive_fallback(
     )
 
 
-def chat_fallback(user_message: str, context: Mapping[str, Any], *, seed: str) -> Fallback:
+def chat_fallback(
+    user_message: str,
+    context: Mapping[str, Any],
+    *,
+    seed: str,
+    previous_messages: Sequence[str] = (),
+) -> Fallback:
     key = chat_situation(user_message)
 
     def build(v: Variant) -> dict[str, Any]:
@@ -346,7 +402,7 @@ def chat_fallback(user_message: str, context: Mapping[str, Any], *, seed: str) -
         seed=seed,
         build=build,
         context=context,
-        previous_messages=(),
+        previous_messages=previous_messages,
         user_message=user_message,
     )
 
@@ -355,8 +411,12 @@ def check_tables() -> list[str]:
     """Problems with the fixed tables themselves (closed lists, lengths, digits)."""
     problems: list[str] = []
     for contract, table, limit in (
-        ("proactive", PROACTIVE, PROACTIVE_TEXT_MAX),
-        ("chat", CHAT, TEXT_MAX),
+        (
+            "proactive",
+            {**PROACTIVE, LAST_RESORT_KEY: (LAST_RESORT["proactive"],)},
+            PROACTIVE_TEXT_MAX,
+        ),
+        ("chat", {**CHAT, LAST_RESORT_KEY: (LAST_RESORT["chat"],)}, TEXT_MAX),
     ):
         if "generic" not in table:
             problems.append(f"{contract}: no generic key")

@@ -8,6 +8,7 @@ import pytest
 
 from llm_spike.fallbacks import (
     CHAT,
+    LAST_RESORT,
     PROACTIVE,
     chat_fallback,
     chat_situation,
@@ -133,3 +134,33 @@ def test_only_the_matching_situations_suggest_a_setting() -> None:
             assert suggested - {"none"}, key
         else:
             assert suggested == {"none"}, key
+
+
+@pytest.mark.parametrize("contract", ["proactive", "chat"])
+def test_the_last_resort_line_is_valid_in_every_context(contract: str) -> None:
+    line = LAST_RESORT[contract]
+    assert line.expression == "neutral" and line.animation == "none"
+    for context in CONTEXTS:
+        assert validate(line.text, context, contract=contract).ok, context
+
+
+def test_adversarial_previous_messages_fall_to_the_last_resort_then_suppress() -> None:
+    context = {"event": "returned_after_inactivity"}
+    every = [v.text for k in ("returned_after_inactivity", "generic") for v in PROACTIVE[k]]
+    last = proactive_fallback(context, ["sounds_good"], seed="s", previous_messages=every)
+    assert last.ok and last.key == "last_resort" and last.text == LAST_RESORT["proactive"].text
+    assert "feedback" not in last.values and not last.suppressed
+    # A history that has already used every line, the last resort included: show nothing.
+    gone = proactive_fallback(
+        context, ["sounds_good"], seed="s", previous_messages=[*every, last.text]
+    )
+    assert gone.suppressed and not gone.ok and gone.text == ""
+    assert gone.describe()["suppressed"] is True
+
+
+def test_chat_fallbacks_are_validated_against_previous_messages_too() -> None:
+    every = [v.text for k in ("greeting", "generic") for v in CHAT[k]]
+    fb = chat_fallback("Hi Moyena!", _chat_facts(), seed="x", previous_messages=every)
+    assert fb.key == "last_resort" and fb.ok
+    gone = chat_fallback("Hi Moyena!", _chat_facts(), seed="x", previous_messages=[*every, fb.text])
+    assert gone.suppressed

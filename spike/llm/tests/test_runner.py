@@ -291,6 +291,36 @@ def test_a_turn_with_no_reply_still_shows_a_fallback() -> None:
         assert "reply" not in shown and "text" not in shown
 
 
+def test_a_fallback_that_fails_validation_is_never_displayed() -> None:
+    import dataclasses  # noqa: PLC0415
+
+    from llm_spike.fallbacks import LAST_RESORT, PROACTIVE  # noqa: PLC0415
+
+    items, _ = runner.build_items(runner.parse_args(["--limit", "50", "--splits", "dev"]))
+    item = next(i for i in items if i.event is not None)
+    assert item.event is not None
+    key = runner.fallback_for(item).key
+    # Adversarial history: every line of the event's key and the generic key already said.
+    used = [v.text for k in dict.fromkeys((key, "generic")) for v in PROACTIVE[k]]
+    hostile = dataclasses.replace(
+        item, event=dataclasses.replace(item.event, previous_messages=tuple(used))
+    )
+    record = runner.fallback_only(hostile, "text_first", keep_text=True, reason="timeout")
+    shown = record["displayed"]
+    assert shown["source"] == "fallback" and shown["fallback"]["key"] == "last_resort"
+    assert shown["validation"]["ok"] and shown["text"] == LAST_RESORT["proactive"].text
+    # The last resort too: nothing is displayed, and the turn says so.
+    worse = dataclasses.replace(
+        item,
+        event=dataclasses.replace(
+            item.event, previous_messages=(*used, LAST_RESORT["proactive"].text)
+        ),
+    )
+    record = runner.fallback_only(worse, "text_first", keep_text=True, reason="timeout")
+    assert record["suppressed"] and record["displayed"]["source"] == "suppressed"
+    assert "text" not in record["displayed"] and "reply" not in record["displayed"]
+
+
 def test_gate_reasons_put_schema_before_content() -> None:
     from llm_spike.schema import check_reply  # noqa: PLC0415
     from llm_spike.validator import Verdict  # noqa: PLC0415
