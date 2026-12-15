@@ -530,6 +530,42 @@ CSV) blind, 1 to 5 per reply, **before** opening `naturalness_key.csv`, which
 says which model wrote which letter. Add by hand: the camera fps, whether the
 Mac felt sluggish, and the ratings. Don't commit results to the repository.
 
+### Comparing backends
+
+After one full run per setting (Metal, CPU at each thread count, camera off and
+on), put the runs side by side:
+
+```bash
+R=~/Library/Application\ Support/Moyena/llm-spike-results
+uv run llm-spike-compare "$R"/RUN-METAL-OFF "$R"/RUN-CPU4-OFF "$R"/RUN-CPU4-ON \
+    --perception - --perception - --perception ~/Desktop/camera-cpu4-on.csv \
+    --app RUN-CPU4-ON=~/Desktop/app-cpu4-on.csv \
+    --out ~/Desktop/llm-compare.md
+```
+
+It writes `llm-compare.md` (one table) and `llm-compare.json` (the same numbers;
+a folder as `--out` gets `comparison.md` and `comparison.json`). One row per run,
+labelled by backend, threads and camera ("Metal, camera off", "CPU 4 threads,
+camera on"); columns: load s, warm TTFT p50 / p95, decode tok/s, total latency
+p50 / p95, peak child footprint, peak wired increase, lowest free %, seconds at
+warn / critical, swap growth, child CPU % (mean / p95 / max, and while
+generating), system CPU % (mean / max), wired change, free % and seconds to
+recover after unload, UI tick max, cancel max, format valid (raw / shown),
+fallback rate and reasoning leaks (raw / shown, grammar mode). The numbers come
+from each run's stored summary (recomputed when a `results.json` has none or was
+re-scored); a figure the run doesn't have prints "—".
+
+The first run is the **quality reference**: quality must not change with the
+backend, so a run whose displayed format rate or leak counts differ from the
+first run's is flagged in its row and under "Quality".
+
+Optional sample files, one per run: `--perception FILE.csv` (camera:
+`updates_per_s_all`, `updates_per_s_valid`, `inference_ms`; minimum and median
+updates/s, median and p95 inference ms) and `--app FILE.csv` (Moyena: `cpu_pct`,
+`animation_fps`, `frame_ms`, whichever are present). Both are repeatable. A
+plain file goes to the runs in the order given (`-` skips a run);
+`RUN=FILE.csv` names the run by its results folder's name.
+
 ### Troubleshooting a SMOKE FAIL
 
 | FAIL line | Meaning |
@@ -749,4 +785,5 @@ use it for the real spike.
 | `src/llm_spike/loadprobe.py` | Load-only memory experiments (`llm-spike-loadprobe`) |
 | `src/llm_spike/sysmem.py` | Memory and load readings (macOS and Linux) |
 | `src/llm_spike/summary.py` | Report against the budgets |
+| `src/llm_spike/compare.py` | Runs side by side by backend, threads and camera (`llm-spike-compare`) |
 | `src/llm_spike/synthetic.py` | Tiny random-weight GGUF for the llama.cpp tests |
