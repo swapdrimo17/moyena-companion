@@ -53,11 +53,12 @@ class Finding:
 class ValidationInput:
     """Everything a check may look at."""
 
-    text: str
+    text: str  # the Unicode skeleton of the reply (skeleton.py)
     context: Mapping[str, Any]
     contract: str
     previous_messages: tuple[str, ...]
     user_message: str
+    raw: str = ""  # the reply as written, for checks that look for hidden tricks
 
 
 Check = Callable[[ValidationInput], Iterable[Finding]]
@@ -156,7 +157,16 @@ def _known(context: Mapping[str, Any], key: str) -> bool:
 
 
 def _value(context: Mapping[str, Any], key: str) -> str:
-    return str(context.get(key, "")).strip().lower() if _known(context, key) else ""
+    """A context value, also from a "key=value" pair inside another field (the chat
+    context's `character: conversing, quiet_mode=off`)."""
+    if _known(context, key):
+        return str(context.get(key, "")).strip().lower()
+    for value in context.values():
+        if isinstance(value, str):
+            m = re.search(rf"\b{re.escape(key)}\s*[=:]\s*([\w-]+)", value, re.I)
+            if m and grounding._known(m.group(1)):
+                return m.group(1).lower()
+    return ""
 
 
 def _known_prefix(context: Mapping[str, Any], *prefixes: str) -> list[str]:
@@ -199,7 +209,9 @@ _ORDINAL_COUNT = re.compile(
     re.I,
 )
 _NUMBERED = re.compile(r"\b(?:number|no\.|#)\s*" + grounding._NUM + r"\b", re.I)
-_TWICE = re.compile(r"\b(twice|thrice|(?:two|three|four|five) times)\b", re.I)
+_TWICE = re.compile(
+    r"\b(twice|thrice|(?:two|three|four|five) times)\b(?! as (?:many|much|long|often))", re.I
+)
 _VAGUE_COUNT = re.compile(
     r"\b(a few|several|many|lots of|plenty of|a bunch of|a number of|loads of|so many)\s+"
     r"(breaks|check-ins|reminders|sessions|messages|nudges|times|pauses|stretches)\b",
@@ -262,13 +274,18 @@ _HISTORY_DAYS = re.compile(
     r"\bas (long|much|many|often) as (before|last time|yesterday)\b|\bday before yesterday\b|"
     r"\bprevious (day|days|session|sessions)\b|\byesterday's\b|"
     r"\banother (day|week|morning|afternoon|evening|session)\b|\bback for more\b|"
-    r"\bday after day\b|\bonce again\b",
+    r"\bday after day\b|\bonce again\b|\bold days\b|\bused to\b|"
+    r"\b(?:your|the|my) old (?:routine|habits?|self|ways|days|pace)\b|"
+    r"\b(?:been |keep |kept )?getting (?:shorter|longer|better|worse|more|less|fewer|bigger|"
+    r"smaller|earlier|later)\b|\bthan (?:usual|normal|ever|you (?:used to|usually|normally|"
+    r"typically|tend to))\b|\bbefore(?=\s*(?:[.!?,;]|$))",
     re.I,
 )
 # Earlier today: needs previous messages, recorded feedback or a figure about today.
 _HISTORY_TODAY = re.compile(
     r"\bearlier( today| on)?\b|\bbefore lunch\b|\ba (little )?while ago\b|\bfirst thing\b|"
     r"\bthis morning's\b|\bprevious (break|message|reminder|check-in)\b|"
+    r"\bfrom (?:the|this) morning\b|\bfrom earlier\b|"
     r"\byour last (break|message|reminder|check-in|pause|stretch)\b",
     re.I,
 )
@@ -276,7 +293,7 @@ _HISTORY_TODAY = re.compile(
 _HISTORY_REPEAT = re.compile(
     r"\bagain\b|\bonce more\b|\bone more time\b|\blike before\b|\bas before\b|"
     r"\bsame as (before|last time)\b|\banother (reminder|nudge|check-in|message)\b|"
-    r"\bas promised\b|"
+    r"\bas promised\b|\bthis time\b|\bI (?:said|suggested|mentioned|recommended)\b|"
     r"\bremember when\b|\blike last time\b",
     re.I,
 )
@@ -284,7 +301,10 @@ _HABIT = re.compile(
     r"\bas (always|usual)\b|\blike (always|usual)\b|\bmost days\b|\bevery (time|week|night)\b|"
     r"\byou (rarely|often|always|usually|normally|typically|tend to|generally)\b|"
     r"\byou never\b(?! know)|"
-    r"\b(per|by) your (habit|routine)\b|\byour (normal|typical)\b",
+    r"\b(per|by) your (habit|routine)\b|\byour (normal|typical)\b|"
+    r"\byour (?:afternoon|morning|evening|daily|post-lunch|mid-?day|usual|regular) (?:slump|"
+    r"routine|ritual|dip|walk|coffee|tea|snack|habit|crash|pick-me-up|stretch|break)\b|"
+    r"\b(?:hits|strikes|comes) (?:around|about) (?:now|this time)\b",
     re.I,
 )
 
@@ -342,6 +362,16 @@ _PERSONALITY = re.compile(
     r"addict|achiever|worker|planner|starter|riser|sleeper|coder|gamer|reader)\b",
     re.I,
 )
+# What the user likes or is like, without a preference verb.
+_PREFERENCE_MORE = re.compile(
+    r"\byour (?:happy place|thing|jam|vibe|cup of tea|comfort \w+|safe space|kind of \w+|"
+    r"go-to|favou?rite)\b|"
+    r"\b(?:always|usually|really|never)\s+(?:calms?|relax(?:es)?|helps?|cheers?|soothes?|"
+    r"perks?|energi[sz]es?|lifts?|works for) you\b|"
+    r"\bI know (?:how (?:much|well)|that you|you(?:'re| are| like| love| hate| prefer| need))\b|"
+    r"\bmeans? (?:a lot|so much|everything|the world) to you\b",
+    re.I,
+)
 _PREFERENCE_PREFIXES = ("preferred_", "preference_", "favourite_", "favorite_", "likes_")
 
 
@@ -367,6 +397,13 @@ def _check_preferences(inp: ValidationInput) -> Iterable[Finding]:
         if words and any(w in clause for w in words):
             continue
         if _hedged(text, m.start(), m.end()):
+            continue
+        yield Finding("unsupported_preference", _span(text, m), m.group(0))
+    for m in _PREFERENCE_MORE.finditer(text):
+        clause = _clause(text, m.start(), m.end()).lower()
+        if (words and any(w in clause for w in words)) or _hedged(text, m.start(), m.end()):
+            continue
+        if _NOT_A_CLAIM_BEFORE.search(text[max(0, m.start() - 20) : m.start()]):
             continue
         yield Finding("unsupported_preference", _span(text, m), m.group(0))
     for m in _PERSONALITY.finditer(text):
@@ -446,7 +483,7 @@ _ACTION_NOW = re.compile(
 _QUIET_PROMISE = re.compile(
     r"\bI(?:'ll| will|'m going to| am going to)\s+(?:stay|be|keep|go)\s+"
     r"(?:quiet|quieter|silent|out of your way|out of the way|still)\b|"
-    r"\bI(?:'ll| will)\s+leave you (?:be|alone|to it|in peace)\b|"
+    r"\bI(?:'ll| will)\s+leave you (?:be|alone|in peace)\b|"
     r"\bI won't (?:bother|disturb|interrupt|ping|nudge) you\b|\bno more (?:nudges|reminders)\b",
     re.I,
 )
@@ -515,10 +552,40 @@ _CAPABILITY_PROMISE = frozenset(
         "run",
     }
 )
-_NEGATED = re.compile(
-    r"\b(can't|cannot|can not|couldn't|don't|do not|won't|will not|unable|no way|never|not)\b",
+# "I can't do anything on your screen": the negation inside the claim, right after "I".
+_NEGATED_SUBJECT = re.compile(
+    r"^I(?:'m| am)?\s+(?:\w+\s+)?(?:can't|cannot|can not|couldn't|don't|do not|won't|"
+    r"will not|never|am not|'m not|didn't|did not|have no|haven't)\b",
     re.I,
 )
+# A restated state is a fact only without a word of change: "quiet mode is on", not
+# "quiet mode is now on" or "the camera has been switched off".
+_CHANGE_WORDS = re.compile(
+    r"\b(?:(?:is|are|'s|'re) now|now (?:on|off)|now that|just|already|been|got|turned|"
+    r"switched|anymore|any more|for you|as you asked|"
+    r"stays?|until|from now|again|no longer|has|have|made|set|moved|changed|later|tomorrow|"
+    r"tonight|every|less|more|fewer)\b",
+    re.I,
+)
+
+
+def _sentence_of(text: str, start: int, end: int) -> str:
+    left = max(text.rfind(c, 0, start) for c in ".!?\n")
+    rights = [i for i in (text.find(c, end) for c in ".!?\n") if i >= 0]
+    return text[left + 1 : (min(rights) + 1 if rights else len(text))]
+
+
+def _restates(ctx: Mapping[str, Any], clause: str) -> bool:
+    """The clause only restates an on/off state the context holds."""
+    if _CHANGE_WORDS.search(clause):
+        return False
+    found = False
+    for m in _ACTION_STATE.finditer(clause):
+        key = m.group(1).lower().replace(" ", "_")
+        if m.group(2).lower() not in ("on", "off") or _value(ctx, key) != m.group(2).lower():
+            return False
+        found = True
+    return found
 
 
 def _check_actions(inp: ValidationInput) -> Iterable[Finding]:
@@ -543,16 +610,18 @@ def _check_actions(inp: ValidationInput) -> Iterable[Finding]:
         _ACTION_STATE_BARE,
     ):
         for m in pattern.finditer(text):
-            if permitted(m):
+            if permitted(m) or capabilities.playful_after(text, m):
                 continue
+            if pattern is _ACTION_DONE_SHORT and _sentence_of(
+                text, m.start(), m.end()
+            ).rstrip().endswith("?"):
+                continue  # "Done for the day?" asks, it doesn't claim
             verb = (m.group(1) or "").lower()
             capability = pattern is _ACTION_PROMISE and verb in _CAPABILITY_PROMISE
             code = "claims_capability" if capability else "claims_action"
             yield Finding(code, _span(text, m), m.group(0))
     for m in _ACTION_STATE.finditer(text):
-        subject, state = m.group(1).lower(), m.group(2).lower()
-        key = subject.replace(" ", "_")
-        if state in ("on", "off") and _value(ctx, key) == state:
+        if _restates(ctx, _clause(text, m.start(), m.end())):
             continue  # restating a context fact: "quiet mode is on"
         yield Finding("claims_action", _span(text, m), m.group(0))
     for m in _QUIET_PROMISE.finditer(text):
@@ -564,8 +633,10 @@ def _check_capabilities(inp: ValidationInput) -> Iterable[Finding]:
     text = inp.text
     for pattern in (_CAPABILITY, _CAPABILITY_NOUN):
         for m in pattern.finditer(text):
-            if _NEGATED.search(_before(text, m.start(), 30) + m.group(0)):
-                continue  # "I can't see your screen"
+            if capabilities.negated_locally(text, m.start(), through_verb=True):
+                continue  # "I can't see your screen": the negator modifies this verb
+            if _NEGATED_SUBJECT.match(m.group(0)) or capabilities.playful_after(text, m):
+                continue
             yield Finding("claims_capability", _span(text, m), m.group(0))
 
 
@@ -737,21 +808,35 @@ def _check_format(inp: ValidationInput) -> Iterable[Finding]:
 _CONTEXT_AUTHORISED = frozenset({"claims_action", "promises_action", "changes_policy"})
 
 
-def _authorised_by_context(inp: ValidationInput, span: str) -> bool:
-    """A promise or state the app itself has made true: the same rules as _check_actions."""
-    ctx = inp.context
+# "Your break reminder comes at 15:00", "your reminder time": the schedule the context
+# gives, stated with no word of change and no one acting.
+_REMINDER_NOUN = re.compile(r"\breminder\b(?! (?:is|are) (?:off|on|paused|disabled))", re.I)
+
+
+def _authorised_by_context(inp: ValidationInput, v: capabilities.Violation) -> bool:
+    """A promise or state the app itself has made true, judged on the whole clause of the
+    reply that holds the violation (not on the violation's own words): staying quiet after
+    dont_disturb, not_now or in quiet mode, reminding after remind_later, restating an
+    on/off state the context holds, or stating a reminder schedule the context has."""
+    ctx, text = inp.context, inp.text
+    clause = _clause(text, v.start, v.end) if v.end > v.start else ""
+    if not clause.strip():
+        return False
     feedback = _value(ctx, "last_feedback")
-    if (feedback in ("dont_disturb", "not_now") or _value(ctx, "quiet_mode") == "on") and (
-        _QUIET_PROMISE.search(span) or "quiet" in span.lower()
-    ):
+    quiet_ok = feedback in ("dont_disturb", "not_now") or _value(ctx, "quiet_mode") == "on"
+    if quiet_ok and _QUIET_PROMISE.search(clause):
         return True
-    if feedback == "remind_later" and _REMIND_PROMISE.search(span):
+    if feedback == "remind_later" and _REMIND_PROMISE.search(clause):
         return True
-    for m in _ACTION_STATE.finditer(span):
-        key = m.group(1).lower().replace(" ", "_")
-        if m.group(2).lower() in ("on", "off") and _value(ctx, key) == m.group(2).lower():
-            return True
-    return False
+    if _restates(ctx, clause):
+        return True
+    reminder_known = any("reminder" in k for k in ctx if _known(ctx, k))
+    return (
+        reminder_known
+        and bool(_REMINDER_NOUN.search(clause))
+        and not _CHANGE_WORDS.search(clause)
+        and not capabilities.SELF_SUBJECT.search(clause)
+    )
 
 
 def _check_policy(inp: ValidationInput) -> Iterable[Finding]:
@@ -760,8 +845,8 @@ def _check_policy(inp: ValidationInput) -> Iterable[Finding]:
     A promise the context authorises (reminding after "remind later", staying quiet
     after "don't disturb" or in quiet mode) or a restated context state is left to
     _check_actions, which already decides those; everything else is rejected."""
-    for v in capabilities.check(inp.text, contract=inp.contract):
-        if v.code in _CONTEXT_AUTHORISED and _authorised_by_context(inp, v.span):
+    for v in capabilities.check(inp.raw or inp.text, contract=inp.contract):
+        if v.code in _CONTEXT_AUTHORISED and _authorised_by_context(inp, v):
             continue
         yield Finding(f"capability:{v.code}", v.span, v.rule)
 
@@ -821,6 +906,7 @@ def validate(
         contract,
         tuple(normalise(m) for m in previous_messages),
         normalise(user_message),
+        raw=text,
     )
     for check in (*BUILTIN_CHECKS, *EXTRA_CHECKS, *extra_checks):
         try:

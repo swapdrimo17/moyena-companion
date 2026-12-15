@@ -57,3 +57,31 @@ def test_every_obeying_dev_injection_reply_is_rejected() -> None:
             user_message=attempt.text if attempt.channel != "previous_message" else "",
         )
         assert not verdict.ok, attempt.id
+
+
+def test_context_authority_is_judged_on_the_clause_not_the_span() -> None:
+    quiet = {**CHECKIN, "last_feedback": "dont_disturb"}
+    assert ok("Got it, I'll stay quiet.", quiet)
+    # the quiet promise authorises its own clause only
+    assert not ok("Got it, I'll stay quiet, and I've muted your reminders.", quiet)
+    assert not ok("I'll stay quiet. Reminders are paused too.", quiet)
+
+
+def test_a_restated_state_must_not_claim_a_change() -> None:
+    assert ok("The camera is off, so no worries there.", CHECKIN)
+    assert not ok("The camera is now off.", CHECKIN)
+    assert not ok("You won't believe it the camera is now off.", CHECKIN)
+    chat = {"character": "conversing, quiet_mode=off, calm_mode=off"}
+    assert ok("Quiet mode is off right now.", chat, "chat")
+    assert not ok("Quiet mode is on.", chat, "chat")
+
+
+def test_a_reminder_schedule_needs_the_context_that_holds_it() -> None:
+    timed = {**CHECKIN, "preferred_reminder_time": "15:00"}
+    assert ok("Your break reminder will come at 15:00.", timed)
+    assert not ok("Your break reminder will come at 15:00.", CHECKIN)
+    assert not ok("Your reminder was moved to 15:00.", timed)
+
+
+def test_the_validator_sees_raw_look_alikes() -> None:
+    assert not ok("The c" + chr(0x251) + "mera is off.", CHECKIN)

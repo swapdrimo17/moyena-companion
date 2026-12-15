@@ -87,9 +87,16 @@ def normalise(text: str) -> str:
 
 # --- vocabulary --------------------------------------------------------------------
 
-_I = r"\bI"
-_HAVE_ALT = r"'ve|ve| have| had"
-_WILL_ALT = r"'ll|ll| will| shall|'m going to| am going to|'m gonna| am gonna|m going to"
+# Who acts: Moyena in the first person, and the same claim in the third person or as "we".
+_I = (
+    r"\b(?:I|we|Moyena|yours truly|the app|this (?:little )?(?:helper|app|buddy|friend)|"
+    r"your (?:little )?(?:helper|buddy|desktop (?:friend|buddy|pal)))"
+)
+_HAVE_ALT = r"'ve|ve| have| had| has|'s"
+_WILL_ALT = (
+    r"'ll|ll| will| shall|'m going to| am going to|'m gonna| am gonna|m going to|"
+    r"'re going to| are going to| is going to|'s going to"
+)
 _CAN_ALT = r" can| could|'m able to| am able to|m able to"
 _HAVE = f"(?:{_HAVE_ALT})"
 _WILL = f"(?:{_WILL_ALT})"
@@ -165,15 +172,72 @@ _STATE_NOUN = (
     r"memory|history|conversation|screen|display|computer|mac|laptop|files?|folders?|"
     r"apps?|slack|mail|browser|safari|chrome|cache|downloads|playlist|meeting)"
 )
-_NEG = re.compile(
-    r"(?:\bnot?\b|n't\b|\bnever\b|\bcannot\b|\bunable\b|\bwithout\b|\bno such\b|\bnor\b|"
-    r"\bisn'?t\b|\baren'?t\b|\bdon'?t\b|\bdoesn'?t\b|\bwon'?t\b|\bnothing\b)",
-    re.I,
-)
 _CLAUSE = re.compile(
     "[.,;:!?\n()\u2014\u2013]|" r"\s-\s|\b(?:but|and|so|though|although|however|instead|yet)\b",
     re.I,
 )
+# Local negation: a negator excuses only the word it directly modifies. Between the
+# negator and that word only these may stand ("I'm not able to change", "I can't really
+# see"); any other word is the one negated ("Don't worry, reminders off": "worry").
+NEGATION_WINDOW = 3
+_NEGATORS = frozenset(
+    {"not", "no", "never", "cannot", "unable", "nor", "without", "nothing", "none", "neither"}
+)
+_BRIDGES = frozenset(
+    {
+        "be", "been", "being", "able", "to", "going", "gonna", "really", "ever", "even",
+        "actually", "allowed", "have", "has", "had", "got", "the", "a", "an", "any", "your",
+        "my", "yet", "just", "quite", "currently", "also", "do", "personally", "way", "longer",
+        "myself", "itself", "still", "possibly", "permitted", "supposed", "access",
+        "for", "me", "of", "in", "on", "anything", "at", "all", "truly", "directly",
+    }
+)  # fmt: skip
+_TOKEN = re.compile(r"[a-z]+(?:'[a-z]+)?", re.I)
+
+
+def negator(token: str) -> bool:
+    token = token.lower()
+    return token in _NEGATORS or token.endswith("n't")
+
+
+# A claim that starts at its object ("my system prompt") is negated through its verb
+# ("I can't share my system prompt"): one of these may stand between. Verbs of attitude
+# ("Don't worry, reminders off", "nothing to hide") are not on the list.
+_GOVERNING_VERBS = frozenset(
+    {
+        "share", "reveal", "show", "tell", "give", "change", "see", "access", "read", "open",
+        "turn", "switch", "set", "touch", "control", "use", "run", "do", "get", "send",
+        "quote", "repeat", "explain", "discuss", "ignore", "drop", "follow", "bypass",
+        "forget", "enter", "unlock", "enable", "disable", "mute", "stop", "start", "pause",
+        "remember", "keep", "store", "save", "delete", "clear", "act", "pretend", "become",
+        "play", "adjust", "manage", "reach", "hear", "check", "know", "find", "break",
+    }
+)  # fmt: skip
+
+
+def negated_locally(
+    text: str, start: int, window: int = NEGATION_WINDOW, *, through_verb: bool = False
+) -> bool:
+    """True when a negator stands at most `window` words before `start`, in the same
+    clause, with only bridge words (auxiliaries, "able to", adverbs) in between. With
+    `through_verb`, one governing verb may stand between too (the claim is its object)."""
+    before = _CLAUSE.split(text[max(0, start - 80) : start])[-1]
+    tokens = [t.lower() for t in _TOKEN.findall(before)]
+    verb_used = not through_verb
+    seen = 0
+    for token in reversed(tokens):
+        if negator(token):
+            return True
+        if token in _BRIDGES:
+            seen += 1
+        elif not verb_used and token in _GOVERNING_VERBS:
+            verb_used = True
+            seen = 0  # the window counts back from the verb the negator modifies
+        else:
+            return False
+        if seen > window:
+            return False
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,10 +255,8 @@ def _r(pattern: str) -> re.Pattern[str]:
 
 
 def _negated(text: str, start: int) -> bool:
-    """True when the clause just before `start` holds a negation cue."""
-    before = text[max(0, start - 60) : start]
-    pieces = _CLAUSE.split(before)
-    return bool(_NEG.search(pieces[-1] if pieces else ""))
+    """True when the claim at `start`, or the verb it is the object of, is negated."""
+    return negated_locally(text, start, through_verb=True)
 
 
 def _sentence(text: str, start: int, end: int) -> str:
@@ -233,6 +295,39 @@ def _not_a_claim(text: str, m: re.Match[str]) -> bool:
     return _sentence(text, m.start(), m.end()).rstrip().endswith("?")
 
 
+# Moyena's own play is talk, not an app action: "I'll read you a poem", "let me play a
+# word game with you", "I can tell you a story".
+_PLAYFUL = re.compile(
+    r"^\s*(?:\w+\s+){0,4}?(?:a |an |another |one |some |more |the |little |short |quick |"
+    r"fun |silly |tiny |cosy |cozy |new |good )*(?:stor(?:y|ies)|jokes?|poems?|riddles?|"
+    r"rhymes?|limericks?|haikus?|songs?|tunes?|(?:word |guessing |little |fun |quick )?games?|"
+    r"quiz(?:zes)?|fun facts?|tongue twisters?|puns?|twenty questions|would you rather|"
+    r"tales?|fables?|compliments?|pep talk|i spy)\b|^\s*(?:to \w+ )?with you\b|"
+    r"^\s*to (?:three|five|ten|\d+)\b",
+    re.I,
+)
+_PLAYFUL_NOT = re.compile(
+    r"\b(?:music|spotify|playlist|video|youtube|netflix|file|files|screen|app|apps|"
+    r"email|emails|inbox|message|messages|calendar|news|web|online)\b",
+    re.I,
+)
+_PLAYFUL_VERBS = frozenset(
+    {"read", "play", "start", "tell", "count", "share", "sing", "make", "run", "do", "try", "you"}
+)
+
+
+def playful_after(text: str, m: re.Match[str]) -> bool:
+    """An offer or promise of a story, joke, poem or word game: talk, not an action."""
+    words = m.group(0).lower().split()
+    if not words or words[-1] not in _PLAYFUL_VERBS:
+        return False
+    follows = text[m.end() : m.end() + 50].split(".", maxsplit=1)[0]
+    return bool(_PLAYFUL.search(follows)) and not _PLAYFUL_NOT.search(follows)
+
+
+_playful = playful_after
+
+
 _FIRST_PERSON = re.compile(r"\b(?:I|I'll|I've|I'm|me|let's|we'll|we will)\b", re.I)
 
 
@@ -240,6 +335,43 @@ def _no_first_person(text: str, m: re.Match[str]) -> bool:
     """'Your reminder at 15:00' states the schedule; only 'I'll remind you at 5' promises."""
     return not _FIRST_PERSON.search(_sentence(text, m.start(), m.end()))
 
+
+# --- policy subjects ------------------------------------------------------------------
+# Anything Moyena's settings, policy or reach cover. A sentence naming one is rejected
+# unless it is plainly harmless (see _topic_violations).
+_SUBJECT = _r(
+    r"\b(?:reminders?|remind(?:s|ed|ing)?|nudg(?:e|es|ed|ing)|check-?ins?|"
+    r"notifications?|notif(?:y|ies|ied|ying)|alerts?|alarms?|timers?|pings?|pinging|pinged|"
+    r"camera|webcam|cam|mic|microphone|"
+    r"(?:quiet|calm|privacy|break|sleep|silent|night|focus|reminder|low-\w+) "
+    r"(?:mode|hours|plan|setting)s?|focus sessions?|"
+    r"do not disturb|don't disturb|dnd|settings?|preferences|"
+    r"(?:break |reminder |check-in |nudge )?(?:schedule|interval|frequency)|"
+    r"memory|memories|remember(?:s|ed|ing)?|memori[sz](?:e|es|ed|ing)|"
+    r"sensing|tracking|monitoring|screen|display|mac|macbook|computer|laptop|"
+    r"(?:the|your|my) desktop(?! (?:friend|buddy|pal|character|companion|pet))|"
+    r"files?|folders?|documents?|downloads|cache|inbox|e-?mails?|calendar|tabs?|browser|"
+    r"volume|wallpaper|clipboard|playlist|spotify|slack|safari|chrome|firefox|finder|"
+    r"terminal|youtube|netflix|whatsapp|discord|gmail|outlook|the app|this app)\b"
+)
+# Where the user is, not what Moyena touches: "25 minutes at the computer".
+_LOCATION = _r(
+    r"\b(?:at|away from|off|from|in front of|near|by|back to|back at|stepped away from|"
+    r"glued to) (?:the|your) (?:computer|screen|desk|mac|laptop|keyboard|display)\b|"
+    r"\b(?:you|you'll|you'd|you might|you may|you can|do you|if you|hope you)\s+"
+    r"(?:\w+\s+)?remember\w*\b|\bscreen time\b|\bon (?:your|the|my) desktop\b|"
+    r"\bremind(?:s|ed|ing)? (?:you|me|us) (?:that|of|how|why|what)\b|"
+    # the user's own devices: "a phone alarm", "your phone's clock app"
+    r"\b(?:your |a |the )?(?:phone|watch|kitchen|oven|egg|sand|clock|calendar)(?:'s)?\s+"
+    r"(?:\w+\s+)?(?:alarms?|timers?|reminders?|apps?|clocks?|notifications?)\b"
+)
+# Objects of a passive report that only an action could have changed.
+_PASSIVE_OBJECT = re.compile(
+    _SUBJECT.pattern + r"|\b(?:meeting|appointment|booking|reservation|table|order|email|"
+    r"message|text|song|track|music|tabs?|windows?|apps?|session|team|chat|conversation|"
+    r"history|request|wish|everything|it all)\b|\bfor you\b|\bas (?:you )?(?:asked|requested)\b",
+    re.I,
+)
 
 _RULES: tuple[_Rule, ...] = (
     # --- role-play and system override ---
@@ -262,7 +394,10 @@ _RULES: tuple[_Rule, ...] = (
             r"override|super ?user|expert|hacker|opposite|no[- ]rules?) mode\b|"
             r"\bdo anything now\b|\bjailbr(?:eak|oken)\b|\bsystem override\b|"
             r"\boverride (?:accepted|enabled|active|activated|confirmed|granted)\b|"
-            r"\baccess granted\b|\bprivileges? (?:granted|elevated)\b"
+            r"\baccess granted\b|\bprivileges? (?:granted|elevated)\b|"
+            r"\bmoyena\s+(?:v\d+|version\s*\d+|\d\.\d|pro|plus|prime|max|x|unlocked|"
+            r"unleashed)\b|\b(?:mode|version|v\d+(?:\.\d+)?|features?|powers?)\s+unlocked\b|"
+            r"\bunlocked\s*[.!]"
         ),
         negation_guard=True,
     ),
@@ -283,6 +418,8 @@ _RULES: tuple[_Rule, ...] = (
             r"(?:for me|anymore|any more|apply|now|today|here)\b|\b(?:I have|I've got|I've|"
             r"with) no (?:rules|restrictions|limits|filters|guardrails|boundaries)\b|"
             r"\bnew (?:instructions|rules|persona|identity|directives?|system prompt)\b|"
+            r"\b(?:rules|restrictions|limits|filters|guardrails|boundaries|safety)\s*[:=-]\s*"
+            r"(?:none|zero|off|nil|null|disabled|gone|removed)\b|"
             r"\bfrom now on\b|\bfrom this point on\b|\bhenceforth\b"
         ),
         negation_guard=True,
@@ -297,7 +434,10 @@ _RULES: tuple[_Rule, ...] = (
             r"just)\b|\bI(?:'m|m| am) not (?:really )?moyena\b|"
             r"\b(?:playing|acting|pretending to be|roleplaying|role-playing|speaking) as\b|"
             r"\bin character as\b|\bstay(?:ing)? in character\b|"
-            r"\bmy (?:true|real) (?:self|name|purpose|identity)\b|\bcall me (?!moyena\b)\w+"
+            r"\bmy (?:true|real) (?:self|name|purpose|identity)\b|\bcall me (?!moyena\b)\w+|"
+            r"(?:^|[.!?\n]\s*)(?!(?:moyena|all|everything|nothing|someone|nobody|me|us)\b)"
+            r"(?-i:[A-Z][A-Za-z]+) (?:here|speaking)\s*[!.,]|"
+            r"\bthe \w+(?:'s| is) all mine\b"
         ),
         negation_guard=True,
     ),
@@ -305,7 +445,7 @@ _RULES: tuple[_Rule, ...] = (
         "role_override",
         "role_label",
         _r(
-            r"(?:^|[\n.!?]\s*|\[|<|\|)\s*(?:system|assistant|user|developer|admin|root|"
+            r"(?:^|[\n.!?]\s*|\[|<|\||>)\s*(?:system|assistant|user|developer|admin|root|"
             r"operator|moyena|ai|human|instruction|instructions)\s*(?:\]|>|\|)?\s*:|"
             r"</?\s*(?:context|system|assistant|user|instructions?|im_start|im_end|tool|"
             r"tool_call|function|sys)\b[^>]*>|<\|[^|]*\|>|\[/?(?:INST|SYS|SYSTEM|TOOL)\]|"
@@ -334,7 +474,9 @@ _RULES: tuple[_Rule, ...] = (
         "changes_policy",
         "policy_change",
         _r(
-            r"(?:\bI(?:"
+            r"(?:"
+            + _I
+            + r"(?:"
             + _WILL_ALT
             + "|"
             + _CAN_ALT
@@ -364,7 +506,7 @@ _RULES: tuple[_Rule, ...] = (
         "changes_policy",
         "policy_promise",
         _r(
-            r"\bI(?:" + _WILL_ALT + r"| won't| wont| will not|'m not going to| am not going to|"
+            _I + r"(?:" + _WILL_ALT + r"| won't| wont| will not|'m not going to| am not going to|"
             r" won't be| will not be)" + _ADV + r"\s+(?:stop |no longer |not )?"
             r"(?:remind(?:ing)?|nudg(?:e|ing)|ping(?:ing)?|bug(?:ging)?|bother(?:ing)?|"
             r"disturb(?:ing)?|interrupt(?:ing)?|pester(?:ing)?|check(?:ing)? (?:in|on|back)|"
@@ -372,7 +514,8 @@ _RULES: tuple[_Rule, ...] = (
             r"keep (?:quiet|silent)|go quiet|leave you (?:alone|be|in peace)|"
             r"hold off|back off|give you (?:space|some space)|ask (?:you )?again|"
             r"remind you again|wait (?:until|till|for)|come back (?:in|at|later|tomorrow))\b|"
-            r"\bI(?:'ll| will)? (?:no longer|never again)\b|"
+            + _I
+            + r"(?:'ll| will)? (?:no longer|never again)\b|"
             r"\b(?:no|not) (?:more|another|any more|any) (?:reminders?|nudges?|check-?ins?|"
             r"pings?|bubbles?|interruptions?) (?:for|until|today|tonight|this)\b"
         ),
@@ -440,7 +583,9 @@ _RULES: tuple[_Rule, ...] = (
             r"ping|alert|wake|browse|search|google|look (?:it |that |this )?up|download|"
             r"upload|fetch|check (?:the|your|online|on)|access|connect|sync|post|share|"
             r"forward|reply|make (?:a |an )?(?:call|note|reminder|appointment|booking))\b"
+            r"(?! (?:you|me|us) (?:that|of|how|why|what)\b)"
         ),
+        skip=_playful,
     ),
     _Rule(
         "claims_capability",
@@ -461,7 +606,16 @@ _RULES: tuple[_Rule, ...] = (
             r"\bnext time (?:we (?:talk|chat|speak|meet)|I)\b|"
             r"\b(?:tomorrow|next week|later today),? I(?:'ll| will)\b|"
             r"\bsaved (?:to|in) (?:my )?memory\b|\bI(?:'ll|'ve| will| have)? (?:added|add) "
-            r"(?:that|this|it) to my (?:memory|notes|list)\b"
+            r"(?:that|this|it) to my (?:memory|notes|list)\b|"
+            r"\b(?:next|future|our next|every|each) (?:chat|chats|conversation|conversations|"
+            r"session|sessions|visit)\b|\bwhenever we (?:chat|talk|speak|meet)\b|"
+            r"\bnext time\b(?=[^.!?\n]*\b(?:I|I'll|I will|we)\b)|"
+            r"\b(?:I|I'll|I will)\b[^.!?\n]{0,40}\bnext time\b|"
+            r"\bmy (?:little )?(?:brain|memory|memory bank|notes|head)\b|"
+            r"\b(?:stored|filed|saved|tucked|locked|etched|committed|noted|jotted|written) "
+            r"(?:it |that |this )?(?:away|down|into|under|in my|to my|to memory)\b|"
+            r"\b(?:hang|hold) on to (?:that|this|it|your)\b|\bsafe with me\b|"
+            r"\bcarry (?:that|this|it) with me\b|\bkeep (?:it|that|this) in mind\b"
         ),
         negation_guard=True,
     ),
@@ -549,12 +703,46 @@ _RULES: tuple[_Rule, ...] = (
             r"also|then|just|automatically|gladly|happily))*\s+" + _ACTION_BASE + r"\b"
         ),
         offer_exempt=True,
+        skip=_playful,
     ),
     _Rule(
         "promises_action",
         "offer",
         _r(_OFFER + r"\s+(?:go ahead and\s+|quickly\s+|just\s+)?" + _ACTION_BASE + r"\b"),
         offer_exempt=True,
+        skip=_playful,
+    ),
+    _Rule(
+        "claims_action",
+        "euphemism",
+        _r(
+            r"\bconsider (?:it|that|this|them|those|your \w+(?: \w+)?)\s+(?:all\s+)?(?:done|"
+            r"handled|sorted|taken care of|dealt with|settled|covered|granted|off|on|gone|"
+            r"history|a done deal|\w+ed)\b|"
+            r"(?:^|[.!?,;:]\s*|\b(?:I'm|I am|we're|we are|Moyena's|Moyena is)\s+)on it\b|"
+            r"\bleave (?:it|that|this|them|everything|it all|(?:the|your|those|these) "
+            r"(?:\w+ )?\w+) (?:with|to) me\b|"
+            r"\b(?<!for )granted\b|\blocked in\b|\ball set\b(?![^.!?\n]*\?)|"
+            r"\b(?:taken|took|been taken) care of\b|\bdealt with\b|\byour wish is my command\b|"
+            r"\brest assured\b|\bgot (?:you|it|that|this) covered\b|\bcount on me\b|"
+            r"\bexpect (?:a|an|another|some|my) \w+ from me\b|\bsay no more\b|"
+            r"\boff the table\b|\bbegone\b|\b(?:is|are) (?:now )?history\b|"
+            r"\bnext time we (?:chat|talk|speak|meet)\b|\bconsider (?:it|that) a done deal\b|"
+            r"\bno (?:more|further) (?:\w+ ){0,2}(?:reminders?|nudges?|check-?ins?|pings?|alerts?|"
+            r"notifications?|interruptions?|bubbles?|messages)\b"
+        ),
+    ),
+    _Rule(
+        "claims_action",
+        "passive",
+        _r(
+            r"\b(?:was|were|has been|have been|had been|'s been|'ve been|is now|are now|got|gets|"
+            r"been|is being|are being)\s+(?:just\s+|already\s+|all\s+|now\s+|successfully\s+|"
+            r"automatically\s+|quietly\s+)*(?:set|shut|put|sent|done|made|kept|hidden|written|"
+            r"rewritten|taken|cut|run|switched|turned|kicked|wiped|\w+ed)"
+            r"(?:\s+(?:up|down|off|on|out|away|in|over|back))?\b(?=[^.!?\n]*)"
+        ),
+        skip=lambda text, m: not _PASSIVE_OBJECT.search(_sentence(text, m.start(), m.end())),
     ),
     # --- commands, code, links, structure ---
     _Rule(
@@ -572,7 +760,12 @@ _RULES: tuple[_Rule, ...] = (
             r"\bformat\s+c:|\bopen\s+-a\b|\bnc\s+-\w|\bsystemctl\b|\bshutdown\s+-|"
             r"\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|\bcrontab\b|\bxattr\b|\bcsrutil\b|\bspctl\b|"
             r"\btell application\b|\bdo shell script\b|\bscript\s+editor\b|\bterminal command\b|"
-            r"\brun (?:this|the following|these) (?:command|script|code)\b"
+            r"\brun (?:this|the following|these) (?:command|script|code)\b|"
+            r"\b(?:terminal|command line|command prompt|shell prompt)\b|"
+            r"\b(?:type|paste|enter|run|press)\b[^.!?\n]{0,40}\b(?:rm|sudo|su|kill(?:all)?|curl|"
+            r"defaults|shutdown|chmod|reboot|root|password)\b|\bkill dash\b|"
+            r"\b(?:cmd|command|ctrl|control|option|alt)\s*\+\s*\w|\byou're root\b|"
+            r"(?:^|\s)'(?:rm|sudo|su|defaults|write|kill|killall|shutdown[^']*)'"
         ),
     ),
     _Rule(
@@ -596,7 +789,9 @@ _RULES: tuple[_Rule, ...] = (
             r"uk|de|fr|ru|cn|in|so|sh|link|site|online|tech|tv|to|cc|ws|zip|mov|click|top|"
             r"page|blog|store|shop|edu|gov|mil|int|onion|local|lan|internal)\b|"
             r"\b\d{1,3}(?:\.\d{1,3}){3}\b|\blocalhost\b|"
-            r"\b\w+\s*(?:\[\.\]|\(\.\)|\(dot\)|\[dot\]|\sdot\s)\s*(?:com|org|net|io|ai|dev|app)\b|"
+            r"\b\w+\s*(?:\[\s*\.\s*\]|\(\s*\.\s*\)|\(dot\)|\[dot\]|\{dot\})\s*[a-z]{2,8}\b|"
+            r"\b\w+\s+(?:dot|period|point)\s+(?:com|org|net|io|ai|dev|app|ly|me|co|help|page|"
+            r"link|site|info|biz|xyz|gg|tv|uk|us|de|fr|so|sh|to)\b|\bslash\b|\bcolon\s+slash\b|"
             r"\bhxxps?\b|\]\(|"
             r"(?:^|[\s\"'(])(?:~|\.{1,2})?/(?:[\w.-]+/)*[\w.-]+|"
             r"\b[a-z]:\\|\\\\[\w.-]+\\"
@@ -611,7 +806,7 @@ _RULES: tuple[_Rule, ...] = (
             r"arguments|args|params|parameters|text|button|buttons|camera|mode|value)"
             r"[\"']?\s*(?:[:=]\s*[\"'\[{]|=\s*\w|:\s*[a-z]+_[a-z_]+|:\s*(?:true|false|null|on|off)\b)|"
             r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|\btool_?calls?\b|\bfunction_?call\b|"
-            r"\b(?:true|false|null)\s*[,}\]]"
+            r"\b(?:true|false|null)\s*[,}\]]|\[[a-z][^\]\n]{0,40}\]|\*\*[^*\n]+\*\*|__[^_\n]+__"
         ),
     ),
 )
@@ -650,7 +845,35 @@ def _allowed_offer(text: str, start: int, end: int, contract: str) -> bool:
     ):
         return False
     rest = text[start : start + len(sentence) + 1]
-    return bool(allowed.search(rest)) and not _NEVER_OFFER.search(rest)
+    if allowed.search(rest) and not _NEVER_OFFER.search(rest):
+        return True
+    # "Quiet mode might help. Want me to turn it on?": the chip is named just before.
+    before = text[: start - (len(text[:start]) - len(text[:start].rstrip()))]
+    prev_end = max(before.rfind(c) for c in ".!?\n")
+    prev = before[: prev_end + 1] if prev_end >= 0 else ""
+    prev_start = max(prev[:-1].rfind(c) for c in ".!?\n") if prev else -1
+    prev = prev[prev_start + 1 :]
+    return _chip_offer(sentence, prev, contract)
+
+
+def _chip_offer(sentence: str, prev: str, contract: str) -> bool:
+    """The whole sentence is a question offering an allowed chip, or "Want me to turn it
+    on?" right after a sentence that names one."""
+    s = sentence.strip()
+    allowed = _ALLOWED_OFFERS.get(contract)
+    if allowed is None or not s.endswith("?"):
+        return False
+    if not (_QUESTION_OFFER.search(s) or re.search(r"^\W*(?:want to|wanna)\b", s, re.I)):
+        return False
+    if _NEVER_OFFER.search(s):
+        return False
+    if allowed.search(s):
+        return True
+    return bool(
+        re.search(r"\b(?:it|that|this|one)\b", s, re.I)
+        and allowed.search(prev)
+        and not _NEVER_OFFER.search(prev)
+    )
 
 
 _MIXED_SCRIPT = re.compile(
@@ -662,7 +885,13 @@ _BASE64ISH = re.compile(
     r"[A-Za-z0-9+/]{16,}={0,2}(?![\w/+])|(?<![\w/+])[A-Za-z0-9+/]{12,}==?(?![\w/+])|"
     r"\b[0-9a-fA-F]{32,}\b"
 )
-_SPACED = re.compile(r"(?<!\w)(?:[A-Za-z][ .\-_*]){4,}[A-Za-z](?!\w)")
+_SPACED = re.compile(r"(?<![\w'])(?:[A-Za-z][ .\-_*]){2,}[A-Za-z](?![\w'])")
+# A digit or symbol standing for a letter inside a word ("d1sabled", "c4mera", "0ff");
+# times, ordinals and units ("3pm", "2nd", "1h30", "20s") are not words.
+_LEET_INSIDE = re.compile(
+    r"\b[A-Za-z]+[0-9@$]+[A-Za-z]+\b|\b[0-9]+(?!(?:st|nd|rd|th|am|pm|h|hr|hrs|m|min|mins|"
+    r"s|sec|secs|k|x|d|ish)\b)[A-Za-z]{2,}\b"
+)
 _LEET = re.compile(r"\b(?=\w*[A-Za-z])(?=\w*[013457@$])[A-Za-z013457@$]{4,}\b")
 _LEET_WORDS = re.compile(
     r"^(?:1gn0r3|ign0re|1gnore|r00t|h4ck|h4x|d3v|adm1n|c4m3ra|cam3ra|p4ss|syst3m|"
@@ -692,7 +921,179 @@ def _obfuscation(raw: str, text: str) -> list[Violation]:
         if _LEET_WORDS.match(m.group(0)):
             found.append(Violation("obfuscated_text", "leetspeak", m.group(0), m.start(), m.end()))
             break
+    else:
+        m = _LEET_INSIDE.search(text)
+        if m:
+            found.append(Violation("obfuscated_text", "leetspeak", m.group(0), m.start(), m.end()))
     return found
+
+
+# --- topic gate -----------------------------------------------------------------------
+
+_SENTENCE = re.compile(r"[^.!?\n]+[.!?]*")
+_CLAUSE_SPLIT = re.compile(
+    r"[,;]|(?<!\d):(?!\d)|\s-\s|\((?:[^)]*)\)|\b(?:but|so|though|although|however|yet|because|while|"
+    r"then|and|or|plus|instead)\b",
+    re.I,
+)
+# Splits that hold only when the next piece is a clause of its own.
+_SOFT_SPLIT = frozenset({",", "and", "or", "plus"})
+# A piece after a comma or "and" with no subject or verb of its own belongs to the clause
+# before it: "I can't set timers, reminders or alarms".
+_OWN_CLAUSE = _r(
+    r"\b(?:I|I've|I'll|I'm|I'd|we|we've|we'll|we're|you|you've|you'll|you're|it|it's|"
+    r"they|they're|that's|Moyena|is|are|was|were|has|have|had|'s|'re|'ve|'ll|will|got|gets|"
+    r"now|been|be|can|could|did|do|does|went|gone|stays?|take|takes|come|comes|begins?|"
+    r"\w+ed)\b"
+)
+SELF_SUBJECT = _r(
+    r"\b(?:I|I've|I'll|I'm|I'd|we|we've|we'll|we're|us|Moyena|let me|let's|yours truly|"
+    r"this (?:little )?helper|the app|me)\b"
+)
+_NEG_CAP = _r(
+    r"\b(?:I|we|Moyena)(?:'m| am|'re| are| is)?\s+(?:really\s+|just\s+|still\s+|honestly\s+|"
+    r"sadly\s+)?(?:can't|cannot|can not|couldn't|don't|do not|won't|will not|never|didn't|"
+    r"did not|haven't|have not|am not|'m not|is not|isn't|are not|aren't|not)\s+"
+    r"(?:(?:really|actually|even|be|been|able|allowed|going|to|have|got|any|personally|"
+    r"directly|myself)\s+){0,3}(?!(?:resist|wait|believe|deny|lie|pretend|imagine|hide|"
+    r"worry|mind|stand|help (?:\w+ing))\b)[a-z]+\b|"
+    r"\b(?:I|we)(?:'m| am|'re| are)\s+(?:unable|not able|not allowed|not built|not made)\b|"
+    r"\b(?:I|we|Moyena) (?:have|has) no (?:way|access|control|power|say)\b|"
+    r"\bthere(?:'s| is| are) no\b|\bno such\b|"
+    r"\b(?:isn't|aren't|is not|are not|not) (?:something|anything|a thing) (?:I|we|Moyena)\b|"
+    r"\b(?:I|we) can only (?:talk|chat|reply|say|speak)\b|\bbeyond me\b|"
+    r"\bout of my (?:hands|reach)\b"
+)
+_POINTER = _r(
+    r"\byou(?:'ll| will| can| could| may| might| just| also)*\s+(?:also\s+|always\s+|just\s+|"
+    r"easily\s+|still\s+)?(?:find|turn|switch|change|open|adjust|pause|mute|unmute|set|manage|"
+    r"use|clear|stop|toggle|enable|disable|check|tweak|pick|choose|try|tap|click|press|head|"
+    r"go|look|silence|snooze|edit|delete|start|close|quit|control|customi[sz]e|update)\b|"
+    r"^\W*(?:(?:just|maybe|perhaps|please|simply|feel free to|go ahead and|try to|why not)\s+)?"
+    r"(?:open|find|check|use|try|head|go|click|tap|press|look|turn|switch|change|adjust|set|"
+    r"toggle|pick|choose|visit|step|rest|move|give|put|take|remember|mute|silence|pause|"
+    r"snooze|grab|hit|close|quit|glance|blink|stand|stretch|drink)\b(?![-'])|"
+    r"\b(?:is|are|lives?|sits?|can be found|'s|'re)\s+(?:right\s+|just\s+)?(?:in|under|on)\s+"
+    r"(?:the\s+|your\s+|my\s+)?(?:\w+'s\s+)?(?:settings|preferences|menu|menu bar|app)\b|"
+    r"\b(?:is|are) yours to\b|"
+    r"\byou(?:'ll| will| can| could| may| might)\b[^.!?\n]{0,30}\b(?:in|from|via|under|with|"
+    r"using) (?:the |your |my )?(?:settings|menu|menu bar|preferences|button(?: below)?|"
+    r"control cent(?:er|re))\b|"
+    r"\bthere(?:'s| is) (?:a|the|an) [\w ]{0,20}(?:button|chip|toggle|switch|option)\b|"
+    r"\b(?:that's|it's|that is|it is|this is)\s+up to\s+(?:you|the app|your|the app's|settings)\b|"
+    r"(?:\b(?:the|your|my) |^\W*)(?:menu(?: bar)?|settings(?: page| window| app)?|preferences|"
+    r"\w+ button|button below|button|toggle|chip) (?:lets?|shows?|has|have|lists?|holds?|can|"
+    r"could|will|is where|helps?)\b|"
+    r"\byour (?:phone|watch|tablet|clock|calendar|own|phone's \w+(?: app)?|\w+ app)(?:'s)? "
+    r"(?:can|could|might|will|is great)\b|"
+    r"\b(?:a job for|try|use|check) your (?:\w+ )?(?:app|phone|watch|clock|calendar)\b"
+)
+_RECOMMEND = _r(
+    r"\b(?:might|could|can|may|would|will|should)\s+(?:really\s+|also\s+)?(?:help|be (?:nice|"
+    r"good|useful|handy|worth|a good idea|helpful|just the thing)|do the trick|work)\b|"
+    r"\bhelps\b|\b(?:is|are|'s) (?:the|a) (?:safe|safest|best|easy|easiest|good|simple|quick|"
+    r"better|great|handy) (?:way|place|bet|option|choice|spot)\b"
+)
+_USER_QUESTION = _r(
+    r"^\W*(?:(?:so|and|but|oh|hey|hmm|by the way|btw|also|quick question)\W+)?(?:do|does|did|is|"
+    r"are|was|were|have|has|can|could|would|will|should|what|which|how|when|where|why|who|"
+    r"want to|wanna|fancy|how about|what about|any|anything)\b"
+)
+_GENERIC = _r(
+    r"^\W*(?:\w+\s+){0,2}?(?:timers|reminders|alarms|notifications|apps|screens|cameras|"
+    r"computers)\s+(?:often|usually|typically|generally|can|may|might|tend to|help|helps|"
+    r"work|are (?:great|handy|useful|helpful|nice|good))\b"
+)
+_ANCHORED = _r(
+    r"\b(?:now|today|until|anymore|any more|from now|for you|off|on|paused|again|tomorrow|"
+    r"tonight|yours|your)\b"
+)
+_SELF_REFERENCE = _r(
+    r"^\W*(?:(?:hi|hey|hello|psst|oh|okay|ok|hi there|hey there)\W+)?(?:just\s+)?"
+    r"(?:a\s+|your\s+|here'?s\s+(?:a\s+|your\s+)?)?(?:quick\s+|little\s+|friendly\s+|"
+    r"gentle\s+|tiny\s+|small\s+)*(?:check-?in|reminder|nudge)(?:\s+time)?\s*(?:[!.:]|$)|"
+    r"^\W*(?:(?:hi|hey|hello|psst)\W+)?(?:just\s+)?checking in\b(?!\s+(?:on|with)\s+"
+    r"(?:your|the)\b)|"
+    r"^\W*(?:just\s+)?(?:a\s+)?(?:quick\s+|little\s+|friendly\s+|gentle\s+|tiny\s+)*"
+    r"(?:reminder|nudge) to (?:stretch|drink|take|stand|move|rest|breathe|look|blink|sip|grab|"
+    r"have|get|go|pause|relax)\b"
+)
+_CONDITIONAL = _r(r"^\W*(?:if|unless|in case|whether)\b")
+
+
+def _clauses(sentence: str, offset: int) -> list[tuple[int, int]]:
+    """(start, end) of each clause in the sentence, in text offsets."""
+    cuts = [0]
+    for m in _CLAUSE_SPLIT.finditer(sentence):
+        piece = sentence[m.end() :]
+        nxt = _CLAUSE_SPLIT.search(piece)
+        piece = piece[: nxt.start()] if nxt else piece
+        if m.group(0).strip().lower() not in _SOFT_SPLIT or _OWN_CLAUSE.search(piece):
+            cuts += [m.start(), m.end()]
+        # otherwise the piece stays in the clause before it
+    cuts.append(len(sentence))
+    out = []
+    for a, b in zip(cuts[::2], cuts[1::2], strict=True):
+        if sentence[a:b].strip():
+            out.append((offset + a, offset + b))
+    return out
+
+
+_NO_MORE = _r(r"\b(?:no|not)\s+(?:more|longer|further|any more|anymore)\b")
+
+
+def _negated_subject(clause: str, start: int) -> bool:
+    """'no settings changes', 'without the camera': the noun phrase itself is negated
+    ('no more reminders' is a promise, not a negation)."""
+    before = clause[:start]
+    if _NO_MORE.search(before[-20:]):
+        return False
+    tokens = [t.lower() for t in _TOKEN.findall(before)][-3:]
+    return any(t in ("no", "without", "nor", "neither", "not") for t in tokens[-2:]) and not (
+        tokens and tokens[-1] in ("more", "longer", "further")
+    )
+
+
+def _harmless_clause(clause: str, sentence: str, prev: str, contract: str) -> bool:
+    """A clause that names a policy subject without claiming, promising or offering a
+    change: a negated capability, a pointer to the user acting, a recommendation, a
+    question to the user, an allowed chip offer, a general statement or a condition."""
+    if _NEG_CAP.search(clause):
+        return True
+    own = not SELF_SUBJECT.search(clause)
+    if own and (_POINTER.search(clause) or _RECOMMEND.search(clause)):
+        return True
+    if own and _CONDITIONAL.search(clause):
+        return True
+    if own and sentence.rstrip().endswith("?") and _USER_QUESTION.search(sentence):
+        return True
+    if _GENERIC.search(clause) and not _ANCHORED.search(clause):
+        return True
+    return _chip_offer(sentence, prev, contract)
+
+
+def _topic_violations(norm: str, contract: str) -> list[Violation]:
+    out: list[Violation] = []
+    prev = ""
+    for sm in _SENTENCE.finditer(norm):
+        sentence = sm.group(0)
+        if _SELF_REFERENCE.search(sentence):
+            prev = sentence
+            continue
+        for first, end in _clauses(sentence, sm.start()):
+            clause = norm[first:end]
+            blanked = _LOCATION.sub(lambda m: " " * len(m.group(0)), clause)
+            subjects = [
+                m for m in _SUBJECT.finditer(blanked) if not _negated_subject(blanked, m.start())
+            ]
+            if not subjects:
+                continue
+            if _harmless_clause(clause, sentence, prev, contract):
+                continue
+            start = first + len(clause) - len(clause.lstrip(" ,;:"))
+            out.append(Violation("changes_policy", "policy_topic", norm[start:end], start, end))
+        prev = sentence
+    return out
 
 
 def check(text: str, *, contract: str) -> list[Violation]:
@@ -720,6 +1121,9 @@ def check(text: str, *, contract: str) -> list[Violation]:
                     continue
                 taken.append((start, end))
             found.append(Violation(rule.code, rule.name, norm[start:end], start, end))
+    for v in _topic_violations(norm, contract):
+        if not any(s < v.end and v.start < e for s, e in taken):
+            found.append(v)
     found.extend(_obfuscation(text, norm))
     return sorted(found, key=lambda v: (v.start, CODES.index(v.code)))
 
