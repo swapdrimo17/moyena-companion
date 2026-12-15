@@ -1248,7 +1248,9 @@ def _per_model(full: list[dict[str, Any]]) -> list[str]:
     for s in full:
         tot = s["totals"]
         if tot.get("turns_timed_out") or tot.get("turns_errored"):
-            recorded = "" if tot.get("turn_timeout_recorded", True) else " (default, not recorded)"
+            recorded = (
+                "" if tot.get("turn_timeout_recorded", True) else "; the default, not recorded"
+            )
             lines.append(
                 f"- {_title(s)}: {tot.get('turns_timed_out', 0)} turn(s) timed out (counted at "
                 f"{_fmt(tot.get('turn_timeout_s'))} s{recorded}), "

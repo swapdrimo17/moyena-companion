@@ -785,7 +785,7 @@ def test_old_results_without_a_turn_timeout_assume_the_default() -> None:
     assert s["totals"]["turn_timeout_s"] == DEFAULT_TURN_TIMEOUT_S
     assert s["totals"]["turn_timeout_recorded"] is False
     assert s["totals"]["total_warm_p95_s"] == DEFAULT_TURN_TIMEOUT_S
-    assert "(default, not recorded)" in render_markdown([s])
+    assert "(counted at 120 s; the default, not recorded)" in render_markdown([s])
 
 
 def test_run_level_latency_swap_growth_and_pressure_time_are_named() -> None:
