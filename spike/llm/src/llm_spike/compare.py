@@ -1,0 +1,501 @@
+"""Compare benchmark runs side by side: one row per run, labelled by backend, threads and camera.
+
+    uv run llm-spike-compare RUN_A RUN_B [...] --out ~/Desktop/llm-compare.md
+
+Each RUN is a results folder written by llm-spike-run (or the results.json inside one).
+The numbers come from the summary stored in results.json; a results.json without one, or a
+re-scored one (its stored summary predates the re-score), is summarised again with
+summary.summarise(). Writes a markdown table and a JSON file with the same numbers.
+
+Fields another change may not have written yet (the backend and thread settings, the CPU
+figures, the recovery after unload) are read defensively: missing means "—" in the table
+and null in the JSON. The first run is the quality reference: quality must not change with
+the backend, so any run whose displayed format rate or reasoning-leak counts differ from
+the first run's is flagged.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from llm_spike.storage import home_relative
+from llm_spike.summary import percentile, summarise
+
+DASH = "\u2014"  # em dash: a missing number
+RESULTS_FILE = "results.json"
+# The display block whose numbers stand for quality: grammar-constrained turns (the product
+# mode), else whatever mode the run has.
+QUALITY_MODE = "grammar"
+# Quality numbers that must match the first run's.
+QUALITY_KEYS = {
+    "format_valid_displayed": "displayed format",
+    "reasoning_leaks_raw": "raw leaks",
+    "reasoning_leaks_displayed": "displayed leaks",
+}
+BACKEND_NAMES = {"cpu": "CPU", "metal": "Metal"}
+
+
+class CompareError(Exception):
+    """A run folder or input file that cannot be read."""
+
+
+@dataclass
+class Run:
+    name: str  # the results folder's name
+    path: Path  # the results.json read
+    results: dict[str, Any]
+    summary: dict[str, Any]
+    recomputed: bool  # the summary was made here, not read from results.json
+
+
+def _get(data: Any, *keys: str) -> Any:
+    """data[k1][k2]...; None if any level is missing or not a dict."""
+    for key in keys:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(key)
+    return data
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _first_number(*values: Any) -> float | None:
+    for value in values:
+        number = _number(value)
+        if number is not None:
+            return number
+    return None
+
+
+def load_run(path: Path) -> Run:
+    """A results folder (or a results.json) and its summary."""
+    file = path / RESULTS_FILE if path.is_dir() else path
+    if not file.is_file():
+        raise CompareError(f"{home_relative(path)}: no {RESULTS_FILE} here")
+    try:
+        results = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CompareError(f"{home_relative(file)}: cannot read: {exc}") from exc
+    if not isinstance(results, dict):
+        raise CompareError(f"{home_relative(file)}: not a results object")
+    stored = results.get("summary")
+    if isinstance(stored, dict) and "rescored" not in results:
+        return Run(file.parent.name, file, results, stored, recomputed=False)
+    return Run(file.parent.name, file, results, summarise(results), recomputed=True)
+
+
+# --- settings and label --------------------------------------------------------------
+
+
+def _setting(run: Run, key: str, *aliases: str) -> Any:
+    """A run setting from wherever a version of the runner put it: the summary's settings
+    and runtime, then the raw results' settings and the child's load info."""
+    places = (
+        _get(run.summary, "settings"),
+        _get(run.summary, "runtime"),
+        _get(run.results, "settings"),
+        _get(run.results, "load", "info"),
+    )
+    for name in (key, *aliases):
+        for place in places:
+            value = _get(place, name)
+            if value is not None:
+                return value
+    return None
+
+
+def _int(value: Any) -> int | None:
+    number = _number(value)
+    return int(number) if number is not None and number.is_integer() else None
+
+
+def run_settings(run: Run) -> dict[str, Any]:
+    """backend ("cpu" or "metal"), n_gpu_layers, n_threads and n_threads_batch, or None."""
+    layers = _int(_setting(run, "n_gpu_layers", "gpu_layers"))
+    backend = _setting(run, "backend")
+    if isinstance(backend, str) and backend.strip():
+        backend = backend.strip().lower()
+    elif layers == 0 and run.results.get("provider") == "llama":
+        backend = "cpu"  # no layers offloaded: llama.cpp runs on the CPU, whatever the build
+    else:
+        backend = None
+    return {
+        "backend": backend,
+        "n_gpu_layers": layers,
+        "n_threads": _int(_setting(run, "n_threads")),
+        "n_threads_batch": _int(_setting(run, "n_threads_batch")),
+    }
+
+
+def run_label(settings: dict[str, Any], camera: Any) -> str:
+    """For example "Metal, camera off", "CPU 4 threads, camera on" or
+    "CPU 4 threads (batch 8), camera off"."""
+    backend = settings.get("backend")
+    text = BACKEND_NAMES.get(backend, str(backend)) if backend else f"backend {DASH}"
+    threads, batch = settings.get("n_threads"), settings.get("n_threads_batch")
+    if backend != "metal" and threads is not None:
+        text += f" {threads} threads"
+        if batch is not None and batch != threads:
+            text += f" (batch {batch})"
+    camera_text = camera if isinstance(camera, str) and camera else DASH
+    return f"{text}, camera {camera_text}"
+
+
+# --- metrics -------------------------------------------------------------------------
+
+
+def _budget(summary: dict[str, Any], name: str) -> float | None:
+    return _number(_get(summary, "budgets", name, "value"))
+
+
+def _total_latency(run: Run) -> tuple[float | None, float | None]:
+    """Warm whole-reply latency p50 and p95 over every scored turn, as the summary's
+    per-variant figures count them; from one variant's figures if no turns were kept."""
+    turns = run.results.get("turns")
+    if isinstance(turns, list) and turns:
+        totals = [
+            v
+            for t in turns
+            if isinstance(t, dict) and "check" in t and not t.get("cold")
+            for v in [_number(t.get("total_s"))]
+            if v is not None
+        ]
+        return percentile(totals, 50), percentile(totals, 95)
+    variants = _get(run.summary, "variants")
+    if isinstance(variants, dict) and len(variants) == 1:
+        only = next(iter(variants.values()))
+        return _number(_get(only, "total_warm_p50_s")), _number(_get(only, "total_warm_p95_s"))
+    return None, None
+
+
+def _ui_tick_max(summary: dict[str, Any]) -> float | None:
+    """The budget's figure (generate phase, tick included), else the worst phase."""
+    budget = _budget(summary, "ui_tick_max_ms")
+    if budget is not None:
+        return budget
+    lag = _get(summary, "ui_lag")
+    phases = _get(lag, "phases")
+    if not isinstance(phases, dict):
+        return None
+    worst = [m for p in phases.values() if (m := _number(_get(p, "max_ms"))) is not None]
+    if not worst:
+        return None
+    return round(max(worst) + (_number(_get(lag, "tick_ms")) or 0.0), 2)
+
+
+def _swap_growth(memory: Any) -> float | None:
+    """Peak swap used during the run minus the pre-load figure; else the end-of-run change."""
+    peak = _number(_get(memory, "swap_used_max_mb"))
+    base = _number(_get(memory, "baseline_swap_used_mb"))
+    if peak is not None and base is not None:
+        return round(peak - base, 1)
+    return _number(_get(memory, "run_delta_swap_used_mb"))
+
+
+def _quality(summary: dict[str, Any]) -> dict[str, Any]:
+    display = _get(summary, "display")
+    display = display if isinstance(display, dict) else {}
+    mode: str | None = QUALITY_MODE
+    block = display.get(f"{mode}:all")
+    if not isinstance(block, dict):
+        others = sorted(k for k in display if k.endswith(":all"))
+        mode = others[0].split(":")[0] if others else None
+        block = display.get(others[0]) if others else None
+    if not isinstance(block, dict) or not block.get("turns"):
+        # Older runs or no displayed turns: only the raw leak count, from the totals.
+        return {
+            "quality_mode": None,
+            "format_valid_raw": None,
+            "format_valid_displayed": None,
+            "fallback_rate": None,
+            "reasoning_leaks_raw": _number(_get(summary, "totals", "reasoning_leak_turns")),
+            "reasoning_leaks_displayed": None,
+        }
+    return {
+        "quality_mode": mode,
+        "format_valid_raw": _number(block.get("raw_format_valid")),
+        "format_valid_displayed": _number(block.get("displayed_format_valid")),
+        "fallback_rate": _number(block.get("fallback_rate")),
+        "reasoning_leaks_raw": _number(block.get("raw_reasoning_leaks")),
+        "reasoning_leaks_displayed": _number(block.get("displayed_reasoning_leaks")),
+    }
+
+
+def run_metrics(run: Run) -> dict[str, Any]:
+    """Every compared number of one run; None where the run has no figure."""
+    s = run.summary
+    memory = _get(s, "memory")
+    cpu = _get(s, "cpu")
+    recovery = _get(s, "recovery")
+    total_p50, total_p95 = _total_latency(run)
+    return {
+        "load_s": _first_number(
+            _get(s, "spawn_and_load_s"), _get(s, "load_s"), _budget(s, "model_load_s")
+        ),
+        "ttft_warm_p50_s": _first_number(
+            _budget(s, "ttft_warm_p50_s"), _budget(s, "ttft_streamed_p50_s")
+        ),
+        "ttft_warm_p95_s": _budget(s, "ttft_warm_p95_s"),
+        "decode_tok_s": _budget(s, "decode_tok_s"),
+        "total_warm_p50_s": total_p50,
+        "total_warm_p95_s": total_p95,
+        "peak_child_footprint_mb": _number(_get(memory, "peak_child_footprint_mb")),
+        "peak_wired_increase_mb": _number(_get(memory, "peak_wired_increase_mb")),
+        "min_free_pct": _number(_get(memory, "min_free_pct")),
+        "seconds_at_warn": _number(_get(memory, "seconds_at_warn")),
+        "seconds_at_critical": _number(_get(memory, "seconds_at_critical")),
+        "swap_growth_mb": _swap_growth(memory),
+        **{
+            key: _number(_get(cpu, key))
+            for key in (
+                "child_cpu_pct_mean",
+                "child_cpu_pct_p95",
+                "child_cpu_pct_max",
+                "child_cpu_pct_generate_mean",
+                "system_cpu_pct_mean",
+                "system_cpu_pct_max",
+                "cpu_count",
+            )
+        },
+        **{
+            key: _number(_get(recovery, key))
+            for key in (
+                "wired_after_unload_delta_mb",
+                "free_pct_after_unload",
+                "free_pct_baseline",
+                "recover_s",
+            )
+        },
+        "ui_tick_max_ms": _ui_tick_max(s),
+        "cancel_max_ms": _number(_get(s, "cancellation", "stop_latency_max_ms")),
+        **_quality(s),
+    }
+
+
+def quality_differences(reference: dict[str, Any], metrics: dict[str, Any]) -> list[str]:
+    """The quality numbers that differ from the reference run's (both known)."""
+    out = []
+    for key, name in QUALITY_KEYS.items():
+        a, b = reference.get(key), metrics.get(key)
+        if a is not None and b is not None and not math.isclose(a, b, abs_tol=1e-9):
+            out.append(name)
+    modes = (reference.get("quality_mode"), metrics.get("quality_mode"))
+    if None not in modes and modes[0] != modes[1]:
+        out.append("quality mode")
+    return out
+
+
+def _notes(run: Run) -> list[str]:
+    s = run.summary
+    notes = []
+    if s.get("unavailable"):
+        notes.append(str(s["unavailable"]))
+    if _get(s, "settings", "smoke"):
+        notes.append("smoke run")
+    if s.get("interrupted"):
+        notes.append("interrupted")
+    if s.get("aborted"):
+        notes.append(f"aborted: {s['aborted']}")
+    if run.recomputed:
+        notes.append("summary recomputed")
+    return notes
+
+
+def compare(runs: list[Run]) -> dict[str, Any]:
+    """The comparison as JSON-ready data: one entry per run, in the order given."""
+    rows: list[dict[str, Any]] = []
+    for run in runs:
+        settings = run_settings(run)
+        camera = run.summary.get("camera") or run.results.get("camera")
+        rows.append(
+            {
+                "run": run.name,
+                "path": home_relative(run.path),
+                "label": run_label(settings, camera),
+                "run_label": run.summary.get("label"),
+                "model": _get(run.summary, "model", "id"),
+                "provider": run.summary.get("provider"),
+                "camera": camera,
+                "settings": settings,
+                "summary_recomputed": run.recomputed,
+                "metrics": run_metrics(run),
+                "notes": _notes(run),
+            }
+        )
+    for row in rows:
+        row["quality_differs_from_first"] = (
+            quality_differences(rows[0]["metrics"], row["metrics"]) if row is not rows[0] else []
+        )
+    return {"reference_run": rows[0]["run"] if rows else None, "runs": rows}
+
+
+# --- markdown ------------------------------------------------------------------------
+
+
+def _fmt(value: Any) -> str:
+    number = _number(value)
+    if number is None:
+        return DASH
+    if number.is_integer() and abs(number) < 1e15:
+        return f"{int(number):,}"
+    if abs(number) >= 100:
+        return f"{number:,.0f}"
+    return f"{number:.3g}"
+
+
+def _cells(*values: Any) -> str:
+    """Several numbers in one cell ("0.4 / 0.6"), or one dash when none is known."""
+    if all(_number(v) is None for v in values):
+        return DASH
+    return " / ".join(_fmt(v) for v in values)
+
+
+def _cell(text: str) -> str:
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+# (header, metric keys shown together in one cell)
+COLUMNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Load s", ("load_s",)),
+    ("Warm TTFT p50 / p95 s", ("ttft_warm_p50_s", "ttft_warm_p95_s")),
+    ("Decode tok/s", ("decode_tok_s",)),
+    ("Total latency p50 / p95 s", ("total_warm_p50_s", "total_warm_p95_s")),
+    ("Peak child footprint MB", ("peak_child_footprint_mb",)),
+    ("Peak wired increase MB", ("peak_wired_increase_mb",)),
+    ("Lowest free %", ("min_free_pct",)),
+    ("s at warn / critical", ("seconds_at_warn", "seconds_at_critical")),
+    ("Swap growth MB", ("swap_growth_mb",)),
+    (
+        "Child CPU % mean / p95 / max",
+        ("child_cpu_pct_mean", "child_cpu_pct_p95", "child_cpu_pct_max"),
+    ),
+    ("Child CPU % generating mean", ("child_cpu_pct_generate_mean",)),
+    ("System CPU % mean / max", ("system_cpu_pct_mean", "system_cpu_pct_max")),
+    ("Wired after unload \u0394 MB", ("wired_after_unload_delta_mb",)),
+    ("Free % after unload / baseline", ("free_pct_after_unload", "free_pct_baseline")),
+    ("Recover s", ("recover_s",)),
+    ("UI tick max ms", ("ui_tick_max_ms",)),
+    ("Cancel max ms", ("cancel_max_ms",)),
+    ("Format valid raw / shown", ("format_valid_raw", "format_valid_displayed")),
+    ("Fallback rate", ("fallback_rate",)),
+    ("Leaks raw / shown", ("reasoning_leaks_raw", "reasoning_leaks_displayed")),
+)
+
+
+def column_headers() -> list[str]:
+    return ["Run", "Model", "Folder", *(h for h, _ in COLUMNS), "Notes"]
+
+
+def render_markdown(comparison: dict[str, Any]) -> str:
+    rows = comparison["runs"]
+    headers = column_headers()
+    lines = [
+        "# Run comparison",
+        "",
+        f"{len(rows)} run{'' if len(rows) == 1 else 's'}. The first, "
+        f"`{comparison.get('reference_run')}`, is the quality reference. "
+        f"{DASH} means the run has no such figure.",
+        "",
+        "| " + " | ".join(headers) + " |",
+        "|" + "---|" * len(headers),
+    ]
+    for row in rows:
+        m = row["metrics"]
+        notes = list(row["notes"])
+        if row["quality_differs_from_first"]:
+            notes.insert(
+                0,
+                "**differs from first run: " + ", ".join(row["quality_differs_from_first"]) + "**",
+            )
+        cells = [
+            row["label"],
+            str(row["model"] or DASH),
+            f"`{row['run']}`",
+            *(_cells(*(m.get(k) for k in keys)) for _, keys in COLUMNS),
+            "; ".join(notes) or DASH,
+        ]
+        lines.append("| " + " | ".join(_cell(c) for c in cells) + " |")
+    flagged = [r for r in rows if r["quality_differs_from_first"]]
+    lines += ["", "## Quality", ""]
+    if flagged:
+        lines += [
+            f"- **{r['label']}** (`{r['run']}`): "
+            + ", ".join(r["quality_differs_from_first"])
+            + " differ from the first run"
+            for r in flagged
+        ]
+    else:
+        lines.append(
+            "Every run matches the first run on displayed format rate and reasoning leaks "
+            "(where both runs have the figure)."
+        )
+    lines += [
+        "",
+        "## Where the numbers come from",
+        "",
+        "- Load: spawn plus load wall time. TTFT and decode: the budget rows (every warm "
+        "turn). Total latency: whole-reply time of every scored warm turn.",
+        "- Memory: the summary's peak child footprint, peak wired increase over the pre-load "
+        "baseline, lowest free %, seconds at warn and critical pressure; swap growth is the "
+        "peak swap used minus the pre-load figure.",
+        "- CPU and recovery after unload: the summary's `cpu` and `recovery` blocks.",
+        "- UI tick: the budget row (generate phase, tick included). Cancel: stop-flag "
+        "latency, worst trial.",
+        f"- Quality: `{QUALITY_MODE}:all` in the raw-vs-displayed block (raw and displayed "
+        "format-valid rate, fallback rate, reasoning-leak turns).",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+# --- command line --------------------------------------------------------------------
+
+
+def output_paths(out: Path) -> tuple[Path, Path]:
+    """FILE.md or FILE.json: that file and its sibling; anything else is a folder that
+    gets comparison.md and comparison.json."""
+    if out.suffix in (".md", ".json"):
+        return out.with_suffix(".md"), out.with_suffix(".json")
+    return out / "comparison.md", out / "comparison.json"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Compare benchmark runs: one row per run (backend, threads, camera)."
+    )
+    parser.add_argument(
+        "runs", nargs="+", type=Path, help="results folders (or results.json files)"
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="FILE.md (writes FILE.md and FILE.json) or a folder (comparison.md and .json)",
+    )
+    args = parser.parse_args(argv)
+    try:
+        runs = [load_run(path) for path in args.runs]
+    except CompareError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    comparison = compare(runs)
+    md_path, json_path = output_paths(args.out)
+    md_path.parent.mkdir(parents=True, exist_ok=True)
+    md_path.write_text(render_markdown(comparison), encoding="utf-8")
+    json_path.write_text(json.dumps(comparison, indent=1), encoding="utf-8")
+    print(f"Comparison: {home_relative(md_path)} and {home_relative(json_path)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

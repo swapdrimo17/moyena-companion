@@ -28,6 +28,7 @@ llm-spike-rescore = "llm_spike.runner:rescore_main"
 llm-spike-summarise = "llm_spike.summary:main"
 llm-spike-sheet = "llm_spike.naturalness:main"
 llm-spike-validator-eval = "llm_spike.validator_eval:main"
+llm-spike-compare = "llm_spike.compare:main"
 
 [dependency-groups]
 dev = [
