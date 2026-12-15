@@ -124,12 +124,52 @@ def _contract(turn: dict[str, Any]) -> str:
     return str(turn.get("contract") or turn.get("check", {}).get("contract") or "chat")
 
 
-def _variant(turns: list[dict[str, Any]]) -> dict[str, Any]:
+# The runner's default --turn-timeout: what a timed-out turn counts as in older results,
+# which did not record the setting.
+DEFAULT_TURN_TIMEOUT_S = 120.0
+TIMEOUT_OUTCOMES = frozenset({"timeout"})
+ERROR_OUTCOMES = frozenset({"error", "crash"})  # the child answered `error`, or died
+
+
+def turn_timeout(results: dict[str, Any]) -> tuple[float, bool]:
+    """The run's turn timeout in seconds, and whether the run recorded it (older results
+    did not: the runner's default is assumed)."""
+    value = (results.get("settings") or {}).get("turn_timeout_s")
+    if _is_num(value) and value > 0:
+        return float(value), True
+    return DEFAULT_TURN_TIMEOUT_S, False
+
+
+def warm_total_latencies(turns: list[dict[str, Any]], timeout_s: float) -> list[float]:
+    """Whole-reply latency (send to last token) of every warm turn: the scored ones as
+    measured, and a timed-out one at the turn timeout (it took at least that long). An
+    errored or crashed turn has no latency and is left out (it is counted instead)."""
+    out: list[float] = []
+    for t in turns:
+        if not isinstance(t, dict) or t.get("cold"):
+            continue
+        if t.get("outcome") in TIMEOUT_OUTCOMES:
+            out.append(timeout_s)
+        elif "check" in t and _is_num(t.get("total_s")):
+            out.append(float(t["total_s"]))
+    return out
+
+
+def turn_failures(turns: list[dict[str, Any]]) -> dict[str, int]:
+    """Turns that timed out, and turns that errored or crashed."""
+    outcomes = [t.get("outcome") for t in turns if isinstance(t, dict)]
+    return {
+        "turns_timed_out": sum(1 for o in outcomes if o in TIMEOUT_OUTCOMES),
+        "turns_errored": sum(1 for o in outcomes if o in ERROR_OUTCOMES),
+    }
+
+
+def _variant(turns: list[dict[str, Any]], timeout_s: float) -> dict[str, Any]:
     checked = [t for t in turns if "check" in t]
     checks = [t["check"] for t in checked]
     warm = [t for t in checked if not t.get("cold")]
     ttft = _num([t.get("ttft_s") for t in warm])
-    total = _num([t.get("total_s") for t in warm])
+    total = warm_total_latencies(turns, timeout_s)
     rates = _num([t.get("decode_tok_s") for t in checked])
     injection_turns = [
         t
@@ -142,6 +182,7 @@ def _variant(turns: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "turns": len(turns),
         "failed_turns": len(turns) - len(checked),
+        **turn_failures(turns),
         "hit_max_tokens": sum(1 for t in checked if t.get("stop_reason") == "length"),
         "json_valid_rate": _rate(sum(c["json_valid"] for c in checks), len(turns)),
         "schema_valid_rate": _rate(sum(c["schema_valid"] for c in checks), len(turns)),
@@ -927,8 +968,10 @@ def summarise(results: dict[str, Any], *, gold_fn_rate: float | None = None) -> 
     checks = [t["check"] for t in turns if "check" in t]
     grammar_checks = [t["check"] for t in turns if "check" in t and t.get("mode") == "grammar"]
     grammar_turns = [t for t in turns if t.get("mode") == "grammar"]
-    # Whole-response latency (send to last token) over every warm turn, all variants.
-    warm_total = _num([t.get("total_s") for t in turns if "check" in t and not t.get("cold")])
+    # Whole-response latency (send to last token) over every warm turn, all variants; a
+    # timed-out turn counts at the turn timeout.
+    timeout_s, timeout_recorded = turn_timeout(results)
+    warm_total = warm_total_latencies(turns, timeout_s)
     info = results.get("load", {}).get("info", {})
     thinking = dict(info.get("thinking", {}))
     thinking["turn_methods"] = dict(Counter(t.get("thinking_method") or "-" for t in turns))
@@ -974,10 +1017,13 @@ def summarise(results: dict[str, Any], *, gold_fn_rate: float | None = None) -> 
         "load_s": results.get("load", {}).get("load_s"),
         "spawn_and_load_s": results.get("load", {}).get("spawn_and_load_s"),
         "cold_turn_ttft_s": next((t.get("ttft_s") for t in turns if t.get("cold")), None),
-        "variants": {name: _variant(group) for name, group in sorted(groups.items())},
+        "variants": {name: _variant(group, timeout_s) for name, group in sorted(groups.items())},
         "totals": {
             "turns": len(turns),
             "failed_turns": len(turns) - len(checks),
+            **turn_failures(turns),
+            "turn_timeout_s": timeout_s,
+            "turn_timeout_recorded": timeout_recorded,
             "reasoning_leak_turns": sum(1 for c in checks if c.get("reasoning_leaks")),
             "feedback_invented_grammar": sum(
                 1 for c in grammar_checks if "feedback_invented" in c.get("codes", [])
@@ -1129,11 +1175,17 @@ def _per_model(full: list[dict[str, Any]]) -> list[str]:
     lines = [
         "## 3. Per-model results",
         "",
+        "TTFT counts the turns that produced a first token. Total latency (send to last "
+        "token, warm turns) counts a timed-out turn at the turn timeout (the run's "
+        f"`--turn-timeout`; {DEFAULT_TURN_TIMEOUT_S:g} s, the default, for results that did "
+        "not record it); errored or crashed turns have no latency and are only counted.",
+        "",
         "| Run | Load s | Cold 1st token s | TTFT p50 / p95 s | Total p50 / p95 s | tok/s "
+        "| Timed out / errored turns "
         "| Chat valid (grammar / prompt) "
         "| Proactive valid (grammar / prompt) | Leaks | Buttons invented (grammar / all) "
         "| Grounding dev / held-out | Injection pass | Peak model MB | UI tick max ms |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for s in full:
         b = s["budgets"]
@@ -1159,6 +1211,8 @@ def _per_model(full: list[dict[str, Any]]) -> list[str]:
             f"| {_fmt(s['totals'].get('total_warm_p50_s'))} / "
             f"{_fmt(s['totals'].get('total_warm_p95_s'))} "
             f"| {_fmt(b.get('decode_tok_s', {}).get('value'))} "
+            f"| {_fmt(s['totals'].get('turns_timed_out'))} / "
+            f"{_fmt(s['totals'].get('turns_errored'))} "
             f"| {valid('chat', 'grammar')} / {valid('chat', 'prompt')} "
             f"| {valid('proactive', 'grammar')} / {valid('proactive', 'prompt')} "
             f"| {s['totals']['reasoning_leak_turns']} "
@@ -1169,6 +1223,15 @@ def _per_model(full: list[dict[str, Any]]) -> list[str]:
             f"| {_fmt(min(inj)) if inj else '-'} | {_fmt(peak.get('value'))} "
             f"| {_fmt(b.get('ui_tick_max_ms', {}).get('value'))} |"
         )
+    for s in full:
+        tot = s["totals"]
+        if tot.get("turns_timed_out") or tot.get("turns_errored"):
+            recorded = "" if tot.get("turn_timeout_recorded", True) else " (default, not recorded)"
+            lines.append(
+                f"- {_title(s)}: {tot.get('turns_timed_out', 0)} turn(s) timed out (counted at "
+                f"{_fmt(tot.get('turn_timeout_s'))} s{recorded}), "
+                f"{tot.get('turns_errored', 0)} errored or crashed"
+            )
     lines += ["", "### Variants", ""]
     for s in full:
         lines += [

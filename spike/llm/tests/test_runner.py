@@ -651,11 +651,40 @@ def test_restarts_are_admitted_again_and_keep_one_watchdog(
     data = json.loads((run_dir / "results.json").read_text())
     crashes = [t for t in data["turns"] if t["outcome"] == "crash"]
     assert len(crashes) >= 2
+    assert data["summary"]["totals"]["turns_errored"] == len(crashes)
     restarts = [a for a in data["admissions"] if a["when"].startswith("restart")]
     assert len(restarts) == len(crashes) and all(a["admit"] for a in restarts)
     assert data["admissions"][0]["when"] == "start"
     assert len(dogs) == 1 and alive_at_start == [True] * (1 + len(crashes))
     assert sum(not c.proc.is_alive() for c in spy) == len(spy)  # none left behind
+
+
+def test_timed_out_turns_are_counted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sysmem, "snapshot", lambda: dict(CALM))
+    monkeypatch.setattr(runner, "RESTART_SETTLE_S", 0.0)
+    # Every reply takes over a second, so each turn times out (and the child restarts).
+    code, run_dir = run(
+        tmp_path,
+        "--provider",
+        "fake",
+        "--limit",
+        "1",
+        "--fake-token-delay",
+        "0.05",
+        "--turn-timeout",
+        "0.4",
+        *ONE_VARIANT,
+    )
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    assert data["settings"]["turn_timeout_s"] == 0.4
+    totals = data["summary"]["totals"]
+    assert totals["turns_timed_out"] == len(data["turns"]) > 0
+    assert totals["turns_errored"] == 0
+    assert totals["turn_timeout_s"] == 0.4 and totals["turn_timeout_recorded"] is True
+    # Each turn after a restart is cold, so here no timed-out turn is a warm latency.
+    assert all(t["cold"] for t in data["turns"]) and totals["total_warm_p50_s"] is None
+    assert "turn(s) timed out (counted at 0.4 s)" in (run_dir / "summary.md").read_text()
 
 
 def test_a_refused_restart_stops_the_run(

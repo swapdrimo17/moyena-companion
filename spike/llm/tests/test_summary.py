@@ -718,6 +718,59 @@ def test_recovery_after_unload_is_none_when_unmeasured() -> None:
     assert summarise(data)["recovery"]["recover_s"] is None
 
 
+def no_reply(i: int, outcome: str, *, cold: bool = False) -> dict[str, Any]:
+    """A turn that produced no reply (as the runner records it: no check, no timings)."""
+    return {
+        "prompt_id": f"x{i:02}",
+        "kind": "companion",
+        "order": "expression_first",
+        "mode": "grammar",
+        "cold": cold,
+        "outcome": outcome,
+        "fell_back": True,
+    }
+
+
+def test_timed_out_and_errored_turns_are_counted_and_timeouts_are_slow() -> None:
+    data = results(settings={"turn_timeout_s": 30.0})
+    base = summarise(data)["totals"]
+    assert base["turns_timed_out"] == 0 and base["turns_errored"] == 0
+    data["turns"] += [
+        no_reply(1, "timeout"),
+        no_reply(2, "timeout"),
+        no_reply(3, "timeout", cold=True),  # cold: counted, but not a warm latency
+        no_reply(4, "crash"),
+        {**no_reply(5, "error"), "error": "decode_failed"},
+    ]
+    s = summarise(data)
+    t = s["totals"]
+    assert t["turns_timed_out"] == 3 and t["turns_errored"] == 2
+    assert t["failed_turns"] == 5
+    assert t["turn_timeout_s"] == 30.0 and t["turn_timeout_recorded"] is True
+    # 13 scored warm turns (1.3 to 2.1 s) and two at 30 s: the p95 is a timeout.
+    assert t["total_warm_p95_s"] == 30.0
+    assert t["total_warm_p50_s"] == base["total_warm_p50_s"]
+    variant = s["variants"]["chat:grammar/expression_first"]
+    assert variant["turns_timed_out"] == 3 and variant["turns_errored"] == 2
+    assert variant["total_warm_p95_s"] == 30.0
+    md = render_markdown([s])
+    assert "Timed out / errored turns" in md and "| 3 / 2 |" in md
+    assert "counts a timed-out turn at the turn timeout" in md
+    assert "3 turn(s) timed out (counted at 30 s), 2 errored or crashed" in md
+
+
+def test_old_results_without_a_turn_timeout_assume_the_default() -> None:
+    from llm_spike.summary import DEFAULT_TURN_TIMEOUT_S  # noqa: PLC0415
+
+    data = results()
+    data["turns"].append(no_reply(1, "timeout"))
+    s = summarise(data)
+    assert s["totals"]["turn_timeout_s"] == DEFAULT_TURN_TIMEOUT_S
+    assert s["totals"]["turn_timeout_recorded"] is False
+    assert s["totals"]["total_warm_p95_s"] == DEFAULT_TURN_TIMEOUT_S
+    assert "(default, not recorded)" in render_markdown([s])
+
+
 def test_run_level_latency_swap_growth_and_pressure_time_are_named() -> None:
     s = summarise(results())
     # Warm turns only (the cold first turn is left out), every variant together.

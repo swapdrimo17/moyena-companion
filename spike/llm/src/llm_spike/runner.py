@@ -70,7 +70,13 @@ from llm_spike.storage import (
     model_path,
     sha256_file,
 )
-from llm_spike.summary import preload_baseline, recover_seconds, render_markdown, summarise
+from llm_spike.summary import (
+    DEFAULT_TURN_TIMEOUT_S,
+    preload_baseline,
+    recover_seconds,
+    render_markdown,
+    summarise,
+)
 from llm_spike.validator import Verdict, validate
 from llm_spike.worker import (
     FAKE_SCRIPTS,
@@ -747,7 +753,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--cancel-trials", type=int, default=5)
     p.add_argument("--settle-s", type=float, default=15.0, help="wait after the kill (recovery)")
     p.add_argument("--idle-probe-s", type=float, default=3.0, help="UI-lag baseline before load")
-    p.add_argument("--turn-timeout", type=float, default=120.0)
+    p.add_argument("--turn-timeout", type=float, default=DEFAULT_TURN_TIMEOUT_S)
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--no-replies", action="store_true", help="leave reply text out of results")
     p.add_argument(
@@ -1126,6 +1132,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             "modes": modes,
             "prompts": len(items),
             "max_tokens": args.max_tokens,
+            "turn_timeout_s": args.turn_timeout,
             "n_ctx": args.n_ctx,
             "n_batch": args.n_batch,
             "n_ubatch": args.n_ubatch,
