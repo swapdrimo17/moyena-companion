@@ -218,3 +218,16 @@ def test_sample_reading_off_macos(monkeypatch: pytest.MonkeyPatch) -> None:
     out = sysmem.sample_reading()
     assert out["pressure_level"] is None and out["free_pct"] == 25
     assert out["swap_total_mb"] == 0.0 and "wired_mb" not in out
+
+
+def test_parse_proc_stat_reads_major_faults() -> None:
+    # pid (comm with spaces) state ppid pgrp session tty tpgid flags minflt cminflt majflt
+    text = "4242 (python3 -c x) S 1 4242 4242 0 -1 4194560 31337 0 271 0 12 3 0 0 20 0"
+    assert sysmem.parse_proc_stat(text) == {"child_pageins": 271.0}
+    assert sysmem.parse_proc_stat("") == {}
+    assert sysmem.parse_proc_stat("1 (x) S 1") == {}
+
+
+def test_child_pageins_are_read_here() -> None:
+    if sys.platform == "linux":
+        assert "child_pageins" in sysmem.process_memory(os.getpid())

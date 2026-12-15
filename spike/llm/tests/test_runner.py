@@ -785,3 +785,75 @@ def test_gguf_residency_is_recorded_when_measurable(
     monkeypatch.setattr(loadprobe, "file_residency_pct", lambda path: 50.0)
     assert runner.gguf_resident(str(gguf)) == {"pct": 50.0, "mb": 2.0}
     assert runner.gguf_resident(str(tmp_path / "gone.gguf")) == {"pct": None, "mb": None}
+
+
+# --- idle gaps ---------------------------------------------------------------------
+
+
+def test_idle_gaps_time_a_turn_after_idling(tmp_path: Path) -> None:
+    code, run_dir = run(
+        tmp_path,
+        "--provider",
+        "fake",
+        "--limit",
+        "1",
+        "--force",
+        "--idle-gaps",
+        "0.4,0.8",
+        *ONE_VARIANT,
+    )
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    assert data["settings"]["idle_gaps"] == [0.4, 0.8]
+    gaps = data["idle_gaps"]
+    assert [g["gap_s"] for g in gaps] == [0.4, 0.8]
+    assert all(g["idle_s"] >= g["gap_s"] for g in gaps)
+    assert all(g["outcome"] == "done" and g["ttft_s"] is not None for g in gaps)
+    assert "gguf_resident_before" not in gaps[0]  # the fake backend has no model file
+    if sysmem._is_darwin() or Path("/proc/self/stat").exists():
+        assert all(isinstance(g["child_pageins"], int) for g in gaps)
+    phases = {row["phase"] for row in data["memory"]["timeline"]}
+    assert "idle_gap" in phases
+    assert len(data["turns"]) == 4  # the idle-gap turns are kept apart
+    summary = (run_dir / "summary.md").read_text()
+    assert "Idle gaps (model loaded, no unload, then one short turn)" in summary
+
+
+def test_idle_gaps_are_off_by_default_and_validated(tmp_path: Path) -> None:
+    assert runner.parse_args([]).idle_gaps == ""
+    assert runner.parse_gaps("") == [] and runner.parse_gaps("30, 120") == [30.0, 120.0]
+    for bad in ("0", "-5", "abc", "30,99999"):
+        with pytest.raises(ValueError):
+            runner.parse_gaps(bad)
+    code, _ = run(tmp_path, "--provider", "fake", "--idle-gaps", "soon")
+    assert code == 1
+
+
+def test_idle_gap_records_gguf_residency_before_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from llm_spike import loadprobe  # noqa: PLC0415
+    from llm_spike.worker import build_request  # noqa: PLC0415
+
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(bytes(1024 * 1024))
+    monkeypatch.setattr(loadprobe, "file_residency_pct", lambda path: 25.0)
+    sampler = runner.Sampler()
+    guard = runner.Guard()
+    child, _ = runner._start_child("fake", {}, sampler, guard)
+    out: list[dict[str, Any]] = []
+    try:
+        runner._idle_gap_trials(
+            child,
+            sampler,
+            guard,
+            [0.1],
+            request=build_request("Hello.", "expression_first", schema=None),
+            timeout=30,
+            model_path=str(gguf),
+            out=out,
+        )
+    finally:
+        child.close()
+    assert out[0]["gguf_resident_before"] == {"pct": 25.0, "mb": 0.2}
+    assert out[0]["outcome"] == "done"

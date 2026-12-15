@@ -145,6 +145,17 @@ def parse_proc_status(text: str) -> dict[str, float]:
     return out
 
 
+def parse_proc_stat(text: str) -> dict[str, float]:
+    """/proc/PID/stat (Linux): major faults (pages read in from disk) as child_pageins,
+    the nearest thing to macOS's ri_pageins. The name may hold spaces, so split after
+    its closing parenthesis; majflt is field 12, the 10th after it."""
+    _, sep, rest = text.rpartition(")")
+    fields = rest.split()
+    if not sep or len(fields) < 10 or not fields[9].isdigit():
+        return {}
+    return {"child_pageins": float(fields[9])}
+
+
 def parse_footprint_tool(text: str) -> dict[str, float]:
     """`footprint -p PID` (macOS): '... Footprint: 812 MB (16384 bytes per page)'."""
     m = re.search(r"Footprint:\s*([\d.]+)\s*(KB|MB|GB)", text)
@@ -366,7 +377,7 @@ class _RusageInfoV4(ctypes.Structure):
     _fields_ = [("uuid", ctypes.c_uint8 * 16), ("values", ctypes.c_uint64 * 35)]
 
 
-_V0_RESIDENT, _V0_FOOTPRINT, _V4_LIFETIME_MAX_FOOTPRINT = 6, 7, 28
+_V0_PAGEINS, _V0_RESIDENT, _V0_FOOTPRINT, _V4_LIFETIME_MAX_FOOTPRINT = 4, 6, 7, 28
 _libproc: Any = None
 
 
@@ -386,6 +397,7 @@ def _darwin_rusage(pid: int) -> dict[str, float]:
     out = {
         "rss_mb": round(values[_V0_RESIDENT] / MB, 1),
         "footprint_mb": round(values[_V0_FOOTPRINT] / MB, 1),
+        "child_pageins": float(values[_V0_PAGEINS]),
     }
     lifetime = values[_V4_LIFETIME_MAX_FOOTPRINT]
     # Sanity check on the v4 layout: the peak can't be below the current value.
@@ -403,7 +415,10 @@ def process_memory(pid: int) -> dict[str, float]:
             if rss.isdigit():
                 out = {"rss_mb": round(int(rss) / 1024, 1)}
         return out
-    return parse_proc_status(_read(f"/proc/{pid}/status"))
+    out = parse_proc_status(_read(f"/proc/{pid}/status"))
+    if out:
+        out.update(parse_proc_stat(_read(f"/proc/{pid}/stat")))
+    return out
 
 
 def host_info() -> dict[str, Any]:

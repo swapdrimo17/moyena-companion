@@ -605,7 +605,8 @@ them in a row during load or generation stop the run like "critical" does
 
 **Unload.** An unload counts as confirmed only when the child answers
 `unloaded` with `was_loaded: true`; any other answer (or none within the
-timeout) ends in SIGKILL. The worker's `unload` frees the model in 0.03-0.09 s and gives back
+timeout) ends in SIGKILL. The worker's `unload` frees the model in
+0.03-0.09 s and gives back
 the GPU memory at once: in the default trials wired memory fell by ~1 GB and
 the free percentage rose by ~13 points within 0.2 s, back to "normal" ~1.5 s
 later. The child keeps ~115 MB (the runtime; it returns ~90-140 MB of footprint
@@ -631,6 +632,11 @@ and generation and the summary reports:
 
 The 5C.0 measure, max(peak footprint, peak RSS) at 2 Hz, stays beside it as
 `child_footprint_or_rss_peak_mb_tier_B`, marked "comparison" (no pass/FAIL).
+
+**Idle gaps.** Without an unload, a model left idle can lose its pages to
+other apps: `--idle-gaps 30,120` leaves it loaded and idle for each gap, then
+times one short turn. The summary's "Memory safety" section lists, per gap,
+the GGUF's resident share before the turn, TTFT, and page-ins during it.
 
 **New default and speed.** `n_ubatch 128` with residency sets off: ~780 MB
 working set instead of ~1,150 MB, free % drop 16 instead of 23 points, pressure
@@ -658,6 +664,7 @@ this model (only 6 of 24 layers keep a KV cache).
 | `--thinking` | `off` | `template_default` renders the template untouched (comparison only) |
 | `--max-tokens` | 160 | As in section 15 |
 | `--n-ctx` | 2048 | Context size the model is loaded with (section 14) |
+| `--idle-gaps` | off | e.g. `30,120`: after the turns, leave the loaded model idle that many seconds (no unload), then time one short turn: TTFT, the child's and the system's page-ins, and the GGUF's resident share just before it (macOS) |
 | `--cancel-trials` | 5 | Stop-flag trials; one hard-kill trial always follows |
 | `--settle-s` | 15 | Wait after the kill before the last memory reading |
 | `--no-replies` | off | Leave reply text (and grounding spans) out of the results |

@@ -95,7 +95,8 @@ DEFAULT_LOAD: dict[str, Any] = {
 WATCHDOG_GRACE_S = 2.5
 # Phases in which a model is loading or generating: an unreadable pressure level for
 # longer than UNKNOWN_GRACE_S in one of these stops the run (lifecycle.CriticalWatchdog).
-ACTIVE_PHASES = frozenset({"load", "reload", "generate", "cancel", "kill"})
+ACTIVE_PHASES = frozenset({"load", "reload", "generate", "cancel", "kill", "idle_gap_turn"})
+IDLE_GAP_MAX_TOKENS = 48  # one short turn after the idle gap
 EXIT_REFUSED = 4
 RESTART_SETTLE_S = 1.0  # after killing a crashed child, before the admission check again
 EXIT_SMOKE_FAILED = 5
@@ -249,9 +250,11 @@ def _turn(
     request: dict[str, Any],
     max_tokens: int,
     timeout: float,
+    *,
+    phase: str = "generate",
 ) -> dict[str, Any]:
     """Send one request; parent-side timings (they include the pipe, as in the app)."""
-    sampler.phase = "generate"
+    sampler.phase = phase
     child.stop.clear()
     t_send = time.monotonic()
     child.send({"op": "generate", "request": {**request, "max_tokens": max_tokens}})
@@ -345,6 +348,64 @@ def _start_child(
         "spawn_and_load_s": round(wall, 4),
         "info": event.get("info", {}),
     }
+
+
+def _idle_gap_trials(
+    child: Child,
+    sampler: Sampler,
+    guard: Guard,
+    gaps: list[float],
+    *,
+    request: dict[str, Any],
+    timeout: float,
+    model_path: str | None,
+    out: list[dict[str, Any]],
+) -> None:
+    """For each gap: leave the loaded model idle that long (no unload), then one short
+    turn. Records TTFT, page-ins during the turn (the child's own, and the system's on
+    macOS) and the GGUF's resident share just before the turn. Appends to `out` as it
+    goes, so an abort keeps the gaps already measured."""
+    for gap in gaps:
+        sampler.phase = "idle_gap"
+        t0 = time.monotonic()
+        guard.tripped.wait(gap)
+        guard.check()
+        entry: dict[str, Any] = {"gap_s": gap, "idle_s": round(time.monotonic() - t0, 2)}
+        resident = gguf_resident(model_path)
+        if resident is not None:
+            entry["gguf_resident_before"] = resident
+        child_before = sysmem.process_memory(child.pid)
+        system_before = sysmem.sample_reading()
+        entry["pressure_before"] = system_before.get("pressure_level")
+        entry["free_pct_before"] = system_before.get("free_pct")
+        event = _turn(child, sampler, request, IDLE_GAP_MAX_TOKENS, timeout, phase="idle_gap_turn")
+        child_after = sysmem.process_memory(child.pid)
+        system_after = sysmem.sample_reading()
+        entry.update(
+            {
+                "outcome": event.get("ev"),
+                **{k: event.get(k) for k in ("ttft_s", "total_s", "completion_tokens")},
+                "child_pageins": _count_delta(child_before, child_after, "child_pageins"),
+                "system_pageins": _count_delta(system_before, system_after, "pageins"),
+            }
+        )
+        out.append(entry)
+    sampler.phase = "between_turns"
+
+
+def _count_delta(before: dict[str, Any], after: dict[str, Any], key: str) -> int | None:
+    a, b = before.get(key), after.get(key)
+    if isinstance(a, int | float) and isinstance(b, int | float):
+        return int(b - a)
+    return None
+
+
+def parse_gaps(text: str) -> list[float]:
+    """`--idle-gaps "30,120"`: seconds, each > 0. Empty: no idle-gap trial."""
+    gaps = [float(part) for part in text.split(",") if part.strip()]
+    if any(not 0 < gap <= 3600 for gap in gaps):
+        raise ValueError("--idle-gaps takes seconds between 0 and 3600, e.g. 30,120")
+    return gaps
 
 
 def _cancel_trials(
@@ -598,6 +659,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         default="off",
         help="off: enable_thinking=False plus empty think prefill (default); "
         "template_default: render the GGUF template untouched, for comparison",
+    )
+    p.add_argument(
+        "--idle-gaps",
+        default="",
+        help="e.g. 30,120: after the turns, leave the loaded model idle this many seconds "
+        "(no unload), then time one short turn (TTFT, page-ins, GGUF residency); off by default",
     )
     p.add_argument("--cancel-trials", type=int, default=5)
     p.add_argument("--settle-s", type=float, default=15.0, help="wait after the kill (recovery)")
@@ -899,6 +966,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
     if not set(orders) <= set(ORDERS) or not set(modes) <= set(MODES):
         print(f"error: orders must be from {list(ORDERS)}, modes from {list(MODES)}")
         return 1
+    try:
+        gaps = parse_gaps(args.idle_gaps)
+    except ValueError as exc:
+        print(f"error: {exc}")
+        return 1
     if not _LABEL.fullmatch(args.label):
         print("error: --label must be lower case letters, digits and -, up to 32 characters")
         return 1
@@ -987,6 +1059,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             "sampling": (load_options or {}).get("sampling", {}),
             "replies_kept": keep_text,
             "settle_s": args.settle_s,
+            "idle_gaps": gaps,
         },
         "items": {item.id: item.shown for item in items},
         "memory": {"baseline": baseline},
@@ -1136,6 +1209,19 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         }
         _gguf_resident(results, options, "after_turns")
 
+        if gaps and items:
+            print(f"Idle-gap trials ({', '.join(f'{g:g}' for g in gaps)} s) ...", flush=True)
+            results["idle_gaps"] = []
+            _idle_gap_trials(
+                child,
+                sampler,
+                guard,
+                gaps,
+                request=items[0].request(orders[0], modes[0]),
+                timeout=args.turn_timeout,
+                model_path=options.get("model_path"),
+                out=results["idle_gaps"],
+            )
         cancel_prompt = item_meta["cancel_prompt"]
         if args.cancel_trials > 0:
             print("Cancellation trials ...", flush=True)

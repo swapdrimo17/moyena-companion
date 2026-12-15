@@ -763,6 +763,7 @@ def summarise(results: dict[str, Any], *, gold_fn_rate: float | None = None) -> 
         "interrupted": bool(results.get("interrupted")),
         "aborted": results.get("aborted"),
         "safety": _safety(results),
+        "idle_gaps": results.get("idle_gaps", []),
     }
     _estimate(summary["display"], gold_fn_rate)
     summary["budgets"] = _budgets(results, summary) if not summary["unavailable"] else {}
@@ -1182,6 +1183,28 @@ def _model_memory_md(mem: dict[str, Any]) -> list[str]:
     ]
 
 
+def _idle_gaps_md(gaps: list[dict[str, Any]]) -> list[str]:
+    if not gaps:
+        return []
+    lines = [
+        "",
+        "Idle gaps (model loaded, no unload, then one short turn):",
+        "",
+        "| Idle s | GGUF resident before % | TTFT s | Total s | Child page-ins "
+        "| System page-ins | Pressure before | Outcome |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for g in gaps:
+        resident = (g.get("gguf_resident_before") or {}).get("pct")
+        lines.append(
+            f"| {_fmt(g.get('idle_s'))} | {_fmt(resident)} | {_fmt(g.get('ttft_s'))} "
+            f"| {_fmt(g.get('total_s'))} | {_fmt(g.get('child_pageins'))} "
+            f"| {_fmt(g.get('system_pageins'))} | {_fmt(g.get('pressure_before'))} "
+            f"| {_fmt(g.get('outcome'))} |"
+        )
+    return [*lines, ""]
+
+
 def _safety_md(summaries: list[dict[str, Any]]) -> list[str]:
     lines = [
         "## 10. Memory safety",
@@ -1230,6 +1253,7 @@ def _safety_md(summaries: list[dict[str, Any]]) -> list[str]:
                 f"{_yes(watch.get('forced_unknown_pressure'))}; {counts}"
             )
         lines += _model_memory_md(s.get("memory") or {})
+        lines += _idle_gaps_md(s.get("idle_gaps") or [])
         trip = safety.get("watchdog_trip")
         if trip:
             held = trip.get("critical_for_s", trip.get("unknown_for_s"))
