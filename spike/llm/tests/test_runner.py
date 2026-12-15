@@ -1054,7 +1054,8 @@ def test_a_full_timeline_keeps_the_recovery_phases() -> None:
     sampler.MAX_ROWS, sampler.RECOVERY_ROWS = 4, 3
     for i in range(4):
         sampler.keep({"t": float(i), "phase": "idle_before_load" if i == 0 else "generate"})
-    assert not sampler.truncated
+    # As a tuple, so mypy does not narrow `truncated` to False for the asserts below.
+    assert (sampler.truncated, sampler.dropped_rows) == (False, 0)
     sampler.keep({"t": 4.0, "phase": "generate"})  # full: a generate row is dropped
     assert sampler.truncated and sampler.dropped_rows == 1 and len(sampler.timeline) == 4
     for i in range(5, 9):
