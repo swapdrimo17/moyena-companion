@@ -452,7 +452,10 @@ def test_a_cpu_only_child_creates_no_metal_device(monkeypatch: pytest.MonkeyPatc
 
     from llm_spike.worker import BackendError, LlamaBackend  # noqa: PLC0415
 
-    monkeypatch.delenv("GGML_METAL_DEVICES", raising=False)
+    # Set first, so monkeypatch records the variable's real state and puts it back:
+    # load() writes to os.environ itself, and a leak would turn Metal off in later tests.
+    monkeypatch.setenv("GGML_METAL_DEVICES", "unset-below")
+    monkeypatch.delenv("GGML_METAL_DEVICES")
     real_import = builtins.__import__
     seen: dict[str, str | None] = {}
 
