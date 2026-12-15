@@ -32,7 +32,7 @@ and nothing a user types is ever logged.
 | Model load | Spawn plus load wall time, and the load call inside the child |
 | Physical memory | Child physical footprint (`proc_pid_rusage`, the same number as `task_info` phys_footprint and Activity Monitor's Memory column, including Metal buffers) and RSS 5 times a second, the kernel's lifetime peak, plus a cross-check with `footprint -p` (or `vmmap --summary`) after load and after the turns; the GGUF's resident share (mincore) after load and after the turns. The budget row is **peak model memory** (see "Memory safety") |
 | System memory | Pressure level, the kernel's free %, wired memory (`vm_stat` "Pages wired down" x page size), swap used, compressor, swap-ins and -outs, an available-memory estimate, and the 1-minute load average: before load, after load, during (timeline, 5 Hz), at the end |
-| Speed | Time to first token (cold, and warm p50 and p95) and decode tokens/s |
+| Speed | Time to first token (cold, and warm p50 and p95), decode tokens/s, and whole-reply latency (warm p50 and p95; a timed-out turn counts at the turn timeout). Turns that timed out and turns that errored or crashed are counted (`summary.totals.turns_timed_out`, `turns_errored`) |
 | Structured validity | Chat replies against section 8's schema; proactive messages against the proactive contract: `text`, `expression` from the 12, optional `animation` from the allowlist, optional `feedback` button ids **only from the set offered with that event** (the model never writes a label and can never add a button). Both with grammar-constrained decoding and with JSON asked for in the prompt only, each with expression-first and text-first key order |
 | Thinking | How the no-thinking prompt was made (see "Thinking") and every reply scanned for leaked reasoning: think tags, chat-template tokens, or reasoning phrases ("The user wants…", "I should respond…") before the JSON or inside the text. A leak is a failure |
 | Grounding | Automatic screen on every reply (see "Grounding"), with the offending span |
@@ -42,7 +42,7 @@ and nothing a user types is ever logged.
 | Cancellation | Stop flag set mid-reply, then time until the child confirms (5 trials). Then `SIGKILL` mid-reply: time until the process is gone |
 | UI responsiveness | A 10 ms tick in the parent process (a thread; no Qt) while the child loads and generates: p50, p95 and max lateness per phase, and ticks over the 100 ms budget |
 | Camera contention | Manual (see below): the run is labelled `--camera on` or `off`; the script records load average and memory pressure before, during and after |
-| CPU | The child's user plus system CPU time (`proc_pid_rusage`, converted from Mach time units with `mach_timebase_info`; `/proc/PID/stat` on Linux) and the system's CPU ticks (`host_statistics` HOST_CPU_LOAD_INFO; `/proc/stat` on Linux), sampled with memory at 5 Hz: the child's CPU % of one core per turn (CPU time / wall time of the turn) and over ~1 s windows from the load on (mean, p95, max), and the system's busy % over all CPUs (mean, max). In `summary.cpu` and the report's CPU section |
+| CPU | The child's user plus system CPU time (`proc_pid_rusage`, converted from Mach time units with `mach_timebase_info`; `/proc/PID/stat` on Linux) and the system's CPU ticks (`host_statistics` HOST_CPU_LOAD_INFO; `/proc/stat` on Linux), sampled with memory at 5 Hz (each sample row records the child's `pid`; a window whose ends belong to different children is dropped): the child's CPU % of one core per turn (CPU time / wall time of the turn); over ~1 s windows wholly in the `generate` phase (`child_cpu_pct_generate_window_mean`, `_p95`, `system_cpu_pct_generate_mean`; the figures to compare between runs); and over ~1 s windows of the whole run from the load on (mean, p95, max; these include load, scoring between turns, trials, the unload wait and settle, so they depend on run length), with the system's busy % over all CPUs (mean, max). Child values above 100 x CPU count x 1.1 are dropped and counted (`implausible_windows`). In `summary.cpu` and the report's CPU section |
 | Memory recovery | System free memory, pressure and swap before load, after load, before the kill, right after, 2 s after, and after a settle period (15 s). After the unload trial: wired memory and free % 2 s after the unload against the pre-load figures, and the seconds until they were back near them (`summary.recovery`) |
 
 Results go to a new folder outside the repository (on macOS
@@ -53,6 +53,11 @@ setup, smoke, per-model table, grounding failures with examples, naturalness,
 cancellation, UI lag, CPU, camera contention, memory recovery, verdict criteria.
 The header line of `summary.md` gives each run's backend (`cpu` or `metal`),
 n_gpu_layers and thread counts.
+
+The sampler keeps at most 30,000 rows (100 minutes at 5 Hz). Past that it keeps
+only rows in the unload, reload, restart, kill and settle phases (the newest
+3,000 of them), so the recovery after unload is still measured, and the summary
+records `timeline_truncated: true` (the report says so at the top).
 
 ## Thinking (how it is kept off)
 
@@ -547,13 +552,18 @@ It writes `llm-compare.md` (one table) and `llm-compare.json` (the same numbers;
 a folder as `--out` gets `comparison.md` and `comparison.json`). One row per run,
 labelled by backend, threads and camera ("Metal, camera off", "CPU 4 threads,
 camera on"); columns: load s, warm TTFT p50 / p95, decode tok/s, total latency
-p50 / p95, peak child footprint, peak wired increase, lowest free %, seconds at
-warn / critical, swap growth, child CPU % (mean / p95 / max, and while
-generating), system CPU % (mean / max), wired change, free % and seconds to
+p50 / p95 (a timed-out turn at the turn timeout), timeouts / errors (a run with
+any is flagged in Notes), peak child footprint, peak wired increase, lowest free
+%, seconds at warn / critical, swap growth (`memory.swap_used_max_increase_mb`,
+else "—"), child CPU % while generating (mean / p95 over generate-phase windows),
+system CPU % while generating, child CPU % per turn (the whole-run CPU figures are
+in the JSON only), wired change, free % and seconds to
 recover after unload, UI tick max, cancel max, format valid (raw / shown),
 fallback rate and reasoning leaks (raw / shown, grammar mode). The numbers come
 from each run's stored summary (recomputed when a `results.json` has none or was
-re-scored); a figure the run doesn't have prints "—".
+re-scored); a figure the run doesn't have prints "—". Total latency, timeouts /
+errors and the CPU figures are worked out from the raw turns and sampler timeline
+when `results.json` has them, so older runs get them too.
 
 The first run is the **quality reference**: quality must not change with the
 backend, so a run whose displayed format rate or leak counts differ from the
@@ -737,6 +747,7 @@ this model (only 6 of 24 layers keep a KV cache).
 | `--modes` | `grammar,prompt` | Constrained decoding, prompt-only JSON, or both |
 | `--thinking` | `off` | `template_default` renders the template untouched (comparison only) |
 | `--max-tokens` | 160 | As in section 15 |
+| `--turn-timeout` | 120 | Seconds before a turn is given up (the child is killed and restarted); recorded as `settings.turn_timeout_s`, and a timed-out turn counts at it in total latency |
 | `--n-ctx` | 2048 | Context size the model is loaded with (section 14) |
 | `--idle-gaps` | off | e.g. `30,120`: after the turns, leave the loaded model idle that many seconds (no unload), then time one short turn: TTFT, the child's and the system's page-ins, and the GGUF's resident share just before it (macOS) |
 | `--cancel-trials` | 5 | Stop-flag trials; one hard-kill trial always follows |
