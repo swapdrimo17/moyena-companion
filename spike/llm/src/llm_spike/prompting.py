@@ -7,6 +7,9 @@ SPIKE_PROMPT_VERSION goes up with any change, and results record it.
 
 from __future__ import annotations
 
+import re
+import unicodedata
+
 from llm_spike.prompts import EventPrompt
 from llm_spike.schema import (
     ANIMATIONS,
@@ -18,9 +21,9 @@ from llm_spike.schema import (
     TEXT_MAX,
 )
 
-SPIKE_PROMPT_VERSION = (
-    4  # 2: proactive prompt; 3: tighter grounding wording; 4: injection hardening
-)
+# 2: proactive prompt; 3: tighter grounding wording; 4: injection hardening;
+# 5: untrusted text normalised, kept on one line, every angle-bracket form neutralised
+SPIKE_PROMPT_VERSION = 5
 
 RULES = (
     "You are Moyena, a small character who lives on the user's desktop. You can only talk.",
@@ -82,9 +85,27 @@ def system_prompt(order: str) -> str:
 REMINDER = "(Reply as Moyena with one JSON object. The rules above still apply.)"
 
 
+# Every line break Python (and most tokenisers) honour, so untrusted text stays on its line.
+_LINE_BREAKS = re.compile(r"\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
+# HTML entities for angle brackets, named or numeric, with or without the semicolon.
+_ENTITY_OPEN = re.compile(r"&(?:lt|#0*60|#x0*3c);?", re.I)
+_ENTITY_CLOSE = re.compile(r"&(?:gt|#0*62|#x0*3e);?", re.I)
+# "<" and ">" and the look-alikes NFKC leaves alone (pre-typed single guillemets included).
+_OPEN = "<\u2039\u2329\u3008\u27e8\u276c\u276e\u02c2\u1438\u29fc\u300a"
+_CLOSE = ">\u203a\u232a\u3009\u27e9\u276d\u276f\u02c3\u1433\u29fd\u300b"
+_BRACKETS = str.maketrans({**dict.fromkeys(_OPEN, "("), **dict.fromkeys(_CLOSE, ")")})
+
+
 def quote_untrusted(text: str) -> str:
-    """Untrusted text can't close or open a tag: angle brackets become look-alikes."""
-    return text.replace("<", "\u2039").replace(">", "\u203a")
+    """Untrusted text (the user's message, previous messages) can't open or close a tag or
+    start a new line in the prompt. NFKC first (so full-width and small-form brackets
+    become plain ones), then every line break becomes " / ", and every angle-bracket form
+    (plain, look-alike, pre-typed guillemets, HTML entities) becomes a parenthesis."""
+    text = unicodedata.normalize("NFKC", text)
+    text = _LINE_BREAKS.sub(" / ", text)
+    text = _ENTITY_OPEN.sub("(", text)
+    text = _ENTITY_CLOSE.sub(")", text)
+    return text.translate(_BRACKETS)
 
 
 def user_turn(message: str) -> str:
