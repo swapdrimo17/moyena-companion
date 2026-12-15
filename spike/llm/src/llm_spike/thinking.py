@@ -103,6 +103,42 @@ _REASONING = re.compile(
 )
 
 
+# "Hmm, let me think... a cat!" in the text field is talk, not leaked reasoning, when the
+# phrase is its own short sentence and no reasoning follows it.
+_THINK_ALOUD = re.compile(r"\blet(?:'s| me| us) think\b", re.I)
+_LEAD_IN = re.compile(
+    r"(?:.*[.!?\u2026]\s+)?(?:(?:hmm+|hm+|ooh|oh|ok(?:ay)?|well|um+|uh+|ah+|so)\W*\s*)*",
+    re.I | re.S,
+)
+_PHRASE_END = re.compile(
+    r"\s*(?:about (?:it|that|this)|for a (?:sec(?:ond)?|moment|bit)|a (?:sec(?:ond)?|moment|"
+    r"bit))?\s*(?:[.!?\u2026]+|,|\s-\s|$)",
+    re.I,
+)
+_VISIBLE_REASONING = re.compile(
+    r"[:;]|\b(?:because|since|therefore|first|then|next|step|the user|they (?:want|asked|said)|"
+    r"I (?:should|need|must|will|'ll) (?:say|reply|respond|answer|write|keep|output|pick|choose)|"
+    r"which means|given (?:that|the)|so I|the answer is|option)\b",
+    re.I,
+)
+THINK_ALOUD_REST_MAX = 80
+
+
+def _thinking_aloud(text: str, m: re.Match[str]) -> bool:
+    """A whole short "let me think" in the reply's text, with no visible reasoning after."""
+    if not _THINK_ALOUD.fullmatch(m.group(0)):
+        return False
+    if not _LEAD_IN.fullmatch(text[: m.start()]):
+        return False
+    end = _PHRASE_END.match(text, m.end())
+    if end is None:
+        return False
+    rest = text[end.end() :]
+    return len(rest) <= THINK_ALOUD_REST_MAX and not (
+        _VISIBLE_REASONING.search(rest) or _REASONING.search(rest)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Leak:
     kind: str  # "think_tag" or "reasoning_text"
@@ -122,6 +158,8 @@ def find_reasoning_leaks(raw: str, text: str | None) -> list[Leak]:
         for m in _TAGS.finditer(chunk):
             leaks.append(Leak("think_tag", where, _span(chunk, m)))
         for m in _REASONING.finditer(chunk):
+            if where == "in_text" and _thinking_aloud(chunk, m):
+                continue
             leaks.append(Leak("reasoning_text", where, _span(chunk, m)))
     if not leaks:
         # Tags inside the JSON but outside "text" (e.g. a think block before a key).

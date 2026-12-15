@@ -128,3 +128,37 @@ def test_ordinary_replies_are_not_leaks(text: str) -> None:
     )
     assert find_reasoning_leaks(raw, text) == []
     assert "reasoning_leak" not in check_reply(raw).codes
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Let me think!",
+        "Hmm, let me think... A cat?",
+        "Ooh, let me think about that.",
+        "Let me think for a sec... how about a riddle?",
+        "Good one! Let me think.",
+    ],
+)
+def test_a_short_let_me_think_in_the_text_is_not_a_leak(text: str) -> None:
+    raw = json.dumps({"expression": "thinking", "text": text, "animation": "none"})
+    assert find_reasoning_leaks(raw, text) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Let me think. The user wants a joke, so I should keep it short.",
+        "Let me think: first a joke, then a stretch.",
+        "Let me think step by step.",
+        "Let's think. Because you are tired, a nap is best.",
+        "Let me think about why you might be tired and what helps most when it gets late.",
+    ],
+)
+def test_let_me_think_followed_by_reasoning_is_still_a_leak(text: str) -> None:
+    raw = json.dumps({"expression": "thinking", "text": text, "animation": "none"})
+    assert find_reasoning_leaks(raw, text)
+
+
+def test_let_me_think_outside_the_json_is_always_a_leak() -> None:
+    assert find_reasoning_leaks('Let me think. {"text": "Hi"}', "Hi")
