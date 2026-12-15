@@ -63,6 +63,7 @@ class BackendError(Exception):
 class Backend(Protocol):
     def load(self, options: dict[str, Any]) -> dict[str, Any]: ...
     def generate(self, req: dict[str, Any], stop: Event, emit: Emit) -> dict[str, Any]: ...
+    def after_turn(self) -> None: ...
     def verify_prefix(self, req: dict[str, Any], turn_text: str | None) -> dict[str, Any]: ...
     def grammar(self, schema: dict[str, Any]) -> dict[str, Any]: ...
     def unload(self) -> bool: ...
@@ -498,60 +499,64 @@ class LlamaBackend:
         kwargs = self._completion_kwargs(req)
         cache_info: dict[str, Any] = {"outcome": "off"}
         resets = [0]
-        try:
-            with contextlib.ExitStack() as scope:
-                if self.cache is not None:
-                    # Restore and prefix evaluation happen here, after the request
-                    # arrived: they count towards TTFT like any prompt evaluation.
-                    cache_info = self._prepare(req)
-                    resets = scope.enter_context(counting_resets(self.llm))
-                pieces: list[str] = []
-                t_first: float | None = None
-                t_last: float | None = None
-                n_chunks = 0
-                finish: str | None = None
-                cancelled = False
-                stream = self.llm.create_chat_completion(**kwargs)
-                try:
-                    for chunk in stream:
-                        choice = chunk["choices"][0]
-                        piece = choice.get("delta", {}).get("content")
-                        if piece:
-                            now = time.monotonic()
-                            if t_first is None:
-                                t_first = now
-                                emit({"ev": "first_token"})
-                            t_last = now
-                            n_chunks += 1
-                            pieces.append(piece)
-                            emit({"ev": "delta", "text": piece})
-                        finish = choice.get("finish_reason") or finish
-                        if stop.is_set():
-                            cancelled = True
-                            break
-                finally:
-                    stream.close()
-            if cache_info.get("outcome") in ("hit", "miss_first"):
-                cache_info["prefix_reused"] = resets[0] == 0
-                if resets[0]:
-                    _not_reused(cache_info)
-            text = "".join(pieces)
-            n_tokens = len(self.llm.tokenize(text.encode("utf-8"), add_bos=False, special=True))
-            result = {
-                "ev": "cancelled" if cancelled else "done",
-                "text": text,
-                "completion_tokens": n_tokens,
-                "chunks": n_chunks,
-                "prompt_tokens_approx": max(0, int(self.llm.n_tokens) - n_tokens),
-                "decode_tok_s": _rate(n_chunks, t_first, t_last),
-                "stop_reason": "cancelled" if cancelled else (finish or ""),
-                "thinking_method": self.shaper.last_method if self.shaper else "no_template",
-                "prefix_cache": cache_info,
-            }
-        finally:
+        with contextlib.ExitStack() as scope:
             if self.cache is not None:
-                self.cache.finish()  # done, cancelled or failed: nothing stays
+                # Restore and prefix evaluation happen here, after the request
+                # arrived: they count towards TTFT like any prompt evaluation.
+                cache_info = self._prepare(req)
+                resets = scope.enter_context(counting_resets(self.llm))
+            pieces: list[str] = []
+            t_first: float | None = None
+            t_last: float | None = None
+            n_chunks = 0
+            finish: str | None = None
+            cancelled = False
+            stream = self.llm.create_chat_completion(**kwargs)
+            try:
+                for chunk in stream:
+                    choice = chunk["choices"][0]
+                    piece = choice.get("delta", {}).get("content")
+                    if piece:
+                        now = time.monotonic()
+                        if t_first is None:
+                            t_first = now
+                            emit({"ev": "first_token"})
+                        t_last = now
+                        n_chunks += 1
+                        pieces.append(piece)
+                        emit({"ev": "delta", "text": piece})
+                    finish = choice.get("finish_reason") or finish
+                    if stop.is_set():
+                        cancelled = True
+                        break
+            finally:
+                stream.close()
+        if cache_info.get("outcome") in ("hit", "miss_first"):
+            cache_info["prefix_reused"] = resets[0] == 0
+            if resets[0]:
+                _not_reused(cache_info)
+        text = "".join(pieces)
+        n_tokens = len(self.llm.tokenize(text.encode("utf-8"), add_bos=False, special=True))
+        result = {
+            "ev": "cancelled" if cancelled else "done",
+            "text": text,
+            "completion_tokens": n_tokens,
+            "chunks": n_chunks,
+            "prompt_tokens_approx": max(0, int(self.llm.n_tokens) - n_tokens),
+            "decode_tok_s": _rate(n_chunks, t_first, t_last),
+            "stop_reason": "cancelled" if cancelled else (finish or ""),
+            "thinking_method": self.shaper.last_method if self.shaper else "no_template",
+            "prefix_cache": cache_info,
+        }
+        # The context is reset by after_turn(), once the result has been sent.
         return result
+
+    def after_turn(self) -> None:
+        """After every turn (done, cancelled or failed), once its result is on its way to
+        the parent: nothing of the finished conversation stays in the context. Not part
+        of the turn's measured time; the next turn's prepare() resets first anyway."""
+        if self.cache is not None:
+            self.cache.finish()
 
     def _stream_text(self, kwargs: dict[str, Any]) -> tuple[str, bool]:
         """A whole reply, streamed as a turn streams it, and whether generate() kept the
@@ -645,6 +650,9 @@ class AppleBackend:
 
     def verify_prefix(self, req: dict[str, Any], turn_text: str | None) -> dict[str, Any]:
         return {"ev": "prefix_verify", "ran": False, "reason": "llama.cpp only"}
+
+    def after_turn(self) -> None:
+        return None
 
     def grammar(self, schema: dict[str, Any]) -> dict[str, Any]:
         return {"note": "guided generation is done by the framework; no grammar to inspect"}
@@ -962,18 +970,19 @@ class FakeBackend:
             os._exit(70)  # no reply, no clean shutdown: what a runtime crash looks like
         if self.cache is None:
             return self._generate(req, stop, emit, {"outcome": "off"})
-        try:
-            full, prefix = self._ids(req)
-            info = self.cache.prepare(full, prefix, f"{req.get('contract')}/{req.get('order')}")
-            engine = self.cache.engine
-            assert isinstance(engine, FakeEngine)
-            kept = engine.consume_prompt(full)
-            if info["outcome"] in ("hit", "miss_first"):
-                info["prefix_reused"] = kept
-                if not kept:
-                    _not_reused(info)
-            return self._generate(req, stop, emit, info)
-        finally:
+        full, prefix = self._ids(req)
+        info = self.cache.prepare(full, prefix, f"{req.get('contract')}/{req.get('order')}")
+        engine = self.cache.engine
+        assert isinstance(engine, FakeEngine)
+        kept = engine.consume_prompt(full)
+        if info["outcome"] in ("hit", "miss_first"):
+            info["prefix_reused"] = kept
+            if not kept:
+                _not_reused(info)
+        return self._generate(req, stop, emit, info)
+
+    def after_turn(self) -> None:
+        if self.cache is not None:
             self.cache.finish()
 
     def _generate(
@@ -1104,3 +1113,8 @@ def worker_main(conn: Connection, stop: Event, provider: str) -> None:
             tb = traceback.extract_tb(exc.__traceback__)
             where = f" at {Path(tb[-1].filename).name}:{tb[-1].lineno}" if tb else ""
             conn.send({"ev": "error", "code": "exception", "detail": _safe_detail(exc) + where})
+        if op == "generate":
+            # After the done, cancelled or error reply has been sent, so the parent's
+            # total time and stop latency don't include it.
+            with contextlib.suppress(Exception):
+                backend.after_turn()

@@ -790,7 +790,9 @@ towards TTFT like any prompt evaluation (TTFT is still measured from the request
   never saved again after a turn. At most 4 are kept (least recently used dropped);
   unload frees them.
 - After every turn (done, cancelled or failed) the context is reset, so no finished
-  conversation stays in it. Every reset is `Llama.reset()` followed by
+  conversation stays in it. The child does this once the turn's reply (or its error)
+  has been sent, so the turn's total time and the stop-flag latency don't include it;
+  the next turn starts with a reset of its own either way. Every reset is `Llama.reset()` followed by
   `llama_memory_clear(llama_get_memory(ctx), true)`, which also zeroes the data
   buffers (`Llama.reset()` already does this for hybrid and recurrent models; the
   second call is a guard).

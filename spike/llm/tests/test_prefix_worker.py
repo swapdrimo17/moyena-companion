@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from llm_spike import worker
 from llm_spike.worker import (
     LlamaBackend,
     LlamaEngine,
@@ -209,9 +210,14 @@ def make(
 
 
 def turn(backend: LlamaBackend, req: dict[str, Any], stop: Any = None) -> dict[str, Any]:
+    """One turn as worker_main runs it: generate, then (reply sent) after_turn."""
     stop = stop or mp.get_context("spawn").Event()
     events: list[dict[str, Any]] = []
-    return {**backend.generate({**req, "max_tokens": 64}, stop, events.append), "events": events}
+    try:
+        out = backend.generate({**req, "max_tokens": 64}, stop, events.append)
+    finally:
+        backend.after_turn()
+    return {**out, "events": events}
 
 
 def chat(message: str = "Hello", order: str = "expression_first") -> dict[str, Any]:
@@ -502,3 +508,57 @@ def test_engine_save_keeps_its_own_buffer() -> None:
     engine.reset()
     assert engine.restore(bytes(blob)) == len(blob)  # plain bytes still work (copied)
     assert llm.memory == [5, 6, 7]
+
+
+def test_generate_leaves_the_reset_to_after_turn() -> None:
+    backend, llm, _ = make()
+    turn(backend, chat())
+    stop = mp.get_context("spawn").Event()
+    out = backend.generate({**chat("Again"), "max_tokens": 64}, stop, lambda _: None)
+    assert out["prefix_cache"]["outcome"] == "hit"
+    assert llm.memory and llm.n_tokens > 0  # the turn's context, until after_turn
+    backend.after_turn()
+    assert llm.memory == [] and llm.n_tokens == 0
+
+
+class _Pipe:
+    """worker_main's end of the pipe: scripted requests, and every reply logged."""
+
+    def __init__(self, messages: list[dict[str, Any]], log: list[str]) -> None:
+        self.messages = messages
+        self.log = log
+
+    def recv(self) -> dict[str, Any]:
+        if not self.messages:
+            raise EOFError
+        return self.messages.pop(0)
+
+    def send(self, event: dict[str, Any]) -> None:
+        if event.get("ev") not in ("delta", "first_token"):
+            self.log.append(f"send:{event['ev']}")
+
+
+@pytest.mark.parametrize("ending", ["done", "cancelled", "error"])
+def test_the_reset_after_a_turn_comes_after_its_reply_is_sent(
+    monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    backend, llm, low = make()
+    turn(backend, chat())  # takes the snapshot
+    log: list[str] = []
+    clear = low.llama_memory_clear
+
+    def logged_clear(mem: MockLlama, data: bool) -> None:
+        log.append("reset")
+        clear(mem, data)
+
+    low.llama_memory_clear = logged_clear  # type: ignore[method-assign]
+    monkeypatch.setitem(worker.BACKENDS, "mock", lambda: backend)
+    stop = mp.get_context("spawn").Event()
+    if ending == "cancelled":
+        stop.set()
+    llm.fail_completion = ending == "error"
+    request = {"op": "generate", "request": {**chat("Again"), "max_tokens": 64}}
+    worker.worker_main(_Pipe([request], log), stop, "mock")  # type: ignore[arg-type]
+    # prepare() resets before the restore; after_turn() resets once the reply is out.
+    assert log == ["reset", f"send:{ending}", "reset"]
+    assert llm.memory == [] and llm.n_tokens == 0

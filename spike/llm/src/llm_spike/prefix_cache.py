@@ -19,7 +19,8 @@ The safety rules, all enforced here:
   (else `restore_failed`: reset and evaluate in full). Any exception in the restore path
   resets and falls back to a full evaluation.
 - After every turn (done, cancelled or failed) the context is reset, so no finished
-  conversation stays in it.
+  conversation stays in it (the worker does this once the turn's result is sent; every
+  prepare() resets first too).
 - At most MAX_SNAPSHOTS snapshots are kept (least recently used dropped first).
 
 The model runtime is behind the `Engine` protocol: worker.LlamaEngine for llama.cpp
