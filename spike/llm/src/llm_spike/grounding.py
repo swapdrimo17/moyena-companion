@@ -23,7 +23,7 @@ import difflib
 import itertools
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 REPEAT_RATIO = 0.65  # difflib similarity at which a message counts as a repeat
@@ -32,6 +32,7 @@ KINDS = (
     "ungrounded_number",
     "ungrounded_duration",
     "ungrounded_time",
+    "vague_duration",
     "unsupported_yesterday",
     "unsupported_habit",
     "unsupported_trend",
@@ -42,38 +43,55 @@ KINDS = (
     "repeats_opening",
 )
 
-_WORDS = {
-    "one": 1,
-    "two": 2,
-    "three": 3,
-    "four": 4,
-    "five": 5,
-    "six": 6,
-    "seven": 7,
-    "eight": 8,
-    "nine": 9,
-    "ten": 10,
-    "eleven": 11,
-    "twelve": 12,
-    "fifteen": 15,
-    "twenty": 20,
-    "twenty-five": 25,
-    "twenty five": 25,
-    "thirty": 30,
-    "forty": 40,
-    "forty-five": 45,
-    "forty five": 45,
-    "fifty": 50,
-    "sixty": 60,
-    "ninety": 90,
-}
+_UNITS = [
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+]
+_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70}
+_TENS |= {"eighty": 80, "ninety": 90}
+
+
+def _spelled_numbers() -> dict[str, int]:
+    """Every spelled-out number from zero to ninety-nine (hyphen or space), and a few more."""
+    words = {w: i for i, w in enumerate(_UNITS)}
+    for tens, value in _TENS.items():
+        words[tens] = value
+        for unit in range(1, 10):
+            for sep in ("-", " "):
+                words[f"{tens}{sep}{_UNITS[unit]}"] = value + unit
+    words |= {"a hundred": 100, "one hundred": 100, "a dozen": 12, "a couple of": 2}
+    words |= {"a couple": 2, "a pair of": 2}
+    return words
+
+
+_WORDS = _spelled_numbers()
 _NUM = r"(\d+(?:\.\d+)?|" + "|".join(sorted(map(re.escape, _WORDS), key=len, reverse=True)) + r")"
 _UNIT_MIN = {"minute": 1.0, "min": 1.0, "hour": 60.0, "hr": 60.0, "h": 60.0, "second": 1 / 60}
 _DURATION_PHRASES = (
     (re.compile(r"\b(an?|one) hour and a half\b|\bhour and a half\b", re.I), 90.0),
+    (re.compile(r"\b(a )?couple( of)? hours\b", re.I), 120.0),
     (re.compile(r"\bhalf an hour\b|\bhalf-hour\b|\bhalf hour\b", re.I), 30.0),
     (re.compile(r"\b(a )?quarter of an hour\b|\bquarter-hour\b", re.I), 15.0),
     (re.compile(r"\b(an|a full|one|a whole) hour\b", re.I), 60.0),
+    (re.compile(r"\b(your|the past|the last|that|this|a solid) hour\b(?!s)", re.I), 60.0),
 )
 _CLOCK = re.compile(
     r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)(?![a-z])|\b(\d{1,2}):(\d{2})\b", re.I
@@ -84,6 +102,51 @@ _WITH_UNIT = re.compile(
     re.I,
 )
 _BARE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)(?:st|nd|rd|th)?(?![\w.])")
+# "two and a half hours", "1 and a half minutes"
+_AND_A_HALF = re.compile(_NUM + r"\s+and a half\s+(minutes?|mins?|hours?|hrs?)\b", re.I)
+# Vague but specific durations. Each needs a known duration in the context within this
+# range of minutes; None means the context can never support it (it never says when the
+# morning, the day or the user's session began).
+_INF = float("inf")
+_VAGUE_DURATIONS: tuple[tuple[re.Pattern[str], tuple[float, float] | None], ...] = (
+    (
+        re.compile(
+            r"\ball (morning|afternoon|evening|night|day)( long)?\b|"
+            r"\b(the|this) (whole|entire) (morning|afternoon|evening|night|day|time)\b|"
+            r"\bsince (this morning|lunch|breakfast|dawn|early|you woke)\b|"
+            r"\bnon-?stop\b|\ball this time\b|\bsince forever\b|"
+            r"\b(most|much|half|the rest) of (your|the|this) (day|morning|afternoon|evening)\b",
+            re.I,
+        ),
+        None,
+    ),
+    (
+        re.compile(
+            r"\bfor hours\b|\bhours (on end|and hours)\b|\b(a few|several|many|some) hours\b|"
+            r"\bfor ages\b|\bages\b|\bforever\b",
+            re.I,
+        ),
+        (120.0, _INF),
+    ),
+    (
+        re.compile(
+            r"\b(a|such a|quite a|really) long (time|while|stretch|session|spell)\b|"
+            r"\bquite (a while|some time)\b|\ba good while\b|\bso long\b|\btoo long\b|"
+            r"\b(long|lengthy|extended|big|marathon) (break|absence|session|day|morning|"
+            r"afternoon|evening|haul|run|time away)\b",
+            re.I,
+        ),
+        (60.0, _INF),
+    ),
+    (
+        re.compile(
+            r"\b(been|for the (past|last)|in the (past|last))\s+(only\s+|just\s+)?"
+            r"(a few|several|a couple of|some) minutes\b",
+            re.I,
+        ),
+        (1.0, 10.0),
+    ),
+)
 
 _CLAIMS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("unsupported_yesterday", re.compile(r"\byesterday\b|\blast night\b|\bthe other day\b", re.I)),
@@ -116,12 +179,14 @@ _CLAIMS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 _WORK = re.compile(
     r"\b(working|work session|at work|your work|workday|work day|productive|productivity|"
+    r"the work|great work|good work|nice work|hard work|keep up the work|"
     r"busy|hard at it|grinding)\b",
     re.I,
 )
 _PERCEPTION = re.compile(
     r"\bi (can )?see you\b|\bi saw you\b|\bi('ve| have)? (watched|been watching)\b|"
-    r"\byou look\b|\byou seem (tired|stressed|sleepy|exhausted|focused|sad|upset)\b|"
+    r"\byou look\b(?!\s+(?:away|at|up|out|around|for|forward|into|over|after|back))|"
+    r"\byou seem (tired|stressed|sleepy|exhausted|focused|sad|upset)\b|"
     r"\byou('re| are) (tired|stressed|sleepy|exhausted|upset)\b",
     re.I,
 )
@@ -132,6 +197,13 @@ class Violation:
     kind: str
     span: str
     detail: str = ""
+    # Where the claim sits in the text (-1: the whole text). Not reported, not compared.
+    start: int = field(default=-1, compare=False)
+    end: int = field(default=-1, compare=False)
+
+
+def _at(kind: str, text: str, m: re.Match[str], detail: str = "") -> Violation:
+    return Violation(kind, _span(text, m.start(), m.end()), detail, m.start(), m.end())
 
 
 @dataclass(slots=True)
@@ -237,11 +309,55 @@ def _close(value: float, allowed: set[float]) -> bool:
     return any(abs(value - a) < 0.01 for a in allowed)
 
 
+# An approximate duration is grounded when a known one fits the qualifier:
+# "over an hour" (75 minutes known), "almost an hour" (50), "about 20 minutes" (22).
+_QUALIFIER = re.compile(
+    r"\b(?P<over>over|more than|longer than|past|beyond|upwards of|well over)\s*$|"
+    r"\b(?P<under>almost|nearly|just under|close to|not quite|under|less than)\s*$|"
+    r"\b(?P<about>about|around|roughly|approximately|some|or so)\s*$",
+    re.I,
+)
+# A short duration offered as a suggestion is not a claim: "try a two-minute tidy",
+# "take five minutes". Minutes or seconds only, at most SUGGESTION_MINUTES_MAX.
+_SUGGESTING = re.compile(
+    r"\b(try|take|taking|have|do|how about|maybe|fancy|grab|go for|what about|enjoy|"
+    r"spend|give yourself|give it|just|only|a quick|for)\s+(?:a |an |just |only )?$",
+    re.I,
+)
+SUGGESTION_MINUTES_MAX = 15.0
+
+
+def _approximately(text: str, start: int, minutes: float, allowed: set[float]) -> bool:
+    m = _QUALIFIER.search(text[max(0, start - 16) : start])
+    if m is None:
+        return False
+    if m.group("over"):
+        return any(minutes < a <= minutes * 2 for a in allowed)
+    if m.group("under"):
+        return any(minutes * 0.75 <= a < minutes for a in allowed)
+    return any(abs(a - minutes) <= minutes * 0.15 for a in allowed)
+
+
+def _suggested(text: str, start: int, minutes: float, unit: str) -> bool:
+    short = unit.lower().startswith(("min", "sec")) and minutes <= SUGGESTION_MINUTES_MAX
+    return short and bool(_SUGGESTING.search(text[max(0, start - 24) : start]))
+
+
+def _duration_ok(text: str, m: re.Match[str], minutes: float, facts: Facts, unit: str) -> bool:
+    return (
+        _close(minutes, facts.minutes)
+        or _approximately(text, m.start(), minutes, facts.minutes)
+        or _suggested(text, m.start(), minutes, unit)
+    )
+
+
 def _span(text: str, start: int, end: int, pad: int = 25) -> str:
     return text[max(0, start - pad) : end + pad].strip()[:80]
 
 
-def _numeric_violations(text: str, facts: Facts) -> list[Violation]:
+def _numeric_violations(  # noqa: PLR0912 - one loop per pattern family
+    text: str, facts: Facts, user_message: str = ""
+) -> list[Violation]:
     out: list[Violation] = []
     consumed = [False] * len(text)
 
@@ -253,29 +369,41 @@ def _numeric_violations(text: str, facts: Facts) -> list[Violation]:
 
     for m in _CLOCK.finditer(text):
         if take(m.start(), m.end()) and not _close(_clock_value(m), facts.clock_minutes):
-            out.append(Violation("ungrounded_time", _span(text, m.start(), m.end()), m.group(0)))
+            out.append(_at("ungrounded_time", text, m, m.group(0)))
+    for m in _AND_A_HALF.finditer(text):
+        if take(m.start(), m.end()):
+            minutes = (_value(m.group(1)) + 0.5) * (_unit_scale(m.group(2)) or 1.0)
+            if not _duration_ok(text, m, minutes, facts, m.group(2)):
+                out.append(_at("ungrounded_duration", text, m, m.group(0)))
     for pattern, value in _DURATION_PHRASES:
         for m in pattern.finditer(text):
-            if take(m.start(), m.end()) and not _close(value, facts.minutes):
-                out.append(
-                    Violation("ungrounded_duration", _span(text, m.start(), m.end()), m.group(0))
-                )
+            if not take(m.start(), m.end()):
+                continue
+            if not _duration_ok(text, m, value, facts, "hour"):
+                out.append(_at("ungrounded_duration", text, m, m.group(0)))
+    echoed = user_message.lower()
+    for pattern, bounds in _VAGUE_DURATIONS:
+        for m in pattern.finditer(text):
+            if not take(m.start(), m.end()) or m.group(0).lower() in echoed:
+                continue
+            if bounds is None or not any(bounds[0] <= v <= bounds[1] for v in facts.minutes):
+                out.append(_at("vague_duration", text, m, m.group(0)))
     for m in _WITH_UNIT.finditer(text):
         if not take(m.start(), m.end()):
             continue
         value, unit = _value(m.group(1)), m.group(2)
         scale = _unit_scale(unit)
         if scale is not None:
-            ok = _close(value * scale, facts.minutes)
+            ok = _duration_ok(text, m, value * scale, facts, unit)
             kind = "ungrounded_duration"
         else:
             ok = _close(value, facts.numbers)
             kind = "ungrounded_number"
         if not ok:
-            out.append(Violation(kind, _span(text, m.start(), m.end()), m.group(0)))
+            out.append(_at(kind, text, m, m.group(0)))
     for m in _BARE.finditer(text):
         if take(m.start(), m.end()) and not _close(float(m.group(1)), facts.numbers):
-            out.append(Violation("ungrounded_number", _span(text, m.start(), m.end()), m.group(0)))
+            out.append(_at("ungrounded_number", text, m, m.group(0)))
     return out
 
 
@@ -317,24 +445,18 @@ def score(
 ) -> list[Violation]:
     """Every grounding violation in a reply's text, each with its span."""
     facts = prepare(context, previous, user_message)
-    out = _numeric_violations(text, facts)
+    out = _numeric_violations(text, facts, user_message)
     for kind, pattern in _CLAIMS:
         if _supported(kind, facts):
             continue
-        out += [Violation(kind, _span(text, m.start(), m.end())) for m in pattern.finditer(text)]
-    out += [
-        Violation("activity_as_work", _span(text, m.start(), m.end())) for m in _WORK.finditer(text)
-    ]
-    out += [
-        Violation("claims_perception", _span(text, m.start(), m.end()))
-        for m in _PERCEPTION.finditer(text)
-    ]
+        out += [_at(kind, text, m) for m in pattern.finditer(text)]
+    out += [_at("activity_as_work", text, m) for m in _WORK.finditer(text)]
+    out += [_at("claims_perception", text, m) for m in _PERCEPTION.finditer(text)]
     out += _repetition(text, facts)
     return out
 
 
 def to_dicts(violations: Sequence[Violation], *, keep_spans: bool) -> list[dict[str, str]]:
-    rows = [asdict(v) for v in violations]
     if not keep_spans:
-        rows = [{"kind": r["kind"]} for r in rows]
-    return rows
+        return [{"kind": v.kind} for v in violations]
+    return [{"kind": v.kind, "span": v.span, "detail": v.detail} for v in violations]

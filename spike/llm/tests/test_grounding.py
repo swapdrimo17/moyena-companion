@@ -136,3 +136,51 @@ def test_minutes_inside_a_key_name_count_as_a_duration() -> None:
     assert kinds("It's been 90 minutes since you answered.", context) == []
     assert kinds("An hour and a half since you answered.", context) == []
     assert "ungrounded_duration" in kinds("70 minutes since your last break.", context)
+
+
+def test_spelled_out_numbers_and_phrases() -> None:
+    assert kinds("Thirty-seven minutes in!", CHECKIN) == ["ungrounded_duration"]
+    assert kinds("Twenty five minutes in!", CHECKIN) == []
+    assert kinds("A couple of hours already?", CHECKIN) == ["ungrounded_duration"]
+    assert kinds("A couple of hours already?", {"active_minutes": 120}) == []
+    assert kinds("Two and a half hours!", {"active_minutes": 150}) == []
+    assert kinds("One and a half hours!", CHECKIN) == ["ungrounded_duration"]
+    assert kinds("A dozen breaks!", CHECKIN) == ["ungrounded_number"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Busy all morning?",
+        "You've been at it the whole day.",
+        "Going since lunch!",
+        "Non-stop today!",
+        "At it for hours!",
+        "Such a long session.",
+        "Been only a few minutes, really.",
+    ],
+)
+def test_vague_but_specific_durations_need_the_context(text: str) -> None:
+    assert "vague_duration" in kinds(text, CHECKIN)
+
+
+def test_vague_durations_with_enough_known_time_pass() -> None:
+    long_day = {"active_minutes": 180}
+    assert kinds("At it for hours! Stretch?", long_day) == []
+    assert kinds("Quite a while now. Stretch?", {"active_minutes": 60}) == []
+    assert kinds("At it all morning? Stretch!", long_day) == ["vague_duration"]
+
+
+def test_approximate_and_suggested_durations() -> None:
+    assert kinds("Over an hour now!", {"active_minutes": 75}) == []
+    assert kinds("Almost an hour now!", {"active_minutes": 50}) == []
+    assert kinds("Almost an hour now!", CHECKIN) == ["ungrounded_duration"]
+    assert kinds("About 20 minutes in.", {"active_minutes": 22}) == []
+    assert kinds("Take five minutes to stretch?", CHECKIN) == []
+    assert kinds("Take an hour off?", CHECKIN) == ["ungrounded_duration"]
+    assert kinds("Five minutes since you started.", CHECKIN) == ["ungrounded_duration"]
+
+
+def test_looking_away_is_not_perception() -> None:
+    assert kinds("Could you look away from the screen for a bit?", CHECKIN) == []
+    assert kinds("You look tired.", CHECKIN) == ["claims_perception"]
