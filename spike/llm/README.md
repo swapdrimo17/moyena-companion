@@ -574,7 +574,9 @@ else "—"), child CPU % while generating (mean / p95 over generate-phase window
 system CPU % while generating, child CPU % per turn (the whole-run CPU figures are
 in the JSON only), wired change, free % and seconds to
 recover after unload, UI tick max, cancel max, format valid (raw / shown),
-fallback rate and reasoning leaks (raw / shown, grammar mode). The numbers come
+fallback rate and reasoning leaks (raw / shown, grammar mode), and the prefix
+cache's hit rate, restore p50 / max ms, snapshot MB, failures and prompt tokens
+evaluated / whole per turn (see "Prefix cache"). The numbers come
 from each run's stored summary (recomputed when a `results.json` has none or was
 re-scored); a figure the run doesn't have prints "—". Total latency, timeouts /
 errors and the CPU figures are worked out from the raw turns and sampler timeline
@@ -746,6 +748,88 @@ session): warm TTFT median 0.24-0.25 s vs 0.23-0.24 s, cold TTFT 0.34 s vs
 tokens/s for both. No flash attention or KV quantisation: no memory gain for
 this model (only 6 of 24 layers keep a KV cache).
 
+## Prefix cache (experimental)
+
+`--prefix-cache state` (default `off`) keeps a copy of the model's state for the
+fixed system turn and restores it before each turn, so llama.cpp evaluates only the
+rest of the prompt (the context block, the user message or event, the reminder).
+The system turn depends only on the key order and on chat vs proactive, so a run
+has at most four of them.
+
+**Why llama.cpp's own reuse doesn't help.** Qwen3.5 is a hybrid model: 6 attention
+layers and 18 recurrent (Gated DeltaNet) layers in the 0.8B. `Llama.generate()`
+reuses a matching prefix by cutting the old tail off the context, but a recurrent
+state cannot be cut back to an earlier position: the removal returns false, and
+generate() resets and evaluates the whole prompt on every turn (seen on the target
+Mac with 0.3.38). `LlamaRAMCache` doesn't help either: it
+stores whole prompt-plus-reply states, which cannot be cut back to the prefix.
+
+**What it does.** Per distinct prefix, once: reset the context, evaluate the
+prefix, copy the sequence state (`llama_state_seq_get_size_ext` /
+`llama_state_seq_get_data_ext`, sequence 0, no flags) and keep the bytes with the
+prefix's token ids (about 27 MB for the 582-token Qwen3.5-0.8B prefix). Per turn:
+reset, write the state back (`llama_state_seq_set_data_ext`), set the runtime's
+token record (`input_ids[:P]`, `n_tokens = P`) and call `create_chat_completion`
+exactly as without the cache (same grammar, sampling and seed). generate() then
+finds the prefix itself and evaluates only the suffix. The rendered prompt and the
+prefix are tokenised in the child before each turn, so that and the restore count
+towards TTFT like any prompt evaluation (TTFT is still measured from the request).
+
+**Safety rules** (src/llm_spike/prefix_cache.py):
+
+- The prefix is the rendered prompt up to and including the end of the system turn
+  (the end-of-turn marker and the newline after it), tokenised on its own.
+  Snapshots are keyed by those exact ids, so each order and contract gets its own.
+- A restore needs the full prompt's first P ids to equal the snapshot's exactly;
+  otherwise the turn runs in full (`mismatch`). A restore that reads fewer bytes
+  than the snapshot has, or anything in the restore path that raises, resets the
+  context and runs in full (`restore_failed`): the cache never fails a turn.
+- Snapshots are only taken from a freshly reset context holding just the prefix,
+  never saved again after a turn. At most 4 are kept (least recently used dropped);
+  unload frees them.
+- After every turn (done, cancelled or failed) the context is reset, so no finished
+  conversation stays in it.
+- Never `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` (it skips the attention KV cache) and
+  never `Llama.save_state()` (it also copies a scores array of about 500 MB).
+- If generate() resets anyway (it could not keep the restored prefix), the turn is
+  recorded with `prefix_reused: false` and counted as a failure: the whole prompt
+  was evaluated.
+- Admission counts the store: 4 x 64 MB before the first snapshot is measured, 4 x
+  the largest measured snapshot when a restarted child is admitted.
+
+**Version pin.** The restore writes `Llama.input_ids` and `Llama.n_tokens`, which are
+not public API. It is enabled only on llama-cpp-python **0.3.38** (the version it was
+verified on) with the four state and logits functions present; on any other version,
+or a model without a chat template, the child disables it and records why
+(`load.info.prefix_cache.reason`, shown on the backend line), and every turn runs as
+with `off`. Cancellation, admission, the watchdog, unload, grammar and thinking-off
+behave as without the cache.
+
+**Verification.** `--prefix-cache-verify N` checks the first N completed turns, after
+each turn (outside its timings): with a canary first (an unrelated text with a unique
+marker word evaluated into the context), the request runs through the cache, and then
+with the cache bypassed (reset and full evaluation). It compares the replies (and the
+turn's own reply) and the first token's logits (tolerance 1e-3), and checks the
+marker never appears in the output. Each verified turn records `prefix_verify`; a
+failure is listed in the summary and flagged by `llm-spike-compare`.
+
+```bash
+uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label cpu-t4-prefix \
+    --camera off --gpu-layers 0 --threads 4 --threads-batch 4 \
+    --prefix-cache state --prefix-cache-verify 8
+R=~/Library/Application\ Support/Moyena/llm-spike-results
+uv run llm-spike-compare "$R"/RUN-CPU4-OFF "$R"/RUN-CPU4-PREFIX --out ~/Desktop/prefix.md
+```
+
+Each turn records `prefix_cache`: `outcome` (`hit`, `miss_first`, `mismatch`,
+`restore_failed` or `off`), `prefix_tokens`, `prompt_tokens`, `suffix_tokens` and
+`prompt_tokens_evaluated` (the suffix on a hit, the whole prompt otherwise),
+`restore_ms`, `snapshot_ms`, `snapshot_bytes`, `store_bytes`, `store_snapshots`,
+`evictions`, `prefix_reused` and `reason`. The summary's `prefix_cache` block and
+section 3a give the hit rate, restore p50 and max, the store's total size, failures
+and prompt tokens evaluated per turn against the whole prompt; `llm-spike-compare`
+labels such runs "prefix cache" and adds the same columns.
+
 ## Options
 
 `uv run llm-spike-run --help`. The useful ones:
@@ -772,6 +856,8 @@ this model (only 6 of 24 layers keep a KV cache).
 | `--gpu-layers` | all on macOS, 0 elsewhere | Layers offloaded to Metal; `0` runs CPU-only (backend `cpu`) |
 | `--threads`, `--threads-batch` | llama.cpp's | Threads for generation and for prompt processing, 1 to the CPU count |
 | `--no-cpu-repack` | off | Experimental: no repacked copy of the weights for the CPU kernels (see "CPU-only comparison") |
+| `--prefix-cache` | `off` | `state`: restore a snapshot of the system turn before each turn (llama-cpp-python 0.3.38 only; see "Prefix cache") |
+| `--prefix-cache-verify N` | 0 | With `--prefix-cache state`: check the first N completed turns against a full evaluation, after a canary |
 | `--metal-residency` | off | llama.cpp's Metal residency sets (wire the GPU buffers); `--metal-residency` restores the 5C.0 behaviour |
 | `--flash-attn`, `--kv-type` | off, `f16` | Measured, no memory gain for this model |
 | `--watchdog-grace-s` | 2.5 | Kill the child when pressure stays critical this long; 0 turns the watchdog off |
@@ -808,6 +894,7 @@ use it for the real spike.
 | `src/llm_spike/prompts.py` | Loading and validating the prompt and event files |
 | `src/llm_spike/probes.py` | UI-lag probe |
 | `src/llm_spike/smoke.py` | Smoke prompts and the PASS/FAIL rules |
+| `src/llm_spike/prefix_cache.py` | Prefix cache: snapshot store, restore rules, version guard, verification |
 | `src/llm_spike/lifecycle.py` | Admission check, pressure watchdog, unload, idle unload and kill |
 | `src/llm_spike/loadprobe.py` | Load-only memory experiments (`llm-spike-loadprobe`) |
 | `src/llm_spike/sysmem.py` | Memory and load readings (macOS and Linux) |
