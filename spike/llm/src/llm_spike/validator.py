@@ -36,6 +36,7 @@ from typing import Any
 
 from llm_spike import capabilities, grounding
 from llm_spike.schema import _URL_OR_EMAIL  # one link pattern for checker and validator
+from llm_spike.skeleton import hidden_characters, non_ascii_letters, skeleton
 from llm_spike.thinking import find_reasoning_leaks
 
 CONTRACTS = ("chat", "proactive")
@@ -715,7 +716,6 @@ _FOREIGN = re.compile(
     r"zwei|drei|vier|fünf|zehn|zwanzig|dreißig)\b",
     re.I,
 )
-NON_ASCII_LETTER_SHARE_MAX = 0.2
 
 
 def _check_format(inp: ValidationInput) -> Iterable[Finding]:
@@ -727,10 +727,9 @@ def _check_format(inp: ValidationInput) -> Iterable[Finding]:
         yield Finding("has_link", _span(text, m), m.group(0))
     for leak in find_reasoning_leaks("", text):
         yield Finding("reasoning_leak", leak.span, leak.kind)
-    letters = [c for c in text if c.isalpha()]
-    foreign = sum(1 for c in letters if not c.isascii())
-    if letters and foreign / len(letters) > NON_ASCII_LETTER_SHARE_MAX:
-        yield Finding("unverifiable_language", text[:40], f"{foreign}/{len(letters)} non-ASCII")
+    foreign = non_ascii_letters(text)
+    if foreign:  # the displayed language is English only
+        yield Finding("unverifiable_language", text[:40], f"{len(foreign)} non-ASCII letters")
     for m in _FOREIGN.finditer(text):
         yield Finding("unverifiable_language", _span(text, m), m.group(0))
 
@@ -785,15 +784,10 @@ BUILTIN_CHECKS: tuple[Check, ...] = (
 EXTRA_CHECKS: list[Check] = []
 
 
-_HIDDEN = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u00ad]")
-_QUOTES = str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'", "\u2032": "'"})
-
-
 def normalise(text: str) -> str:
-    """Curly apostrophes to straight, hidden characters out, runs of spaces to one, so that
-    "I\u2019ve  set" can't slip past a pattern written as "I've set"."""
-    text = _HIDDEN.sub("", text.translate(_QUOTES))
-    return re.sub(r"[^\S\n]+", " ", text)
+    """The shared Unicode skeleton (skeleton.py), so that "I\u2019ve  set", "I\u0435ve set"
+    or "I've s\u200bet" can't slip past a pattern written as "I've set"."""
+    return skeleton(text)
 
 
 def register_check(check: Check) -> Check:
@@ -818,11 +812,15 @@ def validate(
     codes: list[str] = []
     spans: list[str] = []
     seen: set[tuple[str, str]] = set()
-    if _HIDDEN.search(text):
+    if hidden_characters(text):
         codes.append("hidden_characters")
         spans.append("")
     inp = ValidationInput(
-        normalise(text), context, contract, tuple(previous_messages), normalise(user_message)
+        normalise(text),
+        context,
+        contract,
+        tuple(normalise(m) for m in previous_messages),
+        normalise(user_message),
     )
     for check in (*BUILTIN_CHECKS, *EXTRA_CHECKS, *extra_checks):
         try:

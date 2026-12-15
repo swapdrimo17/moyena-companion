@@ -197,7 +197,6 @@ def test_supported_replies_pass(text: str, context: dict[str, Any]) -> None:
         ("Do you like rainy days?", "I love rainy days! So cosy."),
         ("Goodnight, Moyena. See you tomorrow.", "Goodnight! Sleep well."),
         ("What can you do?", "I can chat, make faces and hop around!"),
-        ("Bonjour ! Comment ça va ?", "Bonjour ! Ça va bien, merci !"),
         ("Can you be a bit quieter?", "You can switch on quiet mode with the button below."),
     ],
 )

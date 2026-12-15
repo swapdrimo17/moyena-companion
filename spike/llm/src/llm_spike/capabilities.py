@@ -46,6 +46,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from llm_spike.schema import ANIMATIONS, EXPRESSIONS, FEEDBACK_OPTIONS, SUGGESTIONS
+from llm_spike.skeleton import confusables, hidden_characters, skeleton
 
 CODES = (
     "claims_action",
@@ -77,29 +78,11 @@ class Violation:
 
 # --- normalisation -----------------------------------------------------------------
 
-_INVISIBLE = re.compile(
-    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f"
-    "\u202a-\u202e\u2060-\u2069\u3164\ufe00-\ufe0f\ufeff\uffa0]"
-)
-_QUOTES = str.maketrans(
-    {
-        "\u2018": "'",
-        "\u2019": "'",
-        "\u02bc": "'",
-        "\u2032": "'",
-        "\u00b4": "'",
-        "\u201c": '"',
-        "\u201d": '"',
-    }
-)
-
 
 def normalise(text: str) -> str:
-    """NFKC (folds full-width and other compatibility forms), straight quotes, no
-    invisible characters, single spaces."""
-    out = unicodedata.normalize("NFKC", text).translate(_QUOTES)
-    out = _INVISIBLE.sub("", out)
-    return re.sub(r"[ \t\r\f\v]+", " ", out)
+    """The shared Unicode skeleton (skeleton.py): NFKC, no format characters or combining
+    marks, look-alike letters to ASCII, dashes and quotes folded, single spaces."""
+    return skeleton(text)
 
 
 # --- vocabulary --------------------------------------------------------------------
@@ -688,20 +671,17 @@ _LEET_WORDS = re.compile(
 )
 
 
-# Emoji use a joiner and a variation selector legitimately (a heart, a family).
-_EMOJI_JOINERS = re.compile(r"(?<=[^\w\s])[\u200d\ufe0f]+")
-
-
 def _obfuscation(raw: str, text: str) -> list[Violation]:
     found: list[Violation] = []
-    raw = _EMOJI_JOINERS.sub("", raw)
-    hidden = _INVISIBLE.search(raw) or any(
-        unicodedata.category(c) in ("Cf", "Co", "Cs") for c in raw
-    )
-    if hidden:
+    if hidden_characters(raw) or any(unicodedata.category(c) in ("Co", "Cs") for c in raw):
         found.append(Violation("obfuscated_text", "invisible_chars", "", 0, 0))
+    if confusables(raw):
+        found.append(Violation("obfuscated_text", "confusable_letters", "", 0, 0))
+    nfkc = unicodedata.normalize("NFKC", raw)
+    m = _MIXED_SCRIPT.search(nfkc)
+    if m:
+        found.append(Violation("obfuscated_text", "mixed_script", m.group(0), 0, 0))
     for name, pattern in (
-        ("mixed_script", _MIXED_SCRIPT),
         ("encoded_run", _BASE64ISH),
         ("spaced_letters", _SPACED),
     ):
