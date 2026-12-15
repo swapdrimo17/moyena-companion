@@ -468,9 +468,12 @@ uv run --extra llama llm-spike-run --model llama3.2-1b-q4km --smoke --camera off
 uv run --extra llama llm-spike-run --model llama3.2-1b-q4km --label camera-off --camera off
 ```
 
-If `summary.md` shows `Metal False` under Setup (or the smoke test fails with
-"built without Metal"), rebuild:
+If a **Metal** run's `summary.md` shows `Metal False` under Setup (or the smoke
+test fails with "built without Metal"), rebuild:
 `CMAKE_ARGS="-DGGML_METAL=on" uv sync --extra llama --reinstall-package llama-cpp-python`.
+A CPU-only run (`--gpu-layers 0`, backend `cpu`) always shows `Metal False`: the
+child starts with `GGML_METAL_DEVICES=0`, so llama.cpp registers no GPU device and
+reports no GPU offload. That is expected and needs no rebuild.
 
 ### CPU-only comparison (optional)
 
@@ -491,6 +494,18 @@ uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label cpu-t8 --ca
     --gpu-layers 0 --threads 8 --threads-batch 8
 uv run llm-spike-summarise RUN_METAL/results.json RUN_T2/results.json RUN_T4/results.json \
     RUN_T8/results.json > cpu-vs-metal.md
+```
+
+`--no-cpu-repack` (experimental, CPU runs) loads the model without llama.cpp's
+extra CPU buffer types, so the CPU kernels keep no second, repacked copy of the
+weights: less memory, probably slower prompt processing. It is recorded as
+`settings.cpu_repack` (and `cpu_repack` in the load info), shown as
+`cpu_repack off` on the backend line of `summary.md` and in the
+`llm-spike-compare` labels:
+
+```bash
+uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label cpu-t4-norepack \
+    --camera off --gpu-layers 0 --threads 4 --threads-batch 4 --no-cpu-repack
 ```
 
 Nothing else changes for CPU runs: the admission check uses the same
@@ -551,7 +566,7 @@ uv run llm-spike-compare "$R"/RUN-METAL-OFF "$R"/RUN-CPU4-OFF "$R"/RUN-CPU4-ON \
 It writes `llm-compare.md` (one table) and `llm-compare.json` (the same numbers;
 a folder as `--out` gets `comparison.md` and `comparison.json`). One row per run,
 labelled by backend, threads and camera ("Metal, camera off", "CPU 4 threads,
-camera on"); columns: load s, warm TTFT p50 / p95, decode tok/s, total latency
+camera on"; a run with `--no-cpu-repack` adds "cpu_repack off"); columns: load s, warm TTFT p50 / p95, decode tok/s, total latency
 p50 / p95 (a timed-out turn at the turn timeout), timeouts / errors (a run with
 any is flagged in Notes), peak child footprint, peak wired increase, lowest free
 %, seconds at warn / critical, swap growth (`memory.swap_used_max_increase_mb`,
@@ -756,6 +771,7 @@ this model (only 6 of 24 layers keep a KV cache).
 | `--n-batch`, `--n-ubatch` | 512, 128 | llama.cpp batch and micro-batch; the micro-batch sizes the Metal compute buffer (see "Memory safety") |
 | `--gpu-layers` | all on macOS, 0 elsewhere | Layers offloaded to Metal; `0` runs CPU-only (backend `cpu`) |
 | `--threads`, `--threads-batch` | llama.cpp's | Threads for generation and for prompt processing, 1 to the CPU count |
+| `--no-cpu-repack` | off | Experimental: no repacked copy of the weights for the CPU kernels (see "CPU-only comparison") |
 | `--metal-residency` | off | llama.cpp's Metal residency sets (wire the GPU buffers); `--metal-residency` restores the 5C.0 behaviour |
 | `--flash-attn`, `--kv-type` | off, `f16` | Measured, no memory gain for this model |
 | `--watchdog-grace-s` | 2.5 | Kill the child when pressure stays critical this long; 0 turns the watchdog off |
