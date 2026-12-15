@@ -1,4 +1,5 @@
-"""System and child-process memory readings. System totals only; no process or app names.
+"""System and child-process memory and CPU readings. System totals only; no process or
+app names.
 
 macOS: sysctl (pressure level, swap), vm_stat (compressor, swap-ins and -outs),
 memory_pressure (free percentage), and proc_pid_rusage for the child's
@@ -6,6 +7,9 @@ physical footprint (ri_phys_footprint, the same number as task_info's
 phys_footprint and Activity Monitor's Memory column, including Metal buffers
 the process owns), cross-checked a few times per run with `footprint -p` or
 `vmmap --summary`. Linux: /proc.
+CPU: the child's user plus system CPU time (proc_pid_rusage on macOS, converted from
+Mach absolute time units; /proc/PID/stat on Linux) and the system's busy and total CPU
+ticks (host_statistics HOST_CPU_LOAD_INFO on macOS; /proc/stat on Linux).
 The parsers are pure functions so they can be tested anywhere.
 """
 
@@ -154,6 +158,70 @@ def parse_proc_stat(text: str) -> dict[str, float]:
     if not sep or len(fields) < 10 or not fields[9].isdigit():
         return {}
     return {"child_pageins": float(fields[9])}
+
+
+def parse_proc_pid_cpu(text: str, clk_tck: int) -> float | None:
+    """/proc/PID/stat (Linux): utime + stime (fields 14 and 15, in clock ticks) in seconds.
+    Fields are counted after the name's closing parenthesis, as in parse_proc_stat."""
+    _, sep, rest = text.rpartition(")")
+    fields = rest.split()
+    if not sep or len(fields) < 13 or clk_tck <= 0:
+        return None
+    utime, stime = fields[11], fields[12]
+    if not (utime.isdigit() and stime.isdigit()):
+        return None
+    return (int(utime) + int(stime)) / clk_tck
+
+
+def parse_proc_stat_cpu(text: str) -> tuple[int, int] | None:
+    """/proc/stat (Linux): (busy, total) ticks over all CPUs from the first "cpu" line.
+    Total is user..steal (guest time is already inside user); idle and iowait are not busy."""
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts or parts[0] != "cpu":
+            continue
+        values = [int(v) for v in parts[1:9] if v.isdigit()]
+        if len(values) < 4:
+            return None
+        total = sum(values)
+        idle = values[3] + (values[4] if len(values) > 4 else 0)
+        return total - idle, total
+    return None
+
+
+# host_cpu_load_info's cpu_ticks order (<mach/machine.h>): user, system, idle, nice.
+CPU_STATE_USER, CPU_STATE_SYSTEM, CPU_STATE_IDLE, CPU_STATE_NICE = 0, 1, 2, 3
+
+
+def cpu_load_ticks(ticks: list[int]) -> tuple[int, int] | None:
+    """macOS HOST_CPU_LOAD_INFO cpu_ticks (summed over all CPUs) as (busy, total)."""
+    if len(ticks) < 4:
+        return None
+    busy = ticks[CPU_STATE_USER] + ticks[CPU_STATE_SYSTEM] + ticks[CPU_STATE_NICE]
+    return busy, busy + ticks[CPU_STATE_IDLE]
+
+
+def mach_to_seconds(ticks: int, numer: int, denom: int) -> float:
+    """Mach absolute time units to seconds (mach_timebase_info: ns = ticks x numer / denom;
+    1/1 on Intel, 125/3 on Apple silicon)."""
+    return ticks * numer / denom / 1e9
+
+
+def cpu_pct(cpu_s: float | None, wall_s: float | None) -> float | None:
+    """CPU time over wall time as a percentage of one core (400 = four cores busy).
+    None when either is missing, the wall time is not positive, or the CPU time went
+    backwards (a different process)."""
+    if cpu_s is None or wall_s is None or wall_s <= 0 or cpu_s < 0:
+        return None
+    return round(100 * cpu_s / wall_s, 1)
+
+
+def busy_pct(busy_ticks: float | None, total_ticks: float | None) -> float | None:
+    """System CPU busy share between two readings, 0-100 (all CPUs together). None when
+    either is missing, no ticks passed, or the counters went backwards (wrapped)."""
+    if busy_ticks is None or total_ticks is None or total_ticks <= 0 or busy_ticks < 0:
+        return None
+    return round(min(100.0, 100 * busy_ticks / total_ticks), 1)
 
 
 def parse_footprint_tool(text: str) -> dict[str, float]:
@@ -381,7 +449,8 @@ _V0_PAGEINS, _V0_RESIDENT, _V0_FOOTPRINT, _V4_LIFETIME_MAX_FOOTPRINT = 4, 6, 7, 
 _libproc: Any = None
 
 
-def _darwin_rusage(pid: int) -> dict[str, float]:
+def _darwin_rusage_values(pid: int) -> Any:
+    """proc_pid_rusage(pid, RUSAGE_INFO_V4): the 35 values after the uuid, or None."""
     global _libproc  # noqa: PLW0603 - load the library once
     if _libproc is None:
         try:
@@ -389,11 +458,17 @@ def _darwin_rusage(pid: int) -> dict[str, float]:
         except OSError:
             _libproc = False
     if not _libproc:
-        return {}
+        return None
     info = _RusageInfoV4()
     if _libproc.proc_pid_rusage(pid, 4, ctypes.byref(info)) != 0:
+        return None
+    return info.values
+
+
+def _darwin_rusage(pid: int) -> dict[str, float]:
+    values = _darwin_rusage_values(pid)
+    if values is None:
         return {}
-    values = info.values
     out = {
         "rss_mb": round(values[_V0_RESIDENT] / MB, 1),
         "footprint_mb": round(values[_V0_FOOTPRINT] / MB, 1),
@@ -418,6 +493,106 @@ def process_memory(pid: int) -> dict[str, float]:
     out = parse_proc_status(_read(f"/proc/{pid}/status"))
     if out:
         out.update(parse_proc_stat(_read(f"/proc/{pid}/stat")))
+    return out
+
+
+# rusage_info_v0: ri_user_time and ri_system_time come first after the uuid.
+_V0_USER_TIME, _V0_SYSTEM_TIME = 0, 1
+HOST_CPU_LOAD_INFO = 3  # <mach/host_info.h>, a host_statistics flavor
+HOST_CPU_LOAD_INFO_COUNT = 4  # natural_t cpu_ticks[CPU_STATE_MAX]
+_libsystem: Any = None
+_timebase: tuple[int, int] | None = None
+_host_port: int | None = None
+
+
+class _TimebaseInfo(ctypes.Structure):
+    _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+
+def _darwin_libsystem() -> Any:
+    global _libsystem  # noqa: PLW0603 - load the library once
+    if _libsystem is None:
+        try:
+            _libsystem = ctypes.CDLL("/usr/lib/libSystem.dylib")
+        except OSError:
+            _libsystem = False
+    return _libsystem or None
+
+
+def _mach_timebase() -> tuple[int, int] | None:
+    """mach_timebase_info (numer, denom), read once; None if it can't be read."""
+    global _timebase  # noqa: PLW0603 - read once
+    if _timebase is None:
+        lib = _darwin_libsystem()
+        if lib is None:
+            return None
+        info = _TimebaseInfo()
+        if lib.mach_timebase_info(ctypes.byref(info)) != 0 or not info.numer or not info.denom:
+            return None
+        _timebase = (int(info.numer), int(info.denom))
+    return _timebase
+
+
+def _darwin_host_cpu_ticks() -> list[int] | None:
+    """host_statistics(HOST_CPU_LOAD_INFO): cpu_ticks summed over all CPUs. The host port
+    is taken once and kept (each mach_host_self() call adds a reference)."""
+    global _host_port  # noqa: PLW0603 - one host port for the process
+    lib = _darwin_libsystem()
+    if lib is None:
+        return None
+    if _host_port is None:
+        lib.mach_host_self.restype = ctypes.c_uint32
+        lib.mach_host_self.argtypes = []
+        _host_port = int(lib.mach_host_self())
+    ticks = (ctypes.c_uint32 * HOST_CPU_LOAD_INFO_COUNT)()
+    count = ctypes.c_uint32(HOST_CPU_LOAD_INFO_COUNT)
+    status = lib.host_statistics(
+        ctypes.c_uint32(_host_port),
+        ctypes.c_int(HOST_CPU_LOAD_INFO),
+        ctypes.byref(ticks),
+        ctypes.byref(count),
+    )
+    if status != 0 or count.value < HOST_CPU_LOAD_INFO_COUNT:
+        return None
+    return [int(t) for t in ticks]
+
+
+def process_cpu_seconds(pid: int) -> float | None:
+    """User plus system CPU time of one process (the child), in seconds. None if it has
+    exited or can't be read."""
+    if _is_darwin():
+        values = _darwin_rusage_values(pid)
+        timebase = _mach_timebase()
+        if values is None or timebase is None:
+            return None
+        ticks = int(values[_V0_USER_TIME]) + int(values[_V0_SYSTEM_TIME])
+        return mach_to_seconds(ticks, *timebase)
+    try:
+        clk_tck = os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError):
+        return None
+    return parse_proc_pid_cpu(_read(f"/proc/{pid}/stat"), clk_tck)
+
+
+def system_cpu_ticks() -> tuple[int, int] | None:
+    """(busy, total) CPU ticks of the whole system since boot, all CPUs together."""
+    if _is_darwin():
+        ticks = _darwin_host_cpu_ticks()
+        return cpu_load_ticks(ticks) if ticks is not None else None
+    return parse_proc_stat_cpu(_read("/proc/stat"))
+
+
+def cpu_reading(pid: int | None) -> dict[str, float]:
+    """The sampler's CPU reading: the child's CPU seconds (`child_cpu_s`) and the system's
+    cumulative busy and total ticks. Keys are left out when they can't be read."""
+    out: dict[str, float] = {}
+    if pid is not None:
+        child = process_cpu_seconds(pid)
+        if child is not None:
+            out["child_cpu_s"] = round(child, 4)
+    system = system_cpu_ticks()
+    if system is not None:
+        out["cpu_busy_ticks"], out["cpu_total_ticks"] = system
     return out
 
 

@@ -231,3 +231,92 @@ def test_parse_proc_stat_reads_major_faults() -> None:
 def test_child_pageins_are_read_here() -> None:
     if sys.platform == "linux":
         assert "child_pageins" in sysmem.process_memory(os.getpid())
+
+
+# --- CPU ---------------------------------------------------------------------------
+
+
+def test_parse_proc_pid_cpu_reads_utime_and_stime() -> None:
+    # pid (comm) state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt
+    # utime stime ...
+    text = "4242 (python3 -c x) S 1 4242 4242 0 -1 4194560 31337 0 271 0 250 50 0 0 20 0"
+    assert sysmem.parse_proc_pid_cpu(text, 100) == pytest.approx(3.0)
+    assert sysmem.parse_proc_pid_cpu("", 100) is None
+    assert sysmem.parse_proc_pid_cpu("1 (x) S 1 2 3", 100) is None
+    assert sysmem.parse_proc_pid_cpu(text, 0) is None
+
+
+def test_parse_proc_stat_cpu() -> None:
+    text = "cpu  100 10 50 800 40 5 5 0 7 0\ncpu0 50 5 25 400 20 2 3 0 3 0\nintr 1 2 3\n"
+    # total = user..steal = 1010; idle + iowait = 840; guest (7) is already in user
+    assert sysmem.parse_proc_stat_cpu(text) == (170, 1010)
+    assert sysmem.parse_proc_stat_cpu("intr 1\n") is None
+    assert sysmem.parse_proc_stat_cpu("cpu 1 2\n") is None
+
+
+def test_cpu_load_ticks_and_mach_time() -> None:
+    # user, system, idle, nice
+    assert sysmem.cpu_load_ticks([300, 100, 600, 0]) == (400, 1000)
+    assert sysmem.cpu_load_ticks([1, 2]) is None
+    # Apple silicon: 125/3 ns per tick, so 24,000,000 ticks are 1 s.
+    assert sysmem.mach_to_seconds(24_000_000, 125, 3) == pytest.approx(1.0)
+    assert sysmem.mach_to_seconds(2_000_000_000, 1, 1) == pytest.approx(2.0)  # Intel
+
+
+def test_cpu_pct_and_busy_pct() -> None:
+    assert sysmem.cpu_pct(0.5, 1.0) == 50.0
+    assert sysmem.cpu_pct(3.2, 1.0) == 320.0  # more than one core
+    assert sysmem.cpu_pct(None, 1.0) is None and sysmem.cpu_pct(1.0, None) is None
+    assert sysmem.cpu_pct(1.0, 0.0) is None and sysmem.cpu_pct(-0.1, 1.0) is None
+    assert sysmem.busy_pct(25, 100) == 25.0
+    assert sysmem.busy_pct(0, 100) == 0.0
+    assert sysmem.busy_pct(10, 0) is None and sysmem.busy_pct(-5, 100) is None
+    assert sysmem.busy_pct(None, 100) is None and sysmem.busy_pct(150, 100) == 100.0
+
+
+def test_process_cpu_seconds_on_macos_converts_mach_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sysmem, "_is_darwin", lambda: True)
+    values = [0] * 35
+    values[0], values[1] = 36_000_000, 12_000_000  # ri_user_time, ri_system_time
+    monkeypatch.setattr(sysmem, "_darwin_rusage_values", lambda pid: values)
+    monkeypatch.setattr(sysmem, "_mach_timebase", lambda: (125, 3))
+    assert sysmem.process_cpu_seconds(1) == pytest.approx(2.0)
+    # No timebase: no guess.
+    monkeypatch.setattr(sysmem, "_mach_timebase", lambda: None)
+    assert sysmem.process_cpu_seconds(1) is None
+    monkeypatch.setattr(sysmem, "_mach_timebase", lambda: (1, 1))
+    monkeypatch.setattr(sysmem, "_darwin_rusage_values", lambda pid: None)  # exited
+    assert sysmem.process_cpu_seconds(1) is None
+
+
+def test_system_cpu_ticks_on_macos(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sysmem, "_is_darwin", lambda: True)
+    monkeypatch.setattr(sysmem, "_darwin_host_cpu_ticks", lambda: [300, 100, 600, 0])
+    assert sysmem.system_cpu_ticks() == (400, 1000)
+    monkeypatch.setattr(sysmem, "_darwin_host_cpu_ticks", lambda: None)
+    assert sysmem.system_cpu_ticks() is None
+
+
+def test_cpu_reading_leaves_out_what_it_cannot_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sysmem, "process_cpu_seconds", lambda pid: 1.23456)
+    monkeypatch.setattr(sysmem, "system_cpu_ticks", lambda: (40, 100))
+    assert sysmem.cpu_reading(7) == {
+        "child_cpu_s": 1.2346,
+        "cpu_busy_ticks": 40,
+        "cpu_total_ticks": 100,
+    }
+    assert "child_cpu_s" not in sysmem.cpu_reading(None)
+    monkeypatch.setattr(sysmem, "process_cpu_seconds", lambda pid: None)
+    monkeypatch.setattr(sysmem, "system_cpu_ticks", lambda: None)
+    assert sysmem.cpu_reading(7) == {}
+
+
+def test_cpu_is_read_here() -> None:
+    if sys.platform != "linux":
+        pytest.skip("live /proc readings")
+    t0 = sysmem.process_cpu_seconds(os.getpid())
+    sum(i * i for i in range(200_000))  # burn a little CPU
+    t1 = sysmem.process_cpu_seconds(os.getpid())
+    assert t0 is not None and t1 is not None and t1 >= t0
+    ticks = sysmem.system_cpu_ticks()
+    assert ticks is not None and 0 <= ticks[0] <= ticks[1]
