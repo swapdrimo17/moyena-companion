@@ -26,7 +26,7 @@ import mmap
 import os
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from multiprocessing.connection import Connection
 from multiprocessing.synchronize import Event
 from pathlib import Path
@@ -116,6 +116,29 @@ def llama_kwargs(options: dict[str, Any], ggml_types: dict[str, int]) -> dict[st
     return kwargs
 
 
+@contextlib.contextmanager
+def weight_repacking(low_level: Any, enabled: bool) -> Iterator[None]:
+    """With `enabled` False, models loaded inside this block keep no repacked copy of
+    their weights (llama.cpp's use_extra_bufts). Llama() has no argument for it, so the
+    default model parameters it starts from are changed for the duration of the load.
+    `low_level` is the llama_cpp.llama_cpp module."""
+    if enabled:
+        yield
+        return
+    original = low_level.llama_model_default_params
+
+    def without_repacking() -> Any:
+        params = original()
+        params.use_extra_bufts = False
+        return params
+
+    low_level.llama_model_default_params = without_repacking
+    try:
+        yield
+    finally:
+        low_level.llama_model_default_params = original
+
+
 def _safe_detail(exc: BaseException) -> str:
     """Exception class and a short message with the home folder hidden."""
     text = f"{type(exc).__name__}: {exc}"[:300]
@@ -160,7 +183,9 @@ class LlamaBackend:
             "q4_0": llama_cpp.GGML_TYPE_Q4_0,
         }
         kwargs = llama_kwargs(options, types)
-        self.llm = llama_cpp.Llama(**kwargs, seed=self.seed, verbose=False)
+        repack = options.get("cpu_repack") is not False
+        with weight_repacking(llama_cpp.llama_cpp, repack):
+            self.llm = llama_cpp.Llama(**kwargs, seed=self.seed, verbose=False)
         self.end_tokens = None
         meta = getattr(self.llm, "metadata", {}) or {}
         return {
@@ -178,6 +203,7 @@ class LlamaBackend:
             "metal_device": os.environ.get("GGML_METAL_DEVICES") != "0",
             "offload_kqv": kwargs.get("offload_kqv", True),
             "op_offload": kwargs.get("op_offload", True),
+            "cpu_repack": repack,
             "architecture": meta.get("general.architecture", ""),
             "has_chat_template": "tokenizer.chat_template" in meta,
             "thinking": self._install_no_think(meta, str(options.get("thinking", "off"))),

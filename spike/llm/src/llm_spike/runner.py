@@ -700,6 +700,12 @@ def _add_backend_args(p: argparse.ArgumentParser) -> None:
         default=None,
         help="llama.cpp threads for prompt processing, 1 to the CPU count (default: llama.cpp's)",
     )
+    p.add_argument(
+        "--no-cpu-repack",
+        action="store_true",
+        help="experiment: keep no second, repacked copy of the weights for the CPU kernels "
+        "(less memory, probably slower prompt processing)",
+    )
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -1124,6 +1130,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         "n_gpu_layers": gpu_layers,
         "n_threads": args.threads,
         "n_threads_batch": args.threads_batch,
+        "cpu_repack": not args.no_cpu_repack,
         "seed": args.seed,
         "thinking": args.thinking,
         "fake_token_delay": args.fake_token_delay,
@@ -1169,6 +1176,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             "backend": backend_label(gpu_layers),
             "threads": args.threads,
             "threads_batch": args.threads_batch,
+            "cpu_repack": not args.no_cpu_repack,
             "seed": args.seed,
             "thinking": args.thinking,
             "sampling": (load_options or {}).get("sampling", {}),

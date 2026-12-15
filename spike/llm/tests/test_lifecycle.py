@@ -471,3 +471,27 @@ def test_a_cpu_only_child_creates_no_metal_device(monkeypatch: pytest.MonkeyPatc
     with pytest.raises(BackendError):
         LlamaBackend().load({"model_path": "m.gguf", "n_ctx": 2048, "n_gpu_layers": -1})
     assert seen["env"] is None
+
+
+def test_weight_repacking_is_switched_off_only_for_the_load() -> None:
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from llm_spike.worker import weight_repacking  # noqa: PLC0415
+
+    def defaults() -> Any:
+        return SimpleNamespace(use_extra_bufts=True)
+
+    low_level = SimpleNamespace(llama_model_default_params=defaults)
+    with weight_repacking(low_level, True):
+        assert low_level.llama_model_default_params().use_extra_bufts is True
+    with pytest.raises(RuntimeError), weight_repacking(low_level, False):
+        assert low_level.llama_model_default_params().use_extra_bufts is False
+        raise RuntimeError("a failed load must restore the default too")
+    assert low_level.llama_model_default_params is defaults
+
+
+def test_cpu_repack_stays_on_by_default() -> None:
+    from llm_spike.runner import parse_args  # noqa: PLC0415
+
+    assert parse_args([]).no_cpu_repack is False
+    assert parse_args(["--no-cpu-repack"]).no_cpu_repack is True
