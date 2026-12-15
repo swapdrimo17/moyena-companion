@@ -996,11 +996,18 @@ def _mean1(values: list[float]) -> float | None:
 
 
 def _prefix_verify_stats(turns: list[dict[str, Any]], requested: Any) -> dict[str, Any]:
+    """Verify runs: failures against the reference (a clean context split at the same
+    prefix boundary; exact), and, for information only, how far a one-pass evaluation of
+    the whole prompt drifts from that split (`split_drift_*`, not failures)."""
     runs = [t["prefix_verify"] for t in turns if isinstance(t.get("prefix_verify"), dict)]
     ran = [v for v in runs if v.get("ran")]
     diffs = _num([v.get("logits_max_abs_diff") for v in ran])
+    drift = _num([v.get("split_drift_logits_max_abs_diff") for v in ran])
+    references = sorted({str(v.get("reference") or "one_pass") for v in ran})
     return {
         "requested": requested,
+        # "split" (same boundary as the cache); "one_pass" in results from before it.
+        "reference": ", ".join(references) or None,
         "turns": len(ran),
         "not_run": len(runs) - len(ran),
         "failures": sum(1 for v in ran if not v.get("ok")),
@@ -1011,6 +1018,13 @@ def _prefix_verify_stats(turns: list[dict[str, Any]], requested: Any) -> dict[st
         "logits_max_abs_diff": max(diffs) if diffs else None,
         "canary_leaks": sum(1 for v in ran if v.get("canary_marker_in_output")),
         "prefix_not_reused": sum(1 for v in ran if v.get("cached_reused_prefix") is False),
+        "reference_not_reused": sum(1 for v in ran if v.get("reference_reused_prefix") is False),
+        "split_drift_turns": sum(1 for d in drift if d > 0),
+        "split_drift_logits_max_abs_diff": max(drift) if drift else None,
+        "split_drift_top1_disagree": sum(
+            1 for v in ran if v.get("split_drift_top1_agree") is False
+        ),
+        "text_differs_one_pass": sum(1 for v in ran if v.get("text_equal_one_pass") is False),
     }
 
 
@@ -1592,12 +1606,18 @@ def _prefix_md(full: list[dict[str, Any]]) -> list[str]:
         "Failures: mismatch (the prompt's first ids differ from the snapshot's) + "
         "restore_failed + turns where generate() still evaluated the whole prompt; each "
         "ran in full. Prompt tokens per turn: evaluated (the suffix on a hit) and the whole "
-        "prompt (what a run without the cache evaluates).",
+        "prompt (what a run without the cache evaluates). Verify (`--prefix-cache-verify`): "
+        "the cached path, after a canary, against a clean context split at the same prefix "
+        "boundary; logits must match exactly (tolerance 0) and the text exactly, else the "
+        "turn fails. One-pass drift is information only, not a failure: the clean context "
+        "evaluating the whole prompt at once splits it into different micro-batches, and "
+        "a short last one runs a different kernel, so its logits can differ slightly.",
         "",
         "| Run | Mode | Hit rate | Outcomes | Restore p50 / max ms | Snapshots / MB "
         "| Failures (mismatch / restore / not reused) | Prompt tokens evaluated / whole mean "
-        "| Verify turns / failures / text / logits max diff / canary leaks |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| Verify turns / failures / text / logits max diff / canary leaks "
+        "| One-pass drift turns / max diff / top-1 differs / text differs |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for s in full:
         c = s.get("prefix_cache") or {}
@@ -1606,12 +1626,19 @@ def _prefix_md(full: list[dict[str, Any]]) -> list[str]:
         mode = c.get("mode") or "-"
         if c.get("enabled") is False:
             mode += " (disabled)"
-        verify = "-"
+        verify = drift = "-"
         if v.get("turns") or v.get("not_run"):
             verify = (
                 f"{_fmt(v.get('turns'))} / {_fmt(v.get('failures'))} / "
                 f"{_fmt(v.get('text_mismatches'))} / {_fmt(v.get('logits_max_abs_diff'))} / "
                 f"{_fmt(v.get('canary_leaks'))}"
+            )
+        if v.get("reference") == "split" and v.get("turns"):
+            drift = (
+                f"{_fmt(v.get('split_drift_turns'))} / "
+                f"{_fmt(v.get('split_drift_logits_max_abs_diff'))} / "
+                f"{_fmt(v.get('split_drift_top1_disagree'))} / "
+                f"{_fmt(v.get('text_differs_one_pass'))}"
             )
         lines.append(
             f"| {_title(s)} | {mode} | {_fmt(c.get('hit_rate'))} | {_fmt(c.get('outcomes'))} "
@@ -1620,7 +1647,7 @@ def _prefix_md(full: list[dict[str, Any]]) -> list[str]:
             f"| {_fmt(c.get('failures'))} ({_fmt(c.get('mismatches'))} / "
             f"{_fmt(c.get('restore_failures'))} / {_fmt(c.get('prefix_not_reused'))}) "
             f"| {_fmt(c.get('prompt_tokens_evaluated_mean'))} / "
-            f"{_fmt(c.get('prompt_tokens_full_mean'))} | {verify} |"
+            f"{_fmt(c.get('prompt_tokens_full_mean'))} | {verify} | {drift} |"
         )
     lines.append("")
     for s in full:
@@ -1636,8 +1663,8 @@ def _prefix_md(full: list[dict[str, Any]]) -> list[str]:
                 f"- **{_title(s)}: verify failed on {_fmt(v.get('failures'))} turn(s)** "
                 f"(text {_fmt(v.get('text_mismatches'))}, logits "
                 f"{_fmt(v.get('logits_mismatches'))}, canary {_fmt(v.get('canary_leaks'))}, "
-                f"not reused {_fmt(v.get('prefix_not_reused'))}); not run on "
-                f"{_fmt(v.get('not_run'))}"
+                f"not reused {_fmt(v.get('prefix_not_reused'))}, reference not reused "
+                f"{_fmt(v.get('reference_not_reused'))}); not run on {_fmt(v.get('not_run'))}"
             )
     return [*lines, ""]
 

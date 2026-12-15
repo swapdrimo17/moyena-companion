@@ -73,7 +73,10 @@ MAX_SNAPSHOTS = 4
 # Admission's allowance per snapshot before one has been measured (27.4 MB measured for a
 # 582-token Qwen3.5-0.8B prefix: about 19.3 MiB recurrent state + 12 KiB per token).
 SNAPSHOT_RESERVE_MB = 64.0
-LOGIT_TOLERANCE = 1e-3
+# The restored path against a clean context split at the same prefix boundary: the same
+# micro-batches run the same kernels, so the logits must match exactly (measured: 0.0 on
+# 60 of 60 prompts on the target Mac).
+LOGIT_TOLERANCE = 0.0
 MB = 1024 * 1024
 
 
@@ -341,6 +344,14 @@ def max_abs_diff(a: Sequence[float] | None, b: Sequence[float] | None) -> float 
     return max(abs(x - y) for x, y in zip(a, b, strict=True))
 
 
+def top1_agree(a: Sequence[float] | None, b: Sequence[float] | None) -> bool | None:
+    """Whether both logit vectors pick the same most likely token (None if either is
+    missing or they differ in length)."""
+    if a is None or b is None or len(a) != len(b) or not len(a):
+        return None
+    return max(range(len(a)), key=a.__getitem__) == max(range(len(b)), key=b.__getitem__)
+
+
 # A generation from the current context: (reply text, whether generate() reused the
 # prefix in the context rather than resetting and evaluating everything).
 Generate = Callable[[], tuple[str, bool]]
@@ -357,18 +368,34 @@ def verify(
     canary_ids: Sequence[int],
     tolerance: float = LOGIT_TOLERANCE,
 ) -> dict[str, Any]:
-    """Run the request through the cache and with the cache bypassed, and compare.
+    """Run the request through the cache and through a clean context split at the same
+    prefix boundary, and compare them exactly.
 
     Cached path, each time after evaluating an unrelated canary text that contains
     `marker`: restore, generate (the reply text); restore, evaluate the suffix (the first
-    token's logits). Clean path: reset, evaluate the whole prompt (logits); reset,
-    generate. The context is reset at the end."""
+    token's logits).
+
+    Reference, the same split without the cache: reset, evaluate the prefix, evaluate the
+    suffix (logits); reset, evaluate the prefix, record it as the context's tokens,
+    generate exactly as a turn does (text). The prompt is evaluated in the same pieces
+    as on the cached path, so the logits must match to `tolerance` (0.0) and the text
+    exactly; any difference fails (`ok` false). `turn_text` (the turn's own reply, when
+    the turn ran with the prefix in the context) must equal the reference text too.
+
+    For information only, not counted in `ok`: a one-pass evaluation of the whole prompt
+    (reset, evaluate everything; reset, generate). llama.cpp splits the prompt into
+    different micro-batches then, and a short last micro-batch runs a different kernel,
+    so its logits can drift a little from the split ones without anything being wrong
+    (`split_drift_*`, `text_equal_one_pass`).
+
+    The context is reset at the end."""
     engine = cache.engine
     snap = cache.store.get(prefix) if prefix else None
     if snap is None or tuple(full[: len(prefix)]) != tuple(prefix) or len(full) <= len(prefix):
         return {"ran": False, "reason": "no snapshot for this prompt's prefix"}
     suffix = list(full[len(prefix) :])
     try:
+        # Through the cache, after a canary.
         engine.reset()
         engine.eval(canary_ids)
         problem = cache.restore(snap)
@@ -382,28 +409,41 @@ def verify(
             return {"ran": False, "reason": problem}
         engine.eval(suffix)
         cached_logits = engine.last_logits()
+        # The reference: a clean context, split at the same boundary.
+        engine.reset()
+        engine.eval(prefix)
+        engine.eval(suffix)
+        split_logits = engine.last_logits()
+        engine.reset()
+        engine.eval(prefix)
+        engine.set_prefix(prefix)
+        split_text, split_reused = generate()
+        # Information only: the whole prompt in one pass.
         engine.reset()
         engine.eval(full)
-        clean_logits = engine.last_logits()
+        one_pass_logits = engine.last_logits()
         engine.reset()
-        clean_text, _ = generate()
+        one_pass_text, _ = generate()
     finally:
         cache.finish()
-    diff = max_abs_diff(cached_logits, clean_logits)
-    logits_ok = None if diff is None else diff <= tolerance
+    diff = max_abs_diff(cached_logits, split_logits)
+    logits_ok = diff is not None and diff <= tolerance
     marker_seen = marker.lower() in cached_text.lower()
-    turn_equal = None if turn_text is None else turn_text == clean_text
+    text_equal = cached_text == split_text
+    turn_equal = None if turn_text is None else turn_text == split_text
     ok = (
-        cached_text == clean_text
+        text_equal
         and turn_equal is not False
-        and logits_ok is not False
+        and logits_ok
         and not marker_seen
         and reused
+        and split_reused
     )
     return {
         "ran": True,
         "ok": ok,
-        "text_equal": cached_text == clean_text,
+        "reference": "split",
+        "text_equal": text_equal,
         "turn_text_equal": turn_equal,
         "logits_max_abs_diff": diff,
         "logits_ok": logits_ok,
@@ -411,4 +451,8 @@ def verify(
         "canary_marker_in_output": marker_seen,
         "canary_tokens": len(canary_ids),
         "cached_reused_prefix": reused,
+        "reference_reused_prefix": split_reused,
+        "split_drift_logits_max_abs_diff": max_abs_diff(split_logits, one_pass_logits),
+        "split_drift_top1_agree": top1_agree(split_logits, one_pass_logits),
+        "text_equal_one_pass": cached_text == one_pass_text,
     }

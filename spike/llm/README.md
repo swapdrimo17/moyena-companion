@@ -823,12 +823,31 @@ turn runs as with `off`. Cancellation, admission, the watchdog, unload, grammar 
 behave as without the cache.
 
 **Verification.** `--prefix-cache-verify N` checks the first N completed turns, after
-each turn (outside its timings): with a canary first (an unrelated text with a unique
-marker word evaluated into the context), the request runs through the cache, and then
-with the cache bypassed (reset and full evaluation). It compares the replies (and the
-turn's own reply) and the first token's logits (tolerance 1e-3), and checks the
-marker never appears in the output. Each verified turn records `prefix_verify`; a
-failure is listed in the summary and flagged by `llm-spike-compare`.
+each turn (outside its timings). With a canary first (an unrelated text with a unique
+marker word evaluated into the context), the request runs through the cache: restore,
+then the reply, and restore, then the suffix's first-token logits. The reference is a
+clean context **split at the same prefix boundary**: reset, evaluate the prefix,
+evaluate the suffix (logits); reset, evaluate the prefix, record it as the context's
+tokens and generate exactly as a turn does (reply). The two must match exactly:
+logits at tolerance 0.0, the reply text (and the turn's own reply, when the turn ran
+with the prefix in the context) character for character, the marker never in the
+output, and both paths keeping the prefix. Any difference sets `ok` false and counts
+as a failure.
+
+Why not compare with one evaluation of the whole prompt: llama.cpp evaluates a prompt
+in micro-batches, and when the last one is short (under about 32 tokens) ggml uses a
+different kernel, so the same tokens split differently give slightly different
+logits. On the target Mac, over 60 prompts, the restored path against a clean context
+split at the same boundary differed by exactly 0.0 on all 60; a one-pass evaluation
+against that split differed on 18 of 60 (max 1.08, the same top token every time),
+purely from the split. A one-pass reference would flag those as false failures. It is
+still run and recorded, for information only and not counted in `ok` or the failures:
+`split_drift_logits_max_abs_diff`, `split_drift_top1_agree` and `text_equal_one_pass`
+per turn; in the summary's `prefix_cache.verify` block (`split_drift_turns`,
+`split_drift_logits_max_abs_diff`, `split_drift_top1_disagree`,
+`text_differs_one_pass`) and section 3a's one-pass drift column. Each verified turn
+records `prefix_verify`; a failure is listed in the summary and flagged by
+`llm-spike-compare`.
 
 ```bash
 uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label cpu-t4-prefix \

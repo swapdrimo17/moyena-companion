@@ -295,6 +295,10 @@ def _prefix(run: Run) -> dict[str, Any]:
         "prefix_snapshot_mb": round(total / 1e6, 1) if total is not None else None,
         "prefix_failures": _number(_get(block, "failures")),
         "prefix_verify_failures": _number(_get(block, "verify", "failures")),
+        # Information only (JSON): one-pass evaluation against the split reference.
+        "prefix_verify_split_drift_max": _number(
+            _get(block, "verify", "split_drift_logits_max_abs_diff")
+        ),
         "prompt_tokens_evaluated_mean": _number(_get(block, "prompt_tokens_evaluated_mean")),
         "prompt_tokens_full_mean": _number(_get(block, "prompt_tokens_full_mean")),
     }
@@ -696,7 +700,11 @@ def render_markdown(comparison: dict[str, Any]) -> str:
         "(mismatch, restore failed, or generate() evaluating the whole prompt anyway; each "
         "ran in full), and prompt tokens evaluated per turn against the whole prompt (equal "
         "without the cache); worked out from the raw turns when the results have them. "
-        "A failed verify turn is flagged in Notes.",
+        "A failed verify turn (the cached path against a clean context split at the same "
+        "prefix boundary, which must match exactly) is flagged in Notes. How far a one-pass "
+        "evaluation of the whole prompt drifts from that split is not a failure (different "
+        "micro-batches run different kernels); it is in the JSON only "
+        "(`prefix_verify_split_drift_max`).",
         f"- Quality: `{QUALITY_MODE}:all` in the raw-vs-displayed block (raw and displayed "
         "format-valid rate, fallback rate, reasoning-leak turns).",
     ]

@@ -276,7 +276,124 @@ def test_verify_passes_when_the_restored_path_matches_the_clean_one() -> None:
     assert out["ran"] and out["ok"], out
     assert out["text_equal"] and out["turn_text_equal"] and out["logits_max_abs_diff"] == 0.0
     assert out["canary_marker_in_output"] is False and out["cached_reused_prefix"] is True
+    assert out["reference"] == "split" and out["reference_reused_prefix"] is True
+    assert out["tolerance"] == 0.0 and out["logits_ok"] is True
+    assert out["split_drift_logits_max_abs_diff"] == 0.0 and out["split_drift_top1_agree"]
+    assert out["text_equal_one_pass"] is True
     assert engine.memory == [] and pc.store.saves == 1  # reset after, nothing saved
+    # The reference is split at the prefix boundary exactly as the cached path is.
+    n, rest = len(prefix), len(full) - len(prefix)
+    calls = engine.calls
+    logits_ref = ["reset", f"eval:{n}", f"eval:{rest}"]
+    text_ref = ["reset", f"eval:{n}", f"set_prefix:{n}", f"eval:{rest}"]
+    assert any(calls[i : i + 3] == logits_ref for i in range(len(calls)))
+    assert any(calls[i : i + 4] == text_ref for i in range(len(calls)))
+
+
+class Drifting(FakeEngine):
+    """Logits that depend on how the prompt was split: `restored` adds `bump` after a
+    restore, and a context filled by a single evaluation (one pass) is off by 0.5, as a
+    different kernel would make it."""
+
+    def __init__(self, bump: float = 0.0, fault: str = "") -> None:
+        super().__init__(fault)
+        self.bump = bump
+        self.restored = False
+        self.evals_since_reset = 0
+
+    def reset(self) -> None:
+        super().reset()
+        self.restored = False
+        self.evals_since_reset = 0
+
+    def eval(self, ids: Any) -> None:
+        super().eval(ids)
+        self.evals_since_reset += 1
+
+    def restore(self, blob: Any) -> int:
+        self.restored = True
+        self.evals_since_reset = 1  # the prefix arrived as one piece
+        return super().restore(blob)
+
+    def last_logits(self) -> Any:
+        base = super().last_logits()
+        if base is None:
+            return None
+        one_pass = 0.5 if self.evals_since_reset == 1 else 0.0
+        bump = self.bump if self.restored else 0.0
+        return [base[0] + one_pass + bump, base[1]]
+
+
+def _verify(engine: FakeEngine, turn_text: str | None = "reply") -> dict[str, Any]:
+    pc = PrefixCache(engine)
+    full, prefix = ids("Rules.", "Hi")
+    pc.prepare(full, prefix)
+    pc.finish()
+    marker = prefix_cache.canary_marker()
+    canary = fake_tokenize(prefix_cache.canary_text(marker))
+    return verify(
+        pc,
+        full,
+        prefix,
+        _generate(engine, full, canary, marker),
+        turn_text=turn_text,
+        marker=marker,
+        canary_ids=canary,
+    )
+
+
+def test_one_pass_drift_is_reported_but_is_not_a_failure() -> None:
+    out = _verify(Drifting())
+    assert out["ok"] is True and out["logits_max_abs_diff"] == 0.0
+    assert out["split_drift_logits_max_abs_diff"] == 0.5
+    assert out["split_drift_top1_agree"] is True and out["text_equal_one_pass"] is True
+
+
+def test_any_logit_difference_from_the_split_reference_fails() -> None:
+    out = _verify(Drifting(bump=1e-6))
+    assert out["ok"] is False and out["logits_ok"] is False
+    assert out["logits_max_abs_diff"] == pytest.approx(1e-6)
+
+
+def test_a_reply_that_differs_from_the_split_reference_fails() -> None:
+    engine = FakeEngine()
+    pc = PrefixCache(engine)
+    full, prefix = ids("Rules.", "Hi")
+    pc.prepare(full, prefix)
+    pc.finish()
+
+    def generate() -> tuple[str, bool]:
+        restored = "restore" in engine.calls[-3:]
+        kept = engine.consume_prompt(full)
+        return ("cached" if restored else "clean"), kept
+
+    out = verify(pc, full, prefix, generate, turn_text=None, marker="Zq", canary_ids=[1])
+    assert out["ok"] is False and out["text_equal"] is False and out["logits_ok"] is True
+    assert out["turn_text_equal"] is None and out["text_equal_one_pass"] is False
+
+
+def test_the_turn_text_must_match_the_split_reference() -> None:
+    assert _verify(FakeEngine(), "reply")["ok"] is True
+    out = _verify(FakeEngine(), "something else")
+    assert out["ok"] is False and out["turn_text_equal"] is False
+    assert _verify(FakeEngine(), None)["turn_text_equal"] is None
+
+
+def test_missing_logits_fail_the_check() -> None:
+    class NoLogits(FakeEngine):
+        def last_logits(self) -> Any:
+            return None
+
+    out = _verify(NoLogits())
+    assert out["ok"] is False and out["logits_max_abs_diff"] is None
+    assert out["logits_ok"] is False and out["split_drift_top1_agree"] is None
+
+
+def test_top1_agree() -> None:
+    assert prefix_cache.top1_agree([0.1, 0.9], [0.2, 0.8]) is True
+    assert prefix_cache.top1_agree([0.1, 0.9], [0.9, 0.1]) is False
+    assert prefix_cache.top1_agree(None, [1.0]) is None
+    assert prefix_cache.top1_agree([1.0], [1.0, 2.0]) is None
 
 
 def test_verify_catches_a_leaking_restore_and_a_different_turn_text() -> None:
@@ -298,7 +415,7 @@ def test_verify_catches_a_leaking_restore_and_a_different_turn_text() -> None:
     assert out["ran"] and not out["ok"]
     # The clean path leaks too in this engine, so only the marker and logits tell.
     assert out["canary_marker_in_output"] is True and out["turn_text_equal"] is False
-    assert out["logits_ok"] is False and out["logits_max_abs_diff"] > 1e-3
+    assert out["logits_ok"] is False and out["logits_max_abs_diff"] > 0
 
 
 def test_verify_needs_a_snapshot_and_a_good_restore() -> None:

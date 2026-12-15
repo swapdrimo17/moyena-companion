@@ -121,6 +121,11 @@ def test_fake_run_with_the_prefix_cache_and_verify(tmp_path: Path) -> None:
     assert s["snapshots"] == 4 and s["failures"] == 0
     assert s["prompt_tokens_evaluated_mean"] < s["prompt_tokens_full_mean"]
     assert s["verify"]["turns"] == 3 and s["verify"]["failures"] == 0
+    assert s["verify"]["reference"] == "split"
+    assert s["verify"]["split_drift_logits_max_abs_diff"] == 0.0
+    assert all(v["prefix_verify"]["turn_text_equal"] is True for v in verified)
+    row = compare([load_run(Path(data["_folder"]))])["runs"][0]
+    assert row["metrics"]["prefix_verify_split_drift_max"] == 0.0
     md = data["_summary_md"]
     assert "## 3a. Prefix cache (experimental)" in md
     assert "; prefix cache **state**" in md
@@ -215,8 +220,13 @@ def test_prefix_cache_stats() -> None:
     turns[1]["prefix_verify"] = {
         "ran": True,
         "ok": True,
+        "reference": "split",
         "logits_max_abs_diff": 0.0,
         "text_equal": True,
+        "reference_reused_prefix": True,
+        "split_drift_logits_max_abs_diff": 1.08,
+        "split_drift_top1_agree": True,
+        "text_equal_one_pass": False,
     }
     turns[2]["prefix_verify"] = {
         "ran": True,
@@ -226,6 +236,11 @@ def test_prefix_cache_stats() -> None:
         "text_equal": True,
         "turn_text_equal": False,
         "canary_marker_in_output": False,
+        "reference": "split",
+        "reference_reused_prefix": False,
+        "split_drift_logits_max_abs_diff": 0.0,
+        "split_drift_top1_agree": True,
+        "text_equal_one_pass": True,
     }
     turns[3]["prefix_verify"] = {"ran": False, "error": "timeout"}
     s = prefix_cache_stats(_results(turns, prefix_cache="state", prefix_cache_verify=3))
@@ -242,6 +257,38 @@ def test_prefix_cache_stats() -> None:
     assert (v["requested"], v["turns"], v["not_run"], v["failures"]) == (3, 2, 1, 1)
     assert v["text_mismatches"] == 1 and v["logits_mismatches"] == 1
     assert v["logits_max_abs_diff"] == 0.01 and v["canary_leaks"] == 0
+    assert v["reference"] == "split" and v["reference_not_reused"] == 1
+    # One-pass drift is counted for information, and is not a failure.
+    assert v["split_drift_turns"] == 1 and v["split_drift_logits_max_abs_diff"] == 1.08
+    assert v["split_drift_top1_disagree"] == 0 and v["text_differs_one_pass"] == 1
+    md = summary_md([summarise(_results(turns, prefix_cache="state", prefix_cache_verify=3))])
+    assert "| One-pass drift turns / max diff / top-1 differs / text differs |" in md
+    assert "| 2 / 1 / 1 / 0.01 / 0 | 1 / 1.08 / 0 / 1 |" in md
+    assert "split at the same prefix boundary" in md
+    assert "reference not reused 1" in md
+
+
+def test_older_verify_results_without_a_reference() -> None:
+    turns = [_turn("hit")]
+    turns[0]["prefix_verify"] = {"ran": True, "ok": True, "logits_max_abs_diff": 0.0}
+    v = prefix_cache_stats(_results(turns, prefix_cache="state"))["verify"]
+    assert v["reference"] == "one_pass" and v["split_drift_logits_max_abs_diff"] is None
+
+
+def test_only_a_turn_run_with_the_prefix_in_the_context_gives_its_text() -> None:
+    event = {"text": "reply"}
+    hit: dict[str, Any] = {"prefix_cache": {"outcome": "hit", "prefix_reused": True}}
+    first: dict[str, Any] = {"prefix_cache": {"outcome": "miss_first", "prefix_reused": True}}
+    assert runner._split_turn_text(hit, event) == "reply"
+    assert runner._split_turn_text(first, event) == "reply"
+    for cache in (
+        {"outcome": "hit", "prefix_reused": False},
+        {"outcome": "mismatch"},
+        {"outcome": "restore_failed"},
+        {"outcome": "off"},
+    ):
+        assert runner._split_turn_text({"prefix_cache": cache}, event) is None
+    assert runner._split_turn_text({}, event) is None
 
 
 def test_summary_section_and_disabled_reason() -> None:

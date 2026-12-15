@@ -152,6 +152,7 @@ class LowLevel:
         self._logits: Any = None
         self.clears: list[bool] = []
         self.sources: list[Any] = []
+        self.one_pass_drift = 0.0
 
     def llama_get_memory(self, ctx: MockLlama) -> MockLlama:
         return ctx
@@ -192,6 +193,9 @@ class LowLevel:
     def llama_get_logits_ith(self, ctx: MockLlama, i: int) -> Any:
         assert i == -1
         values = [float((sum(ctx.memory) * (k + 1)) % 97) for k in range(ctx.n_vocab())]
+        if self.one_pass_drift and ctx.evals and ctx.evals[-1] == len(ctx.memory):
+            # The whole context from one evaluation: another kernel, slightly other logits.
+            values = [v + self.one_pass_drift for v in values]
         self._logits = (ctypes.c_float * len(values))(*values)
         return ctypes.cast(self._logits, ctypes.POINTER(ctypes.c_float))
 
@@ -404,6 +408,7 @@ def test_verify_compares_the_cached_and_clean_paths() -> None:
     out = backend.verify_prefix({**chat(), "max_tokens": 64}, first["text"])
     assert out["ev"] == "prefix_verify" and out["ran"] and out["ok"], out
     assert out["logits_max_abs_diff"] == 0.0 and out["turn_text_equal"] is True
+    assert out["reference"] == "split" and out["reference_reused_prefix"] is True
     assert out["canary_marker_in_output"] is False and out["canary_tokens"] > 0
     assert llm.memory == [] and llm.n_tokens == 0 and "reset" not in vars(llm)
     assert backend.cache is not None and backend.cache.store.saves == 1
@@ -561,4 +566,21 @@ def test_the_reset_after_a_turn_comes_after_its_reply_is_sent(
     worker.worker_main(_Pipe([request], log), stop, "mock")  # type: ignore[arg-type]
     # prepare() resets before the restore; after_turn() resets once the reply is out.
     assert log == ["reset", f"send:{ending}", "reset"]
+    assert llm.memory == [] and llm.n_tokens == 0
+
+
+def test_verify_passes_with_one_pass_drift_and_reports_it() -> None:
+    backend, llm, low = make()
+    first = turn(backend, chat())
+    low.one_pass_drift = 1.08  # what a short last micro-batch did on the target Mac
+    llm.evals.clear()
+    out = backend.verify_prefix({**chat(), "max_tokens": 64}, first["text"])
+    assert out["ok"] is True and out["logits_max_abs_diff"] == 0.0, out
+    assert out["split_drift_logits_max_abs_diff"] == pytest.approx(1.08, abs=1e-4)
+    assert out["split_drift_top1_agree"] is True and out["text_equal_one_pass"] is True
+    full, prefix = full_and_prefix(backend, chat())
+    # The reference's reply: the prefix, then generate() evaluates the suffix; then the
+    # one-pass logits and reply each evaluate the whole prompt.
+    suffix = len(full) - len(prefix)
+    assert llm.evals[-4:] == [len(prefix), suffix, len(full), len(full)]
     assert llm.memory == [] and llm.n_tokens == 0

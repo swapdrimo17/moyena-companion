@@ -915,6 +915,19 @@ def _prefix_verify(
     return {k: v for k, v in event.items() if k != "ev"}
 
 
+def _split_turn_text(record: dict[str, Any], event: dict[str, Any]) -> str | None:
+    """The turn's reply, for the verify run to compare with its reference, when the turn
+    ran with the prefix in the context (restored, or just snapshotted) and so evaluated
+    the prompt in the same pieces as the reference; None when it ran in full."""
+    cache = record.get("prefix_cache")
+    if not isinstance(cache, dict) or cache.get("outcome") not in ("hit", "miss_first"):
+        return None
+    if cache.get("prefix_reused") is False:
+        return None
+    text = event.get("text")
+    return text if isinstance(text, str) else None
+
+
 def _prefix_note(record: dict[str, Any]) -> str:
     """The progress line's prefix-cache part (empty when the cache is off)."""
     cache = record.get("prefix_cache")
@@ -1456,7 +1469,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                                 sampler,
                                 request,
                                 args.max_tokens,
-                                turn_text=event.get("text"),
+                                turn_text=_split_turn_text(record, event),
                                 timeout=VERIFY_TIMEOUT_FACTOR * args.turn_timeout,
                             )
                         except (TimeoutError, ChildFailedError) as exc:
