@@ -84,10 +84,83 @@ def test_store_cap_drops_the_least_recently_used() -> None:
         SnapshotStore(cap=0)
 
 
-def test_reserve_before_and_after_a_measurement() -> None:
-    assert reserve_mb(None) == 4 * prefix_cache.SNAPSHOT_RESERVE_MB
-    assert reserve_mb(0) == 256.0
-    assert reserve_mb(27_400_000, cap=4) == pytest.approx(104.5, abs=0.1)
+def test_reserve_scales_with_the_snapshot_size() -> None:
+    # The 582-token Qwen3.5-0.8B prefix measured 27.4e6 bytes: 4 of them, not 4 x 64 MB.
+    assert reserve_mb(27_400_000) == pytest.approx(104.5, abs=0.1)
+    assert reserve_mb(2 * 27_400_000) == pytest.approx(2 * 104.5, abs=0.1)
+    assert reserve_mb(27_400_000, cap=1) == pytest.approx(26.1, abs=0.1)
+    for bad in (0, -1):
+        with pytest.raises(ValueError):
+            reserve_mb(bad)
+
+
+# --- snapshots larger than admission counted ------------------------------------------
+
+
+def test_an_oversized_snapshot_is_refused_before_it_is_copied() -> None:
+    full, prefix = ids("Rules.", "Hello")
+    pc = PrefixCache(FakeEngine(), limit_bytes=4 * len(prefix) - 1)  # one byte short
+    engine = pc.engine
+    assert isinstance(engine, FakeEngine)
+    info = pc.prepare(full, prefix, "chat/expression_first")
+    assert info["outcome"] == "oversized" and info["oversized_bytes"] == 4 * len(prefix)
+    assert "exceeds" in info["reason"] and info["snapshot_limit_bytes"] == 4 * len(prefix) - 1
+    assert info["prompt_tokens_evaluated"] == len(full)  # the turn runs in full
+    assert len(pc.store) == 0 and pc.store.saves == 0 and info["store_bytes"] == 0
+    assert not any(c.startswith("save") for c in engine.calls)  # never copied
+    assert engine.memory == [] and engine.input_ids == []  # reset: generate() starts over
+    # The same prefix is not evaluated again on later turns.
+    engine.calls.clear()
+    again = pc.prepare(full, prefix)
+    assert again["outcome"] == "oversized" and engine.calls == ["reset"]
+
+
+def test_a_snapshot_at_the_limit_is_kept() -> None:
+    full, prefix = ids("Rules.", "Hello")
+    pc = PrefixCache(FakeEngine(), limit_bytes=4 * len(prefix))
+    assert pc.prepare(full, prefix)["outcome"] == "miss_first"
+    pc.finish()
+    assert pc.prepare(full, prefix)["outcome"] == "hit"
+    assert pc.store.largest <= 4 * len(prefix)
+
+
+def test_an_oversized_copy_is_dropped_even_if_the_size_read_was_small() -> None:
+    class Liar(FakeEngine):
+        def state_size(self) -> int:
+            return 1  # the runtime reports less than save() then copies
+
+    full, prefix = ids("Rules.", "Hello")
+    pc = PrefixCache(Liar(), limit_bytes=8)
+    info = pc.prepare(full, prefix)
+    assert info["outcome"] == "oversized" and len(pc.store) == 0
+    assert pc.engine.memory == []  # type: ignore[attr-defined]
+
+
+def test_only_the_oversized_prefix_is_refused() -> None:
+    small_full, small = ids("Short.", "Hi")
+    big_full, big = ids("A much longer system prompt than the other one.", "Hi")
+    pc = PrefixCache(FakeEngine(), limit_bytes=4 * len(small))
+    assert pc.prepare(big_full, big)["outcome"] == "oversized"
+    pc.finish()
+    assert pc.prepare(small_full, small)["outcome"] == "miss_first"
+    pc.finish()
+    assert pc.prepare(small_full, small)["outcome"] == "hit"
+    assert set(pc.oversized) == {tuple(big)}
+
+
+def test_warm_up_records_an_oversized_prefix_and_keeps_nothing() -> None:
+    full, prefix = ids("Rules.", "Hello")
+    pc = PrefixCache(FakeEngine("oversized"), limit_bytes=46_137_344)
+    out = pc.warm(full, prefix, "chat/expression_first")
+    assert out["outcome"] == "oversized" and out["oversized_bytes"] > 46_137_344
+    assert len(pc.store) == 0 and pc.engine.memory == []  # type: ignore[attr-defined]
+    assert pc.prepare(full, prefix)["outcome"] == "oversized"
+
+
+def test_a_bad_limit_is_refused() -> None:
+    for bad in (0, -5):
+        with pytest.raises(ValueError):
+            PrefixCache(FakeEngine(), limit_bytes=bad)
 
 
 # --- prepare --------------------------------------------------------------------------

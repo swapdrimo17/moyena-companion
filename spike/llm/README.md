@@ -815,11 +815,29 @@ setup s / load s without it) show both.
 - If generate() resets anyway (it could not keep the restored prefix), the turn is
   recorded with `prefix_reused: false` and counted as a failure: the whole prompt
   was evaluated.
-- Admission counts the store: 4 x 64 MB before the first snapshot is measured, 4 x
-  the largest measured snapshot when a restarted child is admitted. No transient copy
-  is left outside that: the state is copied once into the buffer that becomes the
-  snapshot, a restore passes that buffer as it is, and when the store is full the
-  least recently used snapshot is dropped before the new one is copied.
+- Admission counts the store: 4 snapshots (the store's cap) of one snapshot's size,
+  inside the working set, so the 1.7 load-cost factor, the 25 % free floor, the
+  normal-pressure rule and the watchdog apply to it unchanged. Before the load the
+  size is an upper bound from the model's figures and the context
+  (`lifecycle.snapshot_bound_mb`: the recurrent state, 20 MB, plus 12 MB of attention
+  KV per 1k tokens for at most `--n-ctx` tokens, since the parent cannot tokenise the
+  prefix before the load): 44 MB at n_ctx 2048, so 4 x 44 = 176 MB (it was a fixed
+  4 x 64 = 256 MB). Once every prefix the run sends has been measured (the warm-up at
+  load takes them all), a restarted child is admitted with 4 x the largest measured
+  snapshot: 27.4e6 bytes for the 582-token Qwen3.5-0.8B prefix, so 104.5 MB. For
+  Qwen3.5-0.8B (n_ctx 2048, n_ubatch 128) a load now needs about 45 % free before
+  the load (was about 47 %), and about 43.5 % for a restart after the warm-up. The
+  results record both figures (`admission.prefix_cache_budget`,
+  `prefix_cache_budget.after_load`).
+- The child never holds a snapshot larger than that size: the runner passes it as
+  `prefix_snapshot_limit_bytes`, and the state's size is read
+  (`llama_state_seq_get_size_ext`) before anything is copied. A larger state is not
+  copied or kept: the context is reset, the turn runs in full (`oversized`, counted as
+  a failure and listed in `prefix_cache_oversized` and the summary), and that prefix is
+  not evaluated again. No transient copy is left outside the store: the state is copied
+  once into the buffer that becomes the snapshot, a restore passes that buffer as it
+  is, and when the store is full the least recently used snapshot is dropped before
+  the new one is copied.
 
 **Version pin and supported models.** The restore writes `Llama.input_ids`,
 `Llama.n_tokens` and `Llama._requires_eval`, which are not public API. It is enabled
@@ -887,10 +905,10 @@ not comparable", flags verify failures, and flags turns whose verify could not r
 checked.
 
 Each turn records `prefix_cache`: `outcome` (`hit`, `miss_first`, `mismatch`,
-`restore_failed` or `off`), `prefix_tokens`, `prompt_tokens`, `suffix_tokens` and
+`restore_failed`, `oversized` or `off`), `label`, `prefix_tokens`, `prompt_tokens`, `suffix_tokens` and
 `prompt_tokens_evaluated` (the suffix on a hit, the whole prompt otherwise),
 `restore_ms`, `snapshot_ms`, `snapshot_bytes`, `store_bytes`, `store_snapshots`,
-`evictions`, `prefix_reused` and `reason`. The summary's `prefix_cache` block and
+`evictions`, `snapshot_limit_bytes`, `prefix_reused` and `reason`. The summary's `prefix_cache` block and
 section 3a give the hit rate, restore p50 and max, the store's total size, failures
 and prompt tokens evaluated per turn against the whole prompt; `llm-spike-compare`
 labels such runs "prefix cache" and adds the same columns.

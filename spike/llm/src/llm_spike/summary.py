@@ -990,7 +990,7 @@ def _settings(settings: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-PREFIX_OUTCOMES = ("hit", "miss_first", "mismatch", "restore_failed", "off")
+PREFIX_OUTCOMES = ("hit", "miss_first", "mismatch", "restore_failed", "oversized", "off")
 
 
 def _mean1(values: list[float]) -> float | None:
@@ -1079,8 +1079,13 @@ def prefix_cache_stats(results: dict[str, Any]) -> dict[str, Any]:
         "evictions": max((int(c.get("evictions") or 0) for c in tried), default=None),
         "mismatches": outcomes["mismatch"],
         "restore_failures": outcomes["restore_failed"],
+        # Snapshots larger than the size admission counted: refused, the turn ran in full.
+        "oversized": outcomes["oversized"],
+        "snapshot_limit_bytes": status.get("snapshot_limit_bytes"),
         "prefix_not_reused": not_reused,
-        "failures": outcomes["mismatch"] + outcomes["restore_failed"] + not_reused,
+        "failures": (
+            outcomes["mismatch"] + outcomes["restore_failed"] + outcomes["oversized"] + not_reused
+        ),
         "prompt_tokens_evaluated_mean": _mean1(evaluated),
         "prompt_tokens_full_mean": _mean1(full),
         "verify": _prefix_verify_stats(turns, settings.get("prefix_cache_verify")),
@@ -1619,8 +1624,9 @@ def _prefix_md(full: list[dict[str, Any]]) -> list[str]:
         "ms: reset, state write and token record, inside TTFT. Snapshot MB: the store's "
         "total at its largest. "
         "Failures: mismatch (the prompt's first ids differ from the snapshot's) + "
-        "restore_failed + turns where generate() still evaluated the whole prompt; each "
-        "ran in full. Prompt tokens per turn: evaluated (the suffix on a hit) and the whole "
+        "restore_failed + oversized (a snapshot larger than admission counted, refused) + "
+        "turns where generate() still evaluated the whole prompt; each ran in full. "
+        "Prompt tokens per turn: evaluated (the suffix on a hit) and the whole "
         "prompt (what a run without the cache evaluates). Setup s: the cache's part of the "
         "load (the vocabulary scan for end-of-turn tokens and, with `--prefix-cache-warm`, "
         "the default, the snapshots taken at load); load s with and without it. "
@@ -1680,6 +1686,14 @@ def _prefix_md(full: list[dict[str, Any]]) -> list[str]:
             lines.append(
                 f"- {_title(s)}: prefix cache disabled: "
                 f"{_cell(str(c.get('disabled_reason') or '-'))}"
+            )
+        if c.get("oversized"):
+            limit = c.get("snapshot_limit_bytes")
+            lines.append(
+                f"- **{_title(s)}: {_fmt(c.get('oversized'))} turn(s) ran in full: the prefix "
+                f"snapshot was larger than the "
+                f"{_fmt(round(limit / 1e6, 1) if limit else None)} MB admission counted per "
+                "snapshot (refused, never kept)**"
             )
         v = c.get("verify") or {}
         if v.get("failures") or v.get("not_run"):

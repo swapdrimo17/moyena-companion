@@ -70,6 +70,25 @@ CPU_COMPUTE_MB = 14.0
 CHILD_OVERHEAD_MB = 100.0
 
 
+def _sequence_state_mb(n_tokens: int, kv_type: str) -> float:
+    """The attention KV cache for `n_tokens` plus the recurrent state, in MB."""
+    kv_scale = {"f16": 1.0, "q8_0": 0.53, "q4_0": 0.28}.get(kv_type, 1.0)
+    return round(KV_MB_PER_1K_CTX_F16 * n_tokens / 1024 * kv_scale + RECURRENT_STATE_MB, 1)
+
+
+def snapshot_bound_mb(n_ctx: int, kv_type: str = "f16") -> float:
+    """Upper bound on one prefix-cache snapshot before any has been measured.
+
+    A snapshot is one sequence's state (llama_state_seq_get_size_ext): the recurrent
+    state plus the attention KV cache of the prefix's tokens. The parent cannot count
+    the prefix's tokens before the load (it never imports the runtime, and the GGUF's
+    own chat template renders the prompt), but a prefix always fits in the context, so
+    n_ctx bounds it. For Qwen3.5-0.8B at n_ctx 2048 (f16): 20 + 24 = 44 MB, against
+    27.4e6 bytes (26.1 MB) measured for its 582-token prefix. A snapshot larger than the
+    bound the child was given is refused there (prefix_cache, outcome `oversized`)."""
+    return _sequence_state_mb(n_ctx, kv_type)
+
+
 def expected_working_set(
     model_bytes: int,
     n_ctx: int,
@@ -80,11 +99,11 @@ def expected_working_set(
 ) -> WorkingSet:
     """Estimate for Qwen3.5-0.8B-class models; conservative for the others (the
     compute buffer dominates, and it scales with the micro-batch, not the model).
-    `prefix_cache_mb` is the snapshot store's allowance (runner.prefix_reserve_mb)."""
-    kv_scale = {"f16": 1.0, "q8_0": 0.53, "q4_0": 0.28}.get(kv_type, 1.0)
+    `prefix_cache_mb` is the snapshot store's allowance (runner.prefix_snapshot_budget:
+    the store's cap x the bound or the measured size of one snapshot)."""
     return WorkingSet(
         weights_mb=round(model_bytes / MB, 1),
-        kv_mb=round(KV_MB_PER_1K_CTX_F16 * n_ctx / 1024 * kv_scale + RECURRENT_STATE_MB, 1),
+        kv_mb=_sequence_state_mb(n_ctx, kv_type),
         compute_mb=round(COMPUTE_MB_PER_UBATCH_TOKEN * n_ubatch + CPU_COMPUTE_MB, 1),
         overhead_mb=CHILD_OVERHEAD_MB,
         prefix_cache_mb=round(prefix_cache_mb, 1),

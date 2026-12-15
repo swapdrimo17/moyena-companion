@@ -714,8 +714,9 @@ def render_markdown(comparison: dict[str, Any]) -> str:
         "latency, worst trial.",
         '- Prefix cache (`--prefix-cache state`, labelled "prefix cache"): hit rate over '
         "the turns it ran on, restore time, the snapshot store's total MB, failures "
-        "(mismatch, restore failed, or generate() evaluating the whole prompt anyway; each "
-        "ran in full), and prompt tokens evaluated per turn against the whole prompt (equal "
+        "(mismatch, restore failed, a snapshot larger than admission counted, or generate() "
+        "evaluating the whole prompt anyway; each ran in full), and prompt tokens "
+        "evaluated per turn against the whole prompt (equal "
         "without the cache); worked out from the raw turns when the results have them. "
         "A failed verify turn (the cached path against a clean context split at the same "
         "prefix boundary, which must match exactly) is flagged in Notes. How far a one-pass "

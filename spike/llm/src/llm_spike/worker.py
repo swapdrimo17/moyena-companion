@@ -195,10 +195,14 @@ class LlamaEngine:
     def eval(self, ids: Sequence[int]) -> None:
         self.llm.eval(list(ids))
 
+    def state_size(self) -> int:
+        """Bytes the sequence's state takes now (nothing is copied)."""
+        return int(self.ll.llama_state_seq_get_size_ext(self.ctx, self.SEQ, self.FLAGS))
+
     def save(self) -> ctypes.Array[ctypes.c_uint8]:
         """The state in one c_uint8 buffer, which is kept as the snapshot itself: no
         second copy (about 27 MB for a 582-token Qwen3.5-0.8B prefix) is made or left."""
-        size = int(self.ll.llama_state_seq_get_size_ext(self.ctx, self.SEQ, self.FLAGS))
+        size = self.state_size()
         if size <= 0:
             raise RuntimeError("the runtime reports an empty state")
         buf = (ctypes.c_uint8 * size)()
@@ -304,6 +308,17 @@ def warm_up(
     }
 
 
+def snapshot_limit(options: dict[str, Any]) -> int | None:
+    """The per-snapshot size admission counted (`prefix_snapshot_limit_bytes`, set by the
+    runner), or None when the options carry none."""
+    value = options.get("prefix_snapshot_limit_bytes")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise BackendError("bad_option", "prefix_snapshot_limit_bytes must be a positive int")
+    return value
+
+
 def prefix_status(mode: str, reason: str, cache: PrefixCache | None) -> dict[str, Any]:
     """The load info's prefix-cache entry."""
     return {
@@ -311,6 +326,7 @@ def prefix_status(mode: str, reason: str, cache: PrefixCache | None) -> dict[str
         "enabled": cache is not None,
         "reason": reason,
         "max_snapshots": cache.store.cap if cache is not None else None,
+        "snapshot_limit_bytes": cache.limit_bytes if cache is not None else None,
         "pinned_version": prefix_cache.PINNED_VERSION,
     }
 
@@ -374,12 +390,17 @@ class LlamaBackend:
             "has_chat_template": "tokenizer.chat_template" in meta,
             "thinking": thinking,
             "prefix_cache": self._install_prefix_cache(
-                mode, llama_cpp, warm=_warm_requests(options)
+                mode, llama_cpp, warm=_warm_requests(options), limit_bytes=snapshot_limit(options)
             ),
         }
 
     def _install_prefix_cache(
-        self, mode: str, llama_cpp: Any, *, warm: list[dict[str, Any]] | None = None
+        self,
+        mode: str,
+        llama_cpp: Any,
+        *,
+        warm: list[dict[str, Any]] | None = None,
+        limit_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Set up the prefix cache (`state`): check support, find the end-of-turn markers
         (a scan of the vocabulary) and, with `warm`, snapshot those requests' prefixes
@@ -404,7 +425,7 @@ class LlamaBackend:
             if not self.end_markers:
                 reason = "no end-of-turn token text found"
         if not reason:
-            self.cache = PrefixCache(LlamaEngine(self.llm, llama_cpp))
+            self.cache = PrefixCache(LlamaEngine(self.llm, llama_cpp), limit_bytes=limit_bytes)
         warmed = None
         if self.cache is not None and warm is not None:
             warmed = warm_up(self.cache, warm, self._prompt_ids)
@@ -797,7 +818,8 @@ class AppleBackend:
 # --- Fake (tests and plumbing checks; no model) ----------------------------------
 
 FAKE_SCRIPTS = ("good", "leak", "invent", "ungrounded", "garbage")
-FAKE_PREFIX_FAULTS = ("", "restore_short", "restore_raises", "save_raises", "leak")
+FAKE_PREFIX_FAULTS = ("", "restore_short", "restore_raises", "save_raises", "leak", "oversized")
+FAKE_OVERSIZED_BYTES = 1 << 40  # what the oversized fault reports as the state's size
 FAKE_END = "<|im_end|>"
 
 
@@ -817,8 +839,9 @@ class FakeEngine:
     """A stand-in model context for the prefix cache. `memory` is what the model has seen
     (cleared by reset, replaced by restore), `input_ids` the runtime's record of it (as
     Llama.input_ids[:n_tokens]); `calls` logs every operation. `fault` injects a failure:
-    restore_short (reads one byte less), restore_raises, save_raises, or leak (reset and
-    restore keep what the model had seen: stale state survives)."""
+    restore_short (reads one byte less), restore_raises, save_raises, leak (reset and
+    restore keep what the model had seen: stale state survives), or oversized (the state
+    reports FAKE_OVERSIZED_BYTES, more than any snapshot limit)."""
 
     def __init__(self, fault: str = "") -> None:
         if fault not in FAKE_PREFIX_FAULTS:
@@ -840,6 +863,11 @@ class FakeEngine:
         self.calls.append(f"eval:{len(ids)}")
         self.memory += list(ids)
         self.input_ids += list(ids)
+
+    def state_size(self) -> int:
+        if self.fault == "oversized":
+            return FAKE_OVERSIZED_BYTES
+        return 4 * len(self.memory)  # save() stores each id as 4 bytes
 
     def save(self) -> bytes:
         self.calls.append(f"save:{len(self.memory)}")
@@ -917,7 +945,8 @@ class FakeBackend:
         if mode not in prefix_cache.MODES:
             raise BackendError("bad_option", f"prefix_cache must be one of {prefix_cache.MODES}")
         engine = FakeEngine(str(options.get("fake_prefix_fault") or ""))
-        self.cache = PrefixCache(engine) if mode == "state" else None
+        limit = snapshot_limit(options)
+        self.cache = PrefixCache(engine, limit_bytes=limit) if mode == "state" else None
         status = prefix_status(mode, "", self.cache)
         if self.cache is not None:
             t0 = time.monotonic()

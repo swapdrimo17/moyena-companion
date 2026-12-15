@@ -23,6 +23,9 @@ The safety rules, all enforced here:
   conversation stays in it (the worker does this once the turn's result is sent; every
   prepare() resets first too).
 - At most MAX_SNAPSHOTS snapshots are kept (least recently used dropped first).
+- No snapshot is larger than the per-snapshot size admission counted (`limit_bytes`, from
+  the runner): the state's size is read before it is copied, and a larger one is never
+  copied or kept (`oversized`: reset and evaluate in full; that prefix is not tried again).
 
 The model runtime is behind the `Engine` protocol: worker.LlamaEngine for llama.cpp
 (llama-cpp-python 0.3.38 only, since it sets private `Llama` attributes) and a fake one for
@@ -47,7 +50,7 @@ if TYPE_CHECKING:
     Blob: TypeAlias = bytes | bytearray | ctypes.Array[ctypes.c_uint8]
 
 MODES = ("off", "state")
-OUTCOMES = ("hit", "miss_first", "mismatch", "restore_failed", "off")
+OUTCOMES = ("hit", "miss_first", "mismatch", "restore_failed", "oversized", "off")
 # The restore writes Llama.input_ids and Llama.n_tokens, which are not public API: only
 # the version this was verified on is trusted.
 PINNED_VERSION = "0.3.38"
@@ -71,9 +74,11 @@ REQUIRED_ATTRIBUTES = (
 )
 # Two key orders x two contracts.
 MAX_SNAPSHOTS = 4
-# Admission's allowance per snapshot before one has been measured (27.4 MB measured for a
-# 582-token Qwen3.5-0.8B prefix: about 19.3 MiB recurrent state + 12 KiB per token).
-SNAPSHOT_RESERVE_MB = 64.0
+# Admission counts MAX_SNAPSHOTS x one snapshot's size: before the load an upper bound
+# from the model's figures and n_ctx (lifecycle.snapshot_bound_mb, 44 MB for Qwen3.5-0.8B
+# at n_ctx 2048), and the measured size once every prefix of the run has been taken
+# (27.4e6 bytes for the 582-token Qwen3.5-0.8B prefix: about 19.3 MiB of recurrent state
+# + 12 KiB per token). The child refuses any snapshot larger than that size.
 # The restored path against a clean context split at the same prefix boundary: the same
 # micro-batches run the same kernels, so the logits must match exactly (measured: 0.0 on
 # 60 of 60 prompts on the target Mac).
@@ -107,11 +112,23 @@ def unsupported_reason(version: str, low_level: Any, llm: Any) -> str:
     return ""
 
 
-def reserve_mb(snapshot_bytes: int | None, cap: int = MAX_SNAPSHOTS) -> float:
-    """Memory the snapshot store may hold: `cap` x the largest measured snapshot, or
-    SNAPSHOT_RESERVE_MB per snapshot before one has been measured."""
-    per = snapshot_bytes / MB if snapshot_bytes else SNAPSHOT_RESERVE_MB
-    return round(cap * per, 1)
+def reserve_mb(snapshot_bytes: int, cap: int = MAX_SNAPSHOTS) -> float:
+    """Memory the snapshot store may hold, in MB: `cap` snapshots of at most
+    `snapshot_bytes` each (the child refuses a larger one, so this is a hard bound)."""
+    if snapshot_bytes <= 0:
+        raise ValueError("snapshot_bytes must be positive")
+    return round(cap * snapshot_bytes / MB, 1)
+
+
+class SnapshotTooLargeError(Exception):
+    """A prefix's state is larger than the per-snapshot size admission counted."""
+
+    def __init__(self, size: int, limit: int) -> None:
+        super().__init__(
+            f"snapshot of {size} bytes exceeds the {limit} bytes admission counted per snapshot"
+        )
+        self.size = size
+        self.limit = limit
 
 
 def prefix_end(prompt: str, system: str, end_markers: Sequence[str]) -> int | None:
@@ -139,6 +156,7 @@ class Engine(Protocol):
 
     def reset(self) -> None: ...
     def eval(self, ids: Sequence[int]) -> None: ...
+    def state_size(self) -> int: ...  # bytes a save() now would copy, read without copying
     def save(self) -> Blob: ...
     def restore(self, blob: Blob) -> int: ...  # bytes the runtime read
     def set_prefix(self, ids: Sequence[int]) -> None: ...  # the runtime's own token record
@@ -216,15 +234,26 @@ def _detail(exc: BaseException) -> str:
 class PrefixCache:
     """Prepares the context before each turn and resets it after."""
 
-    def __init__(self, engine: Engine, cap: int = MAX_SNAPSHOTS) -> None:
+    def __init__(
+        self, engine: Engine, cap: int = MAX_SNAPSHOTS, limit_bytes: int | None = None
+    ) -> None:
+        if limit_bytes is not None and limit_bytes <= 0:
+            raise ValueError("limit_bytes must be positive")
         self.engine = engine
         self.store = SnapshotStore(cap)
+        # Largest snapshot admission counted (None: no limit, tests and plumbing only).
+        self.limit_bytes = limit_bytes
+        # Prefixes refused as too large, with their size: not evaluated again.
+        self.oversized: dict[tuple[int, ...], int] = {}
 
-    def _info(self, outcome: str, full: Sequence[int], prefix: Sequence[int]) -> dict[str, Any]:
+    def _info(
+        self, outcome: str, full: Sequence[int], prefix: Sequence[int], label: str = ""
+    ) -> dict[str, Any]:
         n_prefix = len(prefix)
         cached = outcome in ("hit", "miss_first")
         return {
             "outcome": outcome,
+            "label": label,
             "prefix_tokens": n_prefix,
             "prompt_tokens": len(full),
             # Evaluated by generate() itself: the suffix when the prefix is in the context.
@@ -241,6 +270,7 @@ class PrefixCache:
         info["store_snapshots"] = len(self.store)
         info["store_bytes"] = self.store.total_bytes
         info["evictions"] = self.store.evictions
+        info["snapshot_limit_bytes"] = self.limit_bytes
         return info
 
     def _full(self, info: dict[str, Any], outcome: str, reason: str) -> dict[str, Any]:
@@ -267,13 +297,13 @@ class PrefixCache:
         self.engine.set_prefix(snap.ids)
         return ""
 
-    def prepare(
+    def prepare(  # noqa: PLR0911 - one return per outcome
         self, full: Sequence[int], prefix: Sequence[int], label: str = ""
     ) -> dict[str, Any]:
         """Before a turn whose full prompt is `full` and whose system turn is `prefix`
         (tokenised on its own). Leaves the context holding exactly the prefix (`hit`,
         `miss_first`) or reset (every other outcome)."""
-        info = self._info("hit", full, prefix)
+        info = self._info("hit", full, prefix, label)
         n_prefix = len(prefix)
         if n_prefix == 0:
             return self._full(info, "mismatch", "system turn end not found")
@@ -286,22 +316,41 @@ class PrefixCache:
                 return self._take(info, prefix, label, t0)
             problem = self.restore(snap)
         except Exception as exc:  # never let the cache fail the turn
+            if isinstance(exc, SnapshotTooLargeError):  # not copied, not kept
+                info["oversized_bytes"] = exc.size
+                return self._full(info, "oversized", str(exc))
             return self._full(info, "restore_failed", _detail(exc))
         if problem:
             return self._full(info, "restore_failed", problem)
         info.update(restore_ms=_ms(t0), snapshot_bytes=snap.size)
         return self._status(info)
 
+    def _check_size(self, key: tuple[int, ...], size: int) -> None:
+        """Refuse a state larger than admission counted: reset (the context holds the
+        prefix) and remember the prefix, so later turns don't evaluate it again."""
+        if self.limit_bytes is not None and size > self.limit_bytes:
+            self.oversized[key] = size
+            with contextlib.suppress(Exception):
+                self.engine.reset()
+            raise SnapshotTooLargeError(size, self.limit_bytes)
+
     def _snapshot(self, prefix: Sequence[int], label: str) -> Snapshot | None:
         """Snapshot `prefix`, only ever from a freshly reset context holding just the
-        prefix (which it then holds). None if the runtime gave an empty state."""
-        self.store.make_room()  # the dropped snapshot's memory goes before the new one's
+        prefix (which it then holds). None if the runtime gave an empty state. Raises
+        SnapshotTooLargeError (context reset, nothing copied or kept) for a state larger
+        than `limit_bytes`."""
+        key = tuple(prefix)
+        if key in self.oversized:
+            raise SnapshotTooLargeError(self.oversized[key], self.limit_bytes or 0)
         self.engine.reset()
         self.engine.eval(prefix)
+        self._check_size(key, self.engine.state_size())  # before anything is copied
+        self.store.make_room()  # the dropped snapshot's memory goes before the new one's
         blob = self.engine.save()
         if not len(blob):
             return None
-        snap = Snapshot(tuple(prefix), blob, label)
+        self._check_size(key, len(blob))  # the copy itself, should the runtime differ
+        snap = Snapshot(key, blob, label)
         self.store.add(snap)
         return snap
 
@@ -329,6 +378,8 @@ class PrefixCache:
                 out.update(outcome="failed", reason="snapshot: empty state")
             else:
                 out.update(snapshot_ms=_ms(t0), snapshot_bytes=snap.size)
+        except SnapshotTooLargeError as exc:  # not kept; its turns run in full
+            out.update(outcome="oversized", reason=str(exc), oversized_bytes=exc.size)
         except Exception as exc:  # a failed warm-up leaves the lazy path
             out.update(outcome="failed", reason=_detail(exc))
         finally:

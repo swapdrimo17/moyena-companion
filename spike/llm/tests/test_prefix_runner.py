@@ -4,14 +4,22 @@ figures."""
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from llm_spike import runner
+from llm_spike import prefix_cache, runner, sysmem
 from llm_spike.compare import compare, load_run, render_markdown, run_label
-from llm_spike.lifecycle import WorkingSet, expected_working_set
+from llm_spike.lifecycle import (
+    MB,
+    AdmissionPolicy,
+    WorkingSet,
+    admit,
+    expected_working_set,
+    snapshot_bound_mb,
+)
 from llm_spike.summary import prefix_cache_stats, summarise
 from llm_spike.summary import render_markdown as summary_md
 
@@ -75,29 +83,137 @@ def test_flags() -> None:
 # --- admission ------------------------------------------------------------------------
 
 
+ORDERS = ("expression_first", "text_first")
+QWEN_08B_BYTES = 527_503_328  # models.toml, qwen3.5-0.8b-q4km
+MEASURED_BYTES = 27_400_000  # llama_state_seq_get_size_ext, 582-token 0.8B prefix
+ALL_LABELS = frozenset(f"{c}/{o}" for c in ("chat", "proactive") for o in ORDERS)
+
+
+def calm(free_pct: float) -> dict[str, Any]:
+    """An 8 GB Mac at normal pressure with `free_pct` free and no swap in use yet."""
+    return {
+        "pressure_level": "normal",
+        "ram_mb": 8192.0,
+        "free_pct": free_pct,
+        "swap_total_mb": 0.0,
+        "swap_used_mb": 0.0,
+    }
+
+
+def warm_info(sizes: dict[str, int], outcome: str = "snapshot") -> dict[str, Any]:
+    entries = [{"label": k, "outcome": outcome, "snapshot_bytes": v} for k, v in sizes.items()]
+    return {"prefix_cache": {"warm": {"entries": entries}}}
+
+
 def test_the_snapshot_store_counts_in_the_working_set() -> None:
     base = expected_working_set(516_000_000, 2048, 128)
-    with_cache = expected_working_set(516_000_000, 2048, 128, prefix_cache_mb=256.0)
-    assert with_cache.total_mb == pytest.approx(base.total_mb + 256.0)
-    assert with_cache.to_dict()["prefix_cache_mb"] == 256.0
+    with_cache = expected_working_set(516_000_000, 2048, 128, prefix_cache_mb=176.0)
+    assert with_cache.total_mb == pytest.approx(base.total_mb + 176.0)
+    assert with_cache.to_dict()["prefix_cache_mb"] == 176.0
     assert WorkingSet(1.0, 2.0, 3.0, 4.0).total_mb == 10.0  # older callers unchanged
 
 
-def test_reserve_from_the_largest_measured_snapshot() -> None:
-    assert runner.prefix_reserve_mb("off", []) == 0.0
-    assert runner.prefix_reserve_mb("state", []) == 256.0  # 4 x 64 MB before a measurement
+def test_the_bound_before_load_comes_from_the_model_figures_and_n_ctx() -> None:
+    # 20 MB recurrent state + 12 MB of attention KV per 1k tokens, for at most n_ctx tokens.
+    assert snapshot_bound_mb(2048) == 44.0
+    assert snapshot_bound_mb(1024) == 32.0
+    assert snapshot_bound_mb(2048, "q8_0") < snapshot_bound_mb(2048)
+    # One sequence never holds more than the context: the working set's own KV figure.
+    assert snapshot_bound_mb(2048) == expected_working_set(QWEN_08B_BYTES, 2048, 128).kv_mb
+    assert runner.snapshot_estimate_bytes(2048, "f16") == 44 * MB
+    assert snapshot_bound_mb(2048) * MB > MEASURED_BYTES  # an upper bound of the real one
+
+
+def test_the_reserve_scales_with_the_measured_snapshot() -> None:
+    estimate = runner.snapshot_estimate_bytes(2048, "f16")
+    off = runner.prefix_snapshot_budget("off", estimate, ALL_LABELS)
+    assert off["reserve_mb"] == 0.0 and off["per_snapshot_bytes"] is None
+    before = runner.prefix_snapshot_budget("state", estimate, ALL_LABELS)
+    assert before["source"] == "estimate" and before["per_snapshot_bytes"] == estimate
+    assert before["reserve_mb"] == 176.0  # 4 x 44 MB (was 4 x 64 MB = 256 MB)
+    # Measured for every prefix the run sends (the warm-up at load): the real size.
+    info = warm_info(dict.fromkeys(ALL_LABELS, MEASURED_BYTES))
+    after = runner.prefix_snapshot_budget("state", estimate, ALL_LABELS, info)
+    assert after["source"] == "measured" and after["per_snapshot_bytes"] == MEASURED_BYTES
+    assert after["reserve_mb"] == pytest.approx(104.5, abs=0.1)
+    double = warm_info(dict.fromkeys(ALL_LABELS, 2 * MEASURED_BYTES))
+    assert runner.prefix_snapshot_budget("state", estimate, ALL_LABELS, double)[
+        "reserve_mb"
+    ] == pytest.approx(209.0, abs=0.1)
+    # The largest one counts for all four.
+    mixed = warm_info({**dict.fromkeys(ALL_LABELS, MEASURED_BYTES), "chat/text_first": 30 * MB})
+    assert (
+        runner.prefix_snapshot_budget("state", estimate, ALL_LABELS, mixed)["reserve_mb"] == 120.0
+    )
+
+
+def test_the_estimate_stays_until_every_prefix_is_measured() -> None:
+    estimate = runner.snapshot_estimate_bytes(2048, "f16")
+    one = warm_info({"chat/expression_first": MEASURED_BYTES})
+    partial = runner.prefix_snapshot_budget("state", estimate, ALL_LABELS, one)
+    assert partial["source"] == "estimate" and partial["reserve_mb"] == 176.0
+    refused = warm_info(dict.fromkeys(ALL_LABELS, MEASURED_BYTES), outcome="oversized")
+    assert (
+        runner.prefix_snapshot_budget("state", estimate, ALL_LABELS, refused)["source"]
+        == "estimate"
+    )  # a refused snapshot is not a measurement
+    # The lazy path: turns measure them too.
     turns: list[dict[str, Any]] = [
-        {"prefix_cache": {"outcome": "miss_first", "snapshot_bytes": 10 * 1024 * 1024}},
-        {"prefix_cache": {"outcome": "hit", "snapshot_bytes": 30 * 1024 * 1024}},
-        {"prefix_cache": {"outcome": "mismatch", "snapshot_bytes": None}},
+        {"prefix_cache": {"outcome": "miss_first", "label": label, "snapshot_bytes": 10 * MB}}
+        for label in sorted(ALL_LABELS)
+    ]
+    turns += [
+        {"prefix_cache": {"outcome": "hit", "label": "chat/text_first", "snapshot_bytes": 30 * MB}},
+        {"prefix_cache": {"outcome": "mismatch", "label": "x/y", "snapshot_bytes": None}},
         {"outcome": "crash"},
     ]
-    assert runner.prefix_reserve_mb("state", turns) == 120.0
+    lazy = runner.prefix_snapshot_budget("state", estimate, ALL_LABELS, {}, turns)
+    assert lazy["source"] == "measured" and lazy["reserve_mb"] == 120.0
+
+
+def test_the_labels_include_the_trials_prompt() -> None:
+    args = runner.parse_args(["--limit", "1", "--splits", "dev"])
+    items, _ = runner.build_items(args)
+    assert runner.prefix_labels(items, list(ORDERS)) == ALL_LABELS
+    events = [i for i in items if i.event is not None]
+    assert runner.prefix_labels(events, ["text_first"]) == {
+        "proactive/text_first",
+        "chat/expression_first",  # the cancellation and kill trials
+    }
+
+
+def test_admission_still_refuses_a_load_that_does_not_fit() -> None:
+    policy = AdmissionPolicy()
+    # The safeguards themselves are unchanged.
+    assert policy.load_cost_factor == 1.7 and policy.min_free_pct_after == 25.0
+    assert policy.require_normal is True
+    estimate = runner.snapshot_estimate_bytes(2048, "f16")
+    budget = runner.prefix_snapshot_budget("state", estimate, ALL_LABELS)
+    ws = expected_working_set(QWEN_08B_BYTES, 2048, 128, prefix_cache_mb=budget["reserve_mb"])
+    base = expected_working_set(QWEN_08B_BYTES, 2048, 128)
+    # The reserve is part of the working set, so it is multiplied by 1.7 too.
+    assert admit(calm(90), ws).required_mb == pytest.approx(1.7 * ws.total_mb, abs=0.1)
+    needed = 25.0 + 100 * 1.7 * ws.total_mb / 8192
+    old_needed = 25.0 + 100 * 1.7 * (base.total_mb + 256.0) / 8192
+    assert needed == pytest.approx(45.0, abs=0.1) and old_needed == pytest.approx(46.6, abs=0.1)
+    assert admit(calm(round(needed + 0.2, 1)), ws).admit
+    short = admit(calm(round(needed - 0.2, 1)), ws)
+    assert not short.admit and "free memory would drop" in short.reasons[0]
+    assert not admit(calm(30), ws).admit  # genuinely short
+    assert not admit({**calm(90), "pressure_level": "warn"}, ws).admit  # pressure first
+    assert not admit({**calm(90), "pressure_level": None}, ws).admit
+    # Even with every snapshot measured, the floor holds: less reserve, same rule.
+    measured = runner.prefix_snapshot_budget(
+        "state", estimate, ALL_LABELS, warm_info(dict.fromkeys(ALL_LABELS, MEASURED_BYTES))
+    )
+    ws_after = replace(ws, prefix_cache_mb=measured["reserve_mb"])
+    needed_after = 25.0 + 100 * 1.7 * ws_after.total_mb / 8192
+    assert needed_after == pytest.approx(43.5, abs=0.1)
+    assert not admit(calm(round(needed_after - 0.2, 1)), ws_after).admit
+    assert admit(calm(round(needed_after + 0.2, 1)), ws_after).admit
 
 
 # --- end to end -----------------------------------------------------------------------
-
-ORDERS = ("expression_first", "text_first")
 
 
 def test_without_warm_up_the_first_turn_of_each_prompt_takes_the_snapshot(
@@ -431,3 +547,68 @@ def test_compare_labels_and_columns(tmp_path: Path) -> None:
     assert "| Prefix hit rate | Restore p50 / max ms | Snapshots MB | Prefix failures |" in md
     assert "| Prefix setup s / load s without it | Prefix hit rate |" in md
     assert "| 0.5 / 2.5 | 0.667 | 8 / 8 | 27.4 | 0 | 300 / 700 |" in md
+
+
+# --- the snapshot size admission counted, end to end -----------------------------------
+
+
+def test_the_child_gets_the_admitted_snapshot_size(tmp_path: Path) -> None:
+    data = run(tmp_path, "--prefix-cache", "state")
+    estimate = runner.snapshot_estimate_bytes(2048, "f16")
+    at_admission = data["admission"]["prefix_cache_budget"]
+    assert at_admission["source"] == "estimate" and at_admission["per_snapshot_bytes"] == estimate
+    assert data["load"]["info"]["prefix_cache"]["snapshot_limit_bytes"] == estimate
+    after = data["prefix_cache_budget"]["after_load"]
+    sizes = [e["snapshot_bytes"] for e in data["load"]["info"]["prefix_cache"]["warm"]["entries"]]
+    assert after["source"] == "measured" and after["per_snapshot_bytes"] == max(sizes)
+    assert after["reserve_mb"] == prefix_cache.reserve_mb(max(sizes))
+    assert data["prefix_cache_oversized"] == []
+    assert data["summary"]["prefix_cache"]["oversized"] == 0
+
+
+def test_an_oversized_snapshot_is_refused_and_the_run_goes_on(tmp_path: Path) -> None:
+    data = run(tmp_path, "--prefix-cache", "state", "--fake-prefix-fault", "oversized")
+    status = data["load"]["info"]["prefix_cache"]
+    assert {e["outcome"] for e in status["warm"]["entries"]} == {"oversized"}
+    assert status["warm"]["snapshots"] == 0
+    turns = data["turns"]
+    assert all(t["outcome"] == "done" for t in turns)  # every turn ran, in full
+    assert {t["prefix_cache"]["outcome"] for t in turns} == {"oversized"}
+    assert all(t["prefix_cache"]["store_bytes"] == 0 for t in turns)  # nothing kept
+    assert all(
+        t["prefix_cache"]["prompt_tokens_evaluated"] == t["prefix_cache"]["prompt_tokens"]
+        for t in turns
+    )
+    assert data["prefix_cache_oversized"] == sorted(ALL_LABELS)
+    # A refused snapshot is no measurement: the reserve stays at the bound.
+    assert data["prefix_cache_budget"]["after_load"]["source"] == "estimate"
+    s = data["summary"]["prefix_cache"]
+    assert s["oversized"] == len(turns) and s["failures"] == len(turns)
+    assert s["outcomes"] == {"oversized": len(turns)}
+    assert "admission counted per snapshot (refused, never kept)" in data["_summary_md"]
+    assert all(c["outcome"] == "cancelled" for c in data["cancellation"])
+
+
+def test_a_restarted_child_gets_the_measured_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sysmem, "snapshot", lambda: calm(60))
+    monkeypatch.setattr(runner, "RESTART_SETTLE_S", 0.0)
+    limits: list[Any] = []
+    start = runner._start_child
+
+    def spy(provider: str, options: dict[str, Any], *a: Any, **k: Any) -> Any:
+        limits.append(options.get("prefix_snapshot_limit_bytes"))
+        return start(provider, options, *a, **k)
+
+    monkeypatch.setattr(runner, "_start_child", spy)
+    data = run(tmp_path, "--prefix-cache", "state", "--fake-crash-every", "3")
+    restarts = [a for a in data["admissions"] if a["when"].startswith("restart")]
+    assert restarts and all(a["admit"] for a in restarts)
+    assert all("working_set" in a for a in restarts)
+    measured = data["prefix_cache_budget"]["after_load"]["per_snapshot_bytes"]
+    assert limits[0] == runner.snapshot_estimate_bytes(2048, "f16")
+    assert limits[1:] == [measured] * len(restarts)
+    # The run's own prefixes fit the measured size: nothing refused after a restart.
+    outcomes = {t["prefix_cache"]["outcome"] for t in data["turns"] if "prefix_cache" in t}
+    assert "oversized" not in outcomes and "hit" in outcomes

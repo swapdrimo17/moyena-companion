@@ -38,6 +38,7 @@ from llm_spike.lifecycle import (
     WorkingSet,
     admit,
     expected_working_set,
+    snapshot_bound_mb,
     unload_or_kill,
 )
 from llm_spike.manifest import DEFAULT_MANIFEST, ManifestError, ModelEntry, load_manifest
@@ -483,7 +484,7 @@ def _cancel_trials(
     """Stop flag after `after_tokens` streamed pieces or `after_s` past the first, whichever
     comes first; then time until the child confirms."""
     trials = []
-    request = {**build_request(prompt, "expression_first", schema=None), "suppress_eos": True}
+    request = {**build_request(prompt, TRIAL_ORDER, schema=None), "suppress_eos": True}
     for _ in range(n):
         sampler.phase = "cancel"
         child.stop.clear()
@@ -533,7 +534,7 @@ def _kill_trial(
     """SIGKILL mid-generation; how fast it goes, and how memory comes back right after,
     2 s after and after a settle period."""
     sampler.phase = "kill"
-    request = {**build_request(prompt, "expression_first", schema=None), "suppress_eos": True}
+    request = {**build_request(prompt, TRIAL_ORDER, schema=None), "suppress_eos": True}
     child.stop.clear()
     child.send({"op": "generate", "request": {**request, "max_tokens": 512}})
     t_first = None
@@ -893,19 +894,99 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:  # noqa: PLR0915 -
 VERIFY_TIMEOUT_FACTOR = 3  # a verify run generates the reply twice more
 
 
-def prefix_reserve_mb(mode: str, turns: list[dict[str, Any]]) -> float:
-    """Admission's allowance for the snapshot store: none when the cache is off, else the
-    store's cap x the largest snapshot measured in `turns` (a conservative figure per
-    snapshot before the first is measured)."""
+# The cancellation and kill trials send a chat request in this order (one more prefix).
+TRIAL_ORDER = "expression_first"
+
+
+def snapshot_estimate_bytes(n_ctx: int, kv_type: str) -> int:
+    """One snapshot's upper bound before the load (lifecycle.snapshot_bound_mb), in bytes."""
+    return int(snapshot_bound_mb(n_ctx, kv_type) * sysmem.MB)
+
+
+def prefix_labels(items: list[WorkItem], orders: list[str]) -> frozenset[str]:
+    """Every system turn ("contract/order", as the child labels its snapshots) the run
+    sends: each order for chat and for events, and the trials' chat prompt."""
+    labels = {f"{r['contract']}/{r['order']}" for r in prefix_warm_requests(items, orders)}
+    return frozenset({*labels, f"chat/{TRIAL_ORDER}"})
+
+
+def measured_snapshots(load_info: Any, turns: list[dict[str, Any]]) -> dict[str, int]:
+    """Bytes of each snapshot the child took, by label: from the warm-up at load and from
+    the turns (a hit or the turn that took it)."""
+    sizes: dict[str, int] = {}
+
+    def add(label: Any, size: Any) -> None:
+        if isinstance(label, str) and label and isinstance(size, int) and size > 0:
+            sizes[label] = max(size, sizes.get(label, 0))
+
+    cache = load_info.get("prefix_cache") if isinstance(load_info, dict) else None
+    warm = cache.get("warm") if isinstance(cache, dict) else None
+    entries = warm.get("entries") if isinstance(warm, dict) else None
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, dict) and entry.get("outcome") in ("snapshot", "present"):
+            add(entry.get("label"), entry.get("snapshot_bytes"))
+    for turn in turns:
+        info = turn.get("prefix_cache")
+        if isinstance(info, dict) and info.get("outcome") in ("hit", "miss_first"):
+            add(info.get("label"), info.get("snapshot_bytes"))
+    return sizes
+
+
+def prefix_snapshot_budget(
+    mode: str,
+    estimate_bytes: int,
+    labels: frozenset[str],
+    load_info: Any = None,
+    turns: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """What admission counts for the snapshot store, and the per-snapshot limit the child
+    enforces (it refuses a larger snapshot), so the two always agree.
+
+    Per snapshot: `estimate_bytes` (the bound from the model's figures and n_ctx) until
+    every prefix in `labels` has been measured (the warm-up at load takes them all), then
+    the largest measured size. The store: prefix_cache.MAX_SNAPSHOTS of those."""
     if mode != "state":
-        return 0.0
-    sizes = [
-        cache.get("snapshot_bytes")
-        for turn in turns
-        if isinstance(cache := turn.get("prefix_cache"), dict)
-    ]
-    measured = max((s for s in sizes if isinstance(s, int) and s > 0), default=None)
-    return prefix_cache.reserve_mb(measured)
+        return {"mode": mode, "per_snapshot_bytes": None, "source": None, "reserve_mb": 0.0}
+    measured = measured_snapshots(load_info, turns or [])
+    if labels and labels <= measured.keys():
+        per, source = max(measured.values()), "measured"
+    else:
+        per, source = estimate_bytes, "estimate"
+    return {
+        "mode": mode,
+        "per_snapshot_bytes": per,
+        "source": source,
+        "max_snapshots": prefix_cache.MAX_SNAPSHOTS,
+        "reserve_mb": prefix_cache.reserve_mb(per),
+        "estimate_bytes": estimate_bytes,
+        "measured_bytes": dict(sorted(measured.items())),
+    }
+
+
+def _budget_line(at_admission: dict[str, Any], after_load: dict[str, Any]) -> str:
+    def per(budget: dict[str, Any]) -> str:
+        return (
+            f"{budget['max_snapshots']} x {budget['per_snapshot_bytes'] / sysmem.MB:.1f} MB "
+            f"({budget['source']}) = {budget['reserve_mb']:.1f} MB"
+        )
+
+    return f"Prefix snapshots: admission counted {per(at_admission)}; after load {per(after_load)}"
+
+
+def _oversized(load_info: Any, turns: list[dict[str, Any]]) -> list[str]:
+    """Labels of prefixes the child refused as larger than the admitted snapshot size."""
+    found: list[str] = []
+    cache = load_info.get("prefix_cache") if isinstance(load_info, dict) else None
+    warm = cache.get("warm") if isinstance(cache, dict) else None
+    entries = warm.get("entries") if isinstance(warm, dict) else None
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, dict) and entry.get("outcome") == "oversized":
+            found.append(str(entry.get("label") or "?"))
+    for turn in turns:
+        info = turn.get("prefix_cache")
+        if isinstance(info, dict) and info.get("outcome") == "oversized":
+            found.append(str(info.get("label") or "?"))
+    return sorted(set(found))
 
 
 def _prefix_verify(
@@ -1290,13 +1371,16 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         return 3
 
     baseline = sysmem.snapshot()
+    snapshot_estimate = snapshot_estimate_bytes(args.n_ctx, args.kv_type)
+    labels = prefix_labels(items, orders)
+    budget = prefix_snapshot_budget(args.prefix_cache, snapshot_estimate, labels)
     if args.provider == "llama":
         working_set = expected_working_set(
             int(model.get("size") or 0),
             args.n_ctx,
             args.n_ubatch,
             args.kv_type,
-            prefix_cache_mb=prefix_reserve_mb(args.prefix_cache, []),
+            prefix_cache_mb=budget["reserve_mb"],
         )
         policy = AdmissionPolicy()
     else:  # no model file to size: only the pressure level counts (as before)
@@ -1311,6 +1395,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
     options = child_options(args, load_options or {}, gpu_layers)
     if args.prefix_cache_warm:
         options["prefix_warm_requests"] = prefix_warm_requests(items, orders)
+    if budget["per_snapshot_bytes"] is not None:
+        # The child refuses a snapshot larger than what admission counted.
+        options["prefix_snapshot_limit_bytes"] = budget["per_snapshot_bytes"]
     run_id = f"{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{model['id']}-{args.label}"
     run_id = re.sub(r"[^A-Za-z0-9._-]", "_", run_id)
     out_dir = out_parent / run_id
@@ -1368,6 +1455,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         "admission": {
             **admission.to_dict(),
             "working_set": working_set.to_dict(),
+            "prefix_cache_budget": budget,
             "forced": forced,
         },
         # Every admission decision: the first load and each restart after a crash.
@@ -1437,6 +1525,14 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             f"Loaded in {load['load_s']:.2f} s{setup}; child "
             f"{results['memory']['child_after_load']}; thinking {thinking.get('method', '-')}"
         )
+        if budget["per_snapshot_bytes"] is not None:
+            after = prefix_snapshot_budget(
+                args.prefix_cache, snapshot_estimate, labels, load["info"], []
+            )
+            results["prefix_cache_budget"] = {"at_admission": budget, "after_load": after}
+            print(_budget_line(budget, after))
+            for label in _oversized(load["info"], []):
+                print(f"  prefix snapshot {label} refused: larger than admission counted")
         if args.provider == "llama":
             results["grammar_check"] = {
                 order: child.call({"op": "grammar", "schema": reply_schema(order)}, 60)
@@ -1449,12 +1545,17 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         verify_left = args.prefix_cache_verify
 
         def working_set_now() -> WorkingSet:
-            """The admission estimate, with the snapshot store sized from the largest
-            snapshot measured so far."""
+            """The admission estimate for a restarted child, with the snapshot store sized
+            from the snapshots measured so far (once every prefix has been), and that size
+            passed on as the new child's per-snapshot limit."""
+            now = prefix_snapshot_budget(
+                args.prefix_cache, snapshot_estimate, labels, load["info"], results["turns"]
+            )
+            if now["per_snapshot_bytes"] is not None:
+                options["prefix_snapshot_limit_bytes"] = now["per_snapshot_bytes"]
             if args.provider != "llama":
                 return working_set
-            reserve = prefix_reserve_mb(args.prefix_cache, results["turns"])
-            return replace(working_set, prefix_cache_mb=reserve)
+            return replace(working_set, prefix_cache_mb=now["reserve_mb"])
 
         for mode in modes:
             for order in orders:
@@ -1549,6 +1650,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                         )
                         child, _ = _start_child(args.provider, options, sampler, guard)
                         restarted = True
+        if budget["per_snapshot_bytes"] is not None:
+            results["prefix_cache_oversized"] = _oversized(load["info"], results["turns"])
         results["memory"]["child_after_turns"] = {
             **sysmem.process_memory(child.pid),
             **sysmem.footprint_once(child.pid),
@@ -1658,7 +1761,9 @@ def _readmit(
     a refusal stops the run (--force covers the first load only)."""
     time.sleep(RESTART_SETTLE_S)  # let the killed child's memory come back first
     decision = admit(sysmem.snapshot(), working_set, policy)
-    results["admissions"].append({"when": when, **decision.to_dict(), "forced": False})
+    results["admissions"].append(
+        {"when": when, **decision.to_dict(), "working_set": working_set.to_dict(), "forced": False}
+    )
     if not decision.admit:
         raise RestartRefusedError("; ".join(decision.reasons))
 

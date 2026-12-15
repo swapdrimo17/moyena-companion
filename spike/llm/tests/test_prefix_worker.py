@@ -361,6 +361,7 @@ def test_off_leaves_generation_unchanged() -> None:
         "enabled": False,
         "reason": "",
         "max_snapshots": None,
+        "snapshot_limit_bytes": None,
         "pinned_version": "0.3.38",
     }
     out = turn(backend, chat())
@@ -642,3 +643,44 @@ def test_no_warm_up_without_the_option() -> None:
     assert worker._warm_requests({"prefix_cache_warm": True}) == []
     backend, _, _ = make()
     assert backend.status["warm"] is None  # type: ignore[attr-defined]
+
+
+def test_engine_reads_the_state_size_without_copying() -> None:
+    llm = MockLlama(chatml())
+    low = LowLevel()
+    engine = LlamaEngine(llm, low)
+    engine.eval([5, 6, 7])
+    assert engine.state_size() == len(HEADER) + 3 * 4 and low.saves == 0
+    assert len(engine.save()) == engine.state_size() and low.saves == 1
+
+
+def test_a_snapshot_over_the_admitted_size_is_never_copied() -> None:
+    backend = LlamaBackend()
+    llm = MockLlama(chatml())
+    backend.llm = llm
+    backend.formatter = llm.formatter
+    backend.end_tokens = [2, IM_END]
+    low = LowLevel()
+    status = backend._install_prefix_cache("state", low, limit_bytes=64)
+    assert status["enabled"] is True and status["snapshot_limit_bytes"] == 64
+    out = turn(backend, chat())
+    info = out["prefix_cache"]
+    assert info["outcome"] == "oversized" and info["oversized_bytes"] > 64
+    assert out["ev"] == "done" and out["text"]  # the turn ran, in full
+    assert low.saves == 0  # the size was read, nothing was copied
+    assert backend.cache is not None and len(backend.cache.store) == 0
+    assert llm.memory == []  # reset after the turn
+    assert turn(backend, chat("Again"))["prefix_cache"]["outcome"] == "oversized"
+    assert low.saves == 0
+
+
+def test_the_limit_comes_from_the_load_options() -> None:
+    assert worker.snapshot_limit({}) is None
+    assert worker.snapshot_limit({"prefix_snapshot_limit_bytes": 46_137_344}) == 46_137_344
+    for bad in (0, -1, 1.5, "44", True):
+        with pytest.raises(worker.BackendError):
+            worker.snapshot_limit({"prefix_snapshot_limit_bytes": bad})
+    fake = worker.FakeBackend()
+    info = fake.load({"prefix_cache": "state", "prefix_snapshot_limit_bytes": 1000})
+    assert info["prefix_cache"]["snapshot_limit_bytes"] == 1000
+    fake.unload()
