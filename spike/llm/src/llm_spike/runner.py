@@ -1164,6 +1164,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                         results["turns"].append(record)
                         child.kill()
                         sampler.pid = None
+                        sampler.phase = "restart"
                         _readmit(results, f"restart after turn {index}", working_set, policy)
                         child, _ = _start_child(args.provider, options, sampler, guard)
                         restarted = True
