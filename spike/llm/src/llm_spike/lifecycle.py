@@ -22,7 +22,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeGuard
 
 MB = 1024 * 1024
 
@@ -146,6 +146,27 @@ def vm_stat_available(snap: dict[str, Any], policy: AdmissionPolicy) -> float | 
     )
 
 
+def _swap_check(snap: dict[str, Any], policy: AdmissionPolicy) -> tuple[float | None, str]:
+    """(swap free in MB, refusal reason or ""). macOS adds swap files on demand, so a
+    total of 0 means no swap is in use yet, not that swap is full: that passes. Missing
+    figures fail closed: the check cannot be made, so the load is refused."""
+    if policy.min_swap_free_mb <= 0:
+        return None, ""
+    total, used = snap.get("swap_total_mb"), snap.get("swap_used_mb")
+    if not _is_number(total) or not _is_number(used):
+        return None, "swap figures unavailable (cannot check swap headroom)"
+    if float(total) <= 0:
+        return None, ""
+    free = round(float(total) - float(used), 1)
+    if free < policy.min_swap_free_mb:
+        return free, f"swap nearly full: {free:.0f} MB free of {float(total):.0f} MB"
+    return free, ""
+
+
+def _is_number(value: Any) -> TypeGuard[int | float]:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
 def admit(
     snap: dict[str, Any],
     working_set: WorkingSet | float,
@@ -191,14 +212,9 @@ def admit(
                     f"{required:.0f} MB the load needs plus {floor:.0f} MB reserve"
                 )
 
-    swap_free: float | None = None
-    if "swap_total_mb" in snap and "swap_used_mb" in snap:
-        swap_free = round(float(snap["swap_total_mb"]) - float(snap["swap_used_mb"]), 1)
-        if swap_free < policy.min_swap_free_mb:
-            reasons.append(
-                f"swap nearly full: {swap_free:.0f} MB free of "
-                f"{float(snap['swap_total_mb']):.0f} MB"
-            )
+    swap_free, swap_reason = _swap_check(snap, policy)
+    if swap_reason:
+        reasons.append(swap_reason)
     return AdmissionDecision(
         admit=not reasons,
         reasons=tuple(reasons),

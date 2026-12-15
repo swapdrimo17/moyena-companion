@@ -103,6 +103,26 @@ def test_policy_can_relax_pressure_requirement() -> None:
     assert admit({**CALM, "pressure_level": "warn"}, SMALL, policy).admit
 
 
+def test_no_swap_files_yet_is_not_a_full_swap() -> None:
+    # A Mac that has not needed swap since boot reports total = 0, used = 0.
+    decision = admit({**CALM, "swap_total_mb": 0.0, "swap_used_mb": 0.0}, SMALL)
+    assert decision.admit, decision.reasons
+    assert decision.swap_free_mb is None
+
+
+@pytest.mark.parametrize("missing", ["swap_total_mb", "swap_used_mb"])
+def test_missing_swap_figures_fail_closed(missing: str) -> None:
+    snap = {k: v for k, v in CALM.items() if k != missing}
+    decision = admit(snap, SMALL)
+    assert not decision.admit
+    assert decision.reasons == ("swap figures unavailable (cannot check swap headroom)",)
+
+
+def test_no_swap_requirement_skips_the_swap_check() -> None:
+    snap = {k: v for k, v in CALM.items() if not k.startswith("swap")}
+    assert admit(snap, SMALL, AdmissionPolicy(min_swap_free_mb=0)).admit
+
+
 def test_every_reason_is_reported_together() -> None:
     bad = {**CALM, "pressure_level": "warn", "free_pct": 20, "swap_used_mb": 8100.0}
     assert len(admit(bad, SMALL).reasons) == 3

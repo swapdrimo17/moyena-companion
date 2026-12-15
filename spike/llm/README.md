@@ -576,7 +576,8 @@ it by about 1.7 x the model's working set (weights + KV + compute buffers +
 n_ubatch 512 and 128). So the runner loads only if pressure is "normal",
 `free % - 100 x 1.7 x working set / RAM >= 25 %` (5 points above the lowest
 critical seen), and at least 256 MB of swap is free (else the kernel must grow
-swap mid-load). With the new default the working set is ~780 MB: it needs about
+swap mid-load). A swap total of 0 means no swap file exists yet, which passes;
+missing swap figures refuse the load (the check fails closed). With the new default the working set is ~780 MB: it needs about
 41 % free on an 8 GB Mac; the old default (~1,150 MB) needs about 49 %. Every
 failed check is listed in the refusal; `--force` overrides and the results
 record the decision.
