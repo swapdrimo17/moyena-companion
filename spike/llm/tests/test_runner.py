@@ -730,3 +730,22 @@ def test_a_watchdog_kill_outside_the_turns_is_the_watchdogs(
     assert data["watchdog"]["kill_s"] < 5 and "failure_after_trip" in data
     assert len(data["turns"]) == 4  # the turns before it are kept
     assert "**Stopped by the watchdog**" in (run_dir / "summary.md").read_text()
+
+
+def test_an_unconfirmed_unload_ends_the_run_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def not_confirmed(child: runner.Child, timeout_s: float = 5.0) -> dict[str, Any]:
+        return {
+            "how": "kill",
+            "why": "unload not confirmed (was_loaded False)",
+            "kill_s": child.kill(),
+        }
+
+    monkeypatch.setattr(runner, "unload_or_kill", not_confirmed)
+    code, run_dir = run(tmp_path, "--provider", "fake", "--limit", "1", "--force", *ONE_VARIANT)
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    assert data["unload"]["how"] == "kill" and "kill" not in data
+    assert data["aborted"].startswith("child failed") and "unload not confirmed" in data["aborted"]
+    assert data["aborted_by"] == "child"

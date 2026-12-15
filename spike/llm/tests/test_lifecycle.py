@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -355,3 +356,63 @@ def test_llama_kwargs_pass_only_given_settings() -> None:
     assert "metal_residency" not in out  # an environment switch, not a Llama argument
     with pytest.raises(BackendError):
         llama_kwargs({**base, "type_v": "q5_9"}, types)
+
+
+class _Replies:
+    """A ChildLike that answers `unload` with a fixed event."""
+
+    def __init__(self, event: dict[str, Any]) -> None:
+        self.event = event
+        self.killed = False
+
+    @property
+    def pid(self) -> int:
+        return 0
+
+    def send(self, msg: dict[str, Any]) -> None:
+        pass
+
+    def events(self, timeout: float) -> Iterator[tuple[float, dict[str, Any]]]:
+        yield 0.0, self.event
+
+    def kill(self) -> float:
+        self.killed = True
+        return 0.001
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"ev": "unloaded", "was_loaded": False},
+        {"ev": "unloaded"},  # an old or confused worker
+        {"ev": "unloaded", "was_loaded": "yes"},
+    ],
+)
+def test_unload_is_confirmed_only_when_a_model_was_loaded(event: dict[str, Any]) -> None:
+    child = _Replies(event)
+    result = lifecycle.unload_or_kill(child)
+    assert result["how"] == "kill" and child.killed
+    assert result["why"].startswith("unload not confirmed")
+    confirmed = _Replies({"ev": "unloaded", "was_loaded": True, "unload_s": 0.01})
+    assert lifecycle.unload_or_kill(confirmed)["how"] == "unload" and not confirmed.killed
+
+
+def test_unloading_a_child_that_never_loaded_kills_it() -> None:
+    child = Child("fake")
+    try:
+        result = lifecycle.unload_or_kill(child, timeout_s=10)
+        assert result["how"] == "kill" and "was_loaded False" in result["why"]
+        assert not child.proc.is_alive()
+    finally:
+        child.close()
+
+
+def test_a_loaded_fake_without_ballast_unloads() -> None:
+    child = _loaded_child(fake_ballast_mb=0)
+    try:
+        result = lifecycle.unload_or_kill(child, timeout_s=10)
+        assert result["how"] == "unload" and result["was_loaded"] is True
+        # A second unload has nothing to free: not confirmed, so killed.
+        assert lifecycle.unload_or_kill(child, timeout_s=10)["how"] == "kill"
+    finally:
+        child.close()

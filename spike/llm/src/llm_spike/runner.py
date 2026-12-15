@@ -1130,6 +1130,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             )
         print("Unload trial (free the model, keep the process; then reload) ...", flush=True)
         results["unload"] = _unload_trial(child, sampler, options, guard)
+        if results["unload"]["how"] != "unload":  # killed instead: nothing left to test
+            raise ChildFailedError(f"unload not confirmed: {results['unload'].get('why')}")
         print(f"Kill trial, then {args.settle_s:.0f} s settle for memory recovery ...", flush=True)
         results["memory"]["child_before_kill_trial"] = sysmem.process_memory(child.pid)
         results["kill"] = _kill_trial(child, sampler, cancel_prompt, 0.3, args.settle_s)

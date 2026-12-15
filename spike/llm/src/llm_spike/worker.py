@@ -432,6 +432,7 @@ class FakeBackend:
         self.ballast: mmap.mmap | None = None
         self.crash_every = 0
         self.generated = 0
+        self.loaded = False
 
     def load(self, options: dict[str, Any]) -> dict[str, Any]:
         self.delay = float(options.get("fake_token_delay", 0.002))
@@ -447,6 +448,7 @@ class FakeBackend:
             for offset in range(0, len(self.ballast), mmap.PAGESIZE):
                 self.ballast[offset] = 1  # touch every page so it counts
         time.sleep(float(options.get("fake_load_s", 0.05)))
+        self.loaded = True
         return {
             "runtime": "fake",
             "runtime_version": "0",
@@ -457,10 +459,11 @@ class FakeBackend:
         return {"note": "fake backend"}
 
     def unload(self) -> bool:
-        loaded = self.ballast is not None
+        loaded = self.loaded
         if self.ballast is not None:
             self.ballast.close()
         self.ballast = None
+        self.loaded = False
         gc.collect()
         return loaded
 

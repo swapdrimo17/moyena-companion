@@ -405,19 +405,26 @@ class ChildLike(Protocol):
 
 
 def unload_or_kill(child: ChildLike, timeout_s: float = 5.0) -> dict[str, Any]:
-    """Ask the child to free its model; SIGKILL if it doesn't confirm within `timeout_s`."""
+    """Ask the child to free its model; SIGKILL if it doesn't confirm within `timeout_s`.
+
+    Only "unloaded" with `was_loaded: true` confirms: a child that says it had nothing
+    loaded has not freed what the caller thinks it holds (a load still in progress, a
+    lost model, a confused process), so it is killed too."""
     t0 = time.monotonic()
     try:
         child.send({"op": "unload"})
         events = [event for _, event in child.events(timeout_s)]
         event: dict[str, Any] = events[-1] if events else {}
-        if event.get("ev") == "unloaded":
+        if event.get("ev") == "unloaded" and event.get("was_loaded") is True:
             return {
                 "how": "unload",
                 "confirm_s": round(time.monotonic() - t0, 4),
                 **{k: v for k, v in event.items() if k != "ev"},
             }
-        reason = f"unexpected reply {event.get('ev')!r}"
+        if event.get("ev") == "unloaded":
+            reason = f"unload not confirmed (was_loaded {event.get('was_loaded')!r})"
+        else:
+            reason = f"unexpected reply {event.get('ev')!r}"
     except TimeoutError:
         reason = "no confirmation in time"
     except Exception as exc:  # child gone, broken pipe

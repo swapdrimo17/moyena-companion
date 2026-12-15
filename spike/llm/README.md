@@ -603,7 +603,9 @@ them in a row during load or generation stop the run like "critical" does
 `--force-unknown-pressure` is given (the fake backend runs regardless).
 `--force-unknown-pressure` on macOS turns the unknown-pressure stop off.
 
-**Unload.** The worker's `unload` frees the model in 0.03-0.09 s and gives back
+**Unload.** An unload counts as confirmed only when the child answers
+`unloaded` with `was_loaded: true`; any other answer (or none within the
+timeout) ends in SIGKILL. The worker's `unload` frees the model in 0.03-0.09 s and gives back
 the GPU memory at once: in the default trials wired memory fell by ~1 GB and
 the free percentage rose by ~13 points within 0.2 s, back to "normal" ~1.5 s
 later. The child keeps ~115 MB (the runtime; it returns ~90-140 MB of footprint
