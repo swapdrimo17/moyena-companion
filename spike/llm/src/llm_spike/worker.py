@@ -629,8 +629,8 @@ class LlamaBackend:
         return "".join(pieces), resets[0] == 0
 
     def verify_prefix(self, req: dict[str, Any], turn_text: str | None) -> dict[str, Any]:
-        """The request again through the cache (after a canary) and with the cache
-        bypassed; see prefix_cache.verify."""
+        """The request again through the cache (after a canary) and through a clean
+        context split at the same prefix boundary; see prefix_cache.verify."""
         if self.cache is None:
             return {"ev": "prefix_verify", "ran": False, "reason": "prefix cache off"}
         kwargs = self._completion_kwargs(req)

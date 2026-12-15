@@ -575,10 +575,10 @@ system CPU % while generating, child CPU % per turn (the whole-run CPU figures a
 in the JSON only), wired change, free % and seconds to
 recover after unload, UI tick max, cancel max, format valid (raw / shown),
 fallback rate and reasoning leaks (raw / shown, grammar mode), and the prefix
-cache's hit rate, restore p50 / max ms, snapshot MB, failures and prompt tokens
-evaluated / whole per turn (see "Prefix cache"). The numbers come
-from each run's stored summary (recomputed when a `results.json` has none or was
-re-scored); a figure the run doesn't have prints "—". Total latency, timeouts /
+cache's setup s / load s without it, hit rate, restore p50 / max ms, snapshot MB,
+failures and prompt tokens evaluated / whole per turn (see "Prefix cache"). The
+numbers come from each run's stored summary (recomputed when a `results.json` has
+none or was re-scored); a figure the run doesn't have prints "—". Total latency, timeouts /
 errors and the CPU figures are worked out from the raw turns and sampler timeline
 when `results.json` has them, so older runs get them too.
 
@@ -960,7 +960,7 @@ use it for the real spike.
 | `src/llm_spike/prompts.py` | Loading and validating the prompt and event files |
 | `src/llm_spike/probes.py` | UI-lag probe |
 | `src/llm_spike/smoke.py` | Smoke prompts and the PASS/FAIL rules |
-| `src/llm_spike/prefix_cache.py` | Prefix cache: snapshot store, restore rules, version guard, verification |
+| `src/llm_spike/prefix_cache.py` | Prefix cache: snapshot store, restore rules, warm-up, version and model guard, verification |
 | `src/llm_spike/lifecycle.py` | Admission check, pressure watchdog, unload, idle unload and kill |
 | `src/llm_spike/loadprobe.py` | Load-only memory experiments (`llm-spike-loadprobe`) |
 | `src/llm_spike/sysmem.py` | Memory and load readings (macOS and Linux) |
