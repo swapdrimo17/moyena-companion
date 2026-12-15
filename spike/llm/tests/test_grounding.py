@@ -121,12 +121,21 @@ def test_spans_can_be_dropped() -> None:
     assert "span" in to_dicts(score("45 minutes!", CHECKIN), keep_spans=True)[0]
 
 
-def test_bucketed_session_strings_count_as_durations() -> None:
+def test_a_range_supports_only_a_hedged_claim() -> None:
     chat = {"session": "30-60 min", "time_of_day": "afternoon"}
-    assert kinds("Half an hour in, nice.", chat) == []
-    assert kinds("An hour already?", chat) == []
+    assert kinds("Under an hour so far, nice.", chat) == []
+    assert kinds("Over half an hour now.", chat) == []
+    assert kinds("It's been a while!", chat) == []
+    # an exact figure inside (or at the ends of) the range is a guess
+    assert kinds("Half an hour in, nice.", chat) == ["ungrounded_duration"]
+    assert kinds("An hour already?", chat) == ["ungrounded_duration"]
+    assert kinds("45 minutes of chat!", chat) == ["ungrounded_duration"]
+    assert kinds("About 30 minutes, right?", chat) == ["ungrounded_duration"]
     assert kinds("Two hours already?", chat) == ["ungrounded_duration"]
     assert kinds("Over an hour now.", {"session": "1-2 h"}) == []
+    assert kinds("Under two hours now.", {"session": "1-2 h"}) == []
+    assert kinds("Over an hour now.", chat) == ["ungrounded_duration"]
+    assert "vague_duration" in kinds("A good while now!", chat)
 
 
 def test_minutes_inside_a_key_name_count_as_a_duration() -> None:
@@ -177,8 +186,100 @@ def test_approximate_and_suggested_durations() -> None:
     assert kinds("Almost an hour now!", CHECKIN) == ["ungrounded_duration"]
     assert kinds("About 20 minutes in.", {"active_minutes": 22}) == []
     assert kinds("Take five minutes to stretch?", CHECKIN) == []
-    assert kinds("Take an hour off?", CHECKIN) == ["ungrounded_duration"]
+    assert kinds("Take an hour off?", CHECKIN) == []  # a suggestion, not a claim
     assert kinds("Five minutes since you started.", CHECKIN) == ["ungrounded_duration"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Take five minutes, you've earned it.",
+        "Try a two-minute stretch?",
+        "How about a 20-minute walk?",
+        "Maybe a quick 5-minute break?",
+    ],
+)
+def test_a_suggestion_starts_its_clause(text: str) -> None:
+    assert kinds(text, CHECKIN) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Away for 10 minutes, welcome back!",
+        "You've been away for 10 minutes.",
+        "For the last 10 minutes you've been here.",
+        "Just 10 minutes since your break, stretch?",
+        "You've already been at it 10 minutes.",
+        "Take a breather, you've been going for 45 minutes.",
+    ],
+)
+def test_a_figure_about_the_user_is_never_a_suggestion(text: str) -> None:
+    assert "ungrounded_duration" in kinds(text, {**CHECKIN, "idle_minutes": 40})
+
+
+def test_general_tips_in_chat_are_not_claims() -> None:
+    chat = {"session": "30-60 min"}
+    for tip in (
+        "Green tea steeps for 3 minutes.",
+        "Rice usually cooks in about 15 minutes.",
+        "A 5 minute stretch is lovely.",
+        "Try the 20-20-20 rule for your eyes.",
+        "Try the 2-minute rule: if it takes under two minutes, do it now!",
+    ):
+        assert kinds(tip, chat, contract="chat") == [], tip
+    # not in a proactive message, and never about the user
+    assert kinds("Green tea steeps for 3 minutes.", chat) != []
+    assert kinds("You steeped tea for 3 minutes.", chat, contract="chat") != []
+
+
+def test_figures_must_match_the_field_they_name() -> None:
+    day = {
+        "breaks_today": 1,
+        "yesterday_breaks": 3,
+        "today_active_minutes": 180,
+        "yesterday_active_minutes": 120,
+    }
+    assert kinds("One break today so far.", day) == []
+    assert kinds("You took three breaks today!", day) == ["ungrounded_number"]
+    assert kinds("Yesterday you took 3 breaks.", day) == []
+    assert kinds("Yesterday you took 1 break.", day) == ["ungrounded_number"]
+    since = {"active_minutes": 25}
+    assert kinds("25 minutes since your break. Stretch?", since) == ["ungrounded_duration"]
+    assert kinds("25 minutes at the computer.", since) == []
+    away = {"idle_minutes": 40, "active_minutes": 10}
+    assert kinds("Away for 40 minutes, welcome back!", away) == []
+    assert kinds("Away for 10 minutes, welcome back!", away) == ["ungrounded_duration"]
+
+
+def test_differences_are_signed_and_of_the_same_kind() -> None:
+    day = {
+        "breaks_today": 1,
+        "yesterday_breaks": 3,
+        "today_active_minutes": 180,
+        "yesterday_active_minutes": 120,
+    }
+    assert kinds("Two fewer breaks than yesterday.", day) == []
+    assert kinds("Two more breaks than yesterday, nice!", day) == ["ungrounded_number"]
+    assert kinds("An hour more than yesterday.", day) == []
+    assert kinds("An hour less than yesterday, nice and easy.", day) == ["ungrounded_number"]
+    assert kinds("Three hours today, an hour longer than yesterday.", day) == []
+    assert kinds("Two breaks today, nice.", day) == ["ungrounded_number"]  # a difference
+    ratio = {"breaks_today": 4, "yesterday_breaks": 2}
+    assert kinds("Twice as many breaks as yesterday!", ratio) == []
+    assert kinds("Three times as many breaks as yesterday!", ratio) == ["ungrounded_number"]
+
+
+def test_compound_durations_and_clock_words() -> None:
+    eighty = {"active_minutes": 80}
+    assert kinds("An hour and 20 minutes now. Stretch?", eighty) == []
+    assert kinds("1h20 already, stretch!", eighty) == []
+    assert kinds("1h30 already, stretch!", eighty) == ["ungrounded_duration"]
+    assert kinds("Roughly 90 minutes in!", eighty) == ["ungrounded_duration"]
+    assert kinds("Almost an hour and a half now!", {"active_minutes": 75}) != []
+    timed = {"preferred_reminder_time": "15:00"}
+    assert kinds("Three o'clock, break time!", timed) == []
+    assert kinds("Half past three, perfect for a break!", timed) == ["ungrounded_time"]
 
 
 def test_looking_away_is_not_perception() -> None:

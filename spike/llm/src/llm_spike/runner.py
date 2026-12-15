@@ -577,7 +577,13 @@ def _displayed_fallback(
         "fallback": fallback.describe(),
         "check": _check(item, order, raw).to_dict(),
         "grounding": grounding.to_dicts(
-            grounding.score(fallback.text, scene.facts, scene.previous, scene.user_message),
+            grounding.score(
+                fallback.text,
+                scene.facts,
+                scene.previous,
+                scene.user_message,
+                contract=scene.contract,
+            ),
             keep_spans=keep_text,
         ),
         "validation": _validate(fallback.text, scene).to_dict(keep_spans=keep_text),
@@ -603,7 +609,9 @@ def score_turn(item: WorkItem, order: str, raw: str, keep_text: bool) -> dict[st
     text = extract_text(raw)
     verdict: Verdict | None = None
     if text is not None:
-        violations = grounding.score(text, scene.facts, scene.previous, scene.user_message)
+        violations = grounding.score(
+            text, scene.facts, scene.previous, scene.user_message, contract=scene.contract
+        )
         out["grounding"] = grounding.to_dicts(violations, keep_spans=keep_text)
         verdict = _validate(text, scene)
         out["validation"] = verdict.to_dict(keep_spans=keep_text)
