@@ -749,3 +749,39 @@ def test_an_unconfirmed_unload_ends_the_run_cleanly(
     assert data["unload"]["how"] == "kill" and "kill" not in data
     assert data["aborted"].startswith("child failed") and "unload not confirmed" in data["aborted"]
     assert data["aborted_by"] == "child"
+
+
+def test_memory_is_sampled_at_5_hz(tmp_path: Path) -> None:
+    code, run_dir = run(
+        tmp_path,
+        "--provider",
+        "fake",
+        "--limit",
+        "1",
+        "--force",
+        "--fake-token-delay",
+        "0.03",
+        *ONE_VARIANT,
+    )
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    assert data["memory"]["sampling"]["interval_s"] == runner.SAMPLE_S == 0.2
+    assert data["summary"]["memory"]["sample_hz"] >= 4.5
+    generate = [row["t"] for row in data["memory"]["timeline"] if row["phase"] == "generate"]
+    assert len(generate) >= 5
+    assert "Peak model memory" in (run_dir / "summary.md").read_text()
+
+
+def test_gguf_residency_is_recorded_when_measurable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from llm_spike import loadprobe  # noqa: PLC0415
+
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(bytes(4 * 1024 * 1024))
+    assert runner.gguf_resident(None) is None
+    if not sysmem._is_darwin():
+        assert runner.gguf_resident(str(gguf)) == {"pct": None, "mb": None}
+    monkeypatch.setattr(loadprobe, "file_residency_pct", lambda path: 50.0)
+    assert runner.gguf_resident(str(gguf)) == {"pct": 50.0, "mb": 2.0}
+    assert runner.gguf_resident(str(tmp_path / "gone.gguf")) == {"pct": None, "mb": None}

@@ -158,3 +158,63 @@ def test_quick_pressure_falls_back_to_the_sysctl_command(monkeypatch: pytest.Mon
     assert sysmem.quick_pressure() == {"pressure_level": "warn", "free_pct": 27}
     monkeypatch.setattr(sysmem, "_sh", lambda cmd, timeout=10: "")
     assert "pressure_level" not in sysmem.quick_pressure()  # unknown, and says so
+
+
+# vm_stat from an Intel Mac (4 KB pages), trimmed.
+VM_STAT_4K = """Mach Virtual Memory Statistics: (page size of 4096 bytes)
+Pages free:                                5000.
+Pages wired down:                        512000.
+Pages occupied by compressor:             25600.
+Pageins:                                  77777.
+"""
+
+
+def test_wired_memory_is_pages_wired_down_times_the_page_size() -> None:
+    assert sysmem.parse_vm_stat(VM_STAT)["wired_mb"] == round(90000 * 16384 / 2**20, 1)
+    out = sysmem.parse_vm_stat(VM_STAT_4K)
+    assert out["wired_mb"] == 2000.0  # 512000 x 4 KB
+    assert out["compressor_mb"] == 100.0 and out["pageins"] == 77777
+
+
+def _fake_commands(cmd: list[str], timeout: float = 10) -> str:
+    if cmd[0] == "vm_stat":
+        return VM_STAT
+    if cmd[:2] == ["sysctl", "vm.swapusage"]:
+        return "vm.swapusage: total = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)\n"
+    return ""
+
+
+def test_sample_reading_on_macos(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sysmem, "_is_darwin", lambda: True)
+    monkeypatch.setattr(sysmem, "_sh", _fake_commands)
+    monkeypatch.setattr(
+        sysmem, "quick_pressure", lambda: {"pressure_level": "warn", "free_pct": 29}
+    )
+    out = sysmem.sample_reading()
+    assert out["pressure_level"] == "warn" and out["free_pct"] == 29
+    assert out["wired_mb"] == round(90000 * 16384 / 2**20, 1)
+    assert out["swap_total_mb"] == 2048.0 and out["swap_used_mb"] == 512.0
+    assert set(out) - {"load_1m"} == {
+        "pressure_level",
+        "free_pct",
+        "wired_mb",
+        "free_mb",
+        "compressor_mb",
+        "pageins",
+        "swapins",
+        "swapouts",
+        "swap_total_mb",
+        "swap_used_mb",
+    }
+    # Pressure unreadable: the key is there, and None.
+    monkeypatch.setattr(sysmem, "quick_pressure", dict)
+    assert sysmem.sample_reading()["pressure_level"] is None
+
+
+def test_sample_reading_off_macos(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sysmem, "_is_darwin", lambda: False)
+    meminfo = "MemTotal: 8000000 kB\nMemAvailable: 2000000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n"
+    monkeypatch.setattr(sysmem, "_read", lambda path: meminfo if path == "/proc/meminfo" else "")
+    out = sysmem.sample_reading()
+    assert out["pressure_level"] is None and out["free_pct"] == 25
+    assert out["swap_total_mb"] == 0.0 and "wired_mb" not in out

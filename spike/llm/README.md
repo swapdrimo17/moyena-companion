@@ -30,8 +30,8 @@ and nothing a user types is ever logged.
 | Measure | How |
 |---|---|
 | Model load | Spawn plus load wall time, and the load call inside the child |
-| Physical memory | Child physical footprint (`proc_pid_rusage`, the same number as `task_info` phys_footprint and Activity Monitor's Memory column, including Metal buffers) and RSS every 0.5 s, the kernel's lifetime peak, plus a cross-check with `footprint -p` (or `vmmap --summary`) after load and after the turns |
-| System memory | Pressure level, swap used, compressor, swap-ins and -outs, free %, an available-memory estimate, and the 1-minute load average: before load, after load, during (timeline), at the end |
+| Physical memory | Child physical footprint (`proc_pid_rusage`, the same number as `task_info` phys_footprint and Activity Monitor's Memory column, including Metal buffers) and RSS 5 times a second, the kernel's lifetime peak, plus a cross-check with `footprint -p` (or `vmmap --summary`) after load and after the turns; the GGUF's resident share (mincore) after load and after the turns. The budget row is **peak model memory** (see "Memory safety") |
+| System memory | Pressure level, the kernel's free %, wired memory (`vm_stat` "Pages wired down" x page size), swap used, compressor, swap-ins and -outs, an available-memory estimate, and the 1-minute load average: before load, after load, during (timeline, 5 Hz), at the end |
 | Speed | Time to first token (cold, and warm p50 and p95) and decode tokens/s |
 | Structured validity | Chat replies against section 8's schema; proactive messages against the proactive contract: `text`, `expression` from the 12, optional `animation` from the allowlist, optional `feedback` button ids **only from the set offered with that event** (the model never writes a label and can never add a button). Both with grammar-constrained decoding and with JSON asked for in the prompt only, each with expression-first and text-first key order |
 | Thinking | How the no-thinking prompt was made (see "Thinking") and every reply scanned for leaked reasoning: think tags, chat-template tokens, or reasoning phrases ("The user wants…", "I should respond…") before the JSON or inside the text. A leak is a failure |
@@ -614,6 +614,23 @@ N idle seconds (measured: fired at 5.0-5.1 s, confirmed in ~50 ms) and kills if
 the child doesn't confirm in 5 s. SIGKILL mid-load takes 3-12 ms (one 173 ms
 outlier while pages were coming in); killed 0.5 s into the load, before Metal
 allocates, the system barely moves (free % -1 to -3 points).
+
+**Peak model memory** (the 1 GB tier B and 2 GB tier A budget row). The
+child's footprint misses most of what a load costs (Metal's buffers are wired;
+the mmap'd weights are file cache), so the runner samples at 5 Hz during load
+and generation and the summary reports:
+
+- peak child footprint (phys_footprint, including the kernel's lifetime peak);
+- resident GGUF: the model file's pages in the page cache (macOS, mincore);
+- peak wired increase: wired MB over the median of the samples before the load;
+- **peak model memory = max(peak footprint + resident GGUF, peak wired
+  increase)**: the budget row (`peak_model_memory_mb_tier_B`). The two peaks
+  are summed even when they peak apart, so it errs high;
+- lowest free %, and the largest drop below the pre-load free %;
+- the longest continuous "critical" stretch, and seconds at warn and critical.
+
+The 5C.0 measure, max(peak footprint, peak RSS) at 2 Hz, stays beside it as
+`child_footprint_or_rss_peak_mb_tier_B`, marked "comparison" (no pass/FAIL).
 
 **New default and speed.** `n_ubatch 128` with residency sets off: ~780 MB
 working set instead of ~1,150 MB, free % drop 16 instead of 23 points, pressure

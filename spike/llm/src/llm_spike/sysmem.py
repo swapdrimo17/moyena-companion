@@ -292,6 +292,31 @@ def pressure_and_swap() -> dict[str, Any]:
     return out
 
 
+# The vm_stat figures the 5 Hz sampler keeps. Wired: "Pages wired down" x page size,
+# which is where Metal's resident buffers show up (the child's footprint misses them).
+SAMPLE_VM_KEYS = ("wired_mb", "free_mb", "compressor_mb", "pageins", "swapins", "swapouts")
+
+
+def sample_reading() -> dict[str, Any]:
+    """The sampler's reading, cheap enough for 5 Hz: pressure level, the kernel's free
+    percentage, wired memory, swap and load. macOS: sysctl through libc, plus one
+    `vm_stat` and one `sysctl vm.swapusage`. The level is None when it can't be read."""
+    out: dict[str, Any]
+    if _is_darwin():
+        out = {"pressure_level": None, **quick_pressure()}
+        vm = parse_vm_stat(_sh(["vm_stat"], timeout=2))
+        out.update({k: vm[k] for k in SAMPLE_VM_KEYS if k in vm})
+        out.update(parse_sysctl(_sh(["sysctl", "vm.swapusage"], timeout=2)))
+        out.update(load_average())
+        return out
+    out = {"pressure_level": None}
+    meminfo = parse_meminfo(_read("/proc/meminfo"))
+    out.update({k: v for k, v in meminfo.items() if "swap" in k or k == "free_pct"})
+    out.update(load_average())
+    out.update(parse_psi(_read("/proc/pressure/memory")))
+    return out
+
+
 def snapshot() -> dict[str, Any]:
     """Full system memory reading for before/after comparisons."""
     out: dict[str, Any] = {"platform": sys.platform}

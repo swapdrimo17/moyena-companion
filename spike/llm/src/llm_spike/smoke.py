@@ -66,8 +66,9 @@ def smoke_verdict(summary: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0912 -
         "schema_valid_grammar": valid,
         "reasoning_leak_turns": totals.get("reasoning_leak_turns"),
         "thinking_method": thinking.get("method"),
-        "child_peak_mb": next(
-            (b.get("value") for k, b in budgets.items() if k.startswith("child_peak_mb")), None
+        "peak_model_memory_mb": next(
+            (b.get("value") for k, b in budgets.items() if k.startswith("peak_model_memory_mb")),
+            None,
         ),
         "cancel_max_ms": cancel.get("stop_latency_max_ms"),
         "kill_ms": summary.get("kill", {}).get("kill_to_exit_ms"),

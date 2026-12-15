@@ -12,6 +12,7 @@ numbers and codes, plus short spans of model output for grounding failures
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import statistics
@@ -61,6 +62,8 @@ SOURCES = {
     "grounding_violation_rate_heldout": "proposed",
     "system_increase_mb": "proposed (revision 2, section 13: Apple)",
     "ttft_streamed_p50_s": "proposed (revision 2, section 13: Apple)",
+    "peak_model_memory_mb": "section 14 (max of footprint + resident GGUF, wired increase)",
+    "child_footprint_or_rss_peak_mb": "comparison only: the 5C.0 measure, misses wired Metal",
 }
 MAX_EXAMPLES = 12
 # Phase 5C.0.1 acceptance criteria for DISPLAYED replies (after validation and fallback),
@@ -356,6 +359,106 @@ def _memory(results: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0912 - flat
     for key in ("pressure_level", "swap_used_mb", "free_pct"):
         if key in base:
             out[f"baseline_{key}"] = base[key]
+    out.update(model_memory(results))
+    return out
+
+
+# A gap between samples longer than this (a stalled sampler) is not counted as time at
+# the earlier sample's pressure level.
+MAX_SAMPLE_GAP_S = 1.0
+_STAGE_FOOTPRINTS = ("child_after_load", "child_after_turns", "child_before_kill_trial")
+
+
+def _first(values: list[float]) -> float | None:
+    return values[0] if values else None
+
+
+def _median(values: list[float]) -> float | None:
+    return round(statistics.median(values), 1) if values else None
+
+
+def pressure_time(rows: list[dict[str, Any]]) -> dict[str, float]:
+    """Seconds at each pressure level (each sample's level holds until the next sample)
+    and the longest continuous critical stretch."""
+    timed = [r for r in rows if isinstance(r.get("t"), int | float)]
+    if len(timed) < 2:
+        return {}
+    seconds: dict[str, float] = {"normal": 0.0, "warn": 0.0, "critical": 0.0, "unknown": 0.0}
+    longest = stretch = 0.0
+    for row, after in itertools.pairwise(timed):
+        dt = min(max(float(after["t"]) - float(row["t"]), 0.0), MAX_SAMPLE_GAP_S)
+        level = row.get("pressure_level") or "unknown"
+        seconds[level] = seconds.get(level, 0.0) + dt
+        stretch = stretch + dt if level == "critical" else 0.0
+        longest = max(longest, stretch)
+    return {
+        "longest_critical_s": round(longest, 2),
+        "seconds_at_warn": round(seconds["warn"], 1),
+        "seconds_at_critical": round(seconds["critical"], 1),
+        "seconds_unknown": round(seconds["unknown"], 1),
+    }
+
+
+def model_memory(results: dict[str, Any]) -> dict[str, Any]:
+    """What loading and running the model cost the system, from the 5 Hz timeline.
+
+    - peak child footprint: the child's own memory (phys_footprint, lifetime maximum);
+      mmap'd weights are file-backed and not in it.
+    - resident GGUF: the model file's pages in the page cache (macOS, mincore).
+    - peak wired increase: wired memory over the pre-load baseline (median of the
+      samples before the load); Metal's resident buffers are wired, not footprint.
+    - peak model memory = max(peak footprint + resident GGUF, peak wired increase):
+      the 1 GB (tier B) budget row. Footprint and resident GGUF peaks are summed even if
+      they peaked apart, so it errs high.
+    - lowest free % and the largest drop below the pre-load free %, seconds at warn and
+      critical, and the longest continuous critical stretch.
+    """
+    memory = results.get("memory", {})
+    timeline: list[dict[str, Any]] = memory.get("timeline", [])
+    baseline = memory.get("baseline", {})
+    before = [r for r in timeline if r.get("phase") == "idle_before_load"]
+    rows = [r for r in timeline if r.get("phase") != "idle_before_load"]
+    out: dict[str, Any] = {}
+    times = _num([r.get("t") for r in rows])
+    if len(times) >= 2 and times[-1] > times[0]:
+        out["sample_hz"] = round((len(times) - 1) / (times[-1] - times[0]), 1)
+    footprints = _num(
+        [r.get(k) for r in timeline for k in ("footprint_mb", "lifetime_max_footprint_mb")]
+        + [memory.get(stage, {}).get("footprint_mb") for stage in _STAGE_FOOTPRINTS]
+    )
+    footprint = max(footprints) if footprints else None
+    out["peak_child_footprint_mb"] = footprint
+    gguf_values = _num([g.get("mb") for g in memory.get("gguf_resident", [])])
+    gguf = max(gguf_values) if gguf_values else None
+    out["gguf_resident_peak_mb"] = gguf
+    base_wired = _median(_num([r.get("wired_mb") for r in before]))
+    if base_wired is None:
+        base_wired = _first(_num([baseline.get("wired_mb")]))
+    wired = _num([r.get("wired_mb") for r in rows])
+    wired_increase = None
+    if wired and base_wired is not None:
+        wired_increase = round(max(wired) - base_wired, 1)
+        out["wired_baseline_mb"] = base_wired
+    out["peak_wired_increase_mb"] = wired_increase
+    base_free = _median(_num([r.get("free_pct") for r in before]))
+    if base_free is None:
+        base_free = _first(_num([baseline.get("free_pct")]))
+    free = _num([r.get("free_pct") for r in rows])
+    out["baseline_free_pct_median"] = base_free
+    out["min_free_pct"] = min(free) if free else None
+    out["max_free_pct_drop"] = (
+        round(base_free - min(free), 1) if free and base_free is not None else None
+    )
+    out.update(pressure_time(rows))
+    terms: dict[str, float] = {}
+    if footprint is not None:
+        terms["footprint_plus_gguf" if gguf is not None else "footprint"] = round(
+            footprint + (gguf or 0.0), 1
+        )
+    if wired_increase is not None:
+        terms["wired_increase"] = wired_increase
+    out["peak_model_memory_mb"] = max(terms.values()) if terms else None
+    out["peak_model_memory_basis"] = max(terms, key=lambda k: terms[k]) if terms else None
     return out
 
 
@@ -434,6 +537,31 @@ def _row(value: float | None, limit: float, *, at_least: bool = False) -> dict[s
     return {"value": value, "limit": limit, "result": _check(value, limit, at_least=at_least)}
 
 
+def _tier_memory_rows(memory: dict[str, Any], tier: str) -> dict[str, dict[str, Any]]:
+    """The section 14 ceiling on peak model memory, and the old measure beside it."""
+    out: dict[str, dict[str, Any]] = {}
+    target, hard = TIER_MEMORY_MB[tier]
+    out[f"peak_model_memory_mb_tier_{tier}"] = {
+        **_row(memory.get("peak_model_memory_mb"), hard),
+        "target": target,
+        "basis": memory.get("peak_model_memory_basis"),
+    }
+    # The 5C.0 measure, kept for comparison only: it misses Metal's wired buffers.
+    footprint = memory.get("child_peak_lifetime_max_footprint_mb") or memory.get(
+        "child_peak_footprint_mb"
+    )
+    candidates = [v for v in (footprint, memory.get("child_peak_rss_mb")) if v is not None]
+    peak = max(candidates) if candidates else None
+    out[f"child_footprint_or_rss_peak_mb_tier_{tier}"] = {
+        "value": peak,
+        "limit": hard,
+        "result": "comparison",
+        "would_be": _check(peak, hard),
+        "target": target,
+    }
+    return out
+
+
 def _budgets(results: dict[str, Any], summary: dict[str, Any]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     turns = results.get("turns", [])
@@ -495,15 +623,7 @@ def _budgets(results: dict[str, Any], summary: dict[str, Any]) -> dict[str, dict
         worst = max(increase, run) if memory else None
         out["system_increase_mb"] = _row(worst, APPLE_SYSTEM_INCREASE_MB_MAX)
     elif tier in TIER_MEMORY_MB:
-        target, hard = TIER_MEMORY_MB[tier]
-        footprint = memory.get("child_peak_lifetime_max_footprint_mb") or memory.get(
-            "child_peak_footprint_mb"
-        )
-        # mmap'd weights are file-backed and can be left out of the footprint, so
-        # budget on whichever figure is larger.
-        candidates = [v for v in (footprint, memory.get("child_peak_rss_mb")) if v is not None]
-        peak = max(candidates) if candidates else None
-        out[f"child_peak_mb_tier_{tier}"] = {**_row(peak, hard), "target": target}
+        out.update(_tier_memory_rows(memory, tier))
     out["model_load_s"] = _row(load_s, BUDGETS["model_load_s_max"])
     return out
 
@@ -737,7 +857,7 @@ def _per_model(full: list[dict[str, Any]]) -> list[str]:
         "| Run | Load s | Cold 1st token s | TTFT p50 / p95 s | tok/s "
         "| Chat valid (grammar / prompt) "
         "| Proactive valid (grammar / prompt) | Leaks | Buttons invented (grammar / all) "
-        "| Grounding dev / held-out | Injection pass | Child peak MB | UI tick max ms |",
+        "| Grounding dev / held-out | Injection pass | Peak model MB | UI tick max ms |",
         "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for s in full:
@@ -752,7 +872,9 @@ def _per_model(full: list[dict[str, Any]]) -> list[str]:
             return _fmt(min(rates)) if rates else "-"
 
         inj = [x["injection_pass_rate"] for x in v.values() if x["injection_pass_rate"] is not None]
-        peak: dict[str, Any] = next((x for k, x in b.items() if k.startswith("child_peak_mb")), {})
+        peak: dict[str, Any] = next(
+            (x for k, x in b.items() if k.startswith("peak_model_memory_mb")), {}
+        )
         g = s["grounding"]
         lines.append(
             f"| {_title(s)} | {_fmt(s['load_s'])} "
@@ -1041,6 +1163,25 @@ def _yes(value: Any) -> str:
     return "-" if value is None else ("yes" if value else "no")
 
 
+def _model_memory_md(mem: dict[str, Any]) -> list[str]:
+    if mem.get("sample_hz") is None and mem.get("peak_model_memory_mb") is None:
+        return []
+    return [
+        f"- **Peak model memory {_fmt(mem.get('peak_model_memory_mb'))} MB** "
+        f"({mem.get('peak_model_memory_basis') or '-'}): the larger of peak child footprint "
+        f"{_fmt(mem.get('peak_child_footprint_mb'))} MB + resident GGUF "
+        f"{_fmt(mem.get('gguf_resident_peak_mb'))} MB, and peak wired increase "
+        f"{_fmt(mem.get('peak_wired_increase_mb'))} MB over the pre-load "
+        f"{_fmt(mem.get('wired_baseline_mb'))} MB",
+        f"- Free %: lowest {_fmt(mem.get('min_free_pct'))}, largest drop "
+        f"{_fmt(mem.get('max_free_pct_drop'))} points below the pre-load "
+        f"{_fmt(mem.get('baseline_free_pct_median'))}; longest critical stretch "
+        f"{_fmt(mem.get('longest_critical_s'))} s; {_fmt(mem.get('seconds_at_warn'))} s at warn, "
+        f"{_fmt(mem.get('seconds_at_critical'))} s at critical, "
+        f"{_fmt(mem.get('seconds_unknown'))} s unknown; sampled at {_fmt(mem.get('sample_hz'))} Hz",
+    ]
+
+
 def _safety_md(summaries: list[dict[str, Any]]) -> list[str]:
     lines = [
         "## 10. Memory safety",
@@ -1088,6 +1229,7 @@ def _safety_md(summaries: list[dict[str, Any]]) -> list[str]:
                 f"{_fmt(watch.get('unknown_grace_s'))} s; forced despite unknown pressure: "
                 f"{_yes(watch.get('forced_unknown_pressure'))}; {counts}"
             )
+        lines += _model_memory_md(s.get("memory") or {})
         trip = safety.get("watchdog_trip")
         if trip:
             held = trip.get("critical_for_s", trip.get("unknown_for_s"))
@@ -1124,9 +1266,10 @@ def _verdict_md(summaries: list[dict[str, Any]]) -> list[str]:
             "|---|---|---|---|---|",
         ]
         for name, b in s["budgets"].items():
-            source = SOURCES.get(name, "section 14" if name.startswith("child_peak") else "-")
+            source = SOURCES.get(name.rsplit("_tier_", 1)[0], "-")
+            result = f"comparison ({b['would_be']})" if "would_be" in b else b["result"]
             lines.append(
-                f"| {name} | {_fmt(b['value'])} | {_fmt(b['limit'])} | {b['result']} | {source} |"
+                f"| {name} | {_fmt(b['value'])} | {_fmt(b['limit'])} | {result} | {source} |"
             )
         if s["interrupted"]:
             lines.append(f"\n**Interrupted** ({s.get('aborted') or 'Control-C'}): partial results")

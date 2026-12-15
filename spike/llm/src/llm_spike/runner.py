@@ -195,31 +195,43 @@ class Child:
         self.conn.close()
 
 
-class Sampler(threading.Thread):
-    """Samples child memory, pressure and swap every `interval` seconds."""
+SAMPLE_S = 0.2  # 5 Hz: the Metal wired step at load lasts about 0.3 s
 
-    def __init__(self, interval: float = 0.5) -> None:
+
+class Sampler(threading.Thread):
+    """Samples child memory, pressure, the kernel's free percentage, wired memory and
+    swap every `interval` seconds (5 Hz), on a fixed schedule (no drift)."""
+
+    MAX_ROWS = 30000  # 100 minutes at 5 Hz
+
+    def __init__(self, interval: float = SAMPLE_S) -> None:
         super().__init__(daemon=True)
         self.interval = interval
         self.pid: int | None = None
         self.phase = "idle"
         self.timeline: list[dict[str, Any]] = []
         self.critical_samples = 0
+        self.unknown_samples = 0
         self._halt = threading.Event()
         self._t0 = time.monotonic()
 
     def run(self) -> None:
-        while not self._halt.wait(self.interval):
+        due = time.monotonic() + self.interval
+        while not self._halt.wait(max(0.0, due - time.monotonic())):
             self.sample()
+            due = max(due + self.interval, time.monotonic())
 
     def sample(self) -> None:
-        row: dict[str, Any] = {"t": round(time.monotonic() - self._t0, 2), "phase": self.phase}
-        if self.pid is not None:
-            row.update(sysmem.process_memory(self.pid))
-        row.update(sysmem.pressure_and_swap())
+        row: dict[str, Any] = {"t": round(time.monotonic() - self._t0, 3), "phase": self.phase}
+        pid = self.pid
+        if pid is not None:
+            row.update(sysmem.process_memory(pid))
+        row.update(sysmem.sample_reading())
         if row.get("pressure_level") == "critical":
             self.critical_samples += 1
-        if len(self.timeline) < 20000:
+        elif row.get("pressure_level") is None:
+            self.unknown_samples += 1
+        if len(self.timeline) < self.MAX_ROWS:
             self.timeline.append(row)
 
     def halt(self) -> None:
@@ -1031,6 +1043,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             raise _NotLoadedError from exc
         results["load"] = load
         results["memory"]["after_load"] = sysmem.snapshot()
+        _gguf_resident(results, options, "after_load")
         results["memory"]["child_after_load"] = {
             **sysmem.process_memory(child.pid),
             **sysmem.footprint_once(child.pid),
@@ -1121,6 +1134,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             **sysmem.process_memory(child.pid),
             **sysmem.footprint_once(child.pid),
         }
+        _gguf_resident(results, options, "after_turns")
 
         cancel_prompt = item_meta["cancel_prompt"]
         if args.cancel_trials > 0:
@@ -1177,6 +1191,30 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             results.setdefault("unload_at_exit", unload_or_kill(child, timeout_s=5))
             child.close()
     return _finish(results, sampler, probe, out_dir, t_start)
+
+
+def gguf_resident(model_path: str | None) -> dict[str, Any] | None:
+    """How much of the GGUF is in the page cache now (mmap'd weights are file-backed
+    and not in the child's footprint). None without a model file; pct None where it
+    can't be measured (loadprobe.file_residency_pct works on macOS only)."""
+    if not model_path:
+        return None
+    from llm_spike.loadprobe import file_residency_pct  # noqa: PLC0415 - loadprobe imports us
+
+    path = Path(model_path)
+    try:
+        pct = file_residency_pct(path)
+        size = path.stat().st_size
+    except OSError:
+        return {"pct": None, "mb": None}
+    mb = round(pct / 100 * size / sysmem.MB, 1) if pct is not None else None
+    return {"pct": pct, "mb": mb}
+
+
+def _gguf_resident(results: dict[str, Any], options: dict[str, Any], when: str) -> None:
+    reading = gguf_resident(options.get("model_path"))
+    if reading is not None:
+        results["memory"].setdefault("gguf_resident", []).append({"when": when, **reading})
 
 
 def _readmit(
@@ -1254,6 +1292,12 @@ def _finish(
         results["memory"]["baseline"], final
     )
     results["memory"]["timeline"] = sampler.timeline
+    results["memory"]["sampling"] = {
+        "interval_s": sampler.interval,
+        "samples": len(sampler.timeline),
+        "unknown_pressure_samples": sampler.unknown_samples,
+        "critical_samples": sampler.critical_samples,
+    }
     results["ui_lag"] = lag_stats(probe.samples)
     results["finished_at"] = _utc_now()
     results["elapsed_s"] = round(time.monotonic() - t_start, 1)

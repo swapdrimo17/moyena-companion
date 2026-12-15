@@ -102,8 +102,11 @@ def test_variants_and_budgets() -> None:
     assert b["cancel_stop_flag_max_ms"]["result"] == "FAIL"  # 250 ms > 200 ms
     assert b["kill_to_exit_ms"]["result"] == "pass"
     assert b["decode_tok_s"]["result"] == "pass"
-    assert b["child_peak_mb_tier_A"]["value"] == 1700.0
-    assert b["child_peak_mb_tier_A"]["result"] == "pass"  # under the 2.0 GB hard limit
+    # No wired figures or resident GGUF in these results: the footprint alone.
+    assert b["peak_model_memory_mb_tier_A"]["value"] == 1700.0
+    assert b["peak_model_memory_mb_tier_A"]["result"] == "pass"  # under the 2.0 GB hard limit
+    assert b["peak_model_memory_mb_tier_A"]["basis"] == "footprint"
+    assert b["child_footprint_or_rss_peak_mb_tier_A"]["result"] == "comparison"
     assert b["cold_first_token_s"]["value"] == round(1.8 + 0.2, 3)
     assert s["memory"]["pressure_max"] == "warn"
     assert s["memory"]["load_delta_swap_used_mb"] == 100.0
@@ -329,3 +332,96 @@ def test_the_cli_takes_a_gold_fn_rate(tmp_path: Path, capsys: pytest.CaptureFixt
     assert "Estimated displayed unsupported" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         main([str(path), "--gold-fn-rate", "1.5"])
+
+
+def _load_timeline() -> list[dict[str, Any]]:
+    """5 Hz around a load on an 8 GB Mac: wired jumps, free % falls, warn then critical."""
+    rows: list[dict[str, Any]] = [
+        {
+            "t": t,
+            "phase": "idle_before_load",
+            "wired_mb": 2000.0,
+            "free_pct": 46,
+            "pressure_level": "normal",
+        }
+        for t in (0.0, 0.2, 0.4)
+    ]
+    levels = ["normal", "warn", "critical", "critical", "critical", "warn", "critical", "normal"]
+    wired = [2010.0, 2400.0, 3050.0, 3040.0, 2900.0, 2100.0, 2100.0, 2050.0]
+    free = [44, 30, 22, 23, 25, 28, 19, 40]
+    for i, (level, w, f) in enumerate(zip(levels, wired, free, strict=True)):
+        rows.append(
+            {
+                "t": round(0.6 + 0.2 * i, 1),
+                "phase": "load" if i < 3 else "generate",
+                "wired_mb": w,
+                "free_pct": f,
+                "pressure_level": level,
+                "footprint_mb": 250.0 + i,
+                "lifetime_max_footprint_mb": 262.0,
+                "rss_mb": 710.0,
+            }
+        )
+    return rows
+
+
+def test_model_memory_counts_wired_metal_memory() -> None:
+    data = results(model={"id": "m", "name": "M", "tier": "B"})
+    data["memory"]["timeline"] = _load_timeline()
+    data["memory"]["gguf_resident"] = [{"when": "after_load", "pct": 93.0, "mb": 480.0}]
+    s = summarise(data)
+    m = s["memory"]
+    assert m["peak_child_footprint_mb"] == 262.0
+    assert m["wired_baseline_mb"] == 2000.0 and m["peak_wired_increase_mb"] == 1050.0
+    assert m["gguf_resident_peak_mb"] == 480.0
+    # max(262 + 480, 1050): the wired step decides.
+    assert m["peak_model_memory_mb"] == 1050.0 and m["peak_model_memory_basis"] == "wired_increase"
+    assert m["min_free_pct"] == 19 and m["max_free_pct_drop"] == 27.0
+    assert m["baseline_free_pct_median"] == 46
+    # Three critical samples in a row (0.6 s), then one more after a warn.
+    assert m["longest_critical_s"] == pytest.approx(0.6)
+    assert m["seconds_at_critical"] == pytest.approx(0.8)
+    assert m["seconds_at_warn"] == pytest.approx(0.4)
+    assert m["sample_hz"] == pytest.approx(5.0)
+    b = s["budgets"]
+    assert b["peak_model_memory_mb_tier_B"]["value"] == 1050.0
+    assert b["peak_model_memory_mb_tier_B"]["result"] == "FAIL"  # over the 1 GB hard limit
+    # The old measure (max footprint, RSS) would have passed.
+    old = b["child_footprint_or_rss_peak_mb_tier_B"]
+    assert old["value"] == 710.0 and old["would_be"] == "pass" and old["result"] == "comparison"
+    md = render_markdown([s])
+    assert "| peak_model_memory_mb_tier_B | 1,050 | 1,000 | FAIL |" in md
+    assert "| child_footprint_or_rss_peak_mb_tier_B | 710 | 1,000 | comparison (pass) |" in md
+    assert "**Peak model memory 1,050 MB** (wired_increase)" in md
+    assert "largest drop 27 points" in md
+
+
+def test_model_memory_without_wired_figures_uses_footprint_and_gguf() -> None:
+    data = results(model={"id": "m", "name": "M", "tier": "B"})
+    data["memory"]["timeline"] = [
+        {"t": 0.0, "phase": "load", "footprint_mb": 300.0, "free_pct": 50},
+        {"t": 0.2, "phase": "generate", "footprint_mb": 320.0, "free_pct": 48},
+    ]
+    data["memory"]["gguf_resident"] = [{"when": "after_load", "pct": 90.0, "mb": 450.0}]
+    data["memory"]["baseline"]["free_pct"] = 52
+    m = summarise(data)["memory"]
+    assert m["peak_wired_increase_mb"] is None
+    assert m["peak_model_memory_mb"] == 770.0
+    assert m["peak_model_memory_basis"] == "footprint_plus_gguf"
+    assert m["max_free_pct_drop"] == 4.0  # against the baseline snapshot
+    assert summarise(data)["budgets"]["peak_model_memory_mb_tier_B"]["result"] == "pass"
+
+
+def test_pressure_time_ignores_sampler_gaps() -> None:
+    from llm_spike.summary import pressure_time  # noqa: PLC0415
+
+    rows: list[dict[str, Any]] = [
+        {"t": 0.0, "pressure_level": "critical"},
+        {"t": 10.0, "pressure_level": "critical"},  # the sampler stalled for 10 s
+        {"t": 10.2, "pressure_level": None},
+        {"t": 10.4, "pressure_level": "normal"},
+    ]
+    out = pressure_time(rows)
+    assert out["longest_critical_s"] == pytest.approx(1.2)  # 1.0 s cap + 0.2 s
+    assert out["seconds_unknown"] == pytest.approx(0.2)
+    assert pressure_time(rows[:1]) == {}
