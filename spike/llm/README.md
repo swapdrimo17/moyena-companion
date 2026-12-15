@@ -766,9 +766,10 @@ stores whole prompt-plus-reply states, which cannot be cut back to the prefix.
 
 **What it does.** Per distinct prefix, once: reset the context, evaluate the
 prefix, copy the sequence state (`llama_state_seq_get_size_ext` /
-`llama_state_seq_get_data_ext`, sequence 0, no flags) and keep the bytes with the
+`llama_state_seq_get_data_ext`, sequence 0, no flags) and keep that buffer with the
 prefix's token ids (about 27 MB for the 582-token Qwen3.5-0.8B prefix). Per turn:
-reset, write the state back (`llama_state_seq_set_data_ext`), set the runtime's
+reset, write the state back (`llama_state_seq_set_data_ext`, given the stored buffer
+itself: a restore makes no copy), set the runtime's
 token record (`input_ids[:P]`, `n_tokens = P`, `_requires_eval = True`, so generate()
 decodes before it samples) and call `create_chat_completion`
 exactly as without the cache (same grammar, sampling and seed). generate() then
@@ -799,7 +800,10 @@ towards TTFT like any prompt evaluation (TTFT is still measured from the request
   recorded with `prefix_reused: false` and counted as a failure: the whole prompt
   was evaluated.
 - Admission counts the store: 4 x 64 MB before the first snapshot is measured, 4 x
-  the largest measured snapshot when a restarted child is admitted.
+  the largest measured snapshot when a restarted child is admitted. No transient copy
+  is left outside that: the state is copied once into the buffer that becomes the
+  snapshot, a restore passes that buffer as it is, and when the store is full the
+  least recently used snapshot is dropped before the new one is copied.
 
 **Version pin and supported models.** The restore writes `Llama.input_ids`,
 `Llama.n_tokens` and `Llama._requires_eval`, which are not public API. It is enabled

@@ -194,7 +194,9 @@ class LlamaEngine:
     def eval(self, ids: Sequence[int]) -> None:
         self.llm.eval(list(ids))
 
-    def save(self) -> bytes:
+    def save(self) -> ctypes.Array[ctypes.c_uint8]:
+        """The state in one c_uint8 buffer, which is kept as the snapshot itself: no
+        second copy (about 27 MB for a 582-token Qwen3.5-0.8B prefix) is made or left."""
         size = int(self.ll.llama_state_seq_get_size_ext(self.ctx, self.SEQ, self.FLAGS))
         if size <= 0:
             raise RuntimeError("the runtime reports an empty state")
@@ -203,15 +205,19 @@ class LlamaEngine:
             self.ll.llama_state_seq_get_data_ext(self.ctx, buf, size, self.SEQ, self.FLAGS)
         )
         if written != size:
+            del buf  # a failed copy is not kept
             raise RuntimeError(f"state copy wrote {written} of {size} bytes")
-        return bytes(buf)
+        return buf
 
-    def restore(self, blob: bytes) -> int:
-        # A c_uint8 array, as in the verified sequence; the stored bytes stay immutable.
-        # The copy (about 27 MB for a 582-token Qwen3.5-0.8B prefix) counts in restore_ms.
-        src = (ctypes.c_uint8 * len(blob)).from_buffer_copy(blob)
+    def restore(self, blob: prefix_cache.Blob) -> int:
+        # The snapshot's own c_uint8 buffer goes to llama.cpp as it is (the runtime only
+        # reads it): no per-restore copy. Anything else (not produced by save) is copied.
+        if isinstance(blob, ctypes.Array):
+            src = blob
+        else:
+            src = (ctypes.c_uint8 * len(blob)).from_buffer_copy(blob)
         return int(
-            self.ll.llama_state_seq_set_data_ext(self.ctx, src, len(blob), self.SEQ, self.FLAGS)
+            self.ll.llama_state_seq_set_data_ext(self.ctx, src, len(src), self.SEQ, self.FLAGS)
         )
 
     def set_prefix(self, ids: Sequence[int]) -> None:
@@ -778,7 +784,7 @@ class FakeEngine:
             raise RuntimeError("fake save failure")
         return array.array("i", self.memory).tobytes()
 
-    def restore(self, blob: bytes) -> int:
+    def restore(self, blob: prefix_cache.Blob) -> int:
         self.calls.append("restore")
         if self.fault == "restore_raises":
             raise RuntimeError("fake restore failure")

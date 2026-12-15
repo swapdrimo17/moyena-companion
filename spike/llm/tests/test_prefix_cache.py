@@ -315,3 +315,20 @@ def test_verify_needs_a_snapshot_and_a_good_restore() -> None:
     out = verify(pc, full, prefix, never, **common)
     assert out["ran"] is False and "restore read" in out["reason"]
     assert engine.memory == []
+
+
+def test_the_store_never_holds_more_than_its_cap_while_a_snapshot_is_taken() -> None:
+    held: list[int] = []
+
+    class Counting(FakeEngine):
+        def save(self) -> bytes:
+            held.append(len(pc.store))
+            return super().save()
+
+    pc = PrefixCache(Counting(), cap=2)
+    for n in range(4):
+        full, prefix = ids(f"System {n}.", "Hi")
+        assert pc.prepare(full, prefix)["outcome"] == "miss_first"
+        pc.finish()
+    assert held == [0, 1, 1, 1]  # the oldest is dropped before the new state is copied
+    assert len(pc.store) == 2 and pc.store.evictions == 2

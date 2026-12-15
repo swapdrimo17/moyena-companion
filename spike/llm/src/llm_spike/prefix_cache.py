@@ -35,7 +35,14 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
+
+if TYPE_CHECKING:
+    import ctypes
+
+    # A snapshot's bytes: llama.cpp's own c_uint8 buffer (passed back to the restore as
+    # it is, never copied), or plain bytes for the fake engine.
+    Blob: TypeAlias = bytes | bytearray | ctypes.Array[ctypes.c_uint8]
 
 MODES = ("off", "state")
 OUTCOMES = ("hit", "miss_first", "mismatch", "restore_failed", "off")
@@ -127,8 +134,8 @@ class Engine(Protocol):
 
     def reset(self) -> None: ...
     def eval(self, ids: Sequence[int]) -> None: ...
-    def save(self) -> bytes: ...
-    def restore(self, blob: bytes) -> int: ...  # bytes the runtime read
+    def save(self) -> Blob: ...
+    def restore(self, blob: Blob) -> int: ...  # bytes the runtime read
     def set_prefix(self, ids: Sequence[int]) -> None: ...  # the runtime's own token record
     def last_logits(self) -> Sequence[float] | None: ...
 
@@ -136,7 +143,7 @@ class Engine(Protocol):
 @dataclass(frozen=True, slots=True)
 class Snapshot:
     ids: tuple[int, ...]
-    blob: bytes
+    blob: Blob
     label: str  # e.g. chat/expression_first, for the results only
 
     @property
@@ -163,14 +170,20 @@ class SnapshotStore:
             self._items.move_to_end(key)
         return snap
 
+    def make_room(self) -> None:
+        """Drop the least recently used snapshots until one more fits, before a new one is
+        taken: the store never holds more than `cap`, even for a moment (admission
+        reserves `cap` snapshots, not `cap + 1`)."""
+        while len(self._items) >= self.cap:
+            self._items.popitem(last=False)
+            self.evictions += 1
+
     def add(self, snap: Snapshot) -> None:
         if snap.ids in self._items:
             raise ValueError("a snapshot for this prefix is already stored")
+        self.make_room()
         self._items[snap.ids] = snap
         self.saves += 1
-        while len(self._items) > self.cap:
-            self._items.popitem(last=False)
-            self.evictions += 1
 
     def clear(self) -> None:
         self._items.clear()
@@ -279,6 +292,7 @@ class PrefixCache:
     ) -> dict[str, Any]:
         """The first turn with this prefix: snapshot it, only ever from a freshly reset
         context holding just the prefix. The context then holds exactly the prefix."""
+        self.store.make_room()  # the dropped snapshot's memory goes before the new one's
         self.engine.reset()
         self.engine.eval(prefix)
         blob = self.engine.save()

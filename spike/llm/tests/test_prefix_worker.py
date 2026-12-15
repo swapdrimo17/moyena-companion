@@ -150,6 +150,7 @@ class LowLevel:
         self.flags: list[int] = []
         self._logits: Any = None
         self.clears: list[bool] = []
+        self.sources: list[Any] = []
 
     def llama_get_memory(self, ctx: MockLlama) -> MockLlama:
         return ctx
@@ -179,6 +180,7 @@ class LowLevel:
         self, ctx: MockLlama, src: Any, size: int, seq: int, flags: int
     ) -> int:
         self.flags.append(flags)
+        self.sources.append(src)
         data = ctypes.string_at(src, size)
         assert data.startswith(HEADER)
         ids = array.array("i")
@@ -478,3 +480,25 @@ def test_a_recurrent_model_is_supported() -> None:
     backend.formatter = llm.formatter
     backend.end_tokens = [IM_END]
     assert backend._install_prefix_cache("state", LowLevel())["enabled"] is True
+
+
+def test_a_restore_passes_the_stored_buffer_without_copying_it() -> None:
+    backend, _, low = make()
+    turn(backend, chat())
+    assert backend.cache is not None
+    (snap,) = backend.cache.store._items.values()
+    assert isinstance(snap.blob, ctypes.Array) and snap.size == len(snap.blob)
+    turn(backend, chat("Again"))
+    turn(backend, chat("And again"))
+    assert len(low.sources) == 2 and all(src is snap.blob for src in low.sources)
+
+
+def test_engine_save_keeps_its_own_buffer() -> None:
+    llm = MockLlama(chatml())
+    engine = LlamaEngine(llm, LowLevel())
+    engine.eval([5, 6, 7])
+    blob = engine.save()
+    assert isinstance(blob, ctypes.Array) and bytes(blob).startswith(HEADER)
+    engine.reset()
+    assert engine.restore(bytes(blob)) == len(blob)  # plain bytes still work (copied)
+    assert llm.memory == [5, 6, 7]
