@@ -825,6 +825,32 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
+def child_options(
+    args: argparse.Namespace, base: dict[str, Any], gpu_layers: int
+) -> dict[str, Any]:
+    """The `load` options sent to the child: the model's own (path, sampling) and the
+    run's settings."""
+    return {
+        **base,
+        "n_ctx": args.n_ctx,
+        "n_batch": args.n_batch,
+        "n_ubatch": args.n_ubatch,
+        "flash_attn": args.flash_attn,
+        "type_k": args.kv_type,
+        "type_v": args.kv_type,
+        "metal_residency": args.metal_residency,
+        "n_gpu_layers": gpu_layers,
+        "n_threads": args.threads,
+        "n_threads_batch": args.threads_batch,
+        "cpu_repack": not args.no_cpu_repack,
+        "seed": args.seed,
+        "thinking": args.thinking,
+        "fake_token_delay": args.fake_token_delay,
+        "fake_script": args.fake_script,
+        "fake_crash_every": args.fake_crash_every,
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class WorkItem:
     """One fixed prompt: a chat message or an event context."""
@@ -1118,25 +1144,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
     gpu_layers = args.gpu_layers
     if gpu_layers is None:
         gpu_layers = -1 if sys.platform == "darwin" else 0
-    options: dict[str, Any] = {
-        **(load_options or {}),
-        "n_ctx": args.n_ctx,
-        "n_batch": args.n_batch,
-        "n_ubatch": args.n_ubatch,
-        "flash_attn": args.flash_attn,
-        "type_k": args.kv_type,
-        "type_v": args.kv_type,
-        "metal_residency": args.metal_residency,
-        "n_gpu_layers": gpu_layers,
-        "n_threads": args.threads,
-        "n_threads_batch": args.threads_batch,
-        "cpu_repack": not args.no_cpu_repack,
-        "seed": args.seed,
-        "thinking": args.thinking,
-        "fake_token_delay": args.fake_token_delay,
-        "fake_script": args.fake_script,
-        "fake_crash_every": args.fake_crash_every,
-    }
+    options = child_options(args, load_options or {}, gpu_layers)
     run_id = f"{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{model['id']}-{args.label}"
     run_id = re.sub(r"[^A-Za-z0-9._-]", "_", run_id)
     out_dir = out_parent / run_id

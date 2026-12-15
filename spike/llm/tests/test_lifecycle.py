@@ -498,3 +498,13 @@ def test_cpu_repack_stays_on_by_default() -> None:
 
     assert parse_args([]).no_cpu_repack is False
     assert parse_args(["--no-cpu-repack"]).no_cpu_repack is True
+
+
+def test_no_cpu_repack_reaches_the_child_options() -> None:
+    from llm_spike.runner import child_options, parse_args  # noqa: PLC0415
+
+    base = {"model_path": "m.gguf", "sampling": {"temperature": 0.7}}
+    off = child_options(parse_args(["--no-cpu-repack", "--gpu-layers", "0"]), base, 0)
+    assert off["cpu_repack"] is False
+    assert off["model_path"] == "m.gguf" and off["n_gpu_layers"] == 0
+    assert child_options(parse_args([]), base, 0)["cpu_repack"] is True
