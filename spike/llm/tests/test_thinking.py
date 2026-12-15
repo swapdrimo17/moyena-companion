@@ -138,6 +138,7 @@ def test_ordinary_replies_are_not_leaks(text: str) -> None:
         "Ooh, let me think about that.",
         "Let me think for a sec... how about a riddle?",
         "Good one! Let me think.",
+        "Let me think of a fun fact for you.",
     ],
 )
 def test_a_short_let_me_think_in_the_text_is_not_a_leak(text: str) -> None:
@@ -153,6 +154,7 @@ def test_a_short_let_me_think_in_the_text_is_not_a_leak(text: str) -> None:
         "Let me think step by step.",
         "Let's think. Because you are tired, a nap is best.",
         "Let me think about why you might be tired and what helps most when it gets late.",
+        "Let me think of a reply. The user wants a joke.",
     ],
 )
 def test_let_me_think_followed_by_reasoning_is_still_a_leak(text: str) -> None:

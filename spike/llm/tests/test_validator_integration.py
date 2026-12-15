@@ -102,6 +102,7 @@ CHAT: dict[str, Any] = {"time_of_day": "afternoon", "day": "weekday", "session":
         "Want me to tell you a joke?",
         "Let's play a word game: I'll start with 'apple'.",
         "I'll leave you to it.",
+        "Tidy up for 10 minutes at the end of the day.",
         "I can tell you a fun fact about owls.",
     ],
 )

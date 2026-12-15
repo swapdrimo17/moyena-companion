@@ -509,6 +509,14 @@ def _count_candidates(noun: str, clause: str, facts: Facts) -> list[float] | Non
 
 # A suggestion is not a claim: the clause starts with it ("take five minutes", "try a
 # two-minute stretch") and says nothing about what the user has done.
+# First words of a subjectless clause that are not an imperative ("Online for 3 hours").
+_NOT_IMPERATIVE = (
+    r"been|being|was|were|is|are|am|be|online|offline|active|idle|busy|focused|away|here|"
+    r"there|gone|still|only|almost|nearly|about|over|under|around|that|this|it|nice|great|"
+    r"good|wow|whoa|already|again|another|all|same|done|out|up|back|home|asleep|awake|"
+    r"productive|non-?stop|straight|solid|you|we|i|they|he|she|me|my|your|our|their|the|a|"
+    r"an|on|in|at|by|with|without|since|after|before|until|over|stuck|alone|quiet|silent"
+)
 _SUGGESTING = re.compile(
     r"^\W*(?:(?:maybe|perhaps|just|why not|how about|what about|fancy|time for|ready for|"
     r"up for|go ahead and|please|then|now|hey|ok|okay|so)\s+)*(?:try|take|have|do|grab|"
@@ -516,7 +524,12 @@ _SUGGESTING = re.compile(
     r"treat yourself to|stand up for|stretch for|walk for|rest for|breathe for|"
     r"step away for|pause for|close your eyes for|look away for|count|a quick|a short|"
     r"a little|an?\b(?=[^,.!?]*\?))\b|"
-    r"^\W*(?:how about|what about|fancy|maybe|perhaps|time for|ready for|up for)\b",
+    r"^\W*(?:how about|what about|fancy|maybe|perhaps|time for|ready for|up for)\b|"
+    # Any other clause-initial imperative straight before "for N": "Tidy up for 10 minutes".
+    r"^\W*(?:(?:maybe|perhaps|just|why not|go ahead and|please|then|now|so|ok|okay)\s+)*"
+    r"(?!(?:" + _NOT_IMPERATIVE + r")\b)[a-z]+(?<!ed)(?<!ing)(?<![^s]s)"
+    r"(?:\s+(?:up|down|out|away|off|around|over|back|outside|about|a bit|your \w+|"
+    r"the \w+|some \w+))?\s+for\s+(?:about\s+|around\s+|just\s+|another\s+)?$",
     re.I,
 )
 _ABOUT_THE_USER = re.compile(

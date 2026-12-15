@@ -197,6 +197,9 @@ def test_approximate_and_suggested_durations() -> None:
         "Try a two-minute stretch?",
         "How about a 20-minute walk?",
         "Maybe a quick 5-minute break?",
+        "Tidy up for 10 minutes.",
+        "Doodle for five minutes, then back to it.",
+        "Just walk around for 5 minutes?",
     ],
 )
 def test_a_suggestion_starts_its_clause(text: str) -> None:
@@ -212,6 +215,9 @@ def test_a_suggestion_starts_its_clause(text: str) -> None:
         "Just 10 minutes since your break, stretch?",
         "You've already been at it 10 minutes.",
         "Take a breather, you've been going for 45 minutes.",
+        "Online for 45 minutes!",
+        "Worked for 45 minutes.",
+        "Stuck for 45 minutes? Ouch.",
     ],
 )
 def test_a_figure_about_the_user_is_never_a_suggestion(text: str) -> None:

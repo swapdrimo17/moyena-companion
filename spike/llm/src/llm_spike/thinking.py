@@ -112,7 +112,8 @@ _LEAD_IN = re.compile(
 )
 _PHRASE_END = re.compile(
     r"\s*(?:about (?:it|that|this)|for a (?:sec(?:ond)?|moment|bit)|a (?:sec(?:ond)?|moment|"
-    r"bit))?\s*(?:[.!?\u2026]+|,|\s-\s|$)",
+    r"bit)|of (?:a|an|one|some|something|another)(?: [a-z]+){0,3}(?: for you)?)?"
+    r"\s*(?:[.!?\u2026]+|,|\s-\s|$)",
     re.I,
 )
 _VISIBLE_REASONING = re.compile(

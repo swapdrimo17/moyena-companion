@@ -804,7 +804,8 @@ _TIME_WORDS = re.compile(
 # A point in the user's day that the context never gives.
 _DAY_POINTS = re.compile(
     r"\b(?:quitting|home|knock-?off|clock-?out|lunch|dinner|bed|tea|nap|end-of-day) ?time\b|"
-    r"\blunchtime\b|\bbedtime\b|(?<!at )\bend of (?:the|your) (?:work ?)?day\b|"
+    r"\blunchtime\b|\bbedtime\b|"
+    r"\bend of (?<!at the end of )(?<!at your end of )(?:the|your) (?:work ?)?day\b|"
     r"\bclocking off\b|"
     r"\bhome stretch\b|\bweekend is (?:almost|nearly) here\b",
     re.I,
