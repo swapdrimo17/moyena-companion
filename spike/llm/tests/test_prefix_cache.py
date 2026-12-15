@@ -449,3 +449,34 @@ def test_the_store_never_holds_more_than_its_cap_while_a_snapshot_is_taken() -> 
         pc.finish()
     assert held == [0, 1, 1, 1]  # the oldest is dropped before the new state is copied
     assert len(pc.store) == 2 and pc.store.evictions == 2
+
+
+# --- warm-up at load ------------------------------------------------------------------
+
+
+def test_warm_takes_a_snapshot_from_a_reset_context_and_resets_after() -> None:
+    pc, engine = cache()
+    full, prefix = ids("Rules.", "Hi")
+    out = pc.warm(full, prefix, "chat/text_first")
+    assert out["outcome"] == "snapshot" and out["snapshot_bytes"] == 4 * len(prefix)
+    assert out["snapshot_ms"] is not None and out["prefix_tokens"] == len(prefix)
+    assert engine.calls == ["reset", f"eval:{len(prefix)}", f"save:{len(prefix)}", "reset"]
+    assert engine.memory == [] and pc.store.saves == 1
+    assert pc.warm(full, prefix, "again")["outcome"] == "present"
+    assert pc.store.saves == 1
+    assert pc.prepare(full, prefix)["outcome"] == "hit"
+
+
+def test_warm_checks_the_prefix_like_prepare_and_never_raises() -> None:
+    pc, engine = cache()
+    full, prefix = ids("Rules.", "Hi")
+    assert pc.warm(full, [], "x")["outcome"] == "mismatch"
+    assert pc.warm(prefix, prefix, "x")["outcome"] == "mismatch"
+    other = list(full)
+    other[0] = 9999
+    assert pc.warm(other, prefix, "x")["outcome"] == "mismatch"
+    assert len(pc.store) == 0 and engine.memory == []
+    pc2, engine2 = cache("save_raises")
+    out = pc2.warm(full, prefix, "x")
+    assert out["outcome"] == "failed" and "fake save failure" in out["reason"]
+    assert engine2.memory == [] and len(pc2.store) == 0

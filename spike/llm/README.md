@@ -764,8 +764,8 @@ generate() resets and evaluates the whole prompt on every turn (seen on the targ
 Mac with 0.3.38). `LlamaRAMCache` doesn't help either: it
 stores whole prompt-plus-reply states, which cannot be cut back to the prefix.
 
-**What it does.** Per distinct prefix, once: reset the context, evaluate the
-prefix, copy the sequence state (`llama_state_seq_get_size_ext` /
+**What it does.** Per distinct prefix, once (at load, see "Warm-up" below; else on
+the first turn that needs it): reset the context, evaluate the prefix, copy the sequence state (`llama_state_seq_get_size_ext` /
 `llama_state_seq_get_data_ext`, sequence 0, no flags) and keep that buffer with the
 prefix's token ids (about 27 MB for the 582-token Qwen3.5-0.8B prefix). Per turn:
 reset, write the state back (`llama_state_seq_set_data_ext`, given the stored buffer
@@ -776,6 +776,20 @@ exactly as without the cache (same grammar, sampling and seed). generate() then
 finds the prefix itself and evaluates only the suffix. The rendered prompt and the
 prefix are tokenised in the child before each turn, so that and the restore count
 towards TTFT like any prompt evaluation (TTFT is still measured from the request).
+
+**Warm-up.** `--prefix-cache-warm` (on by default with `--prefix-cache state`;
+`--no-prefix-cache-warm` turns it off) takes the snapshots while the model loads: the
+runner passes one request per system turn the run will send (each `--orders` order,
+for chat and for events when `--sets` has them) and the child snapshots each prefix,
+so no turn pays for it and the first turn with each system prompt is a `hit`. A prefix
+the warm-up could not take (or any prompt it did not cover) is taken by its first
+turn instead (`miss_first`, the lazy path). The setup's time, the vocabulary scan for
+the end-of-turn markers included, is `load.prefix_setup_s` (also
+`load.info.prefix_cache.prefix_setup_s`, with `eog_scan_s` and the `warm` entries):
+it is part of `load_s`, and `load.load_s_without_prefix_setup` is the load without it,
+comparable with a run without the cache. The progress line, the summary (section 3a
+and `prefix_setup_s`, `load_s_without_prefix_setup`) and `llm-spike-compare` (Prefix
+setup s / load s without it) show both.
 
 **Safety rules** (src/llm_spike/prefix_cache.py):
 
@@ -893,7 +907,8 @@ labels such runs "prefix cache" and adds the same columns.
 | `--threads`, `--threads-batch` | llama.cpp's | Threads for generation and for prompt processing, 1 to the CPU count |
 | `--no-cpu-repack` | off | Experimental: no repacked copy of the weights for the CPU kernels (see "CPU-only comparison") |
 | `--prefix-cache` | `off` | `state`: restore a snapshot of the system turn before each turn (llama-cpp-python 0.3.38 only; see "Prefix cache") |
-| `--prefix-cache-verify N` | 0 | With `--prefix-cache state`: check the first N completed turns against a full evaluation, after a canary |
+| `--prefix-cache-verify N` | 0 | With `--prefix-cache state`: check the first N completed turns, after a canary, against a clean context split at the same prefix boundary (exact); use a separate run, not a timed one |
+| `--prefix-cache-warm` | on with `state` | Take the snapshots for the configured sets and orders while the model loads (`prefix_setup_s`); `--no-prefix-cache-warm` leaves it to each prompt's first turn |
 | `--metal-residency` | off | llama.cpp's Metal residency sets (wire the GPU buffers); `--metal-residency` restores the 5C.0 behaviour |
 | `--flash-attn`, `--kv-type` | off, `f16` | Measured, no memory gain for this model |
 | `--watchdog-grace-s` | 2.5 | Kill the child when pressure stays critical this long; 0 turns the watchdog off |

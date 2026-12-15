@@ -51,14 +51,20 @@ def run(tmp_path: Path, *args: str) -> dict[str, Any]:
 def test_flags() -> None:
     args = runner.parse_args([])
     assert args.prefix_cache == "off" and args.prefix_cache_verify == 0
+    assert args.prefix_cache_warm is False
     args = runner.parse_args(["--prefix-cache", "state", "--prefix-cache-verify", "3"])
     assert args.prefix_cache == "state" and args.prefix_cache_verify == 3
+    assert args.prefix_cache_warm is True  # on by default with state
     options = runner.child_options(args, {}, 0)
-    assert options["prefix_cache"] == "state"
+    assert options["prefix_cache"] == "state" and options["prefix_cache_warm"] is True
+    args = runner.parse_args(["--prefix-cache", "state", "--no-prefix-cache-warm"])
+    assert args.prefix_cache_warm is False
+    assert runner.child_options(args, {}, 0)["prefix_cache_warm"] is False
     assert runner.child_options(runner.parse_args([]), {}, 0)["prefix_cache"] == "off"
     for bad in (
         ["--prefix-cache", "disk"],
         ["--prefix-cache-verify", "2"],  # needs --prefix-cache state
+        ["--prefix-cache-warm"],  # so does this
         ["--prefix-cache", "state", "--prefix-cache-verify", "-1"],
         ["--prefix-cache", "state", "--prefix-cache-verify", "x"],
     ):
@@ -91,22 +97,81 @@ def test_reserve_from_the_largest_measured_snapshot() -> None:
 
 # --- end to end -----------------------------------------------------------------------
 
+ORDERS = ("expression_first", "text_first")
 
-def test_fake_run_with_the_prefix_cache_and_verify(tmp_path: Path) -> None:
-    data = run(tmp_path, "--prefix-cache", "state", "--prefix-cache-verify", "3")
-    assert data["settings"]["prefix_cache"] == "state"
-    assert data["settings"]["prefix_cache_verify"] == 3
-    assert data["load"]["info"]["prefix_cache"]["enabled"] is True
+
+def test_without_warm_up_the_first_turn_of_each_prompt_takes_the_snapshot(
+    tmp_path: Path,
+) -> None:
+    data = run(tmp_path, "--prefix-cache", "state", "--no-prefix-cache-warm")
+    assert data["settings"]["prefix_cache_warm"] is False
+    status = data["load"]["info"]["prefix_cache"]
+    assert status["warm"] is None and status["prefix_setup_s"] is not None
     turns = data["turns"]
     outcomes = [t["prefix_cache"]["outcome"] for t in turns]
-    # One snapshot per (contract, order): the first turn of each takes it.
+    # One snapshot per (contract, order): the first turn of each takes it (lazy path).
     keys = [(t["contract"], t["order"]) for t in turns]
     first = {k: keys.index(k) for k in set(keys)}
     assert all(
         (o == "miss_first") == (i == first[k])
         for i, (o, k) in enumerate(zip(outcomes, keys, strict=True))
     )
-    assert all(o in ("hit", "miss_first") for o in outcomes)
+    assert outcomes.count("miss_first") == 4
+    assert "no warm-up" in data["_summary_md"]
+
+
+def test_warm_up_covers_only_the_configured_sets_and_orders(tmp_path: Path) -> None:
+    data = run(tmp_path, "--prefix-cache", "state", "--sets", "chat", "--orders", "text_first")
+    warm = data["load"]["info"]["prefix_cache"]["warm"]
+    assert [e["label"] for e in warm["entries"]] == ["chat/text_first"]
+    assert {t["prefix_cache"]["outcome"] for t in data["turns"]} == {"hit"}
+
+
+def test_a_failing_warm_up_leaves_the_lazy_path(tmp_path: Path) -> None:
+    data = run(tmp_path, "--prefix-cache", "state", "--fake-prefix-fault", "save_raises")
+    warm = data["load"]["info"]["prefix_cache"]["warm"]
+    assert warm["snapshots"] == 0 and {e["outcome"] for e in warm["entries"]} == {"failed"}
+    assert all(t["outcome"] == "done" for t in data["turns"])
+    assert {t["prefix_cache"]["outcome"] for t in data["turns"]} == {"restore_failed"}
+
+
+def test_prefix_warm_requests() -> None:
+    args = runner.parse_args(["--limit", "1", "--splits", "dev"])
+    items, _ = runner.build_items(args)
+    reqs = runner.prefix_warm_requests(items, list(ORDERS))
+    assert [(r["contract"], r["order"]) for r in reqs] == [
+        ("chat", "expression_first"),
+        ("proactive", "expression_first"),
+        ("chat", "text_first"),
+        ("proactive", "text_first"),
+    ]
+    assert all(set(r) == set(runner.WARM_KEYS) for r in reqs)
+    chat_only = [i for i in items if i.event is None]
+    assert len(runner.prefix_warm_requests(chat_only, ["text_first"])) == 1
+    assert runner.prefix_warm_requests([], list(ORDERS)) == []
+
+
+def test_fake_run_with_the_prefix_cache_and_verify(tmp_path: Path) -> None:
+    data = run(tmp_path, "--prefix-cache", "state", "--prefix-cache-verify", "3")
+    assert data["settings"]["prefix_cache"] == "state"
+    assert data["settings"]["prefix_cache_verify"] == 3
+    assert data["settings"]["prefix_cache_warm"] is True  # the default with state
+    status = data["load"]["info"]["prefix_cache"]
+    assert status["enabled"] is True
+    # Warm-up at load: one snapshot per (contract, order) before any turn.
+    warm = status["warm"]
+    assert warm["requested"] == 4 and warm["snapshots"] == 4
+    labels = {e["label"] for e in warm["entries"]}
+    assert labels == {f"{c}/{o}" for c in ("chat", "proactive") for o in ORDERS}
+    assert all(e["snapshot_bytes"] > 0 for e in warm["entries"])
+    setup = data["load"]["prefix_setup_s"]
+    assert setup == status["prefix_setup_s"] and setup >= 0
+    assert data["load"]["load_s_without_prefix_setup"] == pytest.approx(
+        data["load"]["load_s"] - setup, abs=1e-3
+    )
+    turns = data["turns"]
+    outcomes = [t["prefix_cache"]["outcome"] for t in turns]
+    assert set(outcomes) == {"hit"}  # no turn pays for a snapshot
     assert all(t["prefix_cache"]["prefix_reused"] for t in turns)
     hit = next(t["prefix_cache"] for t in turns if t["prefix_cache"]["outcome"] == "hit")
     assert hit["prompt_tokens_evaluated"] == hit["prompt_tokens"] - hit["prefix_tokens"]
@@ -117,7 +182,9 @@ def test_fake_run_with_the_prefix_cache_and_verify(tmp_path: Path) -> None:
     assert data["admission"]["working_set"]["prefix_cache_mb"] == 0.0  # fake: no model
     s = data["summary"]["prefix_cache"]
     assert s["mode"] == "state" and s["enabled"] is True
-    assert s["hit_rate"] == pytest.approx(outcomes.count("hit") / len(turns), abs=1e-4)
+    assert s["hit_rate"] == 1.0 and s["warm"] is True and s["warm_snapshots"] == 4
+    assert s["prefix_setup_s"] == setup and data["summary"]["prefix_setup_s"] == setup
+    assert data["summary"]["load_s_without_prefix_setup"] is not None
     assert s["snapshots"] == 4 and s["failures"] == 0
     assert s["prompt_tokens_evaluated_mean"] < s["prompt_tokens_full_mean"]
     assert s["verify"]["turns"] == 3 and s["verify"]["failures"] == 0
@@ -147,7 +214,7 @@ def test_fake_run_without_the_cache_is_unchanged(tmp_path: Path) -> None:
 def test_a_failing_restore_falls_back_on_every_turn(tmp_path: Path) -> None:
     data = run(tmp_path, "--prefix-cache", "state", "--fake-prefix-fault", "restore_short")
     outcomes = {t["prefix_cache"]["outcome"] for t in data["turns"]}
-    assert outcomes == {"miss_first", "restore_failed"}
+    assert outcomes == {"restore_failed"}  # the snapshots were taken at load
     assert all(t["outcome"] == "done" and t["check"]["schema_valid"] for t in data["turns"])
     s = data["summary"]["prefix_cache"]
     assert s["restore_failures"] == s["failures"] > 0 and s["hit_rate"] == 0.0
@@ -319,6 +386,9 @@ def test_compare_labels_and_columns(tmp_path: Path) -> None:
         folder = tmp_path / name
         folder.mkdir()
         results = _results(turns, prefix_cache=mode, cpu_repack=False)
+        results["load"]["spawn_and_load_s"] = 3.0
+        if mode == "state":
+            results["load"]["prefix_setup_s"] = 0.5
         (folder / "results.json").write_text(json.dumps(results))
         folders.append(folder)
     out = compare([load_run(f) for f in folders])
@@ -332,6 +402,11 @@ def test_compare_labels_and_columns(tmp_path: Path) -> None:
     assert m["prompt_tokens_evaluated_mean"] == 300.0 and m["prompt_tokens_full_mean"] == 700.0
     assert off["metrics"]["prompt_tokens_evaluated_mean"] == 700.0
     assert off["metrics"]["prefix_hit_rate"] is None
+    assert m["load_s"] == 3.0 and m["prefix_setup_s"] == 0.5
+    assert m["load_s_without_prefix_setup"] == 2.5
+    assert off["metrics"]["prefix_setup_s"] is None
+    assert off["metrics"]["load_s_without_prefix_setup"] == 3.0
     md = render_markdown(out)
     assert "| Prefix hit rate | Restore p50 / max ms | Snapshots MB | Prefix failures |" in md
-    assert "| 0.667 | 8 / 8 | 27.4 | 0 | 300 / 700 |" in md
+    assert "| Prefix setup s / load s without it | Prefix hit rate |" in md
+    assert "| 0.5 / 2.5 | 0.667 | 8 / 8 | 27.4 | 0 | 300 / 700 |" in md

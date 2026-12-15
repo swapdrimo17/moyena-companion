@@ -268,6 +268,42 @@ def _not_reused(info: dict[str, Any]) -> None:
     info["prompt_tokens_evaluated"] = info["prompt_tokens"] + extra
 
 
+def _warm_requests(options: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """The requests whose prefixes to snapshot at load (prefix_cache_warm), or None when
+    warm-up is off."""
+    if not options.get("prefix_cache_warm"):
+        return None
+    requests = options.get("prefix_warm_requests") or []
+    return [r for r in requests if isinstance(r, dict)]
+
+
+def warm_up(
+    cache: PrefixCache,
+    requests: list[dict[str, Any]],
+    prompt_ids: Callable[[dict[str, Any]], tuple[list[int], list[int]]],
+) -> dict[str, Any]:
+    """Snapshot the prefixes of `requests` (one per system turn the run will send; at
+    most the store's cap) at load. A prefix that fails here is taken by its first turn
+    instead (the lazy path). The context is reset afterwards."""
+    t0 = time.monotonic()
+    entries: list[dict[str, Any]] = []
+    for req in requests[: cache.store.cap]:
+        label = f"{req.get('contract', '')}/{req.get('order', '')}"
+        try:
+            full, prefix = prompt_ids(req)
+        except Exception as exc:
+            entries.append({"label": label, "outcome": "failed", "reason": _safe_detail(exc)})
+            continue
+        entries.append(cache.warm(full, prefix, label))
+    cache.finish()
+    return {
+        "requested": len(requests),
+        "snapshots": sum(1 for e in entries if e["outcome"] == "snapshot"),
+        "entries": entries,
+        "warm_s": round(time.monotonic() - t0, 4),
+    }
+
+
 def prefix_status(mode: str, reason: str, cache: PrefixCache | None) -> dict[str, Any]:
     """The load info's prefix-cache entry."""
     return {
@@ -337,28 +373,47 @@ class LlamaBackend:
             "architecture": meta.get("general.architecture", ""),
             "has_chat_template": "tokenizer.chat_template" in meta,
             "thinking": thinking,
-            "prefix_cache": self._install_prefix_cache(mode, llama_cpp),
+            "prefix_cache": self._install_prefix_cache(
+                mode, llama_cpp, warm=_warm_requests(options)
+            ),
         }
 
-    def _install_prefix_cache(self, mode: str, llama_cpp: Any) -> dict[str, Any]:
+    def _install_prefix_cache(
+        self, mode: str, llama_cpp: Any, *, warm: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        """Set up the prefix cache (`state`): check support, find the end-of-turn markers
+        (a scan of the vocabulary) and, with `warm`, snapshot those requests' prefixes
+        now. Its time is `prefix_setup_s` in the status, part of the load time."""
         self.cache = None
         self.end_markers = []
         if mode not in prefix_cache.MODES:
             raise BackendError("bad_option", f"prefix_cache must be one of {prefix_cache.MODES}")
-        reason = ""
-        if mode == "state":
-            reason = prefix_cache.unsupported_reason(llama_cpp.__version__, llama_cpp, self.llm)
-            if not reason and self.formatter is None:
-                reason = "the model has no chat template to render the prompt with"
-            if not reason:
-                model = self.llm._model
-                texts = {model.token_get_text(t) for t in self._end_tokens()}
-                self.end_markers = sorted(t for t in texts if t)
-                if not self.end_markers:
-                    reason = "no end-of-turn token text found"
-            if not reason:
-                self.cache = PrefixCache(LlamaEngine(self.llm, llama_cpp))
-        return prefix_status(mode, reason, self.cache)
+        if mode == "off":
+            return prefix_status(mode, "", None)
+        t0 = time.monotonic()
+        reason = prefix_cache.unsupported_reason(llama_cpp.__version__, llama_cpp, self.llm)
+        if not reason and self.formatter is None:
+            reason = "the model has no chat template to render the prompt with"
+        scan_s = None
+        if not reason:
+            model = self.llm._model
+            t_scan = time.monotonic()
+            texts = {model.token_get_text(t) for t in self._end_tokens()}
+            scan_s = round(time.monotonic() - t_scan, 4)
+            self.end_markers = sorted(t for t in texts if t)
+            if not self.end_markers:
+                reason = "no end-of-turn token text found"
+        if not reason:
+            self.cache = PrefixCache(LlamaEngine(self.llm, llama_cpp))
+        warmed = None
+        if self.cache is not None and warm is not None:
+            warmed = warm_up(self.cache, warm, self._prompt_ids)
+        return {
+            **prefix_status(mode, reason, self.cache),
+            "prefix_setup_s": round(time.monotonic() - t0, 4),
+            "eog_scan_s": scan_s,
+            "warm": warmed,
+        }
 
     def unload(self) -> bool:
         """Free the model, its context, Metal buffers and prefix snapshots; the process
@@ -863,6 +918,14 @@ class FakeBackend:
             raise BackendError("bad_option", f"prefix_cache must be one of {prefix_cache.MODES}")
         engine = FakeEngine(str(options.get("fake_prefix_fault") or ""))
         self.cache = PrefixCache(engine) if mode == "state" else None
+        status = prefix_status(mode, "", self.cache)
+        if self.cache is not None:
+            t0 = time.monotonic()
+            warm = _warm_requests(options)
+            warmed = warm_up(self.cache, warm, self._ids) if warm is not None else None
+            status.update(
+                prefix_setup_s=round(time.monotonic() - t0, 4), eog_scan_s=None, warm=warmed
+            )
         time.sleep(float(options.get("fake_load_s", 0.05)))
         self.loaded = True
         n_gpu_layers = int(options.get("n_gpu_layers", 0))
@@ -876,7 +939,7 @@ class FakeBackend:
             "n_threads_batch": options.get("n_threads_batch"),
             "thinking": {"mode": "off", "method": "not_applicable", "prompt_tail": ""},
             "cpu_repack": options.get("cpu_repack") is not False,
-            "prefix_cache": prefix_status(mode, "", self.cache),
+            "prefix_cache": status,
         }
 
     def grammar(self, schema: dict[str, Any]) -> dict[str, Any]:

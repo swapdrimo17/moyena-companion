@@ -584,3 +584,61 @@ def test_verify_passes_with_one_pass_drift_and_reports_it() -> None:
     suffix = len(full) - len(prefix)
     assert llm.evals[-4:] == [len(prefix), suffix, len(full), len(full)]
     assert llm.memory == [] and llm.n_tokens == 0
+
+
+def test_warm_up_at_load_snapshots_every_configured_prefix() -> None:
+    backend = LlamaBackend()
+    llm = MockLlama(chatml())
+    backend.llm = llm
+    backend.formatter = llm.formatter
+    backend.end_tokens = [2, IM_END]
+    low = LowLevel()
+    warm = [chat("x", "expression_first"), chat("x", "text_first")]
+    status = backend._install_prefix_cache("state", low, warm=warm)
+    assert status["enabled"] is True and status["prefix_setup_s"] >= 0
+    assert status["eog_scan_s"] is not None
+    w = status["warm"]
+    assert w["requested"] == 2 and w["snapshots"] == 2 and low.saves == 2
+    assert [e["label"] for e in w["entries"]] == ["chat/expression_first", "chat/text_first"]
+    assert llm.memory == [] and llm.n_tokens == 0  # reset after the warm-up
+    for order in ("expression_first", "text_first"):
+        assert turn(backend, chat("Hello", order))["prefix_cache"]["outcome"] == "hit"
+    assert low.saves == 2
+
+
+def test_warm_up_failures_leave_the_lazy_path() -> None:
+    backend = LlamaBackend()
+    llm = MockLlama(chatml())
+    backend.llm = llm
+    backend.end_tokens = [IM_END]
+    calls = [0]
+
+    def flaky(**kwargs: Any) -> Any:
+        calls[0] += 1
+        if calls[0] == 1:
+            raise ValueError("template error")
+        return llm.formatter(**kwargs)
+
+    backend.formatter = flaky
+    status = backend._install_prefix_cache("state", LowLevel(), warm=[chat()])
+    (entry,) = status["warm"]["entries"]
+    assert entry["outcome"] == "failed" and "template error" in entry["reason"]
+    assert status["warm"]["snapshots"] == 0
+    assert turn(backend, chat())["prefix_cache"]["outcome"] == "miss_first"
+
+
+def test_warm_up_is_capped_and_skips_what_is_stored() -> None:
+    backend, _, low = make()
+    assert backend.cache is not None
+    reqs = [chat("x", o) for o in ("expression_first", "text_first")] * 3
+    out = worker.warm_up(backend.cache, reqs, backend._prompt_ids)
+    assert out["requested"] == 6 and len(out["entries"]) == backend.cache.store.cap
+    assert [e["outcome"] for e in out["entries"]] == ["snapshot", "snapshot", "present", "present"]
+    assert low.saves == 2
+
+
+def test_no_warm_up_without_the_option() -> None:
+    assert worker._warm_requests({"prefix_warm_requests": [chat()]}) is None
+    assert worker._warm_requests({"prefix_cache_warm": True}) == []
+    backend, _, _ = make()
+    assert backend.status["warm"] is None  # type: ignore[attr-defined]

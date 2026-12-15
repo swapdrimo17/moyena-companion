@@ -339,9 +339,16 @@ def run_metrics(run: Run) -> dict[str, Any]:
     memory = _get(s, "memory")
     recovery = _get(s, "recovery")
     total_p50, total_p95 = _total_latency(run)
+    load_s = _first_number(
+        _get(s, "spawn_and_load_s"), _get(s, "load_s"), _budget(s, "model_load_s")
+    )
+    setup_s = _first_number(_get(s, "prefix_setup_s"), _get(run.results, "load", "prefix_setup_s"))
     return {
-        "load_s": _first_number(
-            _get(s, "spawn_and_load_s"), _get(s, "load_s"), _budget(s, "model_load_s")
+        "load_s": load_s,
+        # The prefix cache's setup at load (scan and warm-up snapshots) is inside load_s.
+        "prefix_setup_s": setup_s,
+        "load_s_without_prefix_setup": (
+            round(load_s - setup_s, 3) if load_s is not None and setup_s is not None else load_s
         ),
         "ttft_warm_p50_s": _first_number(
             _budget(s, "ttft_warm_p50_s"), _budget(s, "ttft_streamed_p50_s")
@@ -587,6 +594,7 @@ COLUMNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Recover s", ("recover_s",)),
     ("UI tick max ms", ("ui_tick_max_ms",)),
     ("Cancel max ms", ("cancel_max_ms",)),
+    ("Prefix setup s / load s without it", ("prefix_setup_s", "load_s_without_prefix_setup")),
     ("Prefix hit rate", ("prefix_hit_rate",)),
     ("Restore p50 / max ms", ("prefix_restore_p50_ms", "prefix_restore_max_ms")),
     ("Snapshots MB", ("prefix_snapshot_mb",)),
@@ -677,11 +685,13 @@ def render_markdown(comparison: dict[str, Any]) -> str:
         "",
         "## Where the numbers come from",
         "",
-        "- Load: spawn plus load wall time. TTFT and decode: the budget rows (every warm "
-        "turn that produced a first token). Total latency: whole-reply time of every scored "
-        "warm turn, a timed-out warm turn counted at the run's turn timeout. Timeouts / "
-        "errors: turns that timed out, and turns that errored or crashed (they have no "
-        "latency); a run with any is flagged in Notes.",
+        "- Load: spawn plus load wall time, the prefix cache's setup included (its "
+        "vocabulary scan and warm-up snapshots: `Prefix setup s`, with the load without it "
+        "beside it; equal to Load s without the cache). TTFT and decode: the budget rows "
+        "(every warm turn that produced a first token). Total latency: whole-reply time of "
+        "every scored warm turn, a timed-out warm turn counted at the run's turn timeout. "
+        "Timeouts / errors: turns that timed out, and turns that errored or crashed (they "
+        "have no latency); a run with any is flagged in Notes.",
         "- Memory: the summary's peak child footprint, peak wired increase over the pre-load "
         "baseline, lowest free %, seconds at warn and critical pressure; swap growth is the "
         "peak swap used minus the pre-load figure (`memory.swap_used_max_increase_mb`; "

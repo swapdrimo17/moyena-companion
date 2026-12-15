@@ -401,10 +401,18 @@ def _start_child(
         raise
     wall = time.monotonic() - t0
     sampler.phase = "loaded"
+    info = event.get("info", {})
+    # The prefix cache's setup (vocabulary scan and warm-up snapshots) is part of the
+    # load; recorded on its own so the load without it stays comparable.
+    cache = info.get("prefix_cache") if isinstance(info, dict) else None
+    setup = cache.get("prefix_setup_s") if isinstance(cache, dict) else None
+    setup = float(setup) if isinstance(setup, int | float) else None
     return child, {
         "load_s": round(event["load_s"], 4),
         "spawn_and_load_s": round(wall, 4),
-        "info": event.get("info", {}),
+        "prefix_setup_s": setup,
+        "load_s_without_prefix_setup": round(event["load_s"] - (setup or 0.0), 4),
+        "info": info,
     }
 
 
@@ -732,8 +740,17 @@ def _add_backend_args(p: argparse.ArgumentParser) -> None:
         default=0,
         metavar="N",
         help="with --prefix-cache state: for the first N completed turns, also run the "
-        "request through the cache after a canary text and with the cache bypassed, and "
-        "compare replies and first-token logits",
+        "request through the cache after a canary text and through a clean context split "
+        "at the same prefix boundary, and compare replies and first-token logits exactly "
+        "(a verify run: its timings are not comparable)",
+    )
+    p.add_argument(
+        "--prefix-cache-warm",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="with --prefix-cache state (on by default then): snapshot the system turn of "
+        "every configured set and order while the model loads, so no turn pays for it "
+        "(timed as prefix_setup_s, inside the load time)",
     )
 
 
@@ -852,6 +869,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:  # noqa: PLR0915 -
     args = p.parse_args(argv)
     if args.prefix_cache_verify and args.prefix_cache != "state":
         p.error("--prefix-cache-verify needs --prefix-cache state")
+    if args.prefix_cache_warm and args.prefix_cache != "state":
+        p.error("--prefix-cache-warm needs --prefix-cache state")
+    if args.prefix_cache_warm is None:
+        args.prefix_cache_warm = args.prefix_cache == "state"
     if args.label is None:
         args.label = "smoke" if args.smoke else "unlabelled"
     if args.smoke:
@@ -915,6 +936,27 @@ def _prefix_verify(
     return {k: v for k, v in event.items() if k != "ev"}
 
 
+WARM_KEYS = ("contract", "order", "system", "user", "messages")
+
+
+def prefix_warm_requests(items: list[WorkItem], orders: list[str]) -> list[dict[str, Any]]:
+    """One request per system turn the run will send (each key order, for chat and for
+    events if the run has them), for the child to snapshot at load. The system turn
+    doesn't depend on the mode or the item, so the first item of each kind stands for
+    all of them."""
+    firsts = [
+        next((i for i in items if i.event is None), None),
+        next((i for i in items if i.event is not None), None),
+    ]
+    out = []
+    for order in orders:
+        for item in firsts:
+            if item is not None:
+                req = item.request(order, "prompt")
+                out.append({k: req[k] for k in WARM_KEYS if k in req})
+    return out
+
+
 def _split_turn_text(record: dict[str, Any], event: dict[str, Any]) -> str | None:
     """The turn's reply, for the verify run to compare with its reference, when the turn
     ran with the prefix in the context (restored, or just snapshotted) and so evaluated
@@ -959,6 +1001,7 @@ def child_options(
         "n_threads_batch": args.threads_batch,
         "cpu_repack": not args.no_cpu_repack,
         "prefix_cache": args.prefix_cache,
+        "prefix_cache_warm": args.prefix_cache_warm,
         "seed": args.seed,
         "thinking": args.thinking,
         "fake_token_delay": args.fake_token_delay,
@@ -1266,6 +1309,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
     if gpu_layers is None:
         gpu_layers = -1 if sys.platform == "darwin" else 0
     options = child_options(args, load_options or {}, gpu_layers)
+    if args.prefix_cache_warm:
+        options["prefix_warm_requests"] = prefix_warm_requests(items, orders)
     run_id = f"{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{model['id']}-{args.label}"
     run_id = re.sub(r"[^A-Za-z0-9._-]", "_", run_id)
     out_dir = out_parent / run_id
@@ -1308,6 +1353,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             "cpu_repack": not args.no_cpu_repack,
             "prefix_cache": args.prefix_cache,
             "prefix_cache_verify": args.prefix_cache_verify,
+            "prefix_cache_warm": args.prefix_cache_warm,
             "seed": args.seed,
             "thinking": args.thinking,
             "sampling": (load_options or {}).get("sampling", {}),
@@ -1381,9 +1427,15 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             **sysmem.footprint_once(child.pid),
         }
         thinking = load["info"].get("thinking", {})
+        setup = (
+            f" (prefix setup {load['prefix_setup_s']:.2f} s, without it "
+            f"{load['load_s_without_prefix_setup']:.2f} s)"
+            if load.get("prefix_setup_s") is not None
+            else ""
+        )
         print(
-            f"Loaded in {load['load_s']:.2f} s; child {results['memory']['child_after_load']}; "
-            f"thinking {thinking.get('method', '-')}"
+            f"Loaded in {load['load_s']:.2f} s{setup}; child "
+            f"{results['memory']['child_after_load']}; thinking {thinking.get('method', '-')}"
         )
         if args.provider == "llama":
             results["grammar_check"] = {

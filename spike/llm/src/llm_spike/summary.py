@@ -962,6 +962,7 @@ _BACKEND_SETTINGS = (
     "cpu_repack",
     "prefix_cache",
     "prefix_cache_verify",
+    "prefix_cache_warm",
 )
 
 
@@ -983,6 +984,7 @@ def _settings(settings: dict[str, Any]) -> dict[str, Any]:
             "cpu_repack": settings.get("cpu_repack"),
             "prefix_cache": settings.get("prefix_cache"),
             "prefix_cache_verify": settings.get("prefix_cache_verify"),
+            "prefix_cache_warm": settings.get("prefix_cache_warm"),
         }
     )
     return out
@@ -1054,10 +1056,19 @@ def prefix_cache_stats(results: dict[str, Any]) -> dict[str, Any]:
         evaluated.append(float(done) if _is_num(done) else float(whole))
     not_reused = sum(1 for c in tried if c.get("prefix_reused") is False)
     store = _num([c.get("store_bytes") for c in tried])
+    load = results.get("load") or {}
+    raw_warm = status.get("warm")
+    warm: dict[str, Any] = raw_warm if isinstance(raw_warm, dict) else {}
     return {
         "mode": settings.get("prefix_cache") or status.get("mode") or "off",
         "enabled": status.get("enabled"),
         "disabled_reason": status.get("reason") or None,
+        # Setup at load (vocabulary scan + warm-up snapshots), inside the load time.
+        "warm": settings.get("prefix_cache_warm"),
+        "warm_snapshots": warm.get("snapshots"),
+        "prefix_setup_s": status.get("prefix_setup_s"),
+        "load_s": load.get("load_s"),
+        "load_s_without_prefix_setup": load.get("load_s_without_prefix_setup"),
         "turns": len(tried),
         "outcomes": {k: outcomes[k] for k in PREFIX_OUTCOMES if outcomes[k]},
         "hit_rate": _rate(outcomes["hit"], len(tried)),
@@ -1137,6 +1148,9 @@ def summarise(results: dict[str, Any], *, gold_fn_rate: float | None = None) -> 
         "thinking": thinking,
         "load_s": results.get("load", {}).get("load_s"),
         "spawn_and_load_s": results.get("load", {}).get("spawn_and_load_s"),
+        # Part of load_s: the prefix cache's setup (None without the cache).
+        "prefix_setup_s": results.get("load", {}).get("prefix_setup_s"),
+        "load_s_without_prefix_setup": results.get("load", {}).get("load_s_without_prefix_setup"),
         "cold_turn_ttft_s": next((t.get("ttft_s") for t in turns if t.get("cold")), None),
         "variants": {name: _variant(group, timeout_s) for name, group in sorted(groups.items())},
         "totals": {
@@ -1600,24 +1614,29 @@ def _prefix_md(full: list[dict[str, Any]]) -> list[str]:
     lines = [
         "## 3a. Prefix cache (experimental)",
         "",
-        "Hit rate: restored turns over the turns the cache ran on (the first turn with each "
-        "system prompt takes the snapshot: miss_first). Restore ms: reset, state copy and "
-        "token record, inside TTFT. Snapshot MB: the store's total at its largest. "
+        "Hit rate: restored turns over the turns the cache ran on (with the warm-up off, "
+        "the first turn with each system prompt takes the snapshot: miss_first). Restore "
+        "ms: reset, state write and token record, inside TTFT. Snapshot MB: the store's "
+        "total at its largest. "
         "Failures: mismatch (the prompt's first ids differ from the snapshot's) + "
         "restore_failed + turns where generate() still evaluated the whole prompt; each "
         "ran in full. Prompt tokens per turn: evaluated (the suffix on a hit) and the whole "
-        "prompt (what a run without the cache evaluates). Verify (`--prefix-cache-verify`): "
-        "the cached path, after a canary, against a clean context split at the same prefix "
-        "boundary; logits must match exactly (tolerance 0) and the text exactly, else the "
-        "turn fails. One-pass drift is information only, not a failure: the clean context "
-        "evaluating the whole prompt at once splits it into different micro-batches, and "
-        "a short last one runs a different kernel, so its logits can differ slightly.",
+        "prompt (what a run without the cache evaluates). Setup s: the cache's part of the "
+        "load (the vocabulary scan for end-of-turn tokens and, with `--prefix-cache-warm`, "
+        "the default, the snapshots taken at load); load s with and without it. "
+        "Verify (`--prefix-cache-verify`): the cached path, after a canary, against a clean "
+        "context split at the same prefix boundary; logits must match exactly (tolerance "
+        "0) and the text exactly, else the turn fails. One-pass drift is information only, "
+        "not a failure: the clean context evaluating the whole prompt at once splits it "
+        "into different micro-batches, and a short last one runs a different kernel, so its "
+        "logits can differ slightly.",
         "",
         "| Run | Mode | Hit rate | Outcomes | Restore p50 / max ms | Snapshots / MB "
         "| Failures (mismatch / restore / not reused) | Prompt tokens evaluated / whole mean "
         "| Verify turns / failures / text / logits max diff / canary leaks "
-        "| One-pass drift turns / max diff / top-1 differs / text differs |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| One-pass drift turns / max diff / top-1 differs / text differs "
+        "| Setup s (warm snapshots) | Load s with / without setup |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for s in full:
         c = s.get("prefix_cache") or {}
@@ -1627,6 +1646,10 @@ def _prefix_md(full: list[dict[str, Any]]) -> list[str]:
         if c.get("enabled") is False:
             mode += " (disabled)"
         verify = drift = "-"
+        setup = _fmt(c.get("prefix_setup_s"))
+        if c.get("prefix_setup_s") is not None:
+            warmed = c.get("warm_snapshots")
+            setup += f" ({_fmt(warmed) if c.get('warm') else 'no warm-up'})"
         if v.get("turns") or v.get("not_run"):
             verify = (
                 f"{_fmt(v.get('turns'))} / {_fmt(v.get('failures'))} / "
@@ -1647,7 +1670,8 @@ def _prefix_md(full: list[dict[str, Any]]) -> list[str]:
             f"| {_fmt(c.get('failures'))} ({_fmt(c.get('mismatches'))} / "
             f"{_fmt(c.get('restore_failures'))} / {_fmt(c.get('prefix_not_reused'))}) "
             f"| {_fmt(c.get('prompt_tokens_evaluated_mean'))} / "
-            f"{_fmt(c.get('prompt_tokens_full_mean'))} | {verify} | {drift} |"
+            f"{_fmt(c.get('prompt_tokens_full_mean'))} | {verify} | {drift} "
+            f"| {setup} | {_fmt(c.get('load_s'))} / {_fmt(c.get('load_s_without_prefix_setup'))} |"
         )
     lines.append("")
     for s in full:

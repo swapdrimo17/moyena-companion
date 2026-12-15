@@ -3,7 +3,8 @@
 Every turn's prompt starts with the same system turn for a given key order and contract
 (chat or proactive). With `state`, the worker evaluates that prefix once, keeps a copy of
 the model's memory for it, and on later turns restores the copy and evaluates only the
-rest of the prompt.
+rest of the prompt. The copies for the run's configured prompts are taken at load
+(`warm`); a prefix not taken then is taken by its first turn instead.
 
 Why llama.cpp's own reuse does not help here (README, "Prefix cache"): Qwen3.5 is a hybrid
 model (attention plus recurrent layers). A recurrent state cannot be cut back to an earlier
@@ -291,19 +292,57 @@ class PrefixCache:
         info.update(restore_ms=_ms(t0), snapshot_bytes=snap.size)
         return self._status(info)
 
+    def _snapshot(self, prefix: Sequence[int], label: str) -> Snapshot | None:
+        """Snapshot `prefix`, only ever from a freshly reset context holding just the
+        prefix (which it then holds). None if the runtime gave an empty state."""
+        self.store.make_room()  # the dropped snapshot's memory goes before the new one's
+        self.engine.reset()
+        self.engine.eval(prefix)
+        blob = self.engine.save()
+        if not len(blob):
+            return None
+        snap = Snapshot(tuple(prefix), blob, label)
+        self.store.add(snap)
+        return snap
+
+    def warm(self, full: Sequence[int], prefix: Sequence[int], label: str) -> dict[str, Any]:
+        """At load: snapshot the prefix of a prompt the run will send, so its first turn
+        restores instead of paying for the snapshot. The same checks as prepare(); never
+        raises, and always leaves the context reset."""
+        out: dict[str, Any] = {
+            "label": label,
+            "outcome": "snapshot",
+            "prefix_tokens": len(prefix),
+            "snapshot_ms": None,
+            "snapshot_bytes": None,
+            "reason": "",
+        }
+        t0 = time.monotonic()
+        try:
+            if not prefix:
+                out.update(outcome="mismatch", reason="system turn end not found")
+            elif len(full) <= len(prefix) or tuple(full[: len(prefix)]) != tuple(prefix):
+                out.update(outcome="mismatch", reason="prompt does not start with the prefix ids")
+            elif (stored := self.store.get(prefix)) is not None:
+                out.update(outcome="present", snapshot_bytes=stored.size)
+            elif (snap := self._snapshot(prefix, label)) is None:
+                out.update(outcome="failed", reason="snapshot: empty state")
+            else:
+                out.update(snapshot_ms=_ms(t0), snapshot_bytes=snap.size)
+        except Exception as exc:  # a failed warm-up leaves the lazy path
+            out.update(outcome="failed", reason=_detail(exc))
+        finally:
+            self.finish()
+        return out
+
     def _take(
         self, info: dict[str, Any], prefix: Sequence[int], label: str, t0: float
     ) -> dict[str, Any]:
         """The first turn with this prefix: snapshot it, only ever from a freshly reset
         context holding just the prefix. The context then holds exactly the prefix."""
-        self.store.make_room()  # the dropped snapshot's memory goes before the new one's
-        self.engine.reset()
-        self.engine.eval(prefix)
-        blob = self.engine.save()
-        if not blob:
+        snap = self._snapshot(prefix, label)
+        if snap is None:
             return self._full(info, "restore_failed", "snapshot: empty state")
-        snap = Snapshot(tuple(prefix), blob, label)
-        self.store.add(snap)
         info.update(
             outcome="miss_first",
             snapshot_ms=_ms(t0),
