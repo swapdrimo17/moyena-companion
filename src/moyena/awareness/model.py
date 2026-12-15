@@ -64,6 +64,26 @@ _SPACES = re.compile(r"\s+")
 # look like a placeholder, angle brackets like markup, and the rest are quote or
 # escape characters. Removed outright rather than escaped.
 _UNSAFE = re.compile(r"[{}<>\\`\"]")
+# Combining marks kept in a row after one base character. Real scripts need a
+# few (Vietnamese, Thai, Devanagari); a long run stacks above and below the
+# line and would draw outside the bubble.
+MAX_COMBINING_RUN = 3
+
+
+def _limit_combining(text: str) -> str:
+    out: list[str] = []
+    run = 0
+    has_base = False
+    for ch in text:
+        if unicodedata.category(ch).startswith("M"):
+            run += 1
+            if has_base and run <= MAX_COMBINING_RUN:
+                out.append(ch)
+            continue
+        run = 0
+        has_base = not ch.isspace()
+        out.append(ch)
+    return "".join(out)
 
 
 def sanitize_display_name(name: str | None) -> str:
@@ -71,9 +91,11 @@ def sanitize_display_name(name: str | None) -> str:
 
     NFC-normalised; control and format characters (bidi overrides, zero-width
     characters) removed; braces, angle brackets, quotes and backslashes
-    removed; whitespace collapsed; at most ``DISPLAY_NAME_MAX`` characters,
-    cut at a character boundary with a trailing ellipsis. Returns "" when
-    nothing printable is left, and the caller then uses generic wording.
+    removed; at most ``MAX_COMBINING_RUN`` combining marks after a base
+    character (none without one); whitespace collapsed; at most
+    ``DISPLAY_NAME_MAX`` characters, cut at a character boundary with a
+    trailing ellipsis. Returns "" when nothing printable is left, and the
+    caller then uses generic wording.
     """
     if not name:
         return ""
@@ -81,6 +103,7 @@ def sanitize_display_name(name: str | None) -> str:
     text = "".join(ch for ch in text if unicodedata.category(ch) not in {"Cf", "Cc", "Co", "Cs"})
     text = _CONTROL.sub("", text)
     text = _UNSAFE.sub("", text)
+    text = _limit_combining(text)
     text = _SPACES.sub(" ", text).strip()
     if len(text) > DISPLAY_NAME_MAX:
         text = text[: DISPLAY_NAME_MAX - 1].rstrip() + "…"
