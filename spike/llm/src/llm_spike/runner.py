@@ -23,13 +23,13 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Event
 from pathlib import Path
 from typing import Any
 
-from llm_spike import grounding, naturalness, sysmem
+from llm_spike import grounding, naturalness, prefix_cache, sysmem
 from llm_spike.fallbacks import Fallback, chat_fallback, last_resort, proactive_fallback
 from llm_spike.lifecycle import (
     UNKNOWN_GRACE_S,
@@ -82,6 +82,7 @@ from llm_spike.summary import (
 )
 from llm_spike.validator import Verdict, validate
 from llm_spike.worker import (
+    FAKE_PREFIX_FAULTS,
     FAKE_SCRIPTS,
     KV_TYPES,
     backend_label,
@@ -105,7 +106,9 @@ DEFAULT_LOAD: dict[str, Any] = {
 WATCHDOG_GRACE_S = 2.5
 # Phases in which a model is loading or generating: an unreadable pressure level for
 # longer than UNKNOWN_GRACE_S in one of these stops the run (lifecycle.CriticalWatchdog).
-ACTIVE_PHASES = frozenset({"load", "reload", "generate", "cancel", "kill", "idle_gap_turn"})
+ACTIVE_PHASES = frozenset(
+    {"load", "reload", "generate", "prefix_verify", "cancel", "kill", "idle_gap_turn"}
+)
 IDLE_GAP_MAX_TOKENS = 48  # one short turn after the idle gap
 EXIT_REFUSED = 4
 RESTART_SETTLE_S = 1.0  # after killing a crashed child, before the admission check again
@@ -115,7 +118,16 @@ MODES = ("grammar", "prompt")  # schema-constrained, or asked for JSON in the pr
 _LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
 
-TERMINAL_EVENTS = ("loaded", "done", "cancelled", "error", "grammar", "unloaded", "bye")
+TERMINAL_EVENTS = (
+    "loaded",
+    "done",
+    "cancelled",
+    "error",
+    "grammar",
+    "unloaded",
+    "bye",
+    "prefix_verify",
+)
 
 
 class ChildFailedError(RuntimeError):
@@ -706,9 +718,36 @@ def _add_backend_args(p: argparse.ArgumentParser) -> None:
         help="experiment: keep no second, repacked copy of the weights for the CPU kernels "
         "(less memory, probably slower prompt processing)",
     )
+    p.add_argument(
+        "--prefix-cache",
+        choices=prefix_cache.MODES,
+        default="off",
+        help="experiment: state keeps a snapshot of the fixed system-prompt state and "
+        "restores it before each turn, so only the rest of the prompt is evaluated "
+        "(llama-cpp-python 0.3.38 only; README: Prefix cache)",
+    )
+    p.add_argument(
+        "--prefix-cache-verify",
+        type=_non_negative,
+        default=0,
+        metavar="N",
+        help="with --prefix-cache state: for the first N completed turns, also run the "
+        "request through the cache after a canary text and with the cache bypassed, and "
+        "compare replies and first-token logits",
+    )
 
 
-def parse_args(argv: list[str] | None) -> argparse.Namespace:
+def _non_negative(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a whole number: {text!r}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:  # noqa: PLR0915 - one per option
     p = argparse.ArgumentParser(description="Phase 5C.0 measurement runner (see README.md).")
     p.add_argument("--provider", choices=("llama", "apple", "fake"), default="llama")
     p.add_argument("--model", help="model id from models.toml (llama provider)")
@@ -807,7 +846,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--fake-token-delay", type=float, default=0.002, help=argparse.SUPPRESS)
     p.add_argument("--fake-script", choices=FAKE_SCRIPTS, default="good", help=argparse.SUPPRESS)
     p.add_argument("--fake-crash-every", type=int, default=0, help=argparse.SUPPRESS)
+    p.add_argument(
+        "--fake-prefix-fault", choices=FAKE_PREFIX_FAULTS, default="", help=argparse.SUPPRESS
+    )
     args = p.parse_args(argv)
+    if args.prefix_cache_verify and args.prefix_cache != "state":
+        p.error("--prefix-cache-verify needs --prefix-cache state")
     if args.label is None:
         args.label = "smoke" if args.smoke else "unlabelled"
     if args.smoke:
@@ -823,6 +867,64 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         args.idle_probe_s = min(args.idle_probe_s, 2.0)
         args.limit = 0
     return args
+
+
+VERIFY_TIMEOUT_FACTOR = 3  # a verify run generates the reply twice more
+
+
+def prefix_reserve_mb(mode: str, turns: list[dict[str, Any]]) -> float:
+    """Admission's allowance for the snapshot store: none when the cache is off, else the
+    store's cap x the largest snapshot measured in `turns` (a conservative figure per
+    snapshot before the first is measured)."""
+    if mode != "state":
+        return 0.0
+    sizes = [
+        cache.get("snapshot_bytes")
+        for turn in turns
+        if isinstance(cache := turn.get("prefix_cache"), dict)
+    ]
+    measured = max((s for s in sizes if isinstance(s, int) and s > 0), default=None)
+    return prefix_cache.reserve_mb(measured)
+
+
+def _prefix_verify(
+    child: Child,
+    sampler: Sampler,
+    request: dict[str, Any],
+    max_tokens: int,
+    *,
+    turn_text: str | None,
+    timeout: float,
+) -> dict[str, Any]:
+    """The verify run for one turn (worker op prefix_verify), after the turn, so the
+    turn's own timings are untouched."""
+    sampler.phase = "prefix_verify"
+    try:
+        event = child.call(
+            {
+                "op": "prefix_verify",
+                "request": {**request, "max_tokens": max_tokens},
+                "turn_text": turn_text,
+            },
+            timeout,
+        )
+    finally:
+        sampler.phase = "between_turns"
+    if event.get("ev") != "prefix_verify":
+        return {"ran": False, "error": event.get("code", "no reply"), "detail": event.get("detail")}
+    return {k: v for k, v in event.items() if k != "ev"}
+
+
+def _prefix_note(record: dict[str, Any]) -> str:
+    """The progress line's prefix-cache part (empty when the cache is off)."""
+    cache = record.get("prefix_cache")
+    if not isinstance(cache, dict) or cache.get("outcome") in (None, "off"):
+        return ""
+    note = f" prefix={cache['outcome']}"
+    verify = record.get("prefix_verify")
+    if isinstance(verify, dict):
+        note += f" verify={'ok' if verify.get('ok') else 'FAIL'}"
+    return note
 
 
 def child_options(
@@ -843,11 +945,13 @@ def child_options(
         "n_threads": args.threads,
         "n_threads_batch": args.threads_batch,
         "cpu_repack": not args.no_cpu_repack,
+        "prefix_cache": args.prefix_cache,
         "seed": args.seed,
         "thinking": args.thinking,
         "fake_token_delay": args.fake_token_delay,
         "fake_script": args.fake_script,
         "fake_crash_every": args.fake_crash_every,
+        "fake_prefix_fault": args.fake_prefix_fault,
     }
 
 
@@ -1132,7 +1236,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
     baseline = sysmem.snapshot()
     if args.provider == "llama":
         working_set = expected_working_set(
-            int(model.get("size") or 0), args.n_ctx, args.n_ubatch, args.kv_type
+            int(model.get("size") or 0),
+            args.n_ctx,
+            args.n_ubatch,
+            args.kv_type,
+            prefix_cache_mb=prefix_reserve_mb(args.prefix_cache, []),
         )
         policy = AdmissionPolicy()
     else:  # no model file to size: only the pressure level counts (as before)
@@ -1185,6 +1293,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             "threads": args.threads,
             "threads_batch": args.threads_batch,
             "cpu_repack": not args.no_cpu_repack,
+            "prefix_cache": args.prefix_cache,
+            "prefix_cache_verify": args.prefix_cache_verify,
             "seed": args.seed,
             "thinking": args.thinking,
             "sampling": (load_options or {}).get("sampling", {}),
@@ -1218,7 +1328,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
     print(f"Model {model['name']} via {args.provider}; label {args.label}; camera {args.camera}")
     print(
         f"Backend {backend_label(gpu_layers)} (n_gpu_layers {gpu_layers}); threads "
-        f"{args.threads or 'default'}, batch threads {args.threads_batch or 'default'}"
+        f"{args.threads or 'default'}, batch threads {args.threads_batch or 'default'}; "
+        f"cpu_repack {'off' if args.no_cpu_repack else 'on'}; prefix cache {args.prefix_cache}"
     )
     print(f"Memory before: {_mem_line(baseline)}")
 
@@ -1270,6 +1381,16 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         total = len(orders) * len(modes) * len(items)
         index = 0
         restarted = False  # the turn after a child restart runs on a fresh model
+        verify_left = args.prefix_cache_verify
+
+        def working_set_now() -> WorkingSet:
+            """The admission estimate, with the snapshot store sized from the largest
+            snapshot measured so far."""
+            if args.provider != "llama":
+                return working_set
+            reserve = prefix_reserve_mb(args.prefix_cache, results["turns"])
+            return replace(working_set, prefix_cache_mb=reserve)
+
         for mode in modes:
             for order in orders:
                 for item in items:
@@ -1284,14 +1405,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                         "cold": index == 1 or restarted,
                     }
                     restarted = False
+                    request = item.request(order, mode)
                     try:
-                        event = _turn(
-                            child,
-                            sampler,
-                            item.request(order, mode),
-                            args.max_tokens,
-                            args.turn_timeout,
-                        )
+                        event = _turn(child, sampler, request, args.max_tokens, args.turn_timeout)
                     except (TimeoutError, ChildFailedError) as exc:
                         guard.check()  # killed by the watchdog: stop, don't reload
                         record["outcome"] = "timeout" if isinstance(exc, TimeoutError) else "crash"
@@ -1300,7 +1416,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                         child.kill()
                         sampler.pid = None
                         sampler.phase = "restart"
-                        _readmit(results, f"restart after turn {index}", working_set, policy)
+                        _readmit(results, f"restart after turn {index}", working_set_now(), policy)
                         child, _ = _start_child(args.provider, options, sampler, guard)
                         restarted = True
                         continue
@@ -1324,12 +1440,30 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                                     "thinking_method",
                                     "child_cpu_s",
                                     "child_cpu_pct",
+                                    "prefix_cache",
                                 )
                             }
                         )
                         record.update(score_turn(item, order, raw, keep_text))
                         if keep_text:
                             record["reply"] = raw
+                    verify_failed = False
+                    if verify_left > 0 and record["outcome"] == "done":
+                        verify_left -= 1
+                        try:
+                            record["prefix_verify"] = _prefix_verify(
+                                child,
+                                sampler,
+                                request,
+                                args.max_tokens,
+                                turn_text=event.get("text"),
+                                timeout=VERIFY_TIMEOUT_FACTOR * args.turn_timeout,
+                            )
+                        except (TimeoutError, ChildFailedError) as exc:
+                            guard.check()
+                            why = "timeout" if isinstance(exc, TimeoutError) else "crash"
+                            record["prefix_verify"] = {"ran": False, "error": why}
+                            verify_failed = True
                     results["turns"].append(record)
                     check = record.get("check", {})
                     flags = len(record.get("grounding", []))
@@ -1338,9 +1472,18 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                         f"  [{index}/{total}] {mode:7} {order:16} {item.id:18} "
                         f"ttft={record.get('ttft_s')} valid={check.get('schema_valid')} "
                         f"leak={check.get('reasoning_leaks', '-')} grounding={flags} "
-                        f"shown={shown}",
+                        f"shown={shown}{_prefix_note(record)}",
                         flush=True,
                     )
+                    if verify_failed:  # the child timed out or died in the verify run
+                        child.kill()
+                        sampler.pid = None
+                        sampler.phase = "restart"
+                        _readmit(
+                            results, f"restart after verify {index}", working_set_now(), policy
+                        )
+                        child, _ = _start_child(args.provider, options, sampler, guard)
+                        restarted = True
         results["memory"]["child_after_turns"] = {
             **sysmem.process_memory(child.pid),
             **sysmem.footprint_once(child.pid),

@@ -39,10 +39,19 @@ class WorkingSet:
     kv_mb: float
     compute_mb: float
     overhead_mb: float
+    # The prefix cache's snapshot store (runner --prefix-cache state), else 0.
+    prefix_cache_mb: float = 0.0
 
     @property
     def total_mb(self) -> float:
-        return round(self.weights_mb + self.kv_mb + self.compute_mb + self.overhead_mb, 1)
+        return round(
+            self.weights_mb
+            + self.kv_mb
+            + self.compute_mb
+            + self.overhead_mb
+            + self.prefix_cache_mb,
+            1,
+        )
 
     def to_dict(self) -> dict[str, float]:
         return {**asdict(self), "total_mb": self.total_mb}
@@ -66,15 +75,19 @@ def expected_working_set(
     n_ctx: int,
     n_ubatch: int = 512,
     kv_type: str = "f16",
+    *,
+    prefix_cache_mb: float = 0.0,
 ) -> WorkingSet:
     """Estimate for Qwen3.5-0.8B-class models; conservative for the others (the
-    compute buffer dominates, and it scales with the micro-batch, not the model)."""
+    compute buffer dominates, and it scales with the micro-batch, not the model).
+    `prefix_cache_mb` is the snapshot store's allowance (runner.prefix_reserve_mb)."""
     kv_scale = {"f16": 1.0, "q8_0": 0.53, "q4_0": 0.28}.get(kv_type, 1.0)
     return WorkingSet(
         weights_mb=round(model_bytes / MB, 1),
         kv_mb=round(KV_MB_PER_1K_CTX_F16 * n_ctx / 1024 * kv_scale + RECURRENT_STATE_MB, 1),
         compute_mb=round(COMPUTE_MB_PER_UBATCH_TOKEN * n_ubatch + CPU_COMPUTE_MB, 1),
         overhead_mb=CHILD_OVERHEAD_MB,
+        prefix_cache_mb=round(prefix_cache_mb, 1),
     )
 
 
