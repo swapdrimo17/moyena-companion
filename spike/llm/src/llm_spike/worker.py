@@ -109,8 +109,9 @@ def llama_kwargs(options: dict[str, Any], ggml_types: dict[str, int]) -> dict[st
         else:
             kwargs[key] = int(value)
     if backend_label(kwargs["n_gpu_layers"]) == "cpu":
-        # With no layers offloaded llama.cpp would still put the KV cache and large
-        # batched ops (prompt processing) on the GPU: keep those on the CPU too.
+        # With no layers offloaded the weights and KV cache are already in CPU memory,
+        # but llama.cpp may still run large batched ops (prompt processing) on the GPU:
+        # op_offload off stops that, and offload_kqv off keeps attention on the CPU too.
         kwargs["offload_kqv"] = False
         kwargs["op_offload"] = False
     return kwargs
