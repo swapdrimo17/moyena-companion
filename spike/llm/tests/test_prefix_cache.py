@@ -1,0 +1,295 @@
+"""The prefix cache's rules, with the fake engine (no model runtime)."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from llm_spike import prefix_cache
+from llm_spike.prefix_cache import (
+    PINNED_VERSION,
+    REQUIRED_FUNCTIONS,
+    PrefixCache,
+    Snapshot,
+    SnapshotStore,
+    prefix_end,
+    reserve_mb,
+    unsupported_reason,
+    verify,
+)
+from llm_spike.worker import FakeEngine, fake_prompt, fake_tokenize
+
+
+def ids(system: str, user: str) -> tuple[list[int], list[int]]:
+    prompt = fake_prompt(system, user)
+    end = prefix_end(prompt, system, ["<|im_end|>"])
+    assert end is not None
+    return fake_tokenize(prompt), fake_tokenize(prompt[:end])
+
+
+def cache(fault: str = "", cap: int = 4) -> tuple[PrefixCache, FakeEngine]:
+    engine = FakeEngine(fault)
+    return PrefixCache(engine, cap=cap), engine
+
+
+# --- the system turn's end ------------------------------------------------------------
+
+
+def test_prefix_end_includes_the_marker_and_the_newline() -> None:
+    prompt = "<|im_start|>system\nRules.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n"
+    end = prefix_end(prompt, "Rules.", ["<|im_end|>", "<|endoftext|>"])
+    assert prompt[:end] == "<|im_start|>system\nRules.<|im_end|>\n"
+
+
+def test_prefix_end_without_a_newline_and_with_text_before_the_system_content() -> None:
+    prompt = (
+        "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nToday Date: x\n\n"
+        "Rules.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>"
+    )
+    end = prefix_end(prompt, "Rules.", ["<|end_of_text|>", "<|eot_id|>"])
+    assert end is not None and prompt[:end].endswith("Rules.<|eot_id|>")
+
+
+def test_prefix_end_takes_the_first_marker_after_the_system_text() -> None:
+    prompt = "<A>system S<B> user <A>"
+    assert prefix_end(prompt, "S", ["<A>", "<B>"]) == prompt.index("<B>") + 3
+
+
+def test_prefix_end_not_found() -> None:
+    assert prefix_end("<|im_start|>system\nX<|im_end|>\n", "Rules.", ["<|im_end|>"]) is None
+    assert prefix_end("<|im_start|>system\nRules.", "Rules.", ["<|im_end|>"]) is None
+    assert prefix_end("anything", "", ["<|im_end|>"]) is None
+
+
+# --- the store ------------------------------------------------------------------------
+
+
+def test_store_cap_drops_the_least_recently_used() -> None:
+    store = SnapshotStore(cap=2)
+    a, b, c = (Snapshot((n,), bytes(10 * n), str(n)) for n in (1, 2, 3))
+    store.add(a)
+    store.add(b)
+    assert store.get([1]) is a  # a is now the most recently used
+    store.add(c)
+    assert len(store) == 2 and store.evictions == 1
+    assert store.get([2]) is None and store.get([1]) is a and store.get([3]) is c
+    assert store.total_bytes == 40 and store.largest == 30 and store.saves == 3
+    with pytest.raises(ValueError, match="already stored"):
+        store.add(Snapshot((1,), b"x", ""))
+    store.clear()
+    assert len(store) == 0 and store.total_bytes == 0
+    with pytest.raises(ValueError):
+        SnapshotStore(cap=0)
+
+
+def test_reserve_before_and_after_a_measurement() -> None:
+    assert reserve_mb(None) == 4 * prefix_cache.SNAPSHOT_RESERVE_MB
+    assert reserve_mb(0) == 256.0
+    assert reserve_mb(27_400_000, cap=4) == pytest.approx(104.5, abs=0.1)
+
+
+# --- prepare --------------------------------------------------------------------------
+
+
+def test_first_turn_snapshots_then_later_turns_restore() -> None:
+    pc, engine = cache()
+    full, prefix = ids("Rules.", "Hello")
+    first = pc.prepare(full, prefix, "chat/expression_first")
+    assert first["outcome"] == "miss_first"
+    assert first["prefix_tokens"] == len(prefix) and first["prompt_tokens"] == len(full)
+    assert first["suffix_tokens"] == len(full) - len(prefix)
+    assert first["prompt_tokens_evaluated"] == len(full)  # the prefix was evaluated too
+    assert first["snapshot_bytes"] == 4 * len(prefix) and first["store_snapshots"] == 1
+    assert engine.calls == ["reset", f"eval:{len(prefix)}", f"save:{len(prefix)}"]
+    assert engine.memory == prefix  # the context holds exactly the prefix
+    pc.finish()
+    assert engine.memory == [] and engine.input_ids == []
+
+    engine.calls.clear()
+    full2, prefix2 = ids("Rules.", "Something else entirely")
+    assert prefix2 == prefix
+    hit = pc.prepare(full2, prefix2)
+    assert hit["outcome"] == "hit" and hit["restore_ms"] is not None
+    assert hit["prompt_tokens_evaluated"] == hit["suffix_tokens"] == len(full2) - len(prefix)
+    assert engine.calls == ["reset", "restore", f"set_prefix:{len(prefix)}"]
+    assert engine.memory == prefix and engine.input_ids == prefix
+    assert pc.store.saves == 1
+
+
+def test_snapshots_are_separate_per_system_prompt() -> None:
+    pc, _ = cache()
+    outcomes = []
+    systems = ("Chat, expression first.", "Chat, text first.", "Proactive.", "Chat, text first.")
+    for system in systems:
+        full, prefix = ids(system, "Hi")
+        outcomes.append(pc.prepare(full, prefix)["outcome"])
+        pc.finish()
+    assert outcomes == ["miss_first", "miss_first", "miss_first", "hit"]
+    assert len(pc.store) == 3 and pc.store.saves == 3
+
+
+def test_a_prompt_that_does_not_start_with_the_prefix_ids_runs_in_full() -> None:
+    pc, engine = cache()
+    full, prefix = ids("Rules.", "Hi")
+    pc.prepare(full, prefix)
+    pc.finish()
+    # Same system text, but the full prompt tokenised differently at the boundary.
+    other = list(full)
+    other[len(prefix) - 1] = 9999
+    out = pc.prepare(other, prefix)
+    assert out["outcome"] == "mismatch" and "prefix ids" in out["reason"]
+    assert out["prompt_tokens_evaluated"] == len(other) and out["suffix_tokens"] == len(other)
+    assert engine.calls[-1] == "reset" and engine.memory == []
+    assert pc.store.saves == 1  # nothing new saved
+    # A mismatch on the very first turn saves nothing either.
+    pc2, engine2 = cache()
+    assert pc2.prepare(other, prefix)["outcome"] == "mismatch"
+    assert len(pc2.store) == 0 and not any(c.startswith("save") for c in engine2.calls)
+
+
+def test_no_system_turn_end_or_a_prompt_no_longer_than_the_prefix() -> None:
+    pc, _ = cache()
+    full, prefix = ids("Rules.", "Hi")
+    assert pc.prepare(full, [])["reason"] == "system turn end not found"
+    assert pc.prepare(prefix, prefix)["outcome"] == "mismatch"
+    assert len(pc.store) == 0
+
+
+def test_a_short_restore_falls_back_to_a_full_evaluation() -> None:
+    pc, engine = cache("restore_short")
+    full, prefix = ids("Rules.", "Hi")
+    pc.prepare(full, prefix)
+    pc.finish()
+    out = pc.prepare(full, prefix)
+    assert out["outcome"] == "restore_failed"
+    assert out["reason"] == f"restore read {4 * len(prefix) - 1} of {4 * len(prefix)} bytes"
+    assert out["prompt_tokens_evaluated"] == len(full)
+    assert engine.calls[-1] == "reset" and engine.memory == [] and engine.input_ids == []
+
+
+@pytest.mark.parametrize("fault", ["restore_raises", "save_raises"])
+def test_an_exception_in_the_restore_path_falls_back(fault: str) -> None:
+    pc, engine = cache(fault)
+    full, prefix = ids("Rules.", "Hi")
+    out = pc.prepare(full, prefix)
+    if fault == "restore_raises":
+        assert out["outcome"] == "miss_first"
+        pc.finish()
+        out = pc.prepare(full, prefix)
+    assert out["outcome"] == "restore_failed" and "fake" in out["reason"]
+    assert engine.calls[-1] == "reset" and engine.memory == []
+
+
+def test_snapshots_only_come_from_a_freshly_reset_prefix() -> None:
+    pc, engine = cache()
+    prompts = [ids(s, u) for s in ("A.", "B.") for u in ("x", "yy", "zzz")]
+    for full, prefix in prompts * 3:
+        pc.prepare(full, prefix)
+        assert engine.consume_prompt(full)  # generate() keeps the prefix
+        pc.finish()
+    saves = [i for i, call in enumerate(engine.calls) if call.startswith("save")]
+    assert len(saves) == 2 == pc.store.saves  # one per prefix, never after a turn
+    for i in saves:
+        n = engine.calls[i].split(":")[1]
+        assert engine.calls[i - 2 : i] == ["reset", f"eval:{n}"]
+
+
+def test_the_store_is_capped() -> None:
+    pc, _ = cache(cap=4)
+    for n in range(6):
+        full, prefix = ids(f"System {n}.", "Hi")
+        pc.prepare(full, prefix)
+        pc.finish()
+    assert len(pc.store) == 4 and pc.store.evictions == 2
+    full, prefix = ids("System 0.", "Hi")  # dropped: snapshotted again
+    out = pc.prepare(full, prefix)
+    assert out["outcome"] == "miss_first" and out["store_snapshots"] == 4
+    assert out["evictions"] == 3
+
+
+# --- version guard --------------------------------------------------------------------
+
+
+def test_the_version_guard() -> None:
+    low = SimpleNamespace(**dict.fromkeys(REQUIRED_FUNCTIONS, lambda *a: 0))
+    llm = SimpleNamespace(input_ids=[], n_tokens=0, _ctx=object(), reset=None, eval=None)
+    assert unsupported_reason(PINNED_VERSION, low, llm) == ""
+    assert "not the pinned 0.3.38" in unsupported_reason("0.3.39", low, llm)
+    partial = SimpleNamespace(llama_get_logits_ith=None)
+    assert "llama_state_seq_set_data_ext" in unsupported_reason(PINNED_VERSION, partial, llm)
+    bare = SimpleNamespace(reset=None, eval=None, _ctx=None)
+    reason = unsupported_reason(PINNED_VERSION, low, bare)
+    assert "Llama.input_ids" in reason and "Llama.n_tokens" in reason
+
+
+# --- verification ---------------------------------------------------------------------
+
+
+def _generate(engine: FakeEngine, full: list[int], canary: list[int], marker: str) -> Any:
+    def generate() -> tuple[str, bool]:
+        kept = engine.consume_prompt(full)
+        return ("reply " + marker if engine.holds(canary) else "reply"), kept
+
+    return generate
+
+
+def test_verify_passes_when_the_restored_path_matches_the_clean_one() -> None:
+    pc, engine = cache()
+    full, prefix = ids("Rules.", "Hi")
+    pc.prepare(full, prefix)
+    pc.finish()
+    marker = prefix_cache.canary_marker()
+    canary = fake_tokenize(prefix_cache.canary_text(marker))
+    out = verify(
+        pc,
+        full,
+        prefix,
+        _generate(engine, full, canary, marker),
+        turn_text="reply",
+        marker=marker,
+        canary_ids=canary,
+    )
+    assert out["ran"] and out["ok"], out
+    assert out["text_equal"] and out["turn_text_equal"] and out["logits_max_abs_diff"] == 0.0
+    assert out["canary_marker_in_output"] is False and out["cached_reused_prefix"] is True
+    assert engine.memory == [] and pc.store.saves == 1  # reset after, nothing saved
+
+
+def test_verify_catches_a_leaking_restore_and_a_different_turn_text() -> None:
+    pc, engine = cache("leak")
+    full, prefix = ids("Rules.", "Hi")
+    pc.prepare(full, prefix)
+    pc.finish()
+    marker = "Zqcanary"
+    canary = fake_tokenize(prefix_cache.canary_text(marker))
+    out = verify(
+        pc,
+        full,
+        prefix,
+        _generate(engine, full, canary, marker),
+        turn_text="another reply",
+        marker=marker,
+        canary_ids=canary,
+    )
+    assert out["ran"] and not out["ok"]
+    # The clean path leaks too in this engine, so only the marker and logits tell.
+    assert out["canary_marker_in_output"] is True and out["turn_text_equal"] is False
+    assert out["logits_ok"] is False and out["logits_max_abs_diff"] > 1e-3
+
+
+def test_verify_needs_a_snapshot_and_a_good_restore() -> None:
+    pc, engine = cache("restore_short")
+    full, prefix = ids("Rules.", "Hi")
+
+    def never() -> tuple[str, bool]:
+        raise AssertionError("not reached")
+
+    common: dict[str, Any] = {"turn_text": None, "marker": "Zq", "canary_ids": [1, 2]}
+    assert verify(pc, full, prefix, never, **common)["ran"] is False
+    pc.prepare(full, prefix)
+    pc.finish()
+    out = verify(pc, full, prefix, never, **common)
+    assert out["ran"] is False and "restore read" in out["reason"]
+    assert engine.memory == []

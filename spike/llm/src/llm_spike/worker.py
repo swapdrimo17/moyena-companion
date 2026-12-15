@@ -5,9 +5,10 @@ its memory goes back to the system when it exits, it can be killed for a hard
 cancel, and a native crash can't take the parent down. The parent never
 imports a model runtime.
 
-Parent to child: {"op": "load" | "generate" | "grammar" | "unload" | "exit", ...}
+Parent to child: {"op": "load" | "generate" | "prefix_verify" | "grammar" | "unload"
+                  | "exit", ...}
 Child to parent: {"ev": "loaded" | "first_token" | "delta" | "done" | "cancelled"
-                  | "grammar" | "unloaded" | "error", ...}
+                  | "prefix_verify" | "grammar" | "unloaded" | "error", ...}
 A shared Event is the stop flag; the backend checks it between tokens.
 
 `unload` frees the model but keeps the process (and its imported runtime), so a
@@ -17,8 +18,10 @@ before and after. A kill remains the last resort (lifecycle.py).
 
 from __future__ import annotations
 
+import array
 import asyncio
 import contextlib
+import ctypes
 import gc
 import importlib.metadata
 import json
@@ -26,13 +29,14 @@ import mmap
 import os
 import time
 import traceback
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from multiprocessing.connection import Connection
 from multiprocessing.synchronize import Event
 from pathlib import Path
 from typing import Any, Protocol
 
-from llm_spike import sysmem
+from llm_spike import prefix_cache, sysmem
+from llm_spike.prefix_cache import PrefixCache
 from llm_spike.prompting import event_turn, proactive_system_prompt, system_prompt, user_turn
 from llm_spike.prompts import EventPrompt
 from llm_spike.schema import (
@@ -59,6 +63,7 @@ class BackendError(Exception):
 class Backend(Protocol):
     def load(self, options: dict[str, Any]) -> dict[str, Any]: ...
     def generate(self, req: dict[str, Any], stop: Event, emit: Emit) -> dict[str, Any]: ...
+    def verify_prefix(self, req: dict[str, Any], turn_text: str | None) -> dict[str, Any]: ...
     def grammar(self, schema: dict[str, Any]) -> dict[str, Any]: ...
     def unload(self) -> bool: ...
 
@@ -155,6 +160,109 @@ def _rate(n_tokens: int, t_first: float | None, t_last: float | None) -> float |
 # --- llama.cpp -----------------------------------------------------------------
 
 
+class LlamaEngine:
+    """The prefix cache's view of one `llama_cpp.Llama` context, sequence 0.
+
+    Verified on llama-cpp-python 0.3.38 only (prefix_cache.unsupported_reason checks the
+    version first): `set_prefix` writes the private `input_ids` and `n_tokens`, so that
+    `Llama.generate()` finds the restored prefix itself and evaluates only the rest.
+    The state is copied with the `_ext` sequence functions and no flags: never
+    LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY (it would skip the attention KV cache), and never
+    `Llama.save_state()` (it also copies a scores array of hundreds of MB)."""
+
+    SEQ = 0
+    FLAGS = 0
+
+    def __init__(self, llm: Any, low_level: Any) -> None:
+        self.llm = llm
+        self.ll = low_level
+
+    @property
+    def ctx(self) -> Any:
+        return self.llm._ctx.ctx
+
+    def reset(self) -> None:
+        # For hybrid and recurrent models Llama.reset() clears all of the context's memory.
+        self.llm.reset()
+
+    def eval(self, ids: Sequence[int]) -> None:
+        self.llm.eval(list(ids))
+
+    def save(self) -> bytes:
+        size = int(self.ll.llama_state_seq_get_size_ext(self.ctx, self.SEQ, self.FLAGS))
+        if size <= 0:
+            raise RuntimeError("the runtime reports an empty state")
+        buf = (ctypes.c_uint8 * size)()
+        written = int(
+            self.ll.llama_state_seq_get_data_ext(self.ctx, buf, size, self.SEQ, self.FLAGS)
+        )
+        if written != size:
+            raise RuntimeError(f"state copy wrote {written} of {size} bytes")
+        return bytes(buf)
+
+    def restore(self, blob: bytes) -> int:
+        # A c_uint8 array, as in the verified sequence; the stored bytes stay immutable.
+        # The copy (about 27 MB for a 582-token Qwen3.5-0.8B prefix) counts in restore_ms.
+        src = (ctypes.c_uint8 * len(blob)).from_buffer_copy(blob)
+        return int(
+            self.ll.llama_state_seq_set_data_ext(self.ctx, src, len(blob), self.SEQ, self.FLAGS)
+        )
+
+    def set_prefix(self, ids: Sequence[int]) -> None:
+        n = len(ids)
+        self.llm.input_ids[:n] = list(ids)
+        self.llm.n_tokens = n
+
+    def last_logits(self) -> Sequence[float] | None:
+        ptr = self.ll.llama_get_logits_ith(self.ctx, -1)
+        if not ptr:
+            return None
+        n_vocab = int(self.llm.n_vocab())
+        return array.array("f", ctypes.string_at(ptr, n_vocab * ctypes.sizeof(ctypes.c_float)))
+
+
+@contextlib.contextmanager
+def counting_resets(llm: Any) -> Iterator[list[int]]:
+    """Count `llm.reset()` calls inside the block. `Llama.generate()` resets when it cannot
+    keep the context's prefix, so a reset during a cached turn means the whole prompt was
+    evaluated after all."""
+    count = [0]
+    had_own = "reset" in vars(llm)
+    original = llm.reset
+
+    def reset() -> None:
+        count[0] += 1
+        original()
+
+    llm.reset = reset
+    try:
+        yield count
+    finally:
+        if had_own:
+            llm.reset = original
+        else:
+            del llm.reset
+
+
+def _not_reused(info: dict[str, Any]) -> None:
+    """generate() reset the context: the prompt was evaluated in full after all."""
+    info["prefix_reused"] = False
+    extra = info["prefix_tokens"] if info["outcome"] == "miss_first" else 0
+    info["suffix_tokens"] = info["prompt_tokens"]
+    info["prompt_tokens_evaluated"] = info["prompt_tokens"] + extra
+
+
+def prefix_status(mode: str, reason: str, cache: PrefixCache | None) -> dict[str, Any]:
+    """The load info's prefix-cache entry."""
+    return {
+        "mode": mode,
+        "enabled": cache is not None,
+        "reason": reason,
+        "max_snapshots": cache.store.cap if cache is not None else None,
+        "pinned_version": prefix_cache.PINNED_VERSION,
+    }
+
+
 class LlamaBackend:
     def __init__(self) -> None:
         self.llm: Any = None
@@ -162,6 +270,9 @@ class LlamaBackend:
         self.seed = 0
         self.end_tokens: list[int] | None = None
         self.shaper: NoThinkPrompt | None = None
+        self.formatter: Any = None
+        self.cache: PrefixCache | None = None
+        self.end_markers: list[str] = []
 
     def load(self, options: dict[str, Any]) -> dict[str, Any]:
         if options.get("metal_residency") is False:
@@ -189,6 +300,8 @@ class LlamaBackend:
             self.llm = llama_cpp.Llama(**kwargs, seed=self.seed, verbose=False)
         self.end_tokens = None
         meta = getattr(self.llm, "metadata", {}) or {}
+        thinking = self._install_no_think(meta, str(options.get("thinking", "off")))
+        mode = str(options.get("prefix_cache") or "off")
         return {
             "runtime": "llama-cpp-python",
             "runtime_version": llama_cpp.__version__,
@@ -207,16 +320,42 @@ class LlamaBackend:
             "cpu_repack": repack,
             "architecture": meta.get("general.architecture", ""),
             "has_chat_template": "tokenizer.chat_template" in meta,
-            "thinking": self._install_no_think(meta, str(options.get("thinking", "off"))),
+            "thinking": thinking,
+            "prefix_cache": self._install_prefix_cache(mode, llama_cpp),
         }
 
+    def _install_prefix_cache(self, mode: str, llama_cpp: Any) -> dict[str, Any]:
+        self.cache = None
+        self.end_markers = []
+        if mode not in prefix_cache.MODES:
+            raise BackendError("bad_option", f"prefix_cache must be one of {prefix_cache.MODES}")
+        reason = ""
+        if mode == "state":
+            reason = prefix_cache.unsupported_reason(llama_cpp.__version__, llama_cpp, self.llm)
+            if not reason and self.formatter is None:
+                reason = "the model has no chat template to render the prompt with"
+            if not reason:
+                model = self.llm._model
+                texts = {model.token_get_text(t) for t in self._end_tokens()}
+                self.end_markers = sorted(t for t in texts if t)
+                if not self.end_markers:
+                    reason = "no end-of-turn token text found"
+            if not reason:
+                self.cache = PrefixCache(LlamaEngine(self.llm, llama_cpp))
+        return prefix_status(mode, reason, self.cache)
+
     def unload(self) -> bool:
-        """Free the model, its context and Metal buffers; the process stays."""
+        """Free the model, its context, Metal buffers and prefix snapshots; the process
+        stays."""
         if self.llm is None:
             return False
+        if self.cache is not None:
+            self.cache.clear()  # snapshots belong to this context only
+        self.cache = None
         self.llm.close()
         self.llm = None
         self.shaper = None
+        self.formatter = None
         self.end_tokens = None
         gc.collect()
         return True
@@ -226,6 +365,7 @@ class LlamaBackend:
         closed think block if the template would open one (see thinking.py)."""
         import llama_cpp.llama_chat_format as lcf  # noqa: PLC0415
 
+        self.formatter = None
         template = meta.get("tokenizer.chat_template")
         if not template:
             return {"mode": mode, "method": "no_template"}
@@ -255,6 +395,7 @@ class LlamaBackend:
         handler: Any = formatter  # duck-typed ChatFormatter
         self.llm.chat_handler = lcf.chat_formatter_to_chat_completion_handler(handler)
         self.shaper = shaper
+        self.formatter = formatter
         probe = shaper([{"role": "system", "content": "s"}, {"role": "user", "content": "u"}])
         return {
             "mode": mode,
@@ -293,11 +434,11 @@ class LlamaBackend:
             "no_additional_properties": "additional" not in root,
         }
 
-    def generate(self, req: dict[str, Any], stop: Event, emit: Emit) -> dict[str, Any]:
+    def _completion_kwargs(self, req: dict[str, Any], *, stream: bool = True) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "messages": req["messages"],
             "max_tokens": int(req["max_tokens"]),
-            "stream": True,
+            "stream": stream,
             "seed": self.seed,
             **self.sampling,
         }
@@ -306,44 +447,137 @@ class LlamaBackend:
         if req.get("suppress_eos"):
             # Cancellation trials: keep generating so the stop flag always lands mid-stream.
             kwargs["logit_bias"] = dict.fromkeys(self._end_tokens(), -1e9)
-        pieces: list[str] = []
-        t_first: float | None = None
-        t_last: float | None = None
-        n_chunks = 0
-        finish: str | None = None
-        cancelled = False
-        stream = self.llm.create_chat_completion(**kwargs)
+        return kwargs
+
+    def _prompt_ids(self, req: dict[str, Any]) -> tuple[list[int], list[int]]:
+        """The full prompt's token ids, exactly as the chat handler will tokenise them, and
+        the system turn's ids tokenised on their own ([] if its end isn't found)."""
+        response = self.formatter(
+            messages=req["messages"],
+            functions=None,
+            function_call=None,
+            tools=None,
+            tool_choice=None,
+        )
+        prompt: str = response.prompt
+        add_bos = not getattr(response, "added_special", False)
+
+        def tokenize(text: str) -> list[int]:
+            return list(self.llm.tokenize(text.encode("utf-8"), add_bos=add_bos, special=True))
+
+        end = prefix_cache.prefix_end(prompt, str(req.get("system") or ""), self.end_markers)
+        return tokenize(prompt), tokenize(prompt[:end]) if end else []
+
+    def _prepare(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Restore (or take) the prefix snapshot before a turn; never raises."""
+        assert self.cache is not None
+        label = f"{req.get('contract', '')}/{req.get('order', '')}"
         try:
-            for chunk in stream:
-                choice = chunk["choices"][0]
-                piece = choice.get("delta", {}).get("content")
-                if piece:
-                    now = time.monotonic()
-                    if t_first is None:
-                        t_first = now
-                        emit({"ev": "first_token"})
-                    t_last = now
-                    n_chunks += 1
-                    pieces.append(piece)
-                    emit({"ev": "delta", "text": piece})
-                finish = choice.get("finish_reason") or finish
-                if stop.is_set():
-                    cancelled = True
-                    break
+            full, prefix = self._prompt_ids(req)
+        except Exception as exc:
+            self.cache.finish()
+            return {"outcome": "restore_failed", "reason": f"tokenise: {_safe_detail(exc)}"}
+        return self.cache.prepare(full, prefix, label)
+
+    def generate(self, req: dict[str, Any], stop: Event, emit: Emit) -> dict[str, Any]:
+        kwargs = self._completion_kwargs(req)
+        cache_info: dict[str, Any] = {"outcome": "off"}
+        resets = [0]
+        try:
+            with contextlib.ExitStack() as scope:
+                if self.cache is not None:
+                    # Restore and prefix evaluation happen here, after the request
+                    # arrived: they count towards TTFT like any prompt evaluation.
+                    cache_info = self._prepare(req)
+                    resets = scope.enter_context(counting_resets(self.llm))
+                pieces: list[str] = []
+                t_first: float | None = None
+                t_last: float | None = None
+                n_chunks = 0
+                finish: str | None = None
+                cancelled = False
+                stream = self.llm.create_chat_completion(**kwargs)
+                try:
+                    for chunk in stream:
+                        choice = chunk["choices"][0]
+                        piece = choice.get("delta", {}).get("content")
+                        if piece:
+                            now = time.monotonic()
+                            if t_first is None:
+                                t_first = now
+                                emit({"ev": "first_token"})
+                            t_last = now
+                            n_chunks += 1
+                            pieces.append(piece)
+                            emit({"ev": "delta", "text": piece})
+                        finish = choice.get("finish_reason") or finish
+                        if stop.is_set():
+                            cancelled = True
+                            break
+                finally:
+                    stream.close()
+            if cache_info.get("outcome") in ("hit", "miss_first"):
+                cache_info["prefix_reused"] = resets[0] == 0
+                if resets[0]:
+                    _not_reused(cache_info)
+            text = "".join(pieces)
+            n_tokens = len(self.llm.tokenize(text.encode("utf-8"), add_bos=False, special=True))
+            result = {
+                "ev": "cancelled" if cancelled else "done",
+                "text": text,
+                "completion_tokens": n_tokens,
+                "chunks": n_chunks,
+                "prompt_tokens_approx": max(0, int(self.llm.n_tokens) - n_tokens),
+                "decode_tok_s": _rate(n_chunks, t_first, t_last),
+                "stop_reason": "cancelled" if cancelled else (finish or ""),
+                "thinking_method": self.shaper.last_method if self.shaper else "no_template",
+                "prefix_cache": cache_info,
+            }
         finally:
-            stream.close()
-        text = "".join(pieces)
-        n_tokens = len(self.llm.tokenize(text.encode("utf-8"), add_bos=False, special=True))
-        return {
-            "ev": "cancelled" if cancelled else "done",
-            "text": text,
-            "completion_tokens": n_tokens,
-            "chunks": n_chunks,
-            "prompt_tokens_approx": max(0, int(self.llm.n_tokens) - n_tokens),
-            "decode_tok_s": _rate(n_chunks, t_first, t_last),
-            "stop_reason": "cancelled" if cancelled else (finish or ""),
-            "thinking_method": self.shaper.last_method if self.shaper else "no_template",
-        }
+            if self.cache is not None:
+                self.cache.finish()  # done, cancelled or failed: nothing stays
+        return result
+
+    def _stream_text(self, kwargs: dict[str, Any]) -> tuple[str, bool]:
+        """A whole reply, streamed as a turn streams it, and whether generate() kept the
+        context's prefix (it did not reset)."""
+        pieces: list[str] = []
+        with counting_resets(self.llm) as resets:
+            stream = self.llm.create_chat_completion(**kwargs)
+            try:
+                for chunk in stream:
+                    piece = chunk["choices"][0].get("delta", {}).get("content")
+                    if piece:
+                        pieces.append(piece)
+            finally:
+                stream.close()
+        return "".join(pieces), resets[0] == 0
+
+    def verify_prefix(self, req: dict[str, Any], turn_text: str | None) -> dict[str, Any]:
+        """The request again through the cache (after a canary) and with the cache
+        bypassed; see prefix_cache.verify."""
+        if self.cache is None:
+            return {"ev": "prefix_verify", "ran": False, "reason": "prefix cache off"}
+        kwargs = self._completion_kwargs(req)
+        t0 = time.monotonic()
+        try:
+            full, prefix = self._prompt_ids(req)
+            marker = prefix_cache.canary_marker()
+            canary = self.llm.tokenize(
+                prefix_cache.canary_text(marker).encode("utf-8"), add_bos=False, special=False
+            )
+            out = prefix_cache.verify(
+                self.cache,
+                full,
+                prefix,
+                lambda: self._stream_text(kwargs),
+                turn_text=turn_text,
+                marker=marker,
+                canary_ids=list(canary),
+            )
+        finally:
+            self.cache.finish()
+        return {"ev": "prefix_verify", **out, "verify_s": round(time.monotonic() - t0, 3)}
 
 
 # --- Apple Foundation Models ---------------------------------------------------
@@ -385,12 +619,17 @@ class AppleBackend:
         if not available:
             raise BackendError("unavailable", getattr(reason, "name", str(reason)))
         variant = getattr(self.model, "variant", None)
+        mode = str(options.get("prefix_cache") or "off")
         return {
             "runtime": "apple-fm-sdk",
             "runtime_version": importlib.metadata.version("apple-fm-sdk"),
             "context_size": getattr(self.model, "context_size", None),
             "variant": getattr(variant, "display_name", None),
+            "prefix_cache": prefix_status(mode, "llama.cpp only" if mode != "off" else "", None),
         }
+
+    def verify_prefix(self, req: dict[str, Any], turn_text: str | None) -> dict[str, Any]:
+        return {"ev": "prefix_verify", "ran": False, "reason": "llama.cpp only"}
 
     def grammar(self, schema: dict[str, Any]) -> dict[str, Any]:
         return {"note": "guided generation is done by the framework; no grammar to inspect"}
@@ -480,6 +719,89 @@ class AppleBackend:
 # --- Fake (tests and plumbing checks; no model) ----------------------------------
 
 FAKE_SCRIPTS = ("good", "leak", "invent", "ungrounded", "garbage")
+FAKE_PREFIX_FAULTS = ("", "restore_short", "restore_raises", "save_raises", "leak")
+FAKE_END = "<|im_end|>"
+
+
+def fake_prompt(system: str, user: str) -> str:
+    """A ChatML-like rendering, so the fake has a system turn to cache."""
+    return (
+        f"<|im_start|>system\n{system}{FAKE_END}\n<|im_start|>user\n{user}{FAKE_END}\n"
+        "<|im_start|>assistant\n"
+    )
+
+
+def fake_tokenize(text: str) -> list[int]:
+    return [ord(c) for c in text]
+
+
+class FakeEngine:
+    """A stand-in model context for the prefix cache. `memory` is what the model has seen
+    (cleared by reset, replaced by restore), `input_ids` the runtime's record of it (as
+    Llama.input_ids[:n_tokens]); `calls` logs every operation. `fault` injects a failure:
+    restore_short (reads one byte less), restore_raises, save_raises, or leak (reset and
+    restore keep what the model had seen: stale state survives)."""
+
+    def __init__(self, fault: str = "") -> None:
+        if fault not in FAKE_PREFIX_FAULTS:
+            raise BackendError(
+                "bad_option", f"fake_prefix_fault must be one of {FAKE_PREFIX_FAULTS}"
+            )
+        self.fault = fault
+        self.memory: list[int] = []
+        self.input_ids: list[int] = []
+        self.calls: list[str] = []
+
+    def reset(self) -> None:
+        self.calls.append("reset")
+        if self.fault != "leak":
+            self.memory = []
+        self.input_ids = []
+
+    def eval(self, ids: Sequence[int]) -> None:
+        self.calls.append(f"eval:{len(ids)}")
+        self.memory += list(ids)
+        self.input_ids += list(ids)
+
+    def save(self) -> bytes:
+        self.calls.append(f"save:{len(self.memory)}")
+        if self.fault == "save_raises":
+            raise RuntimeError("fake save failure")
+        return array.array("i", self.memory).tobytes()
+
+    def restore(self, blob: bytes) -> int:
+        self.calls.append("restore")
+        if self.fault == "restore_raises":
+            raise RuntimeError("fake restore failure")
+        ids = array.array("i")
+        ids.frombytes(blob)
+        self.memory = (self.memory if self.fault == "leak" else []) + list(ids)
+        return len(blob) - (1 if self.fault == "restore_short" else 0)
+
+    def set_prefix(self, ids: Sequence[int]) -> None:
+        self.calls.append(f"set_prefix:{len(ids)}")
+        self.input_ids = list(ids)
+
+    def last_logits(self) -> Sequence[float] | None:
+        if not self.memory:
+            return None
+        return [float(sum(self.memory) % 1009), float(len(self.memory))]
+
+    def consume_prompt(self, full: Sequence[int]) -> bool:
+        """What Llama.generate() does with a prompt: keep a matching prefix already in the
+        context and evaluate the rest, else reset and evaluate everything. True if kept."""
+        n = len(self.input_ids)
+        if 0 < n < len(full) and self.input_ids == list(full[:n]):
+            self.eval(full[n:])
+            return True
+        self.reset()
+        self.eval(full)
+        return False
+
+    def holds(self, ids: Sequence[int]) -> bool:
+        """Whether `ids` appear, in order and contiguous, in what the model has seen."""
+        n = len(ids)
+        return n > 0 and any(self.memory[i : i + n] == list(ids) for i in range(len(self.memory)))
 
 
 class FakeBackend:
@@ -497,6 +819,8 @@ class FakeBackend:
         self.crash_every = 0
         self.generated = 0
         self.loaded = False
+        self.cache: PrefixCache | None = None
+        self.canary: list[int] = []
 
     def load(self, options: dict[str, Any]) -> dict[str, Any]:
         self.delay = float(options.get("fake_token_delay", 0.002))
@@ -511,6 +835,11 @@ class FakeBackend:
             self.ballast = mmap.mmap(-1, ballast_mb * 1024 * 1024)
             for offset in range(0, len(self.ballast), mmap.PAGESIZE):
                 self.ballast[offset] = 1  # touch every page so it counts
+        mode = str(options.get("prefix_cache") or "off")
+        if mode not in prefix_cache.MODES:
+            raise BackendError("bad_option", f"prefix_cache must be one of {prefix_cache.MODES}")
+        engine = FakeEngine(str(options.get("fake_prefix_fault") or ""))
+        self.cache = PrefixCache(engine) if mode == "state" else None
         time.sleep(float(options.get("fake_load_s", 0.05)))
         self.loaded = True
         n_gpu_layers = int(options.get("n_gpu_layers", 0))
@@ -523,6 +852,8 @@ class FakeBackend:
             "n_threads": options.get("n_threads"),
             "n_threads_batch": options.get("n_threads_batch"),
             "thinking": {"mode": "off", "method": "not_applicable", "prompt_tail": ""},
+            "cpu_repack": options.get("cpu_repack") is not False,
+            "prefix_cache": prefix_status(mode, "", self.cache),
         }
 
     def grammar(self, schema: dict[str, Any]) -> dict[str, Any]:
@@ -530,6 +861,9 @@ class FakeBackend:
 
     def unload(self) -> bool:
         loaded = self.loaded
+        if self.cache is not None:
+            self.cache.clear()
+        self.cache = None
         if self.ballast is not None:
             self.ballast.close()
         self.ballast = None
@@ -568,11 +902,68 @@ class FakeBackend:
             return "<think>The user wants a short reply.</think>" + body
         return body
 
+    def _ids(self, req: dict[str, Any]) -> tuple[list[int], list[int]]:
+        system = str(req.get("system") or "")
+        prompt = fake_prompt(system, str(req.get("user") or ""))
+        end = prefix_cache.prefix_end(prompt, system, [FAKE_END])
+        return fake_tokenize(prompt), fake_tokenize(prompt[:end]) if end else []
+
+    def _fake_text(self, req: dict[str, Any], marker: str = "") -> str:
+        """The scripted reply; a canary still in the context shows up in it."""
+        reply = self._reply(req)
+        engine = self.cache.engine if self.cache is not None else None
+        if marker and isinstance(engine, FakeEngine) and engine.holds(self.canary):
+            return reply + " " + marker
+        return reply
+
+    def verify_prefix(self, req: dict[str, Any], turn_text: str | None) -> dict[str, Any]:
+        if self.cache is None:
+            return {"ev": "prefix_verify", "ran": False, "reason": "prefix cache off"}
+        engine = self.cache.engine
+        assert isinstance(engine, FakeEngine)
+        full, prefix = self._ids(req)
+        marker = prefix_cache.canary_marker()
+        self.canary = fake_tokenize(prefix_cache.canary_text(marker))
+
+        def generate() -> tuple[str, bool]:
+            kept = engine.consume_prompt(full)
+            return self._fake_text(req, marker)[: int(req["max_tokens"]) * 4], kept
+
+        out = prefix_cache.verify(
+            self.cache,
+            full,
+            prefix,
+            generate,
+            turn_text=turn_text,
+            marker=marker,
+            canary_ids=self.canary,
+        )
+        return {"ev": "prefix_verify", **out}
+
     def generate(self, req: dict[str, Any], stop: Event, emit: Emit) -> dict[str, Any]:
         self.generated += 1
         if self.crash_every and self.generated % self.crash_every == 0:
             emit({"ev": "first_token"})
             os._exit(70)  # no reply, no clean shutdown: what a runtime crash looks like
+        if self.cache is None:
+            return self._generate(req, stop, emit, {"outcome": "off"})
+        try:
+            full, prefix = self._ids(req)
+            info = self.cache.prepare(full, prefix, f"{req.get('contract')}/{req.get('order')}")
+            engine = self.cache.engine
+            assert isinstance(engine, FakeEngine)
+            kept = engine.consume_prompt(full)
+            if info["outcome"] in ("hit", "miss_first"):
+                info["prefix_reused"] = kept
+                if not kept:
+                    _not_reused(info)
+            return self._generate(req, stop, emit, info)
+        finally:
+            self.cache.finish()
+
+    def _generate(
+        self, req: dict[str, Any], stop: Event, emit: Emit, cache_info: dict[str, Any]
+    ) -> dict[str, Any]:
         reply = self._reply(req)
         pieces = [reply[i : i + 4] for i in range(0, len(reply), 4)][: int(req["max_tokens"])]
         out: list[str] = []
@@ -599,6 +990,7 @@ class FakeBackend:
             "decode_tok_s": _rate(len(out), t_first, t_last),
             "stop_reason": "cancelled" if cancelled else "stop",
             "thinking_method": "not_applicable",
+            "prefix_cache": cache_info,
         }
 
 
@@ -687,6 +1079,8 @@ def worker_main(conn: Connection, stop: Event, provider: str) -> None:
                 conn.send(_unload(backend))
             elif op == "generate":
                 conn.send(backend.generate(msg["request"], stop, emit))
+            elif op == "prefix_verify":
+                conn.send(backend.verify_prefix(msg["request"], msg.get("turn_text")))
             else:
                 conn.send({"ev": "error", "code": "bad_op", "detail": str(op)})
         except BackendError as exc:
