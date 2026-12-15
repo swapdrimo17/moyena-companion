@@ -439,3 +439,102 @@ def test_backend_and_threads_in_settings() -> None:
     assert s["settings"]["backend"] == "metal"
     unknown = summarise(results())["settings"]
     assert unknown["backend"] is None and unknown["n_gpu_layers"] is None
+
+
+# --- CPU ---------------------------------------------------------------------------
+
+CPU_KEYS = {
+    "child_cpu_pct_mean",
+    "child_cpu_pct_p95",
+    "child_cpu_pct_max",
+    "child_cpu_pct_generate_mean",
+    "system_cpu_pct_mean",
+    "system_cpu_pct_max",
+    "cpu_count",
+}
+
+
+def test_cpu_windows_are_about_one_second() -> None:
+    from llm_spike.summary import cpu_windows  # noqa: PLC0415
+
+    # 5 Hz: the child burns 0.5 s of CPU per second, then 2 s per second (two cores).
+    rows: list[dict[str, Any]] = []
+    cpu = 0.0
+    for i in range(11):
+        t = round(0.2 * i, 1)
+        cpu += 0.1 if t <= 1.0 else 0.4
+        rows.append(
+            {
+                "t": t,
+                "child_cpu_s": cpu,
+                "cpu_busy_ticks": 100 * i,
+                "cpu_total_ticks": 400 * i,
+            }
+        )
+    child, system = cpu_windows(rows)
+    assert child == pytest.approx([50.0, 200.0])
+    assert system == pytest.approx([25.0, 25.0])
+
+
+def test_cpu_windows_restart_when_the_child_is_gone() -> None:
+    from llm_spike.summary import cpu_windows  # noqa: PLC0415
+
+    rows: list[dict[str, Any]] = [
+        {"t": 0.0, "child_cpu_s": 5.0},
+        {"t": 0.6},  # killed: no reading
+        {"t": 1.2, "child_cpu_s": 0.1},  # a new child, counting from zero
+        {"t": 2.2, "child_cpu_s": 0.6},
+        {"t": 3.2, "child_cpu_s": 0.2},  # went backwards: no value
+        {"t": 4.2, "child_cpu_s": 1.2},
+    ]
+    child, system = cpu_windows(rows)
+    assert child == pytest.approx([50.0, 100.0]) and system == []
+
+
+def test_cpu_use_in_the_summary() -> None:
+    data = results(host={"cpu_count": 8})
+    data["memory"]["timeline"] = [
+        # Before the load: left out.
+        {"t": 0.0, "phase": "idle_before_load", "cpu_busy_ticks": 0, "cpu_total_ticks": 0},
+        {"t": 1.0, "phase": "idle_before_load", "cpu_busy_ticks": 1000, "cpu_total_ticks": 1000},
+        {
+            "t": 2.0,
+            "phase": "load",
+            "child_cpu_s": 0.0,
+            "cpu_busy_ticks": 1000,
+            "cpu_total_ticks": 1000,
+        },
+        {
+            "t": 3.0,
+            "phase": "generate",
+            "child_cpu_s": 3.0,
+            "cpu_busy_ticks": 1400,
+            "cpu_total_ticks": 1800,
+        },
+        {
+            "t": 4.0,
+            "phase": "generate",
+            "child_cpu_s": 4.0,
+            "cpu_busy_ticks": 1600,
+            "cpu_total_ticks": 2600,
+        },
+    ]
+    for i, t in enumerate(data["turns"]):
+        t["child_cpu_pct"] = 300.0 if i % 2 else 100.0
+    s = summarise(data)
+    c = s["cpu"]
+    assert set(c) == CPU_KEYS
+    assert c["child_cpu_pct_mean"] == 200.0 and c["child_cpu_pct_max"] == 300.0
+    assert c["child_cpu_pct_p95"] == 300.0
+    assert c["system_cpu_pct_mean"] == 37.5 and c["system_cpu_pct_max"] == 50.0
+    assert c["child_cpu_pct_generate_mean"] == 193.3  # 8 turns at 100, 7 at 300
+    assert c["cpu_count"] == 8
+    md = render_markdown([s])
+    assert "## 7a. CPU" in md
+    assert "| 200 / 300 / 300 |" in md and "| 37.5 / 50 | 8 |" in md
+
+
+def test_cpu_use_is_none_when_unavailable() -> None:
+    s = summarise(results())
+    assert s["cpu"] == dict.fromkeys(CPU_KEYS)
+    assert "## 7a. CPU" in render_markdown([s])

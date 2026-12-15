@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -933,3 +934,53 @@ def test_metal_is_the_backend_with_offloaded_layers(tmp_path: Path) -> None:
     assert "threads" not in str(data["load"]["info"]["settings"])
     md = (run_dir / "summary.md").read_text()
     assert "backend **metal** (n_gpu_layers -1); threads default, batch threads default" in md
+
+
+def test_cpu_is_sampled_and_summarised(tmp_path: Path) -> None:
+    code, run_dir = run(
+        tmp_path,
+        "--provider",
+        "fake",
+        "--limit",
+        "1",
+        "--force",
+        "--fake-token-delay",
+        "0.03",
+        *ONE_VARIANT,
+    )
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    cpu = data["summary"]["cpu"]
+    assert set(cpu) == {
+        "child_cpu_pct_mean",
+        "child_cpu_pct_p95",
+        "child_cpu_pct_max",
+        "child_cpu_pct_generate_mean",
+        "system_cpu_pct_mean",
+        "system_cpu_pct_max",
+        "cpu_count",
+    }
+    assert cpu["cpu_count"] == os.cpu_count()
+    assert all("child_cpu_pct" in t and "child_cpu_s" in t for t in data["turns"])
+    assert "## 7a. CPU" in (run_dir / "summary.md").read_text()
+    if sys.platform == "linux":  # live /proc readings
+        rows = data["memory"]["timeline"]
+        assert any("child_cpu_s" in r for r in rows)
+        assert all("cpu_busy_ticks" in r for r in rows)
+        assert all(isinstance(t["child_cpu_pct"], float) for t in data["turns"])
+        assert cpu["child_cpu_pct_mean"] is not None and cpu["system_cpu_pct_mean"] is not None
+        assert cpu["child_cpu_pct_generate_mean"] is not None
+
+
+def test_cpu_keys_are_none_when_cpu_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sysmem, "process_cpu_seconds", lambda pid: None)
+    monkeypatch.setattr(sysmem, "system_cpu_ticks", lambda: None)
+    code, run_dir = run(tmp_path, "--provider", "fake", "--limit", "1", "--force", *ONE_VARIANT)
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    cpu = data["summary"]["cpu"]
+    assert cpu.pop("cpu_count") == os.cpu_count()
+    assert set(cpu.values()) == {None}
+    assert all(t["child_cpu_pct"] is None for t in data["turns"])

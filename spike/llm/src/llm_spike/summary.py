@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from llm_spike.capabilities import run_metrics
-from llm_spike.sysmem import PRESSURE_RANK
+from llm_spike.sysmem import PRESSURE_RANK, busy_pct, cpu_pct
 
 # Architecture sections 14 and 15 (M3, 8 GB). The JSON-validity and Apple limits come from
 # revision 2's section 13; revision 3 dropped them (Apple is deferred), so they are proposals.
@@ -462,6 +462,87 @@ def model_memory(results: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+CPU_WINDOW_S = 1.0  # CPU use is measured over windows of about this long
+CPU_KEYS = (
+    "child_cpu_pct_mean",
+    "child_cpu_pct_p95",
+    "child_cpu_pct_max",
+    "child_cpu_pct_generate_mean",
+    "system_cpu_pct_mean",
+    "system_cpu_pct_max",
+    "cpu_count",
+)
+
+
+def _is_num(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def cpu_windows(
+    rows: list[dict[str, Any]], window_s: float = CPU_WINDOW_S
+) -> tuple[list[float], list[float]]:
+    """Child CPU % of one core and system CPU busy % over consecutive windows of at least
+    `window_s` seconds of the sampler's timeline. A row without the child's CPU time (no
+    child, or it exited) ends the child's window; counters that go backwards (another
+    child, a wrapped counter) give no value."""
+    child: list[float] = []
+    system: list[float] = []
+    c_start: dict[str, Any] | None = None
+    s_start: dict[str, Any] | None = None
+    for row in rows:
+        t = row.get("t")
+        if not _is_num(t):
+            continue
+        if _is_num(row.get("child_cpu_s")):
+            if c_start is None:
+                c_start = row
+            elif t - c_start["t"] >= window_s:
+                pct = cpu_pct(row["child_cpu_s"] - c_start["child_cpu_s"], t - c_start["t"])
+                if pct is not None:
+                    child.append(pct)
+                c_start = row
+        else:
+            c_start = None
+        if _is_num(row.get("cpu_busy_ticks")) and _is_num(row.get("cpu_total_ticks")):
+            if s_start is None:
+                s_start = row
+            elif t - s_start["t"] >= window_s:
+                pct = busy_pct(
+                    row["cpu_busy_ticks"] - s_start["cpu_busy_ticks"],
+                    row["cpu_total_ticks"] - s_start["cpu_total_ticks"],
+                )
+                if pct is not None:
+                    system.append(pct)
+                s_start = row
+        else:
+            s_start = None
+    return child, system
+
+
+def _mean(values: list[float]) -> float | None:
+    return round(statistics.fmean(values), 1) if values else None
+
+
+def cpu_use(results: dict[str, Any]) -> dict[str, Any]:
+    """CPU use from the load on (the samples before the load are left out): the child's
+    CPU % of one core over ~1 s windows (mean, p95, max), its mean over the turns (CPU
+    time / wall time of each turn), the system's busy % over all CPUs (mean, max), and
+    the CPU count. None where it could not be read."""
+    timeline = results.get("memory", {}).get("timeline", [])
+    rows = [r for r in timeline if r.get("phase") != "idle_before_load"]
+    child, system = cpu_windows(rows)
+    per_turn = _num([t.get("child_cpu_pct") for t in results.get("turns", [])])
+    return {
+        "child_cpu_pct_mean": _mean(child),
+        "child_cpu_pct_p95": percentile(child, 95),
+        "child_cpu_pct_max": max(child) if child else None,
+        "child_cpu_pct_generate_mean": _mean(per_turn),
+        "system_cpu_pct_mean": _mean(system),
+        "system_cpu_pct_max": max(system) if system else None,
+        "cpu_count": results.get("host", {}).get("cpu_count"),
+    }
+
+
 _RECOVERY = ("pressure_level", "free_pct", "available_mb", "swap_used_mb", "compressor_mb")
 
 
@@ -777,6 +858,7 @@ def summarise(results: dict[str, Any], *, gold_fn_rate: float | None = None) -> 
         "memory": _memory(results),
         "recovery": _recovery(results),
         "ui_lag": results.get("ui_lag", {}),
+        "cpu": cpu_use(results),
         "camera_contention": _camera(results),
         "elapsed_s": results.get("elapsed_s"),
         "errors": len(results.get("errors", [])),
@@ -1152,6 +1234,34 @@ def _lag_md(full: list[dict[str, Any]]) -> list[str]:
     return [*lines, ""]
 
 
+def _cpu_md(full: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "## 7a. CPU",
+        "",
+        "Child CPU as a percentage of one core (100 = one core busy; up to 100 x CPU count), "
+        "over ~1 s windows from the load on, and per turn (CPU time / wall time of the turn, "
+        "mean over the turns). System busy % is over all CPUs together (0-100).",
+        "",
+        "| Run | Backend | Threads / batch | Child % mean / p95 / max | Child % per turn "
+        "| System busy % mean / max | CPUs |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for s in full:
+        c = s.get("cpu") or {}
+        st = s["settings"]
+        threads = " / ".join(
+            "default" if st.get(k) is None else str(st[k]) for k in ("threads", "threads_batch")
+        )
+        lines.append(
+            f"| {_title(s)} | {st.get('backend') or '-'} | {threads} "
+            f"| {_fmt(c.get('child_cpu_pct_mean'))} / {_fmt(c.get('child_cpu_pct_p95'))} / "
+            f"{_fmt(c.get('child_cpu_pct_max'))} | {_fmt(c.get('child_cpu_pct_generate_mean'))} "
+            f"| {_fmt(c.get('system_cpu_pct_mean'))} / {_fmt(c.get('system_cpu_pct_max'))} "
+            f"| {_fmt(c.get('cpu_count'))} |"
+        )
+    return [*lines, ""]
+
+
 def _camera_md(full: list[dict[str, Any]]) -> list[str]:
     lines = [
         "## 8. Camera contention",
@@ -1357,6 +1467,7 @@ def render_markdown(summaries: list[dict[str, Any]]) -> str:
     lines += _naturalness_md(full)
     lines += _cancel_md(full)
     lines += _lag_md(full)
+    lines += _cpu_md(full)
     lines += _camera_md(full)
     lines += _recovery_md(full)
     lines += _safety_md(summaries)

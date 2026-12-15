@@ -201,8 +201,9 @@ SAMPLE_S = 0.2  # 5 Hz: the Metal wired step at load lasts about 0.3 s
 
 
 class Sampler(threading.Thread):
-    """Samples child memory, pressure, the kernel's free percentage, wired memory and
-    swap every `interval` seconds (5 Hz), on a fixed schedule (no drift)."""
+    """Samples child memory and CPU time, pressure, the kernel's free percentage, wired
+    memory, swap and the system's CPU ticks every `interval` seconds (5 Hz), on a fixed
+    schedule (no drift)."""
 
     MAX_ROWS = 30000  # 100 minutes at 5 Hz
 
@@ -228,6 +229,7 @@ class Sampler(threading.Thread):
         pid = self.pid
         if pid is not None:
             row.update(sysmem.process_memory(pid))
+        row.update(sysmem.cpu_reading(pid))
         row.update(sysmem.sample_reading())
         if row.get("pressure_level") == "critical":
             self.critical_samples += 1
@@ -254,9 +256,11 @@ def _turn(
     *,
     phase: str = "generate",
 ) -> dict[str, Any]:
-    """Send one request; parent-side timings (they include the pipe, as in the app)."""
+    """Send one request; parent-side timings (they include the pipe, as in the app), and
+    the child's CPU time over the turn as a percentage of one core."""
     sampler.phase = phase
     child.stop.clear()
+    cpu_before = sysmem.process_cpu_seconds(child.pid)
     t_send = time.monotonic()
     child.send({"op": "generate", "request": {**request, "max_tokens": max_tokens}})
     t_first: float | None = None
@@ -268,6 +272,12 @@ def _turn(
         final["t_end"] = t
     final["ttft_s"] = round(t_first - t_send, 4) if t_first is not None else None
     final["total_s"] = round(final["t_end"] - t_send, 4)
+    cpu_after = sysmem.process_cpu_seconds(child.pid)
+    cpu_s = None
+    if cpu_before is not None and cpu_after is not None:
+        cpu_s = round(cpu_after - cpu_before, 4)
+    final["child_cpu_s"] = cpu_s
+    final["child_cpu_pct"] = sysmem.cpu_pct(cpu_s, final["t_end"] - t_send)
     sampler.phase = "between_turns"
     return final
 
@@ -385,7 +395,10 @@ def _idle_gap_trials(
         entry.update(
             {
                 "outcome": event.get("ev"),
-                **{k: event.get(k) for k in ("ttft_s", "total_s", "completion_tokens")},
+                **{
+                    k: event.get(k)
+                    for k in ("ttft_s", "total_s", "completion_tokens", "child_cpu_pct")
+                },
                 "child_pageins": _count_delta(child_before, child_after, "child_pageins"),
                 "system_pageins": _count_delta(system_before, system_after, "pageins"),
             }
@@ -1232,6 +1245,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                                     "decode_tok_s",
                                     "stop_reason",
                                     "thinking_method",
+                                    "child_cpu_s",
+                                    "child_cpu_pct",
                                 )
                             }
                         )
