@@ -984,3 +984,47 @@ def test_cpu_keys_are_none_when_cpu_cannot_be_read(
     assert cpu.pop("cpu_count") == os.cpu_count()
     assert set(cpu.values()) == {None}
     assert all(t["child_cpu_pct"] is None for t in data["turns"])
+
+
+def test_recovery_after_unload_is_measured(tmp_path: Path) -> None:
+    code, run_dir = run(tmp_path, "--provider", "fake", "--limit", "1", "--force", *ONE_VARIANT)
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    unload = data["unload"]
+    window = unload["recovery_window"]
+    assert 2.0 <= window["end_t"] - window["start_t"] <= runner.UNLOAD_RECOVER_MAX_S + 1
+    assert "free_pct" in unload["system_after_2s"] or sys.platform != "linux"
+    recovery = data["summary"]["recovery"]
+    assert {
+        "wired_after_unload_delta_mb",
+        "free_pct_after_unload",
+        "free_pct_baseline",
+        "recover_s",
+    } <= set(recovery)
+    if sys.platform == "linux":  # free % from /proc/meminfo; no wired figure off macOS
+        assert recovery["free_pct_after_unload"] is not None
+        assert recovery["free_pct_baseline"] is not None
+        assert recovery["wired_after_unload_delta_mb"] is None
+        assert recovery["recover_s"] is not None  # the fake backend frees almost nothing
+    assert "After unload (2 s)" in (run_dir / "summary.md").read_text()
+
+
+def test_unload_waits_for_recovery_at_most_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner, "UNLOAD_RECOVER_MAX_S", 3.0)
+    # Free memory keeps falling, so it never comes back near the pre-load figure: the
+    # trial waits the cap, then reloads.
+    readings = iter(range(10**6))
+
+    def falling() -> dict[str, Any]:
+        return {"pressure_level": None, "free_pct": -next(readings)}
+
+    monkeypatch.setattr(sysmem, "sample_reading", falling)
+    code, run_dir = run(tmp_path, "--provider", "fake", "--limit", "1", "--force", *ONE_VARIANT)
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    window = data["unload"]["recovery_window"]
+    assert 2.9 <= window["end_t"] - window["start_t"] <= 4.0
+    assert data["unload"]["reload_ok"] is True
+    assert data["summary"]["recovery"]["recover_s"] is None

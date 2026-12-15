@@ -538,3 +538,67 @@ def test_cpu_use_is_none_when_unavailable() -> None:
     s = summarise(results())
     assert s["cpu"] == dict.fromkeys(CPU_KEYS)
     assert "## 7a. CPU" in render_markdown([s])
+
+
+# --- recovery after unload -----------------------------------------------------------
+
+RECOVERY_KEYS = {
+    "wired_after_unload_delta_mb",
+    "free_pct_after_unload",
+    "free_pct_baseline",
+    "recover_s",
+}
+
+
+def test_is_recovered_and_recover_seconds() -> None:
+    from llm_spike.summary import is_recovered, recover_seconds  # noqa: PLC0415
+
+    assert is_recovered({"wired_mb": 2090.0, "free_pct": 42}, 2000.0, 46) is True
+    assert is_recovered({"wired_mb": 2200.0, "free_pct": 46}, 2000.0, 46) is False
+    assert is_recovered({"wired_mb": 2000.0, "free_pct": 40}, 2000.0, 46) is False
+    assert is_recovered({"free_pct": 44}, 2000.0, 46) is True  # Linux: no wired figure
+    assert is_recovered({}, 2000.0, 46) is None
+    assert is_recovered({"wired_mb": 1.0}, None, None) is None
+    rows: list[dict[str, Any]] = [
+        {"t": 9.8, "wired_mb": 2000.0, "free_pct": 46},  # before the unload: not counted
+        {"t": 10.2, "wired_mb": 2600.0, "free_pct": 30},
+        {"t": 10.4, "wired_mb": 2150.0, "free_pct": 39},
+        {"t": 10.6, "wired_mb": 2080.0, "free_pct": 43},
+        {"t": 20.0, "wired_mb": 2000.0, "free_pct": 46},  # after the window
+    ]
+    assert recover_seconds(rows, 10.0, 12.0, 2000.0, 46) == pytest.approx(0.6)
+    assert recover_seconds(rows, 10.0, 10.5, 2000.0, 46) is None
+    assert recover_seconds(rows, 10.0, 12.0, None, None) is None
+
+
+def test_recovery_after_unload_in_the_summary() -> None:
+    data = results()
+    data["memory"]["timeline"] = [
+        {"t": 0.0, "phase": "idle_before_load", "wired_mb": 2000.0, "free_pct": 46},
+        {"t": 0.2, "phase": "idle_before_load", "wired_mb": 2010.0, "free_pct": 46},
+        {"t": 5.0, "phase": "generate", "wired_mb": 3000.0, "free_pct": 25},
+        {"t": 10.2, "phase": "unload", "wired_mb": 2500.0, "free_pct": 33},
+        {"t": 10.4, "phase": "unload", "wired_mb": 2060.0, "free_pct": 42},
+        {"t": 12.6, "phase": "reload", "wired_mb": 3000.0, "free_pct": 25},
+    ]
+    data["unload"] = {
+        "how": "unload",
+        "system_after_2s": {"wired_mb": 2040.0, "free_pct": 44, "pressure_level": "normal"},
+        "recovery_window": {"start_t": 10.0, "end_t": 12.2},
+    }
+    r = summarise(data)["recovery"]
+    assert r["wired_after_unload_delta_mb"] == 35.0  # 2040 - median(2000, 2010)
+    assert r["free_pct_after_unload"] == 44 and r["free_pct_baseline"] == 46
+    assert r["recover_s"] == pytest.approx(0.4)
+    md = render_markdown([summarise(data)])
+    assert "After unload (2 s): wired 35 MB" in md and "after 0.4 s" in md
+
+
+def test_recovery_after_unload_is_none_when_unmeasured() -> None:
+    r = summarise(results())["recovery"]
+    assert set(r) >= RECOVERY_KEYS
+    assert all(r[k] is None for k in RECOVERY_KEYS)
+    # Killed instead of unloaded: no recovery time.
+    data = results()
+    data["unload"] = {"how": "kill", "recovery_window": {"start_t": 0.0, "end_t": 9.0}}
+    assert summarise(data)["recovery"]["recover_s"] is None

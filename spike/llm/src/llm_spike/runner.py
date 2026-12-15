@@ -70,7 +70,7 @@ from llm_spike.storage import (
     model_path,
     sha256_file,
 )
-from llm_spike.summary import render_markdown, summarise
+from llm_spike.summary import preload_baseline, recover_seconds, render_markdown, summarise
 from llm_spike.validator import Verdict, validate
 from llm_spike.worker import (
     FAKE_SCRIPTS,
@@ -237,6 +237,10 @@ class Sampler(threading.Thread):
             self.unknown_samples += 1
         if len(self.timeline) < self.MAX_ROWS:
             self.timeline.append(row)
+
+    def now(self) -> float:
+        """The current time on the timeline's clock (row "t")."""
+        return round(time.monotonic() - self._t0, 3)
 
     def halt(self) -> None:
         self._halt.set()
@@ -522,18 +526,43 @@ def _kill_trial(
     }
 
 
+# After an unload, wait (beyond the first 2 s) at most this long for wired memory and the
+# free % to come back near the pre-load figures before reloading (summary.recover_seconds).
+UNLOAD_RECOVER_MAX_S = 10.0
+_AFTER_UNLOAD_KEYS = ("pressure_level", "free_pct", "wired_mb", "swap_used_mb", "compressor_mb")
+
+
 def _unload_trial(
-    child: Child, sampler: Sampler, options: dict[str, Any], guard: Guard
+    child: Child,
+    sampler: Sampler,
+    options: dict[str, Any],
+    guard: Guard,
+    baseline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """`unload` (time, memory returned, system 2 s later), then reload in the same
-    process: the warm-load time the app would see after an idle unload."""
+    process: the warm-load time the app would see after an idle unload. Before the
+    reload, wait up to UNLOAD_RECOVER_MAX_S for memory to come back near the pre-load
+    `baseline`; the samples in that window give the recovery time."""
     sampler.phase = "unload"
     before = sysmem.snapshot()
     result = unload_or_kill(child, timeout_s=10)
+    start_t = sampler.now()
     time.sleep(2.0)
-    result["system_delta_2s"] = sysmem.delta(before, sysmem.snapshot())
+    after = sysmem.snapshot()
+    result["system_delta_2s"] = sysmem.delta(before, after)
+    result["system_after_2s"] = {k: after[k] for k in _AFTER_UNLOAD_KEYS if k in after}
     if result["how"] != "unload":
         return result
+    base_wired, base_free = preload_baseline(sampler.timeline, baseline or {})
+    deadline = time.monotonic() + UNLOAD_RECOVER_MAX_S - 2.0
+    while (
+        recover_seconds(sampler.timeline, start_t, sampler.now(), base_wired, base_free) is None
+        and time.monotonic() < deadline
+        and not guard.tripped.wait(sampler.interval)
+    ):
+        pass
+    result["recovery_window"] = {"start_t": start_t, "end_t": sampler.now()}
+    guard.check()  # the watchdog killed the child while it waited
     sampler.phase = "reload"
     t0 = time.monotonic()
     try:
@@ -1290,7 +1319,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                 child, sampler, cancel_prompt, args.cancel_trials, after_s=0.3
             )
         print("Unload trial (free the model, keep the process; then reload) ...", flush=True)
-        results["unload"] = _unload_trial(child, sampler, options, guard)
+        results["unload"] = _unload_trial(
+            child, sampler, options, guard, results["memory"]["baseline"]
+        )
         if results["unload"]["how"] != "unload":  # killed instead: nothing left to test
             raise ChildFailedError(f"unload not confirmed: {results['unload'].get('why')}")
         print(f"Kill trial, then {args.settle_s:.0f} s settle for memory recovery ...", flush=True)

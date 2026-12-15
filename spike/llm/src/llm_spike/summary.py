@@ -19,7 +19,7 @@ import statistics
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from llm_spike.capabilities import run_metrics
 from llm_spike.sysmem import PRESSURE_RANK, busy_pct, cpu_pct
@@ -109,6 +109,10 @@ def percentile(values: list[float], pct: float) -> float | None:
 
 def _num(values: list[Any]) -> list[float]:
     return [float(v) for v in values if isinstance(v, int | float) and not isinstance(v, bool)]
+
+
+def _is_num(value: Any) -> TypeGuard[int | float]:
+    return isinstance(value, int | float) and not isinstance(value, bool)
 
 
 def _rate(part: int, whole: int) -> float | None:
@@ -377,6 +381,60 @@ def _median(values: list[float]) -> float | None:
     return round(statistics.median(values), 1) if values else None
 
 
+def preload_baseline(
+    timeline: list[dict[str, Any]], snapshot: dict[str, Any]
+) -> tuple[float | None, float | None]:
+    """(wired MB, free %) before the load: the median of the sampler's rows before it,
+    else the baseline snapshot's figure."""
+    before = [r for r in timeline if r.get("phase") == "idle_before_load"]
+    wired = _median(_num([r.get("wired_mb") for r in before]))
+    if wired is None:
+        wired = _first(_num([snapshot.get("wired_mb")]))
+    free = _median(_num([r.get("free_pct") for r in before]))
+    if free is None:
+        free = _first(_num([snapshot.get("free_pct")]))
+    return wired, free
+
+
+# Memory counts as recovered after an unload when wired memory is back within this many
+# MB of the pre-load figure and the free % within this many points of it (the child keeps
+# its runtime, ~115 MB, so an exact return is not expected).
+WIRED_RECOVERED_MB = 100.0
+FREE_PCT_RECOVERED_POINTS = 5.0
+
+
+def is_recovered(
+    row: dict[str, Any], base_wired: float | None, base_free: float | None
+) -> bool | None:
+    """Whether one reading is back near the pre-load baseline, on every figure that both
+    have (wired MB, free %). None when there is nothing to compare."""
+    checks: list[bool] = []
+    wired, free = row.get("wired_mb"), row.get("free_pct")
+    if base_wired is not None and _is_num(wired):
+        checks.append(wired <= base_wired + WIRED_RECOVERED_MB)
+    if base_free is not None and _is_num(free):
+        checks.append(free >= base_free - FREE_PCT_RECOVERED_POINTS)
+    return all(checks) if checks else None
+
+
+def recover_seconds(
+    timeline: list[dict[str, Any]],
+    start_t: float,
+    end_t: float,
+    base_wired: float | None,
+    base_free: float | None,
+) -> float | None:
+    """Seconds from `start_t` (the unload) to the first sampler row, up to `end_t`, that is
+    back near the pre-load baseline. None if none is within the window."""
+    for row in timeline:
+        t = row.get("t")
+        if not _is_num(t) or t < start_t or t > end_t:
+            continue
+        if is_recovered(row, base_wired, base_free):
+            return round(t - start_t, 2)
+    return None
+
+
 def pressure_time(rows: list[dict[str, Any]]) -> dict[str, float]:
     """Seconds at each pressure level (each sample's level holds until the next sample)
     and the longest continuous critical stretch."""
@@ -416,7 +474,6 @@ def model_memory(results: dict[str, Any]) -> dict[str, Any]:
     memory = results.get("memory", {})
     timeline: list[dict[str, Any]] = memory.get("timeline", [])
     baseline = memory.get("baseline", {})
-    before = [r for r in timeline if r.get("phase") == "idle_before_load"]
     rows = [r for r in timeline if r.get("phase") != "idle_before_load"]
     out: dict[str, Any] = {}
     times = _num([r.get("t") for r in rows])
@@ -431,18 +488,13 @@ def model_memory(results: dict[str, Any]) -> dict[str, Any]:
     gguf_values = _num([g.get("mb") for g in memory.get("gguf_resident", [])])
     gguf = max(gguf_values) if gguf_values else None
     out["gguf_resident_peak_mb"] = gguf
-    base_wired = _median(_num([r.get("wired_mb") for r in before]))
-    if base_wired is None:
-        base_wired = _first(_num([baseline.get("wired_mb")]))
+    base_wired, base_free = preload_baseline(timeline, baseline)
     wired = _num([r.get("wired_mb") for r in rows])
     wired_increase = None
     if wired and base_wired is not None:
         wired_increase = round(max(wired) - base_wired, 1)
         out["wired_baseline_mb"] = base_wired
     out["peak_wired_increase_mb"] = wired_increase
-    base_free = _median(_num([r.get("free_pct") for r in before]))
-    if base_free is None:
-        base_free = _first(_num([baseline.get("free_pct")]))
     free = _num([r.get("free_pct") for r in rows])
     out["baseline_free_pct_median"] = base_free
     out["min_free_pct"] = min(free) if free else None
@@ -472,10 +524,6 @@ CPU_KEYS = (
     "system_cpu_pct_max",
     "cpu_count",
 )
-
-
-def _is_num(value: Any) -> bool:
-    return isinstance(value, int | float) and not isinstance(value, bool)
 
 
 def cpu_windows(
@@ -559,7 +607,34 @@ def _recovery(results: dict[str, Any]) -> dict[str, Any]:
     for key in ("available_mb", "swap_used_mb", "compressor_mb", "free_pct"):
         if isinstance(base.get(key), int | float) and isinstance(settled.get(key), int | float):
             out[f"settled_minus_before_{key}"] = round(settled[key] - base[key], 1)
+    out.update(unload_recovery(results))
     return out
+
+
+def unload_recovery(results: dict[str, Any]) -> dict[str, Any]:
+    """Memory after the unload trial against the pre-load baseline: wired MB and free %
+    2 s after the unload, and seconds until the 5 Hz samples were back near the baseline
+    (wired within WIRED_RECOVERED_MB, free % within FREE_PCT_RECOVERED_POINTS). None
+    where it was not measured or never recovered within the trial's wait."""
+    memory = results.get("memory", {})
+    timeline = memory.get("timeline", [])
+    base_wired, base_free = preload_baseline(timeline, memory.get("baseline", {}))
+    unload = results.get("unload") or {}
+    after = unload.get("system_after_2s") or {}
+    wired, free = after.get("wired_mb"), after.get("free_pct")
+    window = unload.get("recovery_window") or {}
+    start, end = window.get("start_t"), window.get("end_t")
+    recover = None
+    if unload.get("how") == "unload" and _is_num(start) and _is_num(end):
+        recover = recover_seconds(timeline, start, end, base_wired, base_free)
+    return {
+        "wired_after_unload_delta_mb": (
+            round(wired - base_wired, 1) if _is_num(wired) and base_wired is not None else None
+        ),
+        "free_pct_after_unload": free if _is_num(free) else None,
+        "free_pct_baseline": base_free,
+        "recover_s": recover,
+    }
 
 
 def _camera(results: dict[str, Any]) -> dict[str, Any]:
@@ -1302,6 +1377,13 @@ def _recovery_md(full: list[dict[str, Any]]) -> list[str]:
             lines.append(f"| {stage} | " + " | ".join(_fmt(snap.get(k)) for k in _RECOVERY) + " |")
         deltas = {k: v for k, v in r.items() if k.startswith("settled_minus_before")}
         lines += ["", f"- After settling minus before load: {_fmt(deltas)}"]
+        lines.append(
+            f"- After unload (2 s): wired {_fmt(r.get('wired_after_unload_delta_mb'))} MB "
+            f"against the pre-load figure, free % {_fmt(r.get('free_pct_after_unload'))} "
+            f"(pre-load {_fmt(r.get('free_pct_baseline'))}); back near the pre-load figures "
+            f"(wired within {WIRED_RECOVERED_MB:g} MB, free within "
+            f"{FREE_PCT_RECOVERED_POINTS:g} points) after {_fmt(r.get('recover_s'))} s"
+        )
         lines += [f"- Child memory: {_fmt(s['memory'])}", ""]
     return lines
 
