@@ -214,7 +214,18 @@ def test_the_store_is_capped() -> None:
 
 def test_the_version_guard() -> None:
     low = SimpleNamespace(**dict.fromkeys(REQUIRED_FUNCTIONS, lambda *a: 0))
-    llm = SimpleNamespace(input_ids=[], n_tokens=0, _ctx=object(), reset=None, eval=None)
+    llm = SimpleNamespace(
+        input_ids=[],
+        n_tokens=0,
+        _requires_eval=True,
+        _is_hybrid=True,
+        _is_recurrent=False,
+        _ctx=object(),
+        reset=None,
+        eval=None,
+        cache=None,
+        draft_model=None,
+    )
     assert unsupported_reason(PINNED_VERSION, low, llm) == ""
     assert "not the pinned 0.3.38" in unsupported_reason("0.3.39", low, llm)
     partial = SimpleNamespace(llama_get_logits_ith=None)
@@ -222,6 +233,17 @@ def test_the_version_guard() -> None:
     bare = SimpleNamespace(reset=None, eval=None, _ctx=None)
     reason = unsupported_reason(PINNED_VERSION, low, bare)
     assert "Llama.input_ids" in reason and "Llama.n_tokens" in reason
+    assert "Llama._is_hybrid" in reason and "Llama._requires_eval" in reason
+    no_clear = SimpleNamespace(**{k: getattr(low, k) for k in REQUIRED_FUNCTIONS[:4]})
+    assert "llama_memory_clear" in unsupported_reason(PINNED_VERSION, no_clear, llm)
+    attention_only = SimpleNamespace(**{**vars(llm), "_is_hybrid": False})
+    assert "neither hybrid nor recurrent" in unsupported_reason(PINNED_VERSION, low, attention_only)
+    recurrent = SimpleNamespace(**{**vars(llm), "_is_hybrid": False, "_is_recurrent": True})
+    assert unsupported_reason(PINNED_VERSION, low, recurrent) == ""
+    cached = SimpleNamespace(**{**vars(llm), "cache": object()})
+    assert "LlamaCache" in unsupported_reason(PINNED_VERSION, low, cached)
+    drafted = SimpleNamespace(**{**vars(llm), "draft_model": object()})
+    assert "draft model" in unsupported_reason(PINNED_VERSION, low, drafted)
 
 
 # --- verification ---------------------------------------------------------------------

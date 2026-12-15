@@ -70,6 +70,11 @@ class MockLlama:
         self.memory: list[int] = []
         self.input_ids = [0] * 8192
         self.n_tokens = 0
+        self._requires_eval = True
+        self._is_hybrid = True  # Qwen3.5: attention plus recurrent layers
+        self._is_recurrent = False
+        self.cache: Any = None
+        self.draft_model: Any = None
         self.evals: list[int] = []
         self._ctx = SimpleNamespace(ctx=self)
         self._model = SimpleNamespace(token_get_text=lambda t: {IM_END: "<|im_end|>"}.get(t, ""))
@@ -81,6 +86,7 @@ class MockLlama:
 
     def reset(self) -> None:
         self.n_tokens = 0
+        self._requires_eval = True
         self.memory = []
 
     def eval(self, tokens: list[int]) -> None:
@@ -90,6 +96,7 @@ class MockLlama:
         self.memory += list(tokens)
         self.input_ids[n : n + len(tokens)] = tokens
         self.n_tokens += len(tokens)
+        self._requires_eval = False
         self.evals.append(len(tokens))
 
     def tokenize(self, text: bytes, add_bos: bool = True, special: bool = False) -> list[int]:
@@ -142,6 +149,14 @@ class LowLevel:
         self.saves = 0
         self.flags: list[int] = []
         self._logits: Any = None
+        self.clears: list[bool] = []
+
+    def llama_get_memory(self, ctx: MockLlama) -> MockLlama:
+        return ctx
+
+    def llama_memory_clear(self, mem: MockLlama, data: bool) -> None:
+        self.clears.append(data)
+        mem.memory = []
 
     def _blob(self, ctx: MockLlama) -> bytes:
         return HEADER + array.array("i", ctx.memory).tobytes()
@@ -408,3 +423,58 @@ def test_engine_reads_logits_and_round_trips_the_state() -> None:
     engine.set_prefix([5, 6, 7])
     assert llm.n_tokens == 3 and llm.input_ids[:3] == [5, 6, 7]
     assert list(engine.last_logits() or []) == list(logits)
+
+
+def test_engine_reset_also_clears_the_memory_with_its_data() -> None:
+    llm = MockLlama(chatml())
+    low = LowLevel()
+    engine = LlamaEngine(llm, low)
+    engine.eval([5, 6, 7])
+    engine.reset()
+    assert low.clears == [True] and llm.memory == [] and llm.n_tokens == 0
+
+
+def test_set_prefix_requires_a_decode_before_sampling() -> None:
+    llm = MockLlama(chatml())
+    engine = LlamaEngine(llm, LowLevel())
+    engine.eval([5, 6, 7])
+    assert llm._requires_eval is False
+    blob = engine.save()
+    engine.reset()
+    engine.restore(blob)
+    llm._requires_eval = False  # as if something had cleared it
+    engine.set_prefix([5, 6, 7])
+    assert llm._requires_eval is True
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"_is_hybrid": False}, "neither hybrid nor recurrent"),
+        ({"cache": object()}, "LlamaCache"),
+        ({"draft_model": object()}, "draft model"),
+    ],
+)
+def test_the_cache_needs_a_hybrid_model_no_llama_cache_and_no_draft_model(
+    change: dict[str, Any], reason: str
+) -> None:
+    backend = LlamaBackend()
+    llm = MockLlama(chatml())
+    for key, value in change.items():
+        setattr(llm, key, value)
+    backend.llm = llm
+    backend.formatter = llm.formatter
+    backend.end_tokens = [IM_END]
+    status = backend._install_prefix_cache("state", LowLevel())
+    assert status["enabled"] is False and reason in status["reason"]
+    assert backend.cache is None
+
+
+def test_a_recurrent_model_is_supported() -> None:
+    backend = LlamaBackend()
+    llm = MockLlama(chatml())
+    llm._is_hybrid, llm._is_recurrent = False, True
+    backend.llm = llm
+    backend.formatter = llm.formatter
+    backend.end_tokens = [IM_END]
+    assert backend._install_prefix_cache("state", LowLevel())["enabled"] is True

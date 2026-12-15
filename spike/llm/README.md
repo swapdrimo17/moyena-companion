@@ -769,7 +769,8 @@ prefix, copy the sequence state (`llama_state_seq_get_size_ext` /
 `llama_state_seq_get_data_ext`, sequence 0, no flags) and keep the bytes with the
 prefix's token ids (about 27 MB for the 582-token Qwen3.5-0.8B prefix). Per turn:
 reset, write the state back (`llama_state_seq_set_data_ext`), set the runtime's
-token record (`input_ids[:P]`, `n_tokens = P`) and call `create_chat_completion`
+token record (`input_ids[:P]`, `n_tokens = P`, `_requires_eval = True`, so generate()
+decodes before it samples) and call `create_chat_completion`
 exactly as without the cache (same grammar, sampling and seed). generate() then
 finds the prefix itself and evaluates only the suffix. The rendered prompt and the
 prefix are tokenised in the child before each turn, so that and the restore count
@@ -788,7 +789,10 @@ towards TTFT like any prompt evaluation (TTFT is still measured from the request
   never saved again after a turn. At most 4 are kept (least recently used dropped);
   unload frees them.
 - After every turn (done, cancelled or failed) the context is reset, so no finished
-  conversation stays in it.
+  conversation stays in it. Every reset is `Llama.reset()` followed by
+  `llama_memory_clear(llama_get_memory(ctx), true)`, which also zeroes the data
+  buffers (`Llama.reset()` already does this for hybrid and recurrent models; the
+  second call is a guard).
 - Never `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` (it skips the attention KV cache) and
   never `Llama.save_state()` (it also copies a scores array of about 500 MB).
 - If generate() resets anyway (it could not keep the restored prefix), the turn is
@@ -797,12 +801,19 @@ towards TTFT like any prompt evaluation (TTFT is still measured from the request
 - Admission counts the store: 4 x 64 MB before the first snapshot is measured, 4 x
   the largest measured snapshot when a restarted child is admitted.
 
-**Version pin.** The restore writes `Llama.input_ids` and `Llama.n_tokens`, which are
-not public API. It is enabled only on llama-cpp-python **0.3.38** (the version it was
-verified on) with the four state and logits functions present; on any other version,
-or a model without a chat template, the child disables it and records why
-(`load.info.prefix_cache.reason`, shown on the backend line), and every turn runs as
-with `off`. Cancellation, admission, the watchdog, unload, grammar and thinking-off
+**Version pin and supported models.** The restore writes `Llama.input_ids`,
+`Llama.n_tokens` and `Llama._requires_eval`, which are not public API. It is enabled
+only on llama-cpp-python **0.3.38** (the version it was verified on) with the state,
+logits and memory functions present, and only for a **hybrid or recurrent** model
+(`Llama._is_hybrid` or `Llama._is_recurrent`), with no `Llama.cache` and no draft
+model. An attention-only model is left alone: there generate() already keeps a
+matching prefix by itself, so the cache gains nothing, and the "whole prompt" figure
+for a run without the cache (prompt tokens evaluated per turn) would not hold. Because
+the cache only runs on hybrid and recurrent models, comparing a cached run's prompt
+tokens evaluated with the whole prompt of a run without it is valid. On any other
+version or model, or a model without a chat template, the child disables it and
+records why (`load.info.prefix_cache.reason`, shown on the backend line), and every
+turn runs as with `off`. Cancellation, admission, the watchdog, unload, grammar and thinking-off
 behave as without the cache.
 
 **Verification.** `--prefix-cache-verify N` checks the first N completed turns, after

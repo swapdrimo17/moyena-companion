@@ -164,8 +164,9 @@ class LlamaEngine:
     """The prefix cache's view of one `llama_cpp.Llama` context, sequence 0.
 
     Verified on llama-cpp-python 0.3.38 only (prefix_cache.unsupported_reason checks the
-    version first): `set_prefix` writes the private `input_ids` and `n_tokens`, so that
-    `Llama.generate()` finds the restored prefix itself and evaluates only the rest.
+    version first): `set_prefix` writes the private `input_ids`, `n_tokens` and
+    `_requires_eval`, so that `Llama.generate()` finds the restored prefix itself and
+    evaluates only the rest.
     The state is copied with the `_ext` sequence functions and no flags: never
     LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY (it would skip the attention KV cache), and never
     `Llama.save_state()` (it also copies a scores array of hundreds of MB)."""
@@ -182,8 +183,13 @@ class LlamaEngine:
         return self.llm._ctx.ctx
 
     def reset(self) -> None:
-        # For hybrid and recurrent models Llama.reset() clears all of the context's memory.
+        # For hybrid and recurrent models (the only ones the cache runs on) Llama.reset()
+        # already clears all of the context's memory, data included; the explicit clear
+        # is a second guard that no cell of an earlier turn survives.
         self.llm.reset()
+        mem = self.ll.llama_get_memory(self.ctx)
+        if mem is not None:
+            self.ll.llama_memory_clear(mem, True)
 
     def eval(self, ids: Sequence[int]) -> None:
         self.llm.eval(list(ids))
@@ -212,6 +218,9 @@ class LlamaEngine:
         n = len(ids)
         self.llm.input_ids[:n] = list(ids)
         self.llm.n_tokens = n
+        # The logits in the context are not the prefix's (a restore carries none):
+        # generate() must decode before it samples. load_state() sets the same flag.
+        self.llm._requires_eval = True
 
     def last_logits(self) -> Sequence[float] | None:
         ptr = self.ll.llama_get_logits_ith(self.ctx, -1)

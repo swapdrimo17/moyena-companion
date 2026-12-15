@@ -47,8 +47,19 @@ REQUIRED_FUNCTIONS = (
     "llama_state_seq_get_data_ext",
     "llama_state_seq_set_data_ext",
     "llama_get_logits_ith",
+    "llama_get_memory",
+    "llama_memory_clear",
 )
-REQUIRED_ATTRIBUTES = ("input_ids", "n_tokens", "_ctx", "reset", "eval")
+REQUIRED_ATTRIBUTES = (
+    "input_ids",
+    "n_tokens",
+    "_requires_eval",
+    "_is_hybrid",
+    "_is_recurrent",
+    "_ctx",
+    "reset",
+    "eval",
+)
 # Two key orders x two contracts.
 MAX_SNAPSHOTS = 4
 # Admission's allowance per snapshot before one has been measured (27.4 MB measured for a
@@ -69,6 +80,18 @@ def unsupported_reason(version: str, low_level: Any, llm: Any) -> str:
     missing += [f"Llama.{name}" for name in REQUIRED_ATTRIBUTES if not hasattr(llm, name)]
     if missing:
         return "runtime lacks " + ", ".join(missing)
+    if not (llm._is_hybrid or llm._is_recurrent):
+        # An attention-only model: generate() already keeps a matching prefix by itself
+        # (the tail of a KV cache can be cut), so there is nothing to gain, and the
+        # "whole prompt evaluated without the cache" figure would not hold.
+        return (
+            "the model is neither hybrid nor recurrent (llama.cpp's own prefix reuse "
+            "already applies)"
+        )
+    if getattr(llm, "cache", None) is not None:
+        return "a LlamaCache is set (Llama.cache would save and load states of its own)"
+    if getattr(llm, "draft_model", None) is not None:
+        return "a draft model is set (speculative decoding is not verified with a restore)"
     return ""
 
 
