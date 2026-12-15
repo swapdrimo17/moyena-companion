@@ -138,7 +138,8 @@ def _int(value: Any) -> int | None:
 
 
 def run_settings(run: Run) -> dict[str, Any]:
-    """backend ("cpu" or "metal"), n_gpu_layers, n_threads and n_threads_batch, or None."""
+    """backend ("cpu" or "metal"), n_gpu_layers, n_threads, n_threads_batch and cpu_repack,
+    or None."""
     layers = _int(_setting(run, "n_gpu_layers", "gpu_layers"))
     backend = _setting(run, "backend")
     if isinstance(backend, str) and backend.strip():
@@ -153,12 +154,18 @@ def run_settings(run: Run) -> dict[str, Any]:
         # What llama.cpp reported using, else the run's --threads / --threads-batch.
         "n_threads": _int(_setting(run, "n_threads", "threads")),
         "n_threads_batch": _int(_setting(run, "n_threads_batch", "threads_batch")),
+        "cpu_repack": _bool(_setting(run, "cpu_repack")),
     }
+
+
+def _bool(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
 
 
 def run_label(settings: dict[str, Any], camera: Any) -> str:
     """For example "Metal, camera off", "CPU 4 threads, camera on" or
-    "CPU 4 threads (batch 8), camera off"."""
+    "CPU 4 threads (batch 8), cpu_repack off, camera off" (only a setting that is off by
+    default is named)."""
     backend = settings.get("backend")
     text = BACKEND_NAMES.get(backend, str(backend)) if backend else f"backend {DASH}"
     threads, batch = settings.get("n_threads"), settings.get("n_threads_batch")
@@ -166,6 +173,8 @@ def run_label(settings: dict[str, Any], camera: Any) -> str:
         text += f" {threads} threads"
         if batch is not None and batch != threads:
             text += f" (batch {batch})"
+    if settings.get("cpu_repack") is False:
+        text += ", cpu_repack off"
     camera_text = camera if isinstance(camera, str) and camera else DASH
     return f"{text}, camera {camera_text}"
 

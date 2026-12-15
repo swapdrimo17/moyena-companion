@@ -954,7 +954,7 @@ def _acceptance(display: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 _SETTINGS = ("smoke", "sets", "splits", "modes", "orders", "thinking", "sampling")
-_BACKEND_SETTINGS = ("backend", "n_gpu_layers", "threads", "threads_batch")
+_BACKEND_SETTINGS = ("backend", "n_gpu_layers", "threads", "threads_batch", "cpu_repack")
 
 
 def _settings(settings: dict[str, Any]) -> dict[str, Any]:
@@ -971,6 +971,8 @@ def _settings(settings: dict[str, Any]) -> dict[str, Any]:
             "n_gpu_layers": layers,
             "threads": settings.get("threads"),
             "threads_batch": settings.get("threads_batch"),
+            # None in results from before --no-cpu-repack.
+            "cpu_repack": settings.get("cpu_repack"),
         }
     )
     return out
@@ -1128,11 +1130,15 @@ def _backend_line(s: dict[str, Any]) -> str:
     def threads(value: Any) -> str:
         return "default" if value is None else str(value)
 
-    return (
+    line = (
         f"- {_title(s)}: backend **{st.get('backend') or '-'}** "
         f"(n_gpu_layers {_fmt(st.get('n_gpu_layers'))}); threads {threads(st.get('threads'))}, "
         f"batch threads {threads(st.get('threads_batch'))}"
     )
+    repack = st.get("cpu_repack")
+    if repack is not None:
+        line += f"; cpu_repack {'on' if repack else '**off**'}"
+    return line
 
 
 def _setup(summaries: list[dict[str, Any]]) -> list[str]:

@@ -111,6 +111,20 @@ def test_labels() -> None:
         == "CPU 4 threads (batch 8), camera off"
     )
     assert run_label({}, None) == f"backend {DASH}, camera {DASH}"
+    no_repack = {"backend": "cpu", "n_threads": 4, "cpu_repack": False}
+    assert run_label(no_repack, "off") == "CPU 4 threads, cpu_repack off, camera off"
+    assert "repack" not in run_label({**no_repack, "cpu_repack": True}, "off")
+
+
+def test_cpu_repack_from_the_settings_or_the_load_info(tmp_path: Path) -> None:
+    summary = full_summary(settings={"backend": "cpu", "n_gpu_layers": 0, "cpu_repack": False})
+    row = compare([load_run(write_run(tmp_path, "no-repack", summary))])["runs"][0]
+    assert row["settings"]["cpu_repack"] is False
+    assert row["label"] == "CPU 4 threads, cpu_repack off, camera off"
+    # Not in the summary's settings: the child's load info says what it used.
+    bare = full_summary(settings={"backend": "cpu", "n_gpu_layers": 0})
+    folder = write_run(tmp_path, "info", bare, load={"info": {"cpu_repack": False}})
+    assert compare([load_run(folder)])["runs"][0]["settings"]["cpu_repack"] is False
 
 
 def test_full_summaries_are_read(tmp_path: Path) -> None:
@@ -129,6 +143,7 @@ def test_full_summaries_are_read(tmp_path: Path) -> None:
         "n_gpu_layers": 0,
         "n_threads": 4,
         "n_threads_batch": 4,
+        "cpu_repack": None,
     }
     m = metal["metrics"]
     assert m["load_s"] == 2.5  # spawn and load, as the budget row counts it

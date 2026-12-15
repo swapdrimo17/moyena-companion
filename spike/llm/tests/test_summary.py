@@ -439,6 +439,17 @@ def test_backend_and_threads_in_settings() -> None:
     assert s["settings"]["backend"] == "metal"
     unknown = summarise(results())["settings"]
     assert unknown["backend"] is None and unknown["n_gpu_layers"] is None
+    assert unknown["cpu_repack"] is None
+    assert "cpu_repack" not in render_markdown([summarise(results())])
+
+
+def test_cpu_repack_on_the_backend_line() -> None:
+    off = summarise(results(settings={"n_gpu_layers": 0, "threads": 4, "cpu_repack": False}))
+    assert off["settings"]["cpu_repack"] is False
+    md = render_markdown([off])
+    assert "threads 4, batch threads default; cpu_repack **off**" in md
+    on = summarise(results(settings={"n_gpu_layers": 0, "cpu_repack": True}))
+    assert "; cpu_repack on" in render_markdown([on])
 
 
 # --- CPU ---------------------------------------------------------------------------
