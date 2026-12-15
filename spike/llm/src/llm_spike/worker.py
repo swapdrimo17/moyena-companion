@@ -5,18 +5,25 @@ its memory goes back to the system when it exits, it can be killed for a hard
 cancel, and a native crash can't take the parent down. The parent never
 imports a model runtime.
 
-Parent to child: {"op": "load" | "generate" | "grammar" | "exit", ...}
+Parent to child: {"op": "load" | "generate" | "grammar" | "unload" | "exit", ...}
 Child to parent: {"ev": "loaded" | "first_token" | "delta" | "done" | "cancelled"
-                  | "grammar" | "error", ...}
+                  | "grammar" | "unloaded" | "error", ...}
 A shared Event is the stop flag; the backend checks it between tokens.
+
+`unload` frees the model but keeps the process (and its imported runtime), so a
+later `load` is cheaper than a new child; it reports the child's own footprint
+before and after. A kill remains the last resort (lifecycle.py).
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import importlib.metadata
 import json
+import mmap
+import os
 import time
 import traceback
 from collections.abc import Callable
@@ -25,6 +32,7 @@ from multiprocessing.synchronize import Event
 from pathlib import Path
 from typing import Any, Protocol
 
+from llm_spike import sysmem
 from llm_spike.prompting import event_turn, proactive_system_prompt, system_prompt, user_turn
 from llm_spike.prompts import EventPrompt
 from llm_spike.schema import (
@@ -52,6 +60,35 @@ class Backend(Protocol):
     def load(self, options: dict[str, Any]) -> dict[str, Any]: ...
     def generate(self, req: dict[str, Any], stop: Event, emit: Emit) -> dict[str, Any]: ...
     def grammar(self, schema: dict[str, Any]) -> dict[str, Any]: ...
+    def unload(self) -> bool: ...
+
+
+# Optional llama.cpp load settings the parent may pass (memory experiments, lifecycle.py).
+# KV cache types by name, so the parent never needs the runtime's enum values.
+KV_TYPES = ("f16", "q8_0", "q4_0")
+LLAMA_OPTIONAL = ("n_batch", "n_ubatch", "flash_attn", "use_mmap", "use_mlock", "type_k", "type_v")
+
+
+def llama_kwargs(options: dict[str, Any], ggml_types: dict[str, int]) -> dict[str, Any]:
+    """The llama_cpp.Llama keyword arguments for `options` (only the ones given)."""
+    kwargs: dict[str, Any] = {
+        "model_path": options["model_path"],
+        "n_ctx": int(options["n_ctx"]),
+        "n_gpu_layers": int(options["n_gpu_layers"]),
+    }
+    for key in LLAMA_OPTIONAL:
+        value = options.get(key)
+        if value is None:
+            continue
+        if key in ("type_k", "type_v"):
+            if value not in KV_TYPES:
+                raise BackendError("bad_option", f"{key} must be one of {KV_TYPES}")
+            kwargs[key] = ggml_types[value]
+        elif key in ("flash_attn", "use_mmap", "use_mlock"):
+            kwargs[key] = bool(value)
+        else:
+            kwargs[key] = int(value)
+    return kwargs
 
 
 def _safe_detail(exc: BaseException) -> str:
@@ -78,29 +115,47 @@ class LlamaBackend:
         self.shaper: NoThinkPrompt | None = None
 
     def load(self, options: dict[str, Any]) -> dict[str, Any]:
+        if options.get("metal_residency") is False:
+            # ggml reads this once, when the Metal device is first set up (the first
+            # load in this process): the GPU buffers are then not wired between uses.
+            os.environ["GGML_METAL_NO_RESIDENCY"] = "1"
         try:
             import llama_cpp  # noqa: PLC0415 - only the child imports the runtime
         except ImportError as exc:
             raise BackendError("unavailable", "llama-cpp-python is not installed") from exc
         self.sampling = dict(options.get("sampling", {}))
         self.seed = int(options.get("seed", 0))
-        self.llm = llama_cpp.Llama(
-            model_path=options["model_path"],
-            n_ctx=int(options["n_ctx"]),
-            n_gpu_layers=int(options["n_gpu_layers"]),
-            seed=self.seed,
-            verbose=False,
-        )
+        types = {
+            "f16": llama_cpp.GGML_TYPE_F16,
+            "q8_0": llama_cpp.GGML_TYPE_Q8_0,
+            "q4_0": llama_cpp.GGML_TYPE_Q4_0,
+        }
+        kwargs = llama_kwargs(options, types)
+        self.llm = llama_cpp.Llama(**kwargs, seed=self.seed, verbose=False)
+        self.end_tokens = None
         meta = getattr(self.llm, "metadata", {}) or {}
         return {
             "runtime": "llama-cpp-python",
             "runtime_version": llama_cpp.__version__,
             "gpu_offload_supported": bool(llama_cpp.llama_supports_gpu_offload()),
             "n_ctx": self.llm.n_ctx(),
+            "settings": {k: options[k] for k in LLAMA_OPTIONAL if options.get(k) is not None},
+            "metal_residency": os.environ.get("GGML_METAL_NO_RESIDENCY") != "1",
             "architecture": meta.get("general.architecture", ""),
             "has_chat_template": "tokenizer.chat_template" in meta,
             "thinking": self._install_no_think(meta, str(options.get("thinking", "off"))),
         }
+
+    def unload(self) -> bool:
+        """Free the model, its context and Metal buffers; the process stays."""
+        if self.llm is None:
+            return False
+        self.llm.close()
+        self.llm = None
+        self.shaper = None
+        self.end_tokens = None
+        gc.collect()
+        return True
 
     def _install_no_think(self, meta: dict[str, Any], mode: str) -> dict[str, Any]:
         """Render the GGUF's own template with enable_thinking=False and prefill an empty
@@ -276,6 +331,12 @@ class AppleBackend:
     def grammar(self, schema: dict[str, Any]) -> dict[str, Any]:
         return {"note": "guided generation is done by the framework; no grammar to inspect"}
 
+    def unload(self) -> bool:
+        loaded = self.model is not None
+        self.model = None
+        gc.collect()
+        return loaded
+
     def generate(self, req: dict[str, Any], stop: Event, emit: Emit) -> dict[str, Any]:
         try:
             return self.loop.run_until_complete(self._generate(req, stop, emit))
@@ -367,13 +428,21 @@ class FakeBackend:
     def __init__(self) -> None:
         self.delay = 0.002
         self.script = "good"
+        self.ballast: mmap.mmap | None = None
 
     def load(self, options: dict[str, Any]) -> dict[str, Any]:
         self.delay = float(options.get("fake_token_delay", 0.002))
         self.script = str(options.get("fake_script", "good"))
         if self.script not in FAKE_SCRIPTS:
             raise BackendError("bad_option", f"fake_script must be one of {FAKE_SCRIPTS}")
-        time.sleep(0.05)
+        # Optional stand-in for weights, so unload has something measurable to free.
+        ballast_mb = int(options.get("fake_ballast_mb", 0))
+        self.ballast = None
+        if ballast_mb:
+            self.ballast = mmap.mmap(-1, ballast_mb * 1024 * 1024)
+            for offset in range(0, len(self.ballast), mmap.PAGESIZE):
+                self.ballast[offset] = 1  # touch every page so it counts
+        time.sleep(float(options.get("fake_load_s", 0.05)))
         return {
             "runtime": "fake",
             "runtime_version": "0",
@@ -382,6 +451,14 @@ class FakeBackend:
 
     def grammar(self, schema: dict[str, Any]) -> dict[str, Any]:
         return {"note": "fake backend"}
+
+    def unload(self) -> bool:
+        loaded = self.ballast is not None
+        if self.ballast is not None:
+            self.ballast.close()
+        self.ballast = None
+        gc.collect()
+        return loaded
 
     def _reply(self, req: dict[str, Any]) -> str:
         user = req["user"]
@@ -480,6 +557,29 @@ def build_event_request(
     return req
 
 
+def _unload(backend: Backend) -> dict[str, Any]:
+    """Free the model and report the child's own memory before and after."""
+    pid = os.getpid()
+    before = sysmem.process_memory(pid)
+    t0 = time.monotonic()
+    freed = backend.unload()
+    unload_s = time.monotonic() - t0
+    after = sysmem.process_memory(pid)
+    returned = {
+        k: round(before[k] - after[k], 1)
+        for k in ("footprint_mb", "rss_mb")
+        if k in before and k in after
+    }
+    return {
+        "ev": "unloaded",
+        "was_loaded": freed,
+        "unload_s": round(unload_s, 4),
+        "before": before,
+        "after": after,
+        "returned_mb": returned,
+    }
+
+
 def worker_main(conn: Connection, stop: Event, provider: str) -> None:
     backend = BACKENDS[provider]()
 
@@ -502,6 +602,8 @@ def worker_main(conn: Connection, stop: Event, provider: str) -> None:
                 conn.send({"ev": "loaded", "load_s": time.monotonic() - t0, "info": info})
             elif op == "grammar":
                 conn.send({"ev": "grammar", **backend.grammar(msg["schema"])})
+            elif op == "unload":
+                conn.send(_unload(backend))
             elif op == "generate":
                 conn.send(backend.generate(msg["request"], stop, emit))
             else:

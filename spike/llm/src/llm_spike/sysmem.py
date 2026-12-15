@@ -168,6 +168,43 @@ def parse_vmmap_summary(text: str) -> dict[str, float]:
     return out
 
 
+def sysctl_int(name: str) -> int | None:
+    """An integer sysctl through libc (no subprocess; cheap enough for a 4-10 Hz watchdog)."""
+    if not _is_darwin():
+        return None
+    global _libc  # noqa: PLW0603 - load the library once
+    if _libc is None:
+        try:
+            _libc = ctypes.CDLL("/usr/lib/libc.dylib", use_errno=True)
+        except OSError:
+            _libc = False
+    if not _libc:
+        return None
+    value = ctypes.c_int64(0)
+    size = ctypes.c_size_t(ctypes.sizeof(value))
+    if _libc.sysctlbyname(name.encode(), ctypes.byref(value), ctypes.byref(size), None, 0) != 0:
+        return None
+    if size.value == 4:
+        return ctypes.c_int32(value.value & 0xFFFFFFFF).value
+    return value.value
+
+
+_libc: Any = None
+
+
+def quick_pressure() -> dict[str, Any]:
+    """Pressure level and the kernel's free percentage (`memory_pressure`'s "free
+    percentage", kern.memorystatus_level) without a subprocess. Empty off macOS."""
+    out: dict[str, Any] = {}
+    level = sysctl_int("kern.memorystatus_vm_pressure_level")
+    if level is not None:
+        out["pressure_level"] = PRESSURE_LEVELS.get(level)
+    free = sysctl_int("kern.memorystatus_level")
+    if free is not None:
+        out["free_pct"] = free
+    return out
+
+
 def darwin_available_estimate(vm: dict[str, float]) -> float | None:
     """free + inactive + speculative + purgeable pages, in MB. An estimate of what the
     kernel could hand out without swapping (macOS has no MemAvailable)."""

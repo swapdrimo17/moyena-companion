@@ -1,0 +1,263 @@
+"""Admission math, watchdog decisions and unload, without a model."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import pytest
+
+from llm_spike import lifecycle
+from llm_spike.lifecycle import (
+    AdmissionPolicy,
+    CriticalWatchdog,
+    WatchdogThread,
+    admit,
+    expected_working_set,
+)
+from llm_spike.runner import Child
+
+# A calm 8 GB Mac: normal pressure, 48 % free, room in swap.
+CALM = {
+    "pressure_level": "normal",
+    "ram_mb": 8192.0,
+    "free_pct": 48,
+    "free_mb": 300.0,
+    "inactive_mb": 1600.0,
+    "speculative_mb": 150.0,
+    "purgeable_mb": 200.0,
+    "swap_total_mb": 8192.0,
+    "swap_used_mb": 6000.0,
+}
+# Qwen3.5-0.8B with n_ubatch 128 (the recommended default) and 512 (the old one).
+SMALL = expected_working_set(516_000_000, n_ctx=2048, n_ubatch=128)
+LARGE = expected_working_set(516_000_000, n_ctx=2048, n_ubatch=512)
+
+
+def test_working_set_matches_the_llama_log() -> None:
+    # weights 492.1 + KV 24 + recurrent 20 + Metal compute 499 + CPU compute 14 + child 100
+    assert LARGE.weights_mb == pytest.approx(492.1, abs=0.1)
+    assert LARGE.kv_mb == pytest.approx(44.0)
+    assert LARGE.compute_mb == pytest.approx(513.0)
+    assert LARGE.total_mb == pytest.approx(1149.1, abs=0.2)
+    assert SMALL.compute_mb == pytest.approx(124.75 + 14, abs=0.1)
+    assert expected_working_set(1, 2048, kv_type="q8_0").kv_mb < SMALL.kv_mb
+    assert expected_working_set(1, 1024).kv_mb == pytest.approx(32.0)
+
+
+def test_calm_machine_is_admitted_for_the_small_micro_batch() -> None:
+    decision = admit(CALM, SMALL)
+    assert decision.admit, decision.reasons
+    assert decision.source == "kernel_free_pct"
+    assert decision.required_mb == pytest.approx(1.7 * SMALL.total_mb, abs=0.1)
+    assert decision.available_mb == pytest.approx(0.48 * 8192, abs=0.1)
+    assert decision.predicted_free_pct_after == pytest.approx(
+        48 - 100 * decision.required_mb / 8192, abs=0.1
+    )
+    assert decision.explain().startswith("admitted")
+    assert decision.to_dict()["reasons"] == []
+
+
+def test_the_old_default_needs_a_calmer_machine() -> None:
+    # 1.7 x 1149 MB is about 24 points of an 8 GB Mac: measured min free 22-23 % from 46 %.
+    assert not admit(CALM, LARGE).admit
+    assert admit({**CALM, "free_pct": 50}, LARGE).admit
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"pressure_level": "warn"}, "memory pressure is warn"),
+        ({"pressure_level": "critical"}, "memory pressure is critical"),
+        ({"pressure_level": None}, "pressure level unknown"),
+        ({"free_pct": 35}, "free memory would drop from 35%"),
+        ({"swap_used_mb": 8000.0}, "swap nearly full"),
+    ],
+)
+def test_refusals_say_why(change: dict[str, Any], reason: str) -> None:
+    decision = admit({**CALM, **change}, SMALL)
+    assert not decision.admit
+    assert any(reason in r for r in decision.reasons), decision.reasons
+    assert decision.explain().startswith("refused: ")
+
+
+def test_vm_stat_fallback_without_the_kernel_percentage() -> None:
+    snap = {k: v for k, v in CALM.items() if k != "free_pct"}
+    decision = admit(snap, SMALL)
+    # free 300 + speculative 150 + purgeable 200 + half of inactive 800 = 1450 MB, short
+    # of 1.7 x 781 MB plus the 25 % reserve.
+    assert decision.source == "vm_stat" and decision.available_mb == pytest.approx(1450.0)
+    assert not decision.admit and "available memory" in decision.reasons[0]
+    roomy = {**snap, "inactive_mb": 6000.0, "free_mb": 1500.0}
+    assert admit(roomy, SMALL).admit
+
+
+def test_missing_statistics_refuse() -> None:
+    decision = admit({"pressure_level": "normal"}, 100.0)
+    assert not decision.admit
+    assert "memory statistics unavailable" in decision.reasons
+
+
+def test_policy_can_relax_pressure_requirement() -> None:
+    policy = AdmissionPolicy(require_normal=False)
+    assert admit({**CALM, "pressure_level": "warn"}, SMALL, policy).admit
+
+
+def test_every_reason_is_reported_together() -> None:
+    bad = {**CALM, "pressure_level": "warn", "free_pct": 20, "swap_used_mb": 8100.0}
+    assert len(admit(bad, SMALL).reasons) == 3
+
+
+# --- watchdog ------------------------------------------------------------------
+
+
+def test_watchdog_needs_sustained_critical() -> None:
+    dog = CriticalWatchdog(grace_s=2.5)
+    readings = [(0.0, "normal"), (0.25, "critical"), (1.0, "critical"), (2.0, "critical")]
+    assert not any(dog.observe(t, level) for t, level in readings)
+    assert dog.observe(2.75, "critical")  # 2.5 s after the first critical reading
+    assert dog.tripped and dog.longest_critical_s == pytest.approx(2.5)
+    assert dog.observe(3.0, "normal")  # stays tripped
+
+
+def test_watchdog_resets_on_a_non_critical_reading() -> None:
+    dog = CriticalWatchdog(grace_s=2.5)
+    for t in (0.0, 1.0, 2.0):
+        assert not dog.observe(t, "critical")
+    assert not dog.observe(2.25, "warn")
+    for t in (2.5, 3.5, 4.5):
+        assert not dog.observe(t, "critical")
+    assert dog.observe(5.0, "critical")
+
+
+def test_watchdog_ignores_unknown_readings() -> None:
+    dog = CriticalWatchdog(grace_s=1.0)
+    assert not dog.observe(0.0, "critical")
+    assert not dog.observe(0.5, None)  # unknown: the clock keeps running
+    assert dog.observe(1.0, "critical")
+
+
+def test_transient_spike_like_the_measured_load_does_not_trip() -> None:
+    # A 1.5 s critical blip at 4 Hz, as seen right after a default load.
+    dog = CriticalWatchdog(grace_s=2.5)
+    levels = ["normal"] * 4 + ["critical"] * 6 + ["warn"] * 8 + ["normal"] * 8
+    assert not any(dog.observe(i * 0.25, lv) for i, lv in enumerate(levels))
+
+
+def test_watchdog_thread_calls_back_once() -> None:
+    readings = iter(["normal", "critical", "critical", "critical", "critical"] + ["critical"] * 50)
+    clock = iter(i * 0.25 for i in range(1000))
+    trips: list[dict[str, Any]] = []
+    thread = WatchdogThread(
+        read=lambda: {"pressure_level": next(readings)},
+        on_trip=trips.append,
+        grace_s=0.75,
+        interval=0.001,
+        phase=lambda: "generate",
+        clock=lambda: next(clock),
+    )
+    thread.armed.set()
+    thread.start()
+    thread.join(2)
+    assert len(trips) == 1
+    assert trips[0]["phase"] == "generate" and trips[0]["critical_for_s"] == pytest.approx(0.75)
+    assert trips[0]["reason"] == "memory pressure critical"
+
+
+def test_disarmed_watchdog_reads_nothing() -> None:
+    calls = []
+    thread = WatchdogThread(
+        read=lambda: calls.append(1) or {"pressure_level": "critical"},
+        on_trip=lambda _: None,
+        interval=0.001,
+    )
+    thread.start()
+    time.sleep(0.05)
+    thread.halt()
+    assert calls == []
+
+
+# --- unload, idle unload and kill (fake backend in a real child) ---------------------
+
+
+def _loaded_child(**options: Any) -> Child:
+    child = Child("fake")
+    event = child.call({"op": "load", "options": {"fake_ballast_mb": 64, **options}}, 30)
+    assert event["ev"] == "loaded"
+    return child
+
+
+def test_unload_frees_memory_and_reports_it() -> None:
+    child = _loaded_child()
+    try:
+        result = lifecycle.unload_or_kill(child, timeout_s=10)
+        assert result["how"] == "unload" and result["was_loaded"] is True
+        if "footprint_mb" in result["returned_mb"]:
+            assert result["returned_mb"]["footprint_mb"] > 40  # the 64 MB ballast
+        assert result["unload_s"] < 5
+        # The process is still usable: it can load again.
+        assert child.call({"op": "load", "options": {}}, 30)["ev"] == "loaded"
+        assert child.call({"op": "unload"}, 10)["ev"] == "unloaded"
+    finally:
+        child.close()
+
+
+def test_unload_falls_back_to_kill_when_the_child_is_busy() -> None:
+    child = _loaded_child(fake_token_delay=0.05)
+    try:
+        from llm_spike.worker import build_request  # noqa: PLC0415
+
+        request = {**build_request("Hello.", "expression_first", schema=None), "max_tokens": 400}
+        child.send({"op": "generate", "request": request})
+        time.sleep(0.2)
+        result = lifecycle.unload_or_kill(child, timeout_s=0.3)
+        assert result["how"] == "kill"
+        assert not child.proc.is_alive()
+    finally:
+        child.close()
+
+
+def test_idle_unloader_unloads_after_idle_time() -> None:
+    child = _loaded_child()
+    done: list[dict[str, Any]] = []
+    idle = lifecycle.IdleUnloader(child, idle_s=0.3, on_unload=done.append, tick_s=0.02)
+    try:
+        idle.busy.set()
+        idle.start()
+        time.sleep(0.5)
+        assert done == []  # busy: the idle clock does not run
+        idle.busy.clear()
+        idle.touch()
+        idle.join(5)
+        assert done and done[0]["reason"] == "idle" and done[0]["how"] == "unload"
+        assert done[0]["idle_s"] >= 0.3
+    finally:
+        idle.halt()
+        child.close()
+
+
+def test_kill_during_load_is_fast() -> None:
+    child = Child("fake")
+    try:
+        child.send({"op": "load", "options": {"fake_load_s": 30}})
+        time.sleep(0.3)
+        assert child.kill() < 2.0
+        assert not child.proc.is_alive()
+    finally:
+        child.close()
+
+
+def test_llama_kwargs_pass_only_given_settings() -> None:
+    from llm_spike.worker import BackendError, llama_kwargs  # noqa: PLC0415
+
+    types = {"f16": 1, "q8_0": 8, "q4_0": 2}
+    base = {"model_path": "m.gguf", "n_ctx": "2048", "n_gpu_layers": -1}
+    assert llama_kwargs(base, types) == {"model_path": "m.gguf", "n_ctx": 2048, "n_gpu_layers": -1}
+    out = llama_kwargs(
+        {**base, "n_ubatch": 128, "flash_attn": 0, "type_k": "q8_0", "metal_residency": False},
+        types,
+    )
+    assert out["n_ubatch"] == 128 and out["flash_attn"] is False and out["type_k"] == 8
+    assert "metal_residency" not in out  # an environment switch, not a Llama argument
+    with pytest.raises(BackendError):
+        llama_kwargs({**base, "type_v": "q5_9"}, types)

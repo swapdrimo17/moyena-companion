@@ -23,6 +23,7 @@ apple = ["apple-fm-sdk==0.2.3; sys_platform == 'darwin'"]
 [project.scripts]
 llm-spike-fetch = "llm_spike.fetch:main"
 llm-spike-run = "llm_spike.runner:main"
+llm-spike-loadprobe = "llm_spike.loadprobe:main"
 llm-spike-rescore = "llm_spike.runner:rescore_main"
 llm-spike-summarise = "llm_spike.summary:main"
 llm-spike-sheet = "llm_spike.naturalness:main"
