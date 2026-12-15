@@ -9,7 +9,7 @@ from llm_spike.validator_eval import load_gold
 
 
 def test_a_null_user_message_means_none(tmp_path: Path) -> None:
-    line = {
+    line: dict[str, object] = {
         "id": "n1",
         "contract": "proactive",
         "context": {"event": "activity_checkin", "active_minutes": 25},
