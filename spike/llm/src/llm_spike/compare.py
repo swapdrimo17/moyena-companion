@@ -35,7 +35,14 @@ from pathlib import Path
 from typing import Any
 
 from llm_spike.storage import home_relative
-from llm_spike.summary import percentile, summarise
+from llm_spike.summary import (
+    cpu_use,
+    percentile,
+    summarise,
+    turn_failures,
+    turn_timeout,
+    warm_total_latencies,
+)
 
 DASH = "\u2014"  # em dash: a missing number
 RESULTS_FILE = "results.json"
@@ -170,17 +177,12 @@ def _budget(summary: dict[str, Any], name: str) -> float | None:
 
 
 def _total_latency(run: Run) -> tuple[float | None, float | None]:
-    """Warm whole-reply latency p50 and p95 over every scored turn, as the summary's
-    per-variant figures count them; from one variant's figures if no turns were kept."""
+    """Warm whole-reply latency p50 and p95 over every scored turn, a timed-out one at the
+    turn timeout, as the summary counts them; from one variant's figures if no turns were
+    kept."""
     turns = run.results.get("turns")
     if isinstance(turns, list) and turns:
-        totals = [
-            v
-            for t in turns
-            if isinstance(t, dict) and "check" in t and not t.get("cold")
-            for v in [_number(t.get("total_s"))]
-            if v is not None
-        ]
+        totals = warm_total_latencies(turns, turn_timeout(run.results)[0])
         return percentile(totals, 50), percentile(totals, 95)
     variants = _get(run.summary, "variants")
     if isinstance(variants, dict) and len(variants) == 1:
@@ -209,6 +211,46 @@ def _swap_growth(memory: Any) -> float | None:
     the summary has no such figure (the end-of-run change is a different measure: swap
     grown and given back during the run would not show)."""
     return _number(_get(memory, "swap_used_max_increase_mb"))
+
+
+def _failures(run: Run) -> dict[str, float | None]:
+    """Turns that timed out and turns that errored or crashed: counted from the raw turns
+    when the results have them, else the summary's totals."""
+    turns = run.results.get("turns")
+    if isinstance(turns, list) and turns:
+        return {k: float(v) for k, v in turn_failures(turns).items()}
+    return {
+        key: _number(_get(run.summary, "totals", key))
+        for key in ("turns_timed_out", "turns_errored")
+    }
+
+
+# The CPU figures compared. The generate-phase ones are the table's headline: the
+# whole-run ones include load, scoring, trials and waits, so they depend on run length.
+CPU_METRICS = (
+    "child_cpu_pct_generate_window_mean",
+    "child_cpu_pct_generate_window_p95",
+    "system_cpu_pct_generate_mean",
+    "child_cpu_pct_generate_mean",
+    "generate_windows",
+    "implausible_windows",
+    "child_cpu_pct_mean",
+    "child_cpu_pct_p95",
+    "child_cpu_pct_max",
+    "system_cpu_pct_mean",
+    "system_cpu_pct_max",
+    "cpu_count",
+)
+
+
+def _cpu(run: Run) -> dict[str, float | None]:
+    """The CPU figures, worked out again from the raw sampler timeline when the results
+    have one (so older runs get the generate-phase figures too), else the summary's."""
+    timeline = _get(run.results, "memory", "timeline")
+    cpu = cpu_use(run.results) if isinstance(timeline, list) and timeline else None
+    if cpu is None:
+        cpu = _get(run.summary, "cpu")
+    return {key: _number(_get(cpu, key)) for key in CPU_METRICS}
 
 
 def _quality(summary: dict[str, Any]) -> dict[str, Any]:
@@ -244,7 +286,6 @@ def run_metrics(run: Run) -> dict[str, Any]:
     """Every compared number of one run; None where the run has no figure."""
     s = run.summary
     memory = _get(s, "memory")
-    cpu = _get(s, "cpu")
     recovery = _get(s, "recovery")
     total_p50, total_p95 = _total_latency(run)
     return {
@@ -258,24 +299,14 @@ def run_metrics(run: Run) -> dict[str, Any]:
         "decode_tok_s": _budget(s, "decode_tok_s"),
         "total_warm_p50_s": total_p50,
         "total_warm_p95_s": total_p95,
+        **_failures(run),
         "peak_child_footprint_mb": _number(_get(memory, "peak_child_footprint_mb")),
         "peak_wired_increase_mb": _number(_get(memory, "peak_wired_increase_mb")),
         "min_free_pct": _number(_get(memory, "min_free_pct")),
         "seconds_at_warn": _number(_get(memory, "seconds_at_warn")),
         "seconds_at_critical": _number(_get(memory, "seconds_at_critical")),
         "swap_growth_mb": _swap_growth(memory),
-        **{
-            key: _number(_get(cpu, key))
-            for key in (
-                "child_cpu_pct_mean",
-                "child_cpu_pct_p95",
-                "child_cpu_pct_max",
-                "child_cpu_pct_generate_mean",
-                "system_cpu_pct_mean",
-                "system_cpu_pct_max",
-                "cpu_count",
-            )
-        },
+        **_cpu(run),
         **{
             key: _number(_get(recovery, key))
             for key in (
@@ -304,9 +335,16 @@ def quality_differences(reference: dict[str, Any], metrics: dict[str, Any]) -> l
     return out
 
 
-def _notes(run: Run) -> list[str]:
+def _notes(run: Run, metrics: dict[str, Any]) -> list[str]:
     s = run.summary
     notes = []
+    timed_out = int(metrics.get("turns_timed_out") or 0)
+    errored = int(metrics.get("turns_errored") or 0)
+    if timed_out or errored:
+        notes.append(f"**{timed_out} turn(s) timed out, {errored} errored or crashed**")
+    implausible = int(metrics.get("implausible_windows") or 0)
+    if implausible:
+        notes.append(f"{implausible} implausible CPU value(s) dropped")
     if s.get("unavailable"):
         notes.append(str(s["unavailable"]))
     if _get(s, "settings", "smoke"):
@@ -333,6 +371,7 @@ def compare(
     for run, perception_csv, app_csv in zip(runs, perception, app, strict=True):
         settings = run_settings(run)
         camera = run.summary.get("camera") or run.results.get("camera")
+        metrics = run_metrics(run)
         rows.append(
             {
                 "run": run.name,
@@ -344,12 +383,12 @@ def compare(
                 "camera": camera,
                 "settings": settings,
                 "summary_recomputed": run.recomputed,
-                "metrics": run_metrics(run),
+                "metrics": metrics,
                 "perception": (
                     csv_stats(perception_csv, PERCEPTION_COLUMNS) if perception_csv else None
                 ),
                 "app": csv_stats(app_csv, APP_COLUMNS) if app_csv else None,
-                "notes": _notes(run),
+                "notes": _notes(run, metrics),
             }
         )
     for row in rows:
@@ -471,17 +510,18 @@ COLUMNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Warm TTFT p50 / p95 s", ("ttft_warm_p50_s", "ttft_warm_p95_s")),
     ("Decode tok/s", ("decode_tok_s",)),
     ("Total latency p50 / p95 s", ("total_warm_p50_s", "total_warm_p95_s")),
+    ("Timeouts / errors", ("turns_timed_out", "turns_errored")),
     ("Peak child footprint MB", ("peak_child_footprint_mb",)),
     ("Peak wired increase MB", ("peak_wired_increase_mb",)),
     ("Lowest free %", ("min_free_pct",)),
     ("s at warn / critical", ("seconds_at_warn", "seconds_at_critical")),
     ("Swap growth MB", ("swap_growth_mb",)),
     (
-        "Child CPU % mean / p95 / max",
-        ("child_cpu_pct_mean", "child_cpu_pct_p95", "child_cpu_pct_max"),
+        "Child CPU % generating mean / p95",
+        ("child_cpu_pct_generate_window_mean", "child_cpu_pct_generate_window_p95"),
     ),
-    ("Child CPU % generating mean", ("child_cpu_pct_generate_mean",)),
-    ("System CPU % mean / max", ("system_cpu_pct_mean", "system_cpu_pct_max")),
+    ("System CPU % generating mean", ("system_cpu_pct_generate_mean",)),
+    ("Child CPU % per turn mean", ("child_cpu_pct_generate_mean",)),
     ("Wired after unload \u0394 MB", ("wired_after_unload_delta_mb",)),
     ("Free % after unload / baseline", ("free_pct_after_unload", "free_pct_baseline")),
     ("Recover s", ("recover_s",)),
@@ -570,12 +610,21 @@ def render_markdown(comparison: dict[str, Any]) -> str:
         "## Where the numbers come from",
         "",
         "- Load: spawn plus load wall time. TTFT and decode: the budget rows (every warm "
-        "turn). Total latency: whole-reply time of every scored warm turn.",
+        "turn that produced a first token). Total latency: whole-reply time of every scored "
+        "warm turn, a timed-out warm turn counted at the run's turn timeout. Timeouts / "
+        "errors: turns that timed out, and turns that errored or crashed (they have no "
+        "latency); a run with any is flagged in Notes.",
         "- Memory: the summary's peak child footprint, peak wired increase over the pre-load "
         "baseline, lowest free %, seconds at warn and critical pressure; swap growth is the "
         "peak swap used minus the pre-load figure (`memory.swap_used_max_increase_mb`; "
         f"{DASH} when the summary lacks it).",
-        "- CPU and recovery after unload: the summary's `cpu` and `recovery` blocks.",
+        "- CPU: child CPU % of one core and system busy % over ~1 s windows wholly in the "
+        "generate phase of one child (worked out from the raw sampler timeline when the "
+        "results have one, else the summary's `cpu` block); per turn: CPU time / wall time "
+        "of each turn. The whole-run figures (`child_cpu_pct_mean`, `_p95`, `_max`, "
+        "`system_cpu_pct_mean`, `_max`) are in the JSON only: they include load, scoring, "
+        "trials and waits, so they depend on run length.",
+        "- Recovery after unload: the summary's `recovery` block.",
         "- UI tick: the budget row (generate phase, tick included). Cancel: stop-flag "
         "latency, worst trial.",
         f"- Quality: `{QUALITY_MODE}:all` in the raw-vs-displayed block (raw and displayed "

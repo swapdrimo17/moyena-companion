@@ -60,8 +60,13 @@ def full_summary(**overrides: Any) -> dict[str, Any]:
             "child_cpu_pct_p95": 110.0,
             "child_cpu_pct_max": 130.0,
             "child_cpu_pct_generate_mean": 95.0,
+            "child_cpu_pct_generate_window_mean": 105.0,
+            "child_cpu_pct_generate_window_p95": 125.0,
             "system_cpu_pct_mean": 30.0,
             "system_cpu_pct_max": 60.0,
+            "system_cpu_pct_generate_mean": 40.0,
+            "generate_windows": 20,
+            "implausible_windows": 0,
             "cpu_count": 8,
         },
         "recovery": {
@@ -82,7 +87,7 @@ def full_summary(**overrides: Any) -> dict[str, Any]:
                 "displayed_reasoning_leaks": 0,
             }
         },
-        "totals": {"reasoning_leak_turns": 0},
+        "totals": {"reasoning_leak_turns": 0, "turns_timed_out": 0, "turns_errored": 0},
     }
     summary.update(overrides)
     return summary
@@ -138,7 +143,11 @@ def test_full_summaries_are_read(tmp_path: Path) -> None:
     assert cpu_row["quality_differs_from_first"] == []
     md = render_markdown(out)
     assert "| Metal, camera off | qwen3.5-0.8b-q4km | `run-metal` | 2.5 | 0.31 / 0.62 |" in md
-    assert "| 85 / 110 / 130 |" in md
+    # Generating (headline) CPU in the table; whole-run figures in the JSON only.
+    assert "| 105 / 125 | 40 | 95 |" in md
+    assert "Child CPU % generating mean / p95" in md and "130" not in md
+    assert m["child_cpu_pct_mean"] == 85.0 and m["child_cpu_pct_max"] == 130.0
+    assert m["turns_timed_out"] == 0 and m["turns_errored"] == 0
     assert "Every run matches the first run" in md
 
 
@@ -169,8 +178,9 @@ def test_partial_cpu_and_recovery_blocks(tmp_path: Path) -> None:
     # Only the summary's peak increase counts: not peak minus baseline worked out here,
     # and not the end-of-run change.
     assert m["swap_growth_mb"] is None
+    assert m["child_cpu_pct_generate_window_mean"] is None
     md = render_markdown(out)
-    assert f"| 50 / {DASH} / {DASH} |" in md
+    assert f"| {DASH} | {DASH} | {DASH} |" in md  # no generate-phase or per-turn figures
 
 
 def test_backend_from_gpu_layers_when_not_recorded(tmp_path: Path) -> None:
@@ -275,6 +285,72 @@ def test_raw_results_are_summarised(tmp_path: Path) -> None:
     assert m["total_warm_p50_s"] == 3.0 and m["total_warm_p95_s"] == 5.0
     assert m["ttft_warm_p50_s"] == pytest.approx(0.4)
     assert "summary recomputed" in row["notes"]
+
+
+def test_timeouts_and_errors_are_counted_and_flagged(tmp_path: Path) -> None:
+    turns = raw_turns()
+    turns += [
+        {"prompt_id": "t1", "mode": "grammar", "order": "expression_first", "cold": False,
+         "outcome": "timeout"},
+        {"prompt_id": "t2", "mode": "grammar", "order": "expression_first", "cold": False,
+         "outcome": "crash"},
+    ]  # fmt: skip
+    folder = write_run(
+        tmp_path,
+        "raw",
+        None,
+        model={"id": "m"},
+        settings={"turn_timeout_s": 60.0},
+        turns=turns,
+    )
+    clean = write_run(tmp_path, "clean", full_summary())
+    out = compare([load_run(clean), load_run(folder)])
+    ok, bad = out["runs"]
+    m = bad["metrics"]
+    assert m["turns_timed_out"] == 1 and m["turns_errored"] == 1
+    # Warm totals 2, 3, 4, 5 and the timeout at 60 s.
+    assert m["total_warm_p50_s"] == 4.0 and m["total_warm_p95_s"] == 60.0
+    assert bad["notes"][0] == "**1 turn(s) timed out, 1 errored or crashed**"
+    assert not any("timed out" in n for n in ok["notes"])
+    md = render_markdown(out)
+    assert "Timeouts / errors" in md and "| 4 / 60 | 1 / 1 |" in md
+    assert "| 0 / 0 |" in md
+    # A stored summary without raw turns: the summary's totals.
+    stored = full_summary(totals={"turns_timed_out": 2, "turns_errored": 0})
+    row = compare([load_run(write_run(tmp_path, "stored", stored))])["runs"][0]
+    assert row["metrics"]["turns_timed_out"] == 2
+    assert "**2 turn(s) timed out, 0 errored or crashed**" in row["notes"]
+
+
+def test_generate_phase_cpu_from_the_raw_timeline(tmp_path: Path) -> None:
+    # An older stored summary (no generate-phase keys) with the raw timeline: worked
+    # out again from the timeline.
+    timeline = [
+        {"t": 0.0, "phase": "load", "pid": 3, "child_cpu_s": 0.0},
+        {"t": 1.0, "phase": "generate", "pid": 3, "child_cpu_s": 0.5},
+        {"t": 2.0, "phase": "generate", "pid": 3, "child_cpu_s": 2.5},
+        {"t": 3.0, "phase": "generate", "pid": 3, "child_cpu_s": 4.5},
+        {"t": 4.0, "phase": "between_turns", "pid": 3, "child_cpu_s": 4.5},
+        {"t": 30.0, "phase": "settle", "child_cpu_s": 4.6},
+    ]
+    old_cpu = {"child_cpu_pct_mean": 85.0, "cpu_count": 8}
+    folder = write_run(
+        tmp_path,
+        "r",
+        full_summary(cpu=old_cpu),
+        host={"cpu_count": 8},
+        memory={"timeline": timeline},
+    )
+    m = compare([load_run(folder)])["runs"][0]["metrics"]
+    assert m["child_cpu_pct_generate_window_mean"] == 200.0
+    assert m["generate_windows"] == 2
+    assert m["child_cpu_pct_mean"] == pytest.approx(112.5)  # load and the idle wait too
+
+
+def test_implausible_cpu_values_are_noted(tmp_path: Path) -> None:
+    cpu = {**full_summary()["cpu"], "implausible_windows": 2}
+    row = compare([load_run(write_run(tmp_path, "r", full_summary(cpu=cpu)))])["runs"][0]
+    assert "2 implausible CPU value(s) dropped" in row["notes"]
 
 
 def test_rescored_results_are_summarised_again(tmp_path: Path) -> None:
