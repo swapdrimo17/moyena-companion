@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from llm_spike import sysmem
-from llm_spike.lifecycle import unload_or_kill
+from llm_spike.lifecycle import IdleUnloader, unload_or_kill
 from llm_spike.manifest import DEFAULT_MANIFEST, load_manifest
 from llm_spike.runner import Child
 from llm_spike.storage import check_location, default_store, model_path
@@ -52,8 +52,16 @@ CONFIGS: dict[str, dict[str, Any]] = {
     "no-residency": {"env": {"GGML_METAL_NO_RESIDENCY": "1"}},
     "no-shared": {"env": {"GGML_METAL_SHARED_BUFFERS_DISABLE": "1"}},
     "prewarm": {"prewarm": True},
-    "rec": {"n_ctx": 1024, "n_batch": 128, "n_ubatch": 128, "flash_attn": True},
+    "recommended": {"n_batch": 512, "n_ubatch": 128, "metal_residency": False},
+    "b512-ub64": {"n_batch": 512, "n_ubatch": 64},
+    "old-default": {"n_ubatch": 512, "metal_residency": True},
+    "ub128-no-residency": {
+        "n_batch": 512,
+        "n_ubatch": 128,
+        "env": {"GGML_METAL_NO_RESIDENCY": "1"},
+    },
 }
+# The 5C.0 benchmark's settings; "recommended" is the runner's default now.
 BASE = {"n_ctx": 2048, "n_gpu_layers": -1}
 SAMPLE_S = 0.2
 CRITICAL_ABORT_S = 10.0
@@ -187,6 +195,7 @@ def run_trial(  # noqa: PLR0912, PLR0915 - one linear experiment script
     hold_s: float,
     settle_s: float,
     kill_mid_load_s: float | None,
+    idle_unload_s: float | None = None,
 ) -> dict[str, Any]:
     spec = dict(CONFIGS[config])
     env = spec.pop("env", {})
@@ -273,9 +282,20 @@ def run_trial(  # noqa: PLR0912, PLR0915 - one linear experiment script
         if _sleep_watch(sampler, hold_s):
             raise TimeoutError("critical > 10 s while loaded")
         trial["child_before_unload"] = sysmem.process_memory(child.pid)
-        sampler.phase = "unload"
-        t_unload = time.monotonic()
-        trial["unload"] = unload_or_kill(child, timeout_s=10)
+        if idle_unload_s is not None:
+            # The idle unloader decides when: no request since the warm-up.
+            done = threading.Event()
+            idle = IdleUnloader(child, idle_unload_s, on_unload=lambda _: done.set())
+            idle.start()
+            done.wait(idle_unload_s + 15)
+            sampler.phase = "unload"
+            t_unload = time.monotonic()
+            idle.halt()
+            trial["unload"] = idle.result or {"how": "none"}
+        else:
+            sampler.phase = "unload"
+            t_unload = time.monotonic()
+            trial["unload"] = unload_or_kill(child, timeout_s=10)
         trial["t_unload"] = round(t_unload - t0, 2)
         sampler.phase = "unloaded"
         time.sleep(3.0)
@@ -396,6 +416,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--hold-s", type=float, default=5.0)
     p.add_argument("--settle-s", type=float, default=15.0)
     p.add_argument("--kill-mid-load-s", type=float, default=None)
+    p.add_argument("--idle-unload-s", type=float, default=None, help="unload by idle timer")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--swap-start-mb", type=float, default=None, help="session start (swap guard)")
     args = p.parse_args(argv)
@@ -423,6 +444,7 @@ def main(argv: list[str] | None = None) -> int:
                 hold_s=args.hold_s,
                 settle_s=args.settle_s,
                 kill_mid_load_s=args.kill_mid_load_s,
+                idle_unload_s=args.idle_unload_s,
             )
             trial["waited_for_normal_s"] = waited
             trial["repeat"] = rep

@@ -115,6 +115,10 @@ class LlamaBackend:
         self.shaper: NoThinkPrompt | None = None
 
     def load(self, options: dict[str, Any]) -> dict[str, Any]:
+        if options.get("metal_residency") is False:
+            # ggml reads this once, when the Metal device is first set up (the first
+            # load in this process): the GPU buffers are then not wired between uses.
+            os.environ["GGML_METAL_NO_RESIDENCY"] = "1"
         try:
             import llama_cpp  # noqa: PLC0415 - only the child imports the runtime
         except ImportError as exc:
@@ -136,6 +140,7 @@ class LlamaBackend:
             "gpu_offload_supported": bool(llama_cpp.llama_supports_gpu_offload()),
             "n_ctx": self.llm.n_ctx(),
             "settings": {k: options[k] for k in LLAMA_OPTIONAL if options.get(k) is not None},
+            "metal_residency": os.environ.get("GGML_METAL_NO_RESIDENCY") != "1",
             "architecture": meta.get("general.architecture", ""),
             "has_chat_template": "tokenizer.chat_template" in meta,
             "thinking": self._install_no_think(meta, str(options.get("thinking", "off"))),

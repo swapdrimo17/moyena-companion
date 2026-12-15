@@ -154,10 +154,12 @@ Also:
 machines, video calls, photo or video editors. Plug in the power adapter. Open
 Activity Monitor, Memory tab: Memory Pressure should be green.
 
-The runner reads the pressure level itself and **refuses to start at "warn" or
-"critical"** (override with `--force`, which makes the numbers less useful).
-During a run it stops by itself, keeping partial results, if the pressure
-level reads "critical" twice. Control-C at any time writes partial results.
+The runner checks memory itself before loading (the **admission check**, see
+"Memory safety") and refuses, saying why, unless pressure is normal and the
+load fits (override with `--force`, which makes the numbers less useful).
+During a run a **watchdog** kills the child, keeping partial results, if the
+pressure level stays "critical" for 2.5 s. Control-C at any time writes
+partial results.
 
 ## Commands (Mac), in order
 
@@ -269,6 +271,80 @@ uv run llm-spike-fetch qwen3.5-2b-q4km --delete     # and the other ids
 rm -rf .venv                                        # the spike's environment
 ```
 
+## Memory safety (5C.0.1)
+
+Measured on the target Mac (M3, 8 GB, swap 6-7 GB in use from other apps) with
+`llm-spike-loadprobe`, Qwen3.5-0.8B Q4_K_M, load only: one setting changed at a
+time, 3-6 trials each, 5 Hz sampling, each trial started after 10 s of normal
+pressure. Raw data stays outside the repository.
+
+**What happens at load.** The child's footprint never passes about 260 MB and
+its RSS about 710 MB (the mapped weights), but that is not what the system
+pays. In the last ~0.3 s of the load and the first decode, wired memory jumps
+by about 1.05 GB (median; 0.85-1.3 GB): Metal makes its buffers resident at
+once. llama.cpp's own log gives the parts: weights 492.6 MiB (mapped, used in
+place), **Metal compute buffer 499 MiB**, KV cache 24 MiB, recurrent state
+19 MiB. The compute buffer is sized for `n_ubatch` tokens of output logits over
+Qwen3.5's 248k-token vocabulary (512 x 248k x 4 bytes is 485 MiB), so the
+default micro-batch of 512 doubles the model's GPU working set. To find the
+room, the kernel compresses other apps' pages (anonymous pages fell by
+~1.8 GB within 0.4 s) and drops file cache: the kernel's free percentage
+falls by ~23 points (46 % to 22 %), pressure goes to "warn", and when the Mac
+starts from ~36 % free (camera on) it crosses into "critical" (~17-19 %), as in
+the 5C.0 runs. It is not a page-in of the file (the file was mostly evicted
+before each trial, and pre-reading it changed nothing), not a double copy
+(mmap and Metal share the pages; `use_mmap` off only moves the weights into the
+footprint, 954 MB), and not the KV cache (24 MiB).
+
+| Setting (one change) | Wired step MB | Free % drop | Min free % | Footprint MB |
+|---|---|---|---|---|
+| 5C.0 default (n_ubatch 512, residency on) | 1,085 | 23 | 22 | 260 |
+| n_ubatch 128 | 635-765 | 17-19 | 29-30 | 253-256 |
+| n_ubatch 64 | 650 | 20 | 32 | 254 |
+| residency sets off | ~0 | 20 | 24 | 261 |
+| **n_ubatch 128 + residency off** (new default) | ~60 | 16 | 31 | 256 |
+| n_ctx 1024 / flash attention / KV q8_0 | 0.9-1.1 k | 20-27 | 21-22 | 245-258 |
+| mmap off | 1,000 | 26 | 22 | 954 |
+| CPU only (reference) | ~0 | 15 | 36 | 764 (TTFT 1.7 s) |
+
+**Admission** (`lifecycle.admit`, the runner's start gate). The pressure level
+follows the kernel's free percentage (`kern.memorystatus_level`): "warn" below
+~30 % (hysteresis up to ~42 %), "critical" seen at 17-19 %. A Metal load lowers
+it by about 1.7 x the model's working set (weights + KV + compute buffers +
+~100 MB child overhead; 1.7 = measured drop / working set, the same for
+n_ubatch 512 and 128). So the runner loads only if pressure is "normal",
+`free % - 100 x 1.7 x working set / RAM >= 25 %` (5 points above the lowest
+critical seen), and at least 256 MB of swap is free (else the kernel must grow
+swap mid-load). With the new default the working set is ~780 MB: it needs about
+41 % free on an 8 GB Mac; the old default (~1,150 MB) needs about 49 %. Every
+failed check is listed in the refusal; `--force` overrides and the results
+record the decision.
+
+**Watchdog.** During load and generation the parent reads the pressure level
+4 times a second; if it stays "critical" for 2.5 s it sets the stop flag and
+kills the child, and the results say when and why. 2.5 s is longer than the
+load blips seen in 5C.0 (single readings) and much shorter than the ~15 s the
+system took to recover then.
+
+**Unload.** The worker's `unload` frees the model in 0.03-0.09 s and gives back
+the GPU memory at once: in the default trials wired memory fell by ~1 GB and
+the free percentage rose by ~13 points within 0.2 s, back to "normal" ~1.5 s
+later. The child keeps ~115 MB (the runtime; it returns ~90-140 MB of footprint
+and ~520-550 MB of RSS) and reloads in 0.2-0.3 s. `IdleUnloader` unloads after
+N idle seconds (measured: fired at 5.0-5.1 s, confirmed in ~50 ms) and kills if
+the child doesn't confirm in 5 s. SIGKILL mid-load takes 3-12 ms (one 173 ms
+outlier while pages were coming in); killed 0.5 s into the load, before Metal
+allocates, the system barely moves (free % -1 to -3 points).
+
+**New default and speed.** `n_ubatch 128` with residency sets off: ~780 MB
+working set instead of ~1,150 MB, free % drop 16 instead of 23 points, pressure
+stayed "normal" in 2 of 3 trials (the old default reached "warn" in 6 of 6).
+On 10 chat prompts (~370 prompt tokens, grammar mode, 2 runs each, same
+session): warm TTFT median 0.24-0.25 s vs 0.23-0.24 s, cold TTFT 0.34 s vs
+0.27 s (prompt processing in 3 micro-batches instead of 1), decode 35-37
+tokens/s for both. No flash attention or KV quantisation: no memory gain for
+this model (only 6 of 24 layers keep a KV cache).
+
 ## Options
 
 `uv run llm-spike-run --help`. The useful ones:
@@ -289,7 +365,11 @@ rm -rf .venv                                        # the spike's environment
 | `--cancel-trials` | 5 | Stop-flag trials; one hard-kill trial always follows |
 | `--settle-s` | 15 | Wait after the kill before the last memory reading |
 | `--no-replies` | off | Leave reply text (and grounding spans) out of the results |
-| `--force` | off | Run even at memory pressure "warn" or "critical" |
+| `--n-batch`, `--n-ubatch` | 512, 128 | llama.cpp batch and micro-batch; the micro-batch sizes the Metal compute buffer (see "Memory safety") |
+| `--metal-residency` | off | llama.cpp's Metal residency sets (wire the GPU buffers); `--metal-residency` restores the 5C.0 behaviour |
+| `--flash-attn`, `--kv-type` | off, `f16` | Measured, no memory gain for this model |
+| `--watchdog-grace-s` | 2.5 | Kill the child when pressure stays critical this long; 0 turns the watchdog off |
+| `--force` | off | Load even if the admission check refuses |
 
 `--model-file PATH --allow-unpinned` runs any local GGUF without a manifest
 hash, marked `pinned: false` in the results. It exists for dry runs; don't
@@ -313,6 +393,8 @@ use it for the real spike.
 | `src/llm_spike/prompts.py` | Loading and validating the prompt and event files |
 | `src/llm_spike/probes.py` | UI-lag probe |
 | `src/llm_spike/smoke.py` | Smoke prompts and the PASS/FAIL rules |
+| `src/llm_spike/lifecycle.py` | Admission check, pressure watchdog, unload, idle unload and kill |
+| `src/llm_spike/loadprobe.py` | Load-only memory experiments (`llm-spike-loadprobe`) |
 | `src/llm_spike/sysmem.py` | Memory and load readings (macOS and Linux) |
 | `src/llm_spike/summary.py` | Report against the budgets |
 | `src/llm_spike/synthetic.py` | Tiny random-weight GGUF for the llama.cpp tests |

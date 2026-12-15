@@ -77,13 +77,16 @@ from llm_spike.worker import (
 )
 
 SPIKE_VERSION = 3
-# Load settings (README: Memory safety). n_ubatch sizes the Metal compute buffer.
+# Load settings (README: Memory safety). n_ubatch sizes the Metal compute buffer
+# (499 MiB at 512 for Qwen3.5's 248k vocabulary, 125 MiB at 128); without residency
+# sets the GPU buffers are not wired between uses.
 DEFAULT_LOAD: dict[str, Any] = {
     "n_ctx": 2048,
     "n_batch": 512,
-    "n_ubatch": 512,
+    "n_ubatch": 128,
     "flash_attn": False,
     "kv_type": "f16",
+    "metal_residency": False,
 }
 WATCHDOG_GRACE_S = 2.5
 EXIT_SMOKE_FAILED = 5
@@ -501,6 +504,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     p.add_argument("--kv-type", choices=KV_TYPES, default=DEFAULT_LOAD["kv_type"])
     p.add_argument(
+        "--metal-residency",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_LOAD["metal_residency"],
+        help="llama.cpp Metal residency sets (wire GPU buffers); off by default",
+    )
+    p.add_argument(
         "--watchdog-grace-s",
         type=float,
         default=WATCHDOG_GRACE_S,
@@ -694,7 +703,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         policy = AdmissionPolicy()
     else:  # no model file to size: only the pressure level counts (as before)
         working_set = WorkingSet(0.0, 0.0, 0.0, 0.0)
-        policy = AdmissionPolicy(margin_mb=0, min_swap_free_mb=0, min_free_pct_after=0)
+        policy = AdmissionPolicy(min_swap_free_mb=0, min_free_pct_after=-100)
     admission = admit(baseline, working_set, policy)
     if not admission.admit and not args.force:
         print(f"{admission.explain()}. Close heavy apps and wait, or use --force.", file=sys.stderr)
@@ -710,6 +719,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
         "flash_attn": args.flash_attn,
         "type_k": args.kv_type,
         "type_v": args.kv_type,
+        "metal_residency": args.metal_residency,
         "n_gpu_layers": gpu_layers,
         "seed": args.seed,
         "thinking": args.thinking,
@@ -745,6 +755,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
             "n_ubatch": args.n_ubatch,
             "flash_attn": args.flash_attn,
             "kv_type": args.kv_type,
+            "metal_residency": args.metal_residency,
             "watchdog_grace_s": args.watchdog_grace_s,
             "gpu_layers": gpu_layers,
             "seed": args.seed,

@@ -21,7 +21,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
 MB = 1024 * 1024
@@ -47,15 +47,17 @@ class WorkingSet:
         return {**asdict(self), "total_mb": self.total_mb}
 
 
-# Qwen3.5-0.8B (hybrid: 6 of 24 layers use a KV cache, the rest a fixed recurrent
-# state). Measured with llama.cpp 0.3.38 verbose logs on the M3: KV f16 at n_ctx 2048
-# is 24 MB (12 MB at 1024), the recurrent state about 19 MB, the Metal compute buffer
-# about 300 MB at n_ubatch 512 and about 75 MB at 128. Overhead: the runtime and
-# Python in the child (about 60 MB of footprint before load) plus the Metal library.
+# Qwen3.5-0.8B, from llama.cpp 0.3.38's own log on the M3 (n_ctx 2048, n_ubatch 512):
+# weights 492.6 MiB (mapped, used by Metal in place), KV cache 24 MiB (f16; only 6 of
+# the 24 layers attend), recurrent state 19.3 MiB, Metal compute buffer 499 MiB and CPU
+# compute 14 MiB. The compute buffer is sized for n_ubatch tokens of output logits over
+# a 248k-token vocabulary (512 x 248k x 4 bytes is 485 MiB), so it scales with n_ubatch.
+# Overhead: the child's Python and runtime (about 100 MB of footprint with no model).
 KV_MB_PER_1K_CTX_F16 = 12.0
 RECURRENT_STATE_MB = 20.0
-COMPUTE_MB_PER_UBATCH_TOKEN = 300.0 / 512
-CHILD_OVERHEAD_MB = 120.0
+COMPUTE_MB_PER_UBATCH_TOKEN = 499.0 / 512
+CPU_COMPUTE_MB = 14.0
+CHILD_OVERHEAD_MB = 100.0
 
 
 def expected_working_set(
@@ -70,7 +72,7 @@ def expected_working_set(
     return WorkingSet(
         weights_mb=round(model_bytes / MB, 1),
         kv_mb=round(KV_MB_PER_1K_CTX_F16 * n_ctx / 1024 * kv_scale + RECURRENT_STATE_MB, 1),
-        compute_mb=round(COMPUTE_MB_PER_UBATCH_TOKEN * n_ubatch, 1),
+        compute_mb=round(COMPUTE_MB_PER_UBATCH_TOKEN * n_ubatch + CPU_COMPUTE_MB, 1),
         overhead_mb=CHILD_OVERHEAD_MB,
     )
 
@@ -80,27 +82,29 @@ def expected_working_set(
 
 @dataclass(frozen=True, slots=True)
 class AdmissionPolicy:
-    """Thresholds for `admit()` (see README.md, "Memory safety", for where they come from).
+    """Thresholds for `admit()` (README.md, "Memory safety", has the measurements).
 
-    available = free + speculative + purgeable
-              + reclaimable_inactive_fraction x inactive
-              + compressor headroom (min of the cap and what is left under the cap)
+    The kernel's free percentage (kern.memorystatus_level, `memory_pressure`'s "free
+    percentage") is what the pressure level follows: on the 8 GB M3, "warn" below about
+    30 % (with hysteresis up to about 42 %), "critical" seen at 17-19 %. A Metal load
+    lowers it by about `load_cost_factor` x the working set (the GPU buffers are wired
+    at once, and the kernel compresses other apps' pages and drops file cache to make
+    room), so:
+
+        cost            = load_cost_factor x working set
+        available       = free_pct x RAM (the kernel's own estimate)
+        predicted after = free_pct - 100 x cost / RAM   must stay >= min_free_pct_after
     """
 
-    margin_mb: float = 400.0
-    reclaimable_inactive_fraction: float = 0.5
-    # The compressor may grow by this much without real harm (the pages it takes are
-    # cold anonymous memory). Beyond it, the kernel starts swapping and raises pressure.
-    compressor_headroom_mb: float = 256.0
-    # Swap: refuse when the free part of the current swap files is this small AND the
-    # free percentage is low enough that the kernel would need to grow swap. macOS
-    # adds swap files on demand, so "near the limit" means little free swap plus little
-    # free disk; free disk is checked by the caller if it wants (it's slow).
-    min_swap_free_mb: float = 512.0
-    # The kernel's own free percentage after the load must stay above this. Warn was
-    # seen as low as 29 % and critical at 15-20 % free on the 8 GB M3.
-    min_free_pct_after: float = 22.0
+    load_cost_factor: float = 1.7
+    min_free_pct_after: float = 25.0
+    # macOS adds 1 GB swap files on demand; with less than this free in the current
+    # files, the kernel must grow swap during the load (a stall) or is out of disk.
+    min_swap_free_mb: float = 256.0
     require_normal: bool = True
+    # Only when the kernel's free percentage is missing (e.g. not macOS): free +
+    # speculative + purgeable + this share of inactive pages.
+    reclaimable_inactive_fraction: float = 0.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +117,7 @@ class AdmissionDecision:
     predicted_free_pct_after: float | None
     pressure_level: str | None
     swap_free_mb: float | None
-    parts: dict[str, float] = field(default_factory=dict)
+    source: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
@@ -123,26 +127,23 @@ class AdmissionDecision:
     def explain(self) -> str:
         if self.admit:
             return (
-                f"admitted: {self.available_mb} MB available for {self.required_mb} MB "
-                f"(free {self.free_pct}% -> about {self.predicted_free_pct_after}%)"
+                f"admitted: about {self.required_mb:.0f} MB needed, {self.available_mb} MB "
+                f"available (free {self.free_pct}% -> about {self.predicted_free_pct_after}%)"
             )
         return "refused: " + "; ".join(self.reasons)
 
 
-def available_estimate(
-    snap: dict[str, Any], policy: AdmissionPolicy
-) -> tuple[float, dict[str, float]]:
-    """Memory the kernel can hand out without swapping or raising pressure, in MB."""
-    parts = {
-        "free_mb": float(snap.get("free_mb", 0.0)),
-        "speculative_mb": float(snap.get("speculative_mb", 0.0)),
-        "purgeable_mb": float(snap.get("purgeable_mb", 0.0)),
-        "reclaimable_inactive_mb": round(
-            policy.reclaimable_inactive_fraction * float(snap.get("inactive_mb", 0.0)), 1
-        ),
-        "compressor_headroom_mb": policy.compressor_headroom_mb,
-    }
-    return round(sum(parts.values()), 1), parts
+def vm_stat_available(snap: dict[str, Any], policy: AdmissionPolicy) -> float | None:
+    """Fallback estimate from page counts, in MB."""
+    if "free_mb" not in snap or "inactive_mb" not in snap:
+        return None
+    return round(
+        float(snap["free_mb"])
+        + float(snap.get("speculative_mb", 0.0))
+        + float(snap.get("purgeable_mb", 0.0))
+        + policy.reclaimable_inactive_fraction * float(snap["inactive_mb"]),
+        1,
+    )
 
 
 def admit(
@@ -150,10 +151,11 @@ def admit(
     working_set: WorkingSet | float,
     policy: AdmissionPolicy | None = None,
 ) -> AdmissionDecision:
-    """Decide whether to load now. `snap` is a `sysmem.snapshot()`-shaped dict."""
+    """Decide whether to load now. `snap` is a `sysmem.snapshot()`-shaped dict.
+    Every failed check adds a reason; the load is admitted only with none."""
     policy = policy or AdmissionPolicy()
-    required = working_set.total_mb if isinstance(working_set, WorkingSet) else working_set
-    required = round(required + policy.margin_mb, 1)
+    ws = working_set.total_mb if isinstance(working_set, WorkingSet) else float(working_set)
+    required = round(policy.load_cost_factor * ws, 1)
     reasons: list[str] = []
     level = snap.get("pressure_level")
     if level is None:
@@ -161,29 +163,33 @@ def admit(
     elif policy.require_normal and level != "normal":
         reasons.append(f"memory pressure is {level}, not normal")
 
-    needed = ("free_mb", "inactive_mb")
-    available: float | None = None
-    parts: dict[str, float] = {}
-    if all(k in snap for k in needed):
-        available, parts = available_estimate(snap, policy)
-        if available < required:
-            reasons.append(
-                f"available memory about {available:.0f} MB is below the "
-                f"{required:.0f} MB needed (model plus {policy.margin_mb:.0f} MB margin)"
-            )
-    else:
-        reasons.append("memory statistics unavailable")
-
     free_pct = snap.get("free_pct")
     ram = snap.get("ram_mb")
+    available: float | None = None
     after: float | None = None
+    source = ""
     if isinstance(free_pct, int | float) and isinstance(ram, int | float) and ram > 0:
+        source = "kernel_free_pct"
+        available = round(float(free_pct) * float(ram) / 100, 1)
         after = round(float(free_pct) - 100.0 * required / float(ram), 1)
         if after < policy.min_free_pct_after:
             reasons.append(
                 f"free memory would drop from {free_pct}% to about {after}% "
-                f"(minimum {policy.min_free_pct_after:.0f}%)"
+                f"(minimum {policy.min_free_pct_after:.0f}%; the load needs about "
+                f"{required:.0f} MB)"
             )
+    else:
+        available = vm_stat_available(snap, policy)
+        if available is None:
+            reasons.append("memory statistics unavailable")
+        else:
+            source = "vm_stat"
+            floor = policy.min_free_pct_after / 100 * float(ram or 0)
+            if available - required < floor:
+                reasons.append(
+                    f"available memory about {available:.0f} MB does not cover the "
+                    f"{required:.0f} MB the load needs plus {floor:.0f} MB reserve"
+                )
 
     swap_free: float | None = None
     if "swap_total_mb" in snap and "swap_used_mb" in snap:
@@ -202,7 +208,7 @@ def admit(
         predicted_free_pct_after=after,
         pressure_level=level,
         swap_free_mb=swap_free,
-        parts=parts,
+        source=source,
     )
 
 

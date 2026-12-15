@@ -12,7 +12,6 @@ from llm_spike.lifecycle import (
     AdmissionPolicy,
     CriticalWatchdog,
     WatchdogThread,
-    WorkingSet,
     admit,
     expected_working_set,
 )
@@ -30,32 +29,39 @@ CALM = {
     "swap_total_mb": 8192.0,
     "swap_used_mb": 6000.0,
 }
-SMALL = WorkingSet(weights_mb=493, kv_mb=44, compute_mb=75, overhead_mb=120)
+# Qwen3.5-0.8B with n_ubatch 128 (the recommended default) and 512 (the old one).
+SMALL = expected_working_set(516_000_000, n_ctx=2048, n_ubatch=128)
+LARGE = expected_working_set(516_000_000, n_ctx=2048, n_ubatch=512)
 
 
-def test_working_set_estimate_scales_with_ubatch_and_ctx() -> None:
-    big = expected_working_set(516_000_000, n_ctx=2048, n_ubatch=512)
-    small = expected_working_set(516_000_000, n_ctx=1024, n_ubatch=128)
-    assert big.weights_mb == small.weights_mb == pytest.approx(492.1, abs=0.1)
-    assert big.compute_mb == pytest.approx(4 * small.compute_mb)
-    assert big.kv_mb > small.kv_mb
-    assert big.total_mb == pytest.approx(
-        big.weights_mb + big.kv_mb + big.compute_mb + big.overhead_mb, abs=0.2
-    )
-    assert expected_working_set(1, 1024, kv_type="q8_0").kv_mb < small.kv_mb
+def test_working_set_matches_the_llama_log() -> None:
+    # weights 492.1 + KV 24 + recurrent 20 + Metal compute 499 + CPU compute 14 + child 100
+    assert LARGE.weights_mb == pytest.approx(492.1, abs=0.1)
+    assert LARGE.kv_mb == pytest.approx(44.0)
+    assert LARGE.compute_mb == pytest.approx(513.0)
+    assert LARGE.total_mb == pytest.approx(1149.1, abs=0.2)
+    assert SMALL.compute_mb == pytest.approx(124.75 + 14, abs=0.1)
+    assert expected_working_set(1, 2048, kv_type="q8_0").kv_mb < SMALL.kv_mb
+    assert expected_working_set(1, 1024).kv_mb == pytest.approx(32.0)
 
 
-def test_calm_machine_is_admitted() -> None:
+def test_calm_machine_is_admitted_for_the_small_micro_batch() -> None:
     decision = admit(CALM, SMALL)
     assert decision.admit, decision.reasons
-    # free 300 + spec 150 + purgeable 200 + half of inactive 800 + compressor 256
-    assert decision.available_mb == pytest.approx(1706.0)
-    assert decision.required_mb == pytest.approx(SMALL.total_mb + 400)
+    assert decision.source == "kernel_free_pct"
+    assert decision.required_mb == pytest.approx(1.7 * SMALL.total_mb, abs=0.1)
+    assert decision.available_mb == pytest.approx(0.48 * 8192, abs=0.1)
     assert decision.predicted_free_pct_after == pytest.approx(
         48 - 100 * decision.required_mb / 8192, abs=0.1
     )
     assert decision.explain().startswith("admitted")
     assert decision.to_dict()["reasons"] == []
+
+
+def test_the_old_default_needs_a_calmer_machine() -> None:
+    # 1.7 x 1149 MB is about 24 points of an 8 GB Mac: measured min free 22-23 % from 46 %.
+    assert not admit(CALM, LARGE).admit
+    assert admit({**CALM, "free_pct": 50}, LARGE).admit
 
 
 @pytest.mark.parametrize(
@@ -64,9 +70,8 @@ def test_calm_machine_is_admitted() -> None:
         ({"pressure_level": "warn"}, "memory pressure is warn"),
         ({"pressure_level": "critical"}, "memory pressure is critical"),
         ({"pressure_level": None}, "pressure level unknown"),
-        ({"inactive_mb": 0.0, "purgeable_mb": 0.0, "free_mb": 100.0}, "available memory"),
-        ({"free_pct": 30}, "free memory would drop"),
-        ({"swap_used_mb": 7900.0}, "swap nearly full"),
+        ({"free_pct": 35}, "free memory would drop from 35%"),
+        ({"swap_used_mb": 8000.0}, "swap nearly full"),
     ],
 )
 def test_refusals_say_why(change: dict[str, Any], reason: str) -> None:
@@ -74,6 +79,17 @@ def test_refusals_say_why(change: dict[str, Any], reason: str) -> None:
     assert not decision.admit
     assert any(reason in r for r in decision.reasons), decision.reasons
     assert decision.explain().startswith("refused: ")
+
+
+def test_vm_stat_fallback_without_the_kernel_percentage() -> None:
+    snap = {k: v for k, v in CALM.items() if k != "free_pct"}
+    decision = admit(snap, SMALL)
+    # free 300 + speculative 150 + purgeable 200 + half of inactive 800 = 1450 MB, short
+    # of 1.7 x 781 MB plus the 25 % reserve.
+    assert decision.source == "vm_stat" and decision.available_mb == pytest.approx(1450.0)
+    assert not decision.admit and "available memory" in decision.reasons[0]
+    roomy = {**snap, "inactive_mb": 6000.0, "free_mb": 1500.0}
+    assert admit(roomy, SMALL).admit
 
 
 def test_missing_statistics_refuse() -> None:
@@ -88,7 +104,7 @@ def test_policy_can_relax_pressure_requirement() -> None:
 
 
 def test_every_reason_is_reported_together() -> None:
-    bad = {**CALM, "pressure_level": "warn", "free_pct": 20, "swap_used_mb": 8000.0}
+    bad = {**CALM, "pressure_level": "warn", "free_pct": 20, "swap_used_mb": 8100.0}
     assert len(admit(bad, SMALL).reasons) == 3
 
 
@@ -229,3 +245,19 @@ def test_kill_during_load_is_fast() -> None:
         assert not child.proc.is_alive()
     finally:
         child.close()
+
+
+def test_llama_kwargs_pass_only_given_settings() -> None:
+    from llm_spike.worker import BackendError, llama_kwargs  # noqa: PLC0415
+
+    types = {"f16": 1, "q8_0": 8, "q4_0": 2}
+    base = {"model_path": "m.gguf", "n_ctx": "2048", "n_gpu_layers": -1}
+    assert llama_kwargs(base, types) == {"model_path": "m.gguf", "n_ctx": 2048, "n_gpu_layers": -1}
+    out = llama_kwargs(
+        {**base, "n_ubatch": 128, "flash_attn": 0, "type_k": "q8_0", "metal_residency": False},
+        types,
+    )
+    assert out["n_ubatch"] == 128 and out["flash_attn"] is False and out["type_k"] == 8
+    assert "metal_residency" not in out  # an environment switch, not a Llama argument
+    with pytest.raises(BackendError):
+        llama_kwargs({**base, "type_v": "q5_9"}, types)
