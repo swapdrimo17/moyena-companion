@@ -160,7 +160,7 @@ CHAT: dict[str, tuple[Variant, ...]] = {
     "generic": (
         V("I'm here and happy to keep you company!", "happy", "none"),
         V("Oh? Tell me more!", "curious", "look_around"),
-        V("Mm, I'm listening!", "happy", "none"),
+        V("Mm, I'm right here!", "happy", "none"),
     ),
 }
 del V

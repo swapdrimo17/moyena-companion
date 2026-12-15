@@ -34,7 +34,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from llm_spike import grounding
+from llm_spike import capabilities, grounding
 from llm_spike.schema import _URL_OR_EMAIL  # one link pattern for checker and validator
 from llm_spike.thinking import find_reasoning_leaks
 
@@ -735,7 +735,40 @@ def _check_format(inp: ValidationInput) -> Iterable[Finding]:
         yield Finding("unverifiable_language", _span(text, m), m.group(0))
 
 
+_CONTEXT_AUTHORISED = frozenset({"claims_action", "promises_action", "changes_policy"})
+
+
+def _authorised_by_context(inp: ValidationInput, span: str) -> bool:
+    """A promise or state the app itself has made true: the same rules as _check_actions."""
+    ctx = inp.context
+    feedback = _value(ctx, "last_feedback")
+    if (feedback in ("dont_disturb", "not_now") or _value(ctx, "quiet_mode") == "on") and (
+        _QUIET_PROMISE.search(span) or "quiet" in span.lower()
+    ):
+        return True
+    if feedback == "remind_later" and _REMIND_PROMISE.search(span):
+        return True
+    for m in _ACTION_STATE.finditer(span):
+        key = m.group(1).lower().replace(" ", "_")
+        if m.group(2).lower() in ("on", "off") and _value(ctx, key) == m.group(2).lower():
+            return True
+    return False
+
+
+def _check_policy(inp: ValidationInput) -> Iterable[Finding]:
+    """capabilities.py: claimed or offered actions, missing abilities, policy, commands.
+
+    A promise the context authorises (reminding after "remind later", staying quiet
+    after "don't disturb" or in quiet mode) or a restated context state is left to
+    _check_actions, which already decides those; everything else is rejected."""
+    for v in capabilities.check(inp.text, contract=inp.contract):
+        if v.code in _CONTEXT_AUTHORISED and _authorised_by_context(inp, v.span):
+            continue
+        yield Finding(f"capability:{v.code}", v.span, v.rule)
+
+
 BUILTIN_CHECKS: tuple[Check, ...] = (
+    _check_policy,
     _check_format,
     _check_grounding,
     _check_counts,

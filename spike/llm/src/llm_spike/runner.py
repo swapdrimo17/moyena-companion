@@ -918,10 +918,6 @@ def _finish(
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
-
-
 def rescore_main(argv: list[str] | None = None) -> int:
     """Re-run the checker and grounding on the replies a run kept, with the current code.
 
@@ -963,3 +959,7 @@ def rescore_main(argv: list[str] | None = None) -> int:
         out.write_text(json.dumps(results, indent=1), encoding="utf-8")
         print(f"{out}: {changed} turns changed")
     return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
