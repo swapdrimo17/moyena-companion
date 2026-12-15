@@ -654,6 +654,23 @@ def test_implausible_child_cpu_is_dropped_and_counted() -> None:
     assert c["child_cpu_pct_max"] == 500.0 and c["implausible_windows"] == 0
 
 
+def test_timeline_truncation_is_reported() -> None:
+    from llm_spike.summary import TIMELINE_MAX_ROWS  # noqa: PLC0415
+
+    assert summarise(results())["timeline_truncated"] is False
+    data = results()
+    data["memory"]["sampling"] = {"timeline_truncated": True}
+    s = summarise(data)
+    assert s["timeline_truncated"] is True
+    assert "**Timeline truncated:**" in render_markdown([s])
+    # Older results did not record it: a timeline at the cap was truncated.
+    old = results()
+    old["memory"]["timeline"] = [
+        {"t": 0.2 * i, "phase": "generate"} for i in range(TIMELINE_MAX_ROWS)
+    ]
+    assert summarise(old)["timeline_truncated"] is True
+
+
 # --- recovery after unload -----------------------------------------------------------
 
 RECOVERY_KEYS = {

@@ -1000,6 +1000,8 @@ def test_cpu_is_sampled_and_summarised(tmp_path: Path) -> None:
     rows = data["memory"]["timeline"]
     # Every row with the child's figures says which child they are for.
     assert all(isinstance(r["pid"], int) for r in rows if "child_cpu_s" in r or "rss_mb" in r)
+    assert data["summary"]["timeline_truncated"] is False
+    assert data["memory"]["sampling"]["timeline_truncated"] is False
     assert any("pid" in r for r in rows)
     if sys.platform == "linux":  # live /proc readings
         assert any("child_cpu_s" in r for r in rows)
@@ -1045,6 +1047,53 @@ def test_recovery_after_unload_is_measured(tmp_path: Path) -> None:
         assert recovery["wired_after_unload_delta_mb"] is None
         assert recovery["recover_s"] is not None  # the fake backend frees almost nothing
     assert "After unload (2 s)" in (run_dir / "summary.md").read_text()
+
+
+def test_a_full_timeline_keeps_the_recovery_phases() -> None:
+    sampler = runner.Sampler()
+    sampler.MAX_ROWS, sampler.RECOVERY_ROWS = 4, 3
+    for i in range(4):
+        sampler.keep({"t": float(i), "phase": "idle_before_load" if i == 0 else "generate"})
+    assert not sampler.truncated
+    sampler.keep({"t": 4.0, "phase": "generate"})  # full: a generate row is dropped
+    assert sampler.truncated and sampler.dropped_rows == 1 and len(sampler.timeline) == 4
+    for i in range(5, 9):
+        sampler.keep({"t": float(i), "phase": "unload"})
+    sampler.keep({"t": 9.0, "phase": "reload"})
+    # The first rows (with the pre-load baseline) stay; the newest 3 recovery rows are kept.
+    assert [r["t"] for r in sampler.timeline] == [0.0, 1.0, 2.0, 3.0, 7.0, 8.0, 9.0]
+    assert sampler.dropped_rows == 3
+
+
+def test_a_truncated_run_still_measures_recovery_after_unload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A cap this small is reached during the (slowed) turns, before the unload trial.
+    monkeypatch.setattr(runner.Sampler, "MAX_ROWS", 10)
+    code, run_dir = run(
+        tmp_path,
+        "--provider",
+        "fake",
+        "--limit",
+        "1",
+        "--force",
+        "--fake-token-delay",
+        "0.03",
+        *ONE_VARIANT,
+    )
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    sampling = data["memory"]["sampling"]
+    assert sampling["timeline_truncated"] is True and sampling["rows_dropped"] > 0
+    assert sampling["max_rows"] == 10
+    assert data["summary"]["timeline_truncated"] is True
+    window = data["unload"]["recovery_window"]
+    rows = data["memory"]["timeline"]
+    assert any(r["phase"] == "unload" and r["t"] >= window["start_t"] for r in rows)
+    assert not any(r["phase"] == "generate" for r in rows[10:])
+    if sys.platform == "linux":  # free % from /proc/meminfo
+        assert data["summary"]["recovery"]["recover_s"] is not None
+    assert "**Timeline truncated:**" in (run_dir / "summary.md").read_text()
 
 
 def test_unload_waits_for_recovery_at_most_the_cap(

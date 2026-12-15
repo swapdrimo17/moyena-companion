@@ -39,6 +39,7 @@ from llm_spike.summary import (
     cpu_use,
     percentile,
     summarise,
+    timeline_truncated,
     turn_failures,
     turn_timeout,
     warm_total_latencies,
@@ -342,6 +343,8 @@ def _notes(run: Run, metrics: dict[str, Any]) -> list[str]:
     errored = int(metrics.get("turns_errored") or 0)
     if timed_out or errored:
         notes.append(f"**{timed_out} turn(s) timed out, {errored} errored or crashed**")
+    if s.get("timeline_truncated") or timeline_truncated(run.results):
+        notes.append("sampler timeline truncated")
     implausible = int(metrics.get("implausible_windows") or 0)
     if implausible:
         notes.append(f"{implausible} implausible CPU value(s) dropped")

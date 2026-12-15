@@ -72,6 +72,9 @@ from llm_spike.storage import (
 )
 from llm_spike.summary import (
     DEFAULT_TURN_TIMEOUT_S,
+    TIMELINE_MAX_ROWS,
+    TIMELINE_RECOVERY_PHASES,
+    TIMELINE_RECOVERY_ROWS,
     preload_baseline,
     recover_seconds,
     render_markdown,
@@ -211,7 +214,11 @@ class Sampler(threading.Thread):
     memory, swap and the system's CPU ticks every `interval` seconds (5 Hz), on a fixed
     schedule (no drift)."""
 
-    MAX_ROWS = 30000  # 100 minutes at 5 Hz
+    MAX_ROWS = TIMELINE_MAX_ROWS  # 100 minutes at 5 Hz
+    # Past MAX_ROWS, rows in these phases are still kept (the newest RECOVERY_ROWS of
+    # them), so the unload trial's recovery wait and a restart are still measured.
+    RECOVERY_ROWS = TIMELINE_RECOVERY_ROWS
+    RECOVERY_PHASES = TIMELINE_RECOVERY_PHASES
 
     def __init__(self, interval: float = SAMPLE_S) -> None:
         super().__init__(daemon=True)
@@ -219,6 +226,8 @@ class Sampler(threading.Thread):
         self.pid: int | None = None
         self.phase = "idle"
         self.timeline: list[dict[str, Any]] = []
+        self.truncated = False  # the cap was reached: rows were dropped
+        self.dropped_rows = 0
         self.critical_samples = 0
         self.unknown_samples = 0
         self._halt = threading.Event()
@@ -242,8 +251,23 @@ class Sampler(threading.Thread):
             self.critical_samples += 1
         elif row.get("pressure_level") is None:
             self.unknown_samples += 1
+        self.keep(row)
+
+    def keep(self, row: dict[str, Any]) -> None:
+        """Append a row; past MAX_ROWS only rows in RECOVERY_PHASES, dropping the oldest
+        of those once RECOVERY_ROWS of them are kept (the first MAX_ROWS rows, with the
+        pre-load baseline, stay)."""
         if len(self.timeline) < self.MAX_ROWS:
             self.timeline.append(row)
+            return
+        self.truncated = True
+        if row.get("phase") not in self.RECOVERY_PHASES:
+            self.dropped_rows += 1
+            return
+        if len(self.timeline) >= self.MAX_ROWS + self.RECOVERY_ROWS:
+            del self.timeline[self.MAX_ROWS]
+            self.dropped_rows += 1
+        self.timeline.append(row)
 
     def now(self) -> float:
         """The current time on the timeline's clock (row "t")."""
@@ -1481,6 +1505,9 @@ def _finish(
     results["memory"]["sampling"] = {
         "interval_s": sampler.interval,
         "samples": len(sampler.timeline),
+        "timeline_truncated": sampler.truncated,
+        "rows_dropped": sampler.dropped_rows,
+        "max_rows": sampler.MAX_ROWS,
         "unknown_pressure_samples": sampler.unknown_samples,
         "critical_samples": sampler.critical_samples,
     }

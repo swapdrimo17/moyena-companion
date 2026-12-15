@@ -351,6 +351,10 @@ def test_implausible_cpu_values_are_noted(tmp_path: Path) -> None:
     cpu = {**full_summary()["cpu"], "implausible_windows": 2}
     row = compare([load_run(write_run(tmp_path, "r", full_summary(cpu=cpu)))])["runs"][0]
     assert "2 implausible CPU value(s) dropped" in row["notes"]
+    assert "sampler timeline truncated" not in row["notes"]
+    truncated = full_summary(timeline_truncated=True)
+    row = compare([load_run(write_run(tmp_path, "t", truncated))])["runs"][0]
+    assert "sampler timeline truncated" in row["notes"]
 
 
 def test_rescored_results_are_summarised_again(tmp_path: Path) -> None:

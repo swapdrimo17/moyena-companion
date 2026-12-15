@@ -504,6 +504,27 @@ def pressure_time(rows: list[dict[str, Any]]) -> dict[str, float]:
     }
 
 
+# The sampler keeps at most this many rows in the normal phases (100 minutes at 5 Hz);
+# past it, only rows in the unload, reload, restart, kill and settle phases are kept (a
+# ring of TIMELINE_RECOVERY_ROWS of them), so recovery after unload is still measured.
+TIMELINE_MAX_ROWS = 30000
+TIMELINE_RECOVERY_ROWS = 3000
+TIMELINE_RECOVERY_PHASES = frozenset(
+    {"unload", "reload", "restart", "load", "loaded", "kill", "after_kill", "settle", "after_run"}
+)
+
+
+def timeline_truncated(results: dict[str, Any]) -> bool:
+    """Whether the sampler stopped keeping rows of the normal phases (its cap was reached):
+    figures from the timeline then miss the end of the run. Older results did not record
+    it; a timeline at the cap is taken as truncated."""
+    memory = results.get("memory", {})
+    recorded = (memory.get("sampling") or {}).get("timeline_truncated")
+    if isinstance(recorded, bool):
+        return recorded
+    return len(memory.get("timeline", [])) >= TIMELINE_MAX_ROWS
+
+
 def model_memory(results: dict[str, Any]) -> dict[str, Any]:
     """What loading and running the model cost the system, from the 5 Hz timeline.
 
@@ -1061,6 +1082,7 @@ def summarise(results: dict[str, Any], *, gold_fn_rate: float | None = None) -> 
         "recovery": _recovery(results),
         "ui_lag": results.get("ui_lag", {}),
         "cpu": cpu_use(results),
+        "timeline_truncated": timeline_truncated(results),
         "camera_contention": _camera(results),
         "elapsed_s": results.get("elapsed_s"),
         "errors": len(results.get("errors", [])),
@@ -1704,6 +1726,15 @@ def render_markdown(summaries: list[dict[str, Any]]) -> str:
             lines += [f"- **Refused:** {_title(s)}: {_cell('; '.join(s['refused']))}", ""]
         elif s["unavailable"]:
             lines += [f"- **Unavailable:** {_title(s)}: {s['unavailable']}", ""]
+    for s in summaries:
+        if s.get("timeline_truncated"):
+            lines += [
+                f"- **Timeline truncated:** {_title(s)}: the 5 Hz sampler reached its cap of "
+                f"{TIMELINE_MAX_ROWS:,} rows; later rows were kept only in the unload, reload, "
+                "restart, kill and settle phases, so memory and CPU figures from the timeline "
+                "miss the rest of the run.",
+                "",
+            ]
     lines += _smoke(summaries)
     lines += _per_model(full)
     lines += _grounding_md(full)
