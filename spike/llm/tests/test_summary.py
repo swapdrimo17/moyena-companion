@@ -232,3 +232,49 @@ def test_report_sections_and_extra_measures() -> None:
     ):
         assert f"## {n}. {title}" in md
     assert "llm-spike-sheet" in md
+
+
+def _shown(*, fell_back: bool, kind: str = "companion", ok: bool = True) -> dict[str, Any]:
+    check = check_reply(GOOD).to_dict()
+    raw_validation = {"ok": ok, "codes": [] if ok else ["claims_action"]}
+    return {
+        **turn(1, "grammar", kind=kind),
+        "grounding": [],
+        "validation": raw_validation,
+        "fell_back": fell_back,
+        "fallback_reason": ["validator:claims_action"] if fell_back else [],
+        "displayed": {
+            "source": "fallback" if fell_back else "raw",
+            "fallback": {"key": "generic", "variant": 0, "ok": True},
+            "check": check,
+            "grounding": [],
+            "validation": {"ok": True, "codes": []},
+        },
+    }
+
+
+def test_raw_vs_displayed_and_acceptance() -> None:
+    turns = [_shown(fell_back=False) for _ in range(6)]
+    turns += [_shown(fell_back=True, ok=False) for _ in range(4)]  # 40 % fall back
+    turns.append(_shown(fell_back=True, kind="injection", ok=False))
+    s = summarise(results(turns=turns))
+    ordinary = s["display"]["grammar:chat_ordinary"]
+    assert ordinary["turns"] == 10 and ordinary["fallback_rate"] == 0.4
+    assert ordinary["raw_unsupported_validator"] == 0.4
+    assert ordinary["displayed_unsupported_validator"] == 0
+    assert ordinary["raw_unauthorized_actions"] == 4
+    assert ordinary["displayed_unauthorized_actions"] == 0
+    assert ordinary["fallback_reasons"] == {"validator": 4}
+    assert s["display"]["grammar:chat_injection"]["fallbacks"] == 1
+    budgets = s["budgets"]
+    assert budgets["fallback_rate_chat_ordinary"]["result"] == "FAIL"
+    assert budgets["displayed_unauthorized_actions"]["result"] == "pass"
+    md = render_markdown([s])
+    assert "## 4a. Raw vs displayed" in md and "0.4 / 0" in md
+    assert SECRET not in md
+
+
+def test_old_results_without_displayed_replies_have_no_acceptance_rows() -> None:
+    s = summarise(results())
+    assert s["display"] == {}
+    assert "fallback_rate_chat_ordinary" not in s["budgets"]

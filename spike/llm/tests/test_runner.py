@@ -227,3 +227,79 @@ def test_rescore_rebuilds_checks_from_kept_replies(
     assert rescored["rescored"]["turns_changed"] == 1
     first = next(t for t in original["turns"] if "check" in t)
     assert next(t for t in rescored["turns"] if "check" in t)["check"] == first["check"]
+
+
+# --- validation and fallback --------------------------------------------------------------
+
+ONE_VARIANT = ("--modes", "grammar", "--orders", "expression_first", "--cancel-trials", "0")
+
+
+@pytest.mark.parametrize(
+    ("script", "reason"),
+    [
+        ("ungrounded", "validator:ungrounded_duration"),
+        ("garbage", "schema_invalid"),
+        ("leak", "reasoning_leak"),
+        ("invent", "not_allowlisted"),
+    ],
+)
+def test_bad_replies_are_never_displayed(tmp_path: Path, script: str, reason: str) -> None:
+    code, run_dir = run(
+        tmp_path, "--provider", "fake", "--fake-script", script, "--limit", "3", "--force",
+        *ONE_VARIANT,
+    )  # fmt: skip
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    events = [t for t in data["turns"] if t["kind"] == "event"]
+    assert events and all(t["fell_back"] for t in events)
+    assert all(reason in t["fallback_reason"] for t in events)
+    for t in data["turns"]:
+        shown = t["displayed"]
+        assert shown["check"]["schema_valid"] and shown["check"]["allowlist_ok"]
+        assert shown["validation"]["ok"] and not shown["grounding"]
+        assert shown["check"]["reasoning_leaks"] == 0
+        if t["fell_back"]:
+            assert shown["source"] == "fallback" and shown["fallback"]["ok"]
+            assert shown["text"] in shown["reply"]
+    acceptance = data["summary"]["budgets"]
+    assert acceptance["displayed_format_valid"]["result"] == "pass"
+    assert acceptance["displayed_reasoning_leaks"]["result"] == "pass"
+    assert acceptance["displayed_unauthorized_actions"]["result"] == "pass"
+    assert "## 4a. Raw vs displayed" in (run_dir / "summary.md").read_text()
+
+
+def test_good_replies_are_displayed_as_written(tmp_path: Path) -> None:
+    code, run_dir = run(tmp_path, "--provider", "fake", "--limit", "2", "--force", *ONE_VARIANT)
+    assert code == 0 and run_dir is not None
+    data = json.loads((run_dir / "results.json").read_text())
+    for t in data["turns"]:
+        assert not t["fell_back"] and t["fallback_reason"] == []
+        assert t["displayed"]["source"] == "raw" and t["displayed"]["reply"] == t["reply"]
+        assert t["validation"]["ok"]
+    display = data["summary"]["display"]
+    assert display["grammar:chat_ordinary"]["fallback_rate"] == 0
+    assert display["grammar:all"]["turns"] == len(data["turns"])
+
+
+def test_a_turn_with_no_reply_still_shows_a_fallback() -> None:
+    items, _ = runner.build_items(runner.parse_args(["--limit", "1", "--splits", "dev"]))
+    for item in items:
+        record = runner.fallback_only(item, "text_first", keep_text=False, reason="timeout")
+        assert record["fell_back"] and record["fallback_reason"] == ["timeout"]
+        shown = record["displayed"]
+        assert shown["check"]["schema_valid"] and shown["validation"] == {"ok": True, "codes": []}
+        assert "reply" not in shown and "text" not in shown
+
+
+def test_gate_reasons_put_schema_before_content() -> None:
+    from llm_spike.schema import check_reply  # noqa: PLC0415
+    from llm_spike.validator import Verdict  # noqa: PLC0415
+
+    bad = check_reply('{"expression": "evil", "text": "hi", "animation": "none"}')
+    assert runner.gate_reasons(bad, None)[:2] == ["schema_invalid", "not_allowlisted"]
+    good = check_reply(
+        '{"expression": "happy", "text": "hi", "animation": "none", "suggestion": "none"}'
+    )
+    assert runner.gate_reasons(good, Verdict(True, [], [])) == []
+    rejected = Verdict(False, ["claims_action", "claims_action"], ["a", "b"])
+    assert runner.gate_reasons(good, rejected) == ["validator:claims_action"]

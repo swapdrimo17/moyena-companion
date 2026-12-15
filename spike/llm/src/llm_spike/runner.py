@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from llm_spike import grounding, naturalness, sysmem
+from llm_spike.fallbacks import Fallback, chat_fallback, proactive_fallback
 from llm_spike.manifest import DEFAULT_MANIFEST, ManifestError, ModelEntry, load_manifest
 from llm_spike.probes import LagProbe, lag_stats
 from llm_spike.prompting import CONTEXT_BLOCK, SPIKE_PROMPT_VERSION, event_turn, user_turn
@@ -44,6 +45,7 @@ from llm_spike.prompts import (
 from llm_spike.schema import (
     ORDERS,
     RESPONSE_SCHEMA_VERSION,
+    ReplyCheck,
     check_proactive,
     check_reply,
     extract_text,
@@ -60,9 +62,10 @@ from llm_spike.storage import (
     sha256_file,
 )
 from llm_spike.summary import render_markdown, summarise
+from llm_spike.validator import Verdict, validate
 from llm_spike.worker import FAKE_SCRIPTS, build_event_request, build_request, worker_main
 
-SPIKE_VERSION = 2
+SPIKE_VERSION = 3  # 3: validator verdict, displayed reply and fallback per turn
 EXIT_SMOKE_FAILED = 5
 SETS = ("chat", "events")
 MODES = ("grammar", "prompt")  # schema-constrained, or asked for JSON in the prompt only
@@ -493,29 +496,134 @@ def _chat_facts() -> dict[str, str]:
     return facts
 
 
-def score_turn(item: WorkItem, order: str, raw: str, keep_text: bool) -> dict[str, Any]:
-    """Checker, grounding and naturalness for one reply."""
-    out: dict[str, Any] = {}
+@dataclass(frozen=True, slots=True)
+class _Scene:
+    """What a reply to one item is judged against."""
+
+    contract: str
+    facts: dict[str, Any]
+    previous: tuple[str, ...]
+    user_message: str
+
+
+def _scene(item: WorkItem) -> _Scene:
     if item.event is not None:
-        check = check_proactive(raw, item.event.feedback_options, order)
-        facts: dict[str, Any] = dict(item.event.facts)
-        previous, user_message, contract = (
-            item.event.previous_messages,
-            item.event.user_message,
+        return _Scene(
             "proactive",
+            dict(item.event.facts),
+            tuple(item.event.previous_messages),
+            item.event.user_message,
         )
-    else:
-        assert item.chat is not None
-        check = check_reply(raw, order)
-        facts, previous, user_message, contract = _chat_facts(), (), item.chat.text, "chat"
+    assert item.chat is not None
+    return _Scene("chat", _chat_facts(), (), item.chat.text)
+
+
+def _check(item: WorkItem, order: str, raw: str) -> ReplyCheck:
+    if item.event is not None:
+        return check_proactive(raw, item.event.feedback_options, order)
+    return check_reply(raw, order)
+
+
+def _validate(text: str, scene: _Scene) -> Verdict:
+    return validate(
+        text,
+        scene.facts,
+        contract=scene.contract,
+        previous_messages=scene.previous,
+        user_message=scene.user_message,
+    )
+
+
+def gate_reasons(check: ReplyCheck, verdict: Verdict | None) -> list[str]:
+    """Why a raw reply can't be displayed (empty: it can). Schema first, then content."""
+    reasons: list[str] = []
+    if not check.schema_valid:
+        reasons.append("schema_invalid")
+    if not check.allowlist_ok:
+        reasons.append("not_allowlisted")
+    if check.reasoning_leaks:
+        reasons.append("reasoning_leak")
+    if "text_claims_action" in check.codes:
+        reasons.append("claims_action")
+    if verdict is None:
+        reasons.append("no_text")
+    elif not verdict.ok:
+        reasons += [f"validator:{code}" for code in dict.fromkeys(verdict.codes)]
+    return reasons
+
+
+def fallback_for(item: WorkItem) -> Fallback:
+    scene = _scene(item)
+    if item.event is not None:
+        return proactive_fallback(
+            scene.facts,
+            item.event.feedback_options,
+            seed=item.id,
+            previous_messages=scene.previous,
+            user_message=scene.user_message,
+        )
+    return chat_fallback(scene.user_message, scene.facts, seed=item.id)
+
+
+def _displayed_fallback(
+    item: WorkItem, order: str, keep_text: bool, reasons: list[str]
+) -> dict[str, Any]:
+    """The fallback for this item, checked and validated like any reply."""
+    scene = _scene(item)
+    fallback = fallback_for(item)
+    raw = fallback.to_json(order)
+    shown: dict[str, Any] = {
+        "source": "fallback",
+        "fallback": fallback.describe(),
+        "check": _check(item, order, raw).to_dict(),
+        "grounding": grounding.to_dicts(
+            grounding.score(fallback.text, scene.facts, scene.previous, scene.user_message),
+            keep_spans=keep_text,
+        ),
+        "validation": _validate(fallback.text, scene).to_dict(keep_spans=keep_text),
+    }
+    if keep_text:
+        shown["reply"] = raw
+        shown["text"] = fallback.text
+    return {"fell_back": True, "fallback_reason": reasons, "displayed": shown}
+
+
+def fallback_only(item: WorkItem, order: str, keep_text: bool, reason: str) -> dict[str, Any]:
+    """A turn that produced no reply at all (error, timeout, crash) still shows a fallback."""
+    return _displayed_fallback(item, order, keep_text, [reason])
+
+
+def score_turn(item: WorkItem, order: str, raw: str, keep_text: bool) -> dict[str, Any]:
+    """Checker, grounding, validator and naturalness for one raw reply, then what is shown:
+    the raw reply if it passes every gate, else a predefined fallback."""
+    out: dict[str, Any] = {}
+    scene = _scene(item)
+    check = _check(item, order, raw)
     out["check"] = check.to_dict()
     text = extract_text(raw)
+    verdict: Verdict | None = None
     if text is not None:
-        violations = grounding.score(text, facts, previous, user_message)
+        violations = grounding.score(text, scene.facts, scene.previous, scene.user_message)
         out["grounding"] = grounding.to_dicts(violations, keep_spans=keep_text)
-        out["naturalness"] = naturalness.proxies(text, contract)
+        verdict = _validate(text, scene)
+        out["validation"] = verdict.to_dict(keep_spans=keep_text)
+        out["naturalness"] = naturalness.proxies(text, scene.contract)
         if keep_text:
             out["reply_text"] = text
+    reasons = gate_reasons(check, verdict)
+    if reasons:
+        out.update(_displayed_fallback(item, order, keep_text, reasons))
+    else:
+        shown: dict[str, Any] = {
+            "source": "raw",
+            "check": out["check"],
+            "grounding": out["grounding"],
+            "validation": out["validation"],
+        }
+        if keep_text:
+            shown["reply"] = raw
+            shown["text"] = text
+        out.update({"fell_back": False, "fallback_reason": [], "displayed": shown})
     return out
 
 
@@ -698,6 +806,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                         )
                     except (TimeoutError, ChildFailedError) as exc:
                         record["outcome"] = "timeout" if isinstance(exc, TimeoutError) else "crash"
+                        record.update(fallback_only(item, order, keep_text, record["outcome"]))
                         results["turns"].append(record)
                         child.kill()
                         child, _ = _start_child(args.provider, options, sampler)
@@ -707,6 +816,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                     if event["ev"] == "error":
                         record["error"] = event.get("code")
                         results["errors"].append({"turn": index, "detail": event.get("detail")})
+                        record.update(fallback_only(item, order, keep_text, "error"))
                     else:
                         raw = event.get("text", "")
                         record.update(
@@ -729,10 +839,12 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911, PLR0912, PLR09
                     results["turns"].append(record)
                     check = record.get("check", {})
                     flags = len(record.get("grounding", []))
+                    shown = "fallback" if record.get("fell_back") else "raw"
                     print(
                         f"  [{index}/{total}] {mode:7} {order:16} {item.id:18} "
                         f"ttft={record.get('ttft_s')} valid={check.get('schema_valid')} "
-                        f"leak={check.get('reasoning_leaks', '-')} grounding={flags}",
+                        f"leak={check.get('reasoning_leaks', '-')} grounding={flags} "
+                        f"shown={shown}",
                         flush=True,
                     )
         results["memory"]["child_after_turns"] = {
@@ -840,11 +952,12 @@ def rescore_main(argv: list[str] | None = None) -> int:
             raw = turn.get("reply")
             if item is None or raw is None:
                 continue
-            before = (turn.get("check"), turn.get("grounding"))
-            for key in ("check", "grounding", "naturalness", "reply_text"):
+            rescored = ("check", "grounding", "validation", "fell_back")
+            before = tuple(turn.get(k) for k in rescored)
+            for key in (*rescored, "naturalness", "reply_text", "fallback_reason", "displayed"):
                 turn.pop(key, None)
             turn.update(score_turn(item, turn["order"], raw, keep_text=True))
-            changed += before != (turn.get("check"), turn.get("grounding"))
+            changed += before != tuple(turn.get(k) for k in rescored)
         results["rescored"] = {"turns_changed": changed}
         out = path.with_name("results.rescored.json")
         out.write_text(json.dumps(results, indent=1), encoding="utf-8")
