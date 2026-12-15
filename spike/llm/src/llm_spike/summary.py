@@ -541,8 +541,9 @@ def cpu_windows(
 ) -> tuple[list[float], list[float]]:
     """Child CPU % of one core and system CPU busy % over consecutive windows of at least
     `window_s` seconds of the sampler's timeline. A row without the child's CPU time (no
-    child, or it exited) ends the child's window; counters that go backwards (another
-    child, a wrapped counter) give no value."""
+    child, or it exited) ends the child's window, and so does a row for another child
+    (its `pid` differs; rows from before the pid was recorded have none); counters that
+    go backwards (another child, a wrapped counter) give no value."""
     child: list[float] = []
     system: list[float] = []
     c_start: dict[str, Any] | None = None
@@ -552,7 +553,7 @@ def cpu_windows(
         if not _is_num(t):
             continue
         if _is_num(row.get("child_cpu_s")):
-            if c_start is None:
+            if c_start is None or c_start.get("pid") != row.get("pid"):
                 c_start = row
             elif t - c_start["t"] >= window_s:
                 pct = cpu_pct(row["child_cpu_s"] - c_start["child_cpu_s"], t - c_start["t"])

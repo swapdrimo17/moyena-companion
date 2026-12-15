@@ -491,6 +491,24 @@ def test_cpu_windows_restart_when_the_child_is_gone() -> None:
     assert child == pytest.approx([50.0, 100.0]) and system == []
 
 
+def test_cpu_windows_never_span_two_children() -> None:
+    from llm_spike.summary import cpu_windows  # noqa: PLC0415
+
+    # A restart between two readings, with the new child's counter already past the old
+    # one's: without the pid the window would read 300 % of a core.
+    rows: list[dict[str, Any]] = [
+        {"t": 0.0, "pid": 100, "child_cpu_s": 1.0},
+        {"t": 1.0, "pid": 100, "child_cpu_s": 1.5},
+        {"t": 2.0, "pid": 200, "child_cpu_s": 4.5},  # another child: no value
+        {"t": 3.0, "pid": 200, "child_cpu_s": 5.5},
+    ]
+    child, _ = cpu_windows(rows)
+    assert child == pytest.approx([50.0, 100.0])
+    # Rows from before the pid was recorded are read as before.
+    old = [{k: v for k, v in r.items() if k != "pid"} for r in rows]
+    assert cpu_windows(old)[0] == pytest.approx([50.0, 300.0, 100.0])
+
+
 def test_cpu_use_in_the_summary() -> None:
     data = results(host={"cpu_count": 8})
     data["memory"]["timeline"] = [

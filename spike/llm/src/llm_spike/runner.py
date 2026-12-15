@@ -228,6 +228,7 @@ class Sampler(threading.Thread):
         row: dict[str, Any] = {"t": round(time.monotonic() - self._t0, 3), "phase": self.phase}
         pid = self.pid
         if pid is not None:
+            row["pid"] = pid  # which child the row's figures are for (CPU windows)
             row.update(sysmem.process_memory(pid))
         row.update(sysmem.cpu_reading(pid))
         row.update(sysmem.sample_reading())

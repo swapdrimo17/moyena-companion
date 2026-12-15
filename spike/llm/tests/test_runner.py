@@ -963,8 +963,11 @@ def test_cpu_is_sampled_and_summarised(tmp_path: Path) -> None:
     assert cpu["cpu_count"] == os.cpu_count()
     assert all("child_cpu_pct" in t and "child_cpu_s" in t for t in data["turns"])
     assert "## 7a. CPU" in (run_dir / "summary.md").read_text()
+    rows = data["memory"]["timeline"]
+    # Every row with the child's figures says which child they are for.
+    assert all(isinstance(r["pid"], int) for r in rows if "child_cpu_s" in r or "rss_mb" in r)
+    assert any("pid" in r for r in rows)
     if sys.platform == "linux":  # live /proc readings
-        rows = data["memory"]["timeline"]
         assert any("child_cpu_s" in r for r in rows)
         assert all("cpu_busy_ticks" in r for r in rows)
         assert all(isinstance(t["child_cpu_pct"], float) for t in data["turns"])
