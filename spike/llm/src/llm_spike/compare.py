@@ -295,6 +295,7 @@ def _prefix(run: Run) -> dict[str, Any]:
         "prefix_snapshot_mb": round(total / 1e6, 1) if total is not None else None,
         "prefix_failures": _number(_get(block, "failures")),
         "prefix_verify_failures": _number(_get(block, "verify", "failures")),
+        "prefix_verify_not_run": _number(_get(block, "verify", "not_run")),
         # Information only (JSON): one-pass evaluation against the split reference.
         "prefix_verify_split_drift_max": _number(
             _get(block, "verify", "split_drift_logits_max_abs_diff")
@@ -414,9 +415,15 @@ def _notes(run: Run, metrics: dict[str, Any]) -> list[str]:
         notes.append("interrupted")
     if s.get("aborted"):
         notes.append(f"aborted: {s['aborted']}")
+    if (_int(_setting(run, "prefix_cache_verify")) or 0) > 0:
+        # Each verified turn also runs the request several more times between turns.
+        notes.append("verify run, timings not comparable")
     verify_failed = int(metrics.get("prefix_verify_failures") or 0)
     if verify_failed:
         notes.append(f"**prefix cache verify failed on {verify_failed} turn(s)**")
+    verify_not_run = int(metrics.get("prefix_verify_not_run") or 0)
+    if verify_not_run:
+        notes.append(f"**prefix cache verify not run on {verify_not_run} turn(s)**")
     cache = _get(s, "prefix_cache")
     if _get(cache, "enabled") is False and _get(cache, "mode") == "state":
         notes.append(f"prefix cache disabled: {_get(cache, 'disabled_reason')}")
@@ -714,7 +721,9 @@ def render_markdown(comparison: dict[str, Any]) -> str:
         "prefix boundary, which must match exactly) is flagged in Notes. How far a one-pass "
         "evaluation of the whole prompt drifts from that split is not a failure (different "
         "micro-batches run different kernels); it is in the JSON only "
-        "(`prefix_verify_split_drift_max`).",
+        "(`prefix_verify_split_drift_max`). A run with `--prefix-cache-verify` is noted "
+        '"verify run, timings not comparable" (the checks run between its turns), and '
+        "verify runs that could not run (timeout, crash, no snapshot) are flagged.",
         f"- Quality: `{QUALITY_MODE}:all` in the raw-vs-displayed block (raw and displayed "
         "format-valid rate, fallback rate, reasoning-leak turns).",
     ]

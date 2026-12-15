@@ -238,6 +238,27 @@ def test_verify_catches_a_leaking_context(tmp_path: Path) -> None:
     assert "verify failed on 2 turn(s)" in data["_summary_md"]
     row = compare([load_run(Path(data["_folder"]))])["runs"][0]
     assert "**prefix cache verify failed on 2 turn(s)**" in row["notes"]
+    assert "verify run, timings not comparable" in row["notes"]
+
+
+def test_compare_notes_verify_runs_and_verify_not_run(tmp_path: Path) -> None:
+    folders = []
+    for name, verify in (("timed", 0), ("verify", 3)):
+        turns = [_turn("hit"), _turn("hit")]
+        if verify:
+            turns[0]["prefix_verify"] = {"ran": True, "ok": True, "reference": "split"}
+            turns[1]["prefix_verify"] = {"ran": False, "error": "timeout"}
+        folder = tmp_path / name
+        folder.mkdir()
+        results = _results(turns, prefix_cache="state", prefix_cache_verify=verify)
+        (folder / "results.json").write_text(json.dumps(results))
+        folders.append(folder)
+    timed, verified = compare([load_run(f) for f in folders])["runs"]
+    assert not any("verify" in note for note in timed["notes"])
+    assert "verify run, timings not comparable" in verified["notes"]
+    assert "**prefix cache verify not run on 1 turn(s)**" in verified["notes"]
+    assert verified["metrics"]["prefix_verify_not_run"] == 1
+    assert timed["metrics"]["prefix_verify_not_run"] == 0
 
 
 # --- summary and compare from recorded turns ------------------------------------------

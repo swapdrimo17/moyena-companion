@@ -863,13 +863,28 @@ per turn; in the summary's `prefix_cache.verify` block (`split_drift_turns`,
 records `prefix_verify`; a failure is listed in the summary and flagged by
 `llm-spike-compare`.
 
+Keep verification out of the timed runs: a verified turn runs the request several
+more times between turns, which loads the machine (CPU, heat, memory) and so changes
+the figures of the turns around it. Do one timed run with the cache and the same
+settings as the run without it, and a separate verify run (here the first 60 turns):
+
 ```bash
+# Timed: no verify (the warm-up at load is on by default).
 uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label cpu-t4-prefix \
     --camera off --gpu-layers 0 --threads 4 --threads-batch 4 \
-    --prefix-cache state --prefix-cache-verify 8
+    --prefix-cache state
+# Correctness only: not for timings.
+uv run --extra llama llm-spike-run --model qwen3.5-0.8b-q4km --label cpu-t4-prefix-verify \
+    --camera off --gpu-layers 0 --threads 4 --threads-batch 4 \
+    --prefix-cache state --prefix-cache-verify 60
 R=~/Library/Application\ Support/Moyena/llm-spike-results
 uv run llm-spike-compare "$R"/RUN-CPU4-OFF "$R"/RUN-CPU4-PREFIX --out ~/Desktop/prefix.md
 ```
+
+`llm-spike-compare` notes a run with `--prefix-cache-verify` as "verify run, timings
+not comparable", flags verify failures, and flags turns whose verify could not run
+(`not_run`: a timeout, a crash, or no snapshot for the prompt), since those were not
+checked.
 
 Each turn records `prefix_cache`: `outcome` (`hit`, `miss_first`, `mismatch`,
 `restore_failed` or `off`), `prefix_tokens`, `prompt_tokens`, `suffix_tokens` and
