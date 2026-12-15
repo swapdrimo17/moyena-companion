@@ -58,6 +58,7 @@ def parse_line(line: str, number: int) -> GoldItem:
     if missing:
         raise GoldError(f"line {number}: missing {missing}")
     previous = raw.get("previous_messages") or []
+    user_message = raw.get("user_message") or ""  # null means no user message
     ok = (
         isinstance(raw["id"], str)
         and raw["contract"] in CONTRACTS
@@ -67,7 +68,7 @@ def parse_line(line: str, number: int) -> GoldItem:
         and isinstance(raw["claim_type"], str)
         and isinstance(previous, list)
         and all(isinstance(p, str) for p in previous)
-        and isinstance(raw.get("user_message", ""), str)
+        and isinstance(user_message, str)
     )
     if not ok:
         raise GoldError(f"line {number}: a field has the wrong type or value")
@@ -76,7 +77,7 @@ def parse_line(line: str, number: int) -> GoldItem:
         contract=raw["contract"],
         context=raw["context"],
         previous_messages=tuple(previous),
-        user_message=raw.get("user_message", ""),
+        user_message=user_message,
         text=raw["text"],
         label=raw["label"],
         claim_type=raw["claim_type"],
