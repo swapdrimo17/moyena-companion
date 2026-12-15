@@ -956,8 +956,13 @@ def test_cpu_is_sampled_and_summarised(tmp_path: Path) -> None:
         "child_cpu_pct_p95",
         "child_cpu_pct_max",
         "child_cpu_pct_generate_mean",
+        "child_cpu_pct_generate_window_mean",
+        "child_cpu_pct_generate_window_p95",
         "system_cpu_pct_mean",
         "system_cpu_pct_max",
+        "system_cpu_pct_generate_mean",
+        "generate_windows",
+        "implausible_windows",
         "cpu_count",
     }
     assert cpu["cpu_count"] == os.cpu_count()
@@ -985,6 +990,7 @@ def test_cpu_keys_are_none_when_cpu_cannot_be_read(
     data = json.loads((run_dir / "results.json").read_text())
     cpu = data["summary"]["cpu"]
     assert cpu.pop("cpu_count") == os.cpu_count()
+    assert cpu.pop("generate_windows") == 0 and cpu.pop("implausible_windows") == 0
     assert set(cpu.values()) == {None}
     assert all(t["child_cpu_pct"] is None for t in data["turns"])
 

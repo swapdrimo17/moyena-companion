@@ -448,10 +448,16 @@ CPU_KEYS = {
     "child_cpu_pct_p95",
     "child_cpu_pct_max",
     "child_cpu_pct_generate_mean",
+    "child_cpu_pct_generate_window_mean",
+    "child_cpu_pct_generate_window_p95",
     "system_cpu_pct_mean",
     "system_cpu_pct_max",
+    "system_cpu_pct_generate_mean",
+    "generate_windows",
+    "implausible_windows",
     "cpu_count",
 }
+COUNT_KEYS = {"generate_windows": 0, "implausible_windows": 0}
 
 
 def test_cpu_windows_are_about_one_second() -> None:
@@ -546,16 +552,106 @@ def test_cpu_use_in_the_summary() -> None:
     assert c["child_cpu_pct_p95"] == 300.0
     assert c["system_cpu_pct_mean"] == 37.5 and c["system_cpu_pct_max"] == 50.0
     assert c["child_cpu_pct_generate_mean"] == 193.3  # 8 turns at 100, 7 at 300
+    # Generating: only the window from t=3 to t=4 (the load-to-generate one is left out).
+    assert c["child_cpu_pct_generate_window_mean"] == 100.0
+    assert c["child_cpu_pct_generate_window_p95"] == 100.0
+    assert c["system_cpu_pct_generate_mean"] == 25.0
+    assert c["generate_windows"] == 1 and c["implausible_windows"] == 0
     assert c["cpu_count"] == 8
     md = render_markdown([s])
-    assert "## 7a. CPU" in md
-    assert "| 200 / 300 / 300 |" in md and "| 37.5 / 50 | 8 |" in md
+    assert "## 7a. CPU" in md and "Child % whole run mean / p95 / max" in md
+    assert "| 100 / 100 (1) | 25 | 193 | 200 / 300 / 300 | 37.5 / 50 | 8 | 0 |" in md
 
 
 def test_cpu_use_is_none_when_unavailable() -> None:
     s = summarise(results())
-    assert s["cpu"] == dict.fromkeys(CPU_KEYS)
+    assert s["cpu"] == {**dict.fromkeys(CPU_KEYS), **COUNT_KEYS}
     assert "## 7a. CPU" in render_markdown([s])
+
+
+def generate_run_rows(scoring_gap_s: float) -> list[dict[str, Any]]:
+    """Two turns at 200 % of a core (5 Hz, 2 s each) with a scoring gap between them in
+    which the child idles, then an unload wait: the same generation, any run length."""
+    rows: list[dict[str, Any]] = []
+    t, cpu, ticks = 0.0, 0.0, 0
+    for phase, seconds, rate, busy in (
+        ("load", 1.0, 1.0, 0.5),
+        ("generate", 2.0, 2.0, 0.25),
+        ("between_turns", scoring_gap_s, 0.0, 0.1),
+        ("generate", 2.0, 2.0, 0.25),
+        ("unload", scoring_gap_s, 0.0, 0.1),
+    ):
+        for _ in range(round(seconds / 0.2)):
+            rows.append(
+                {
+                    "t": round(t, 3),
+                    "phase": phase,
+                    "pid": 7,
+                    "child_cpu_s": round(cpu, 4),
+                    "cpu_busy_ticks": round(ticks * busy),
+                    "cpu_total_ticks": ticks,
+                }
+            )
+            t += 0.2
+            cpu += 0.2 * rate
+            ticks += 80
+    return rows
+
+
+def test_generate_phase_cpu_does_not_depend_on_run_length() -> None:
+    short = results(host={"cpu_count": 8})
+    short["memory"]["timeline"] = generate_run_rows(scoring_gap_s=1.0)
+    long = results(host={"cpu_count": 8})
+    long["memory"]["timeline"] = generate_run_rows(scoring_gap_s=20.0)
+    a, b = summarise(short)["cpu"], summarise(long)["cpu"]
+    # Whole run: the idle gaps pull the mean down, more so in the longer run.
+    assert a["child_cpu_pct_mean"] > b["child_cpu_pct_mean"]
+    # Generating: the same 200 % in both, from windows wholly inside a turn.
+    for c in (a, b):
+        assert c["child_cpu_pct_generate_window_mean"] == pytest.approx(200.0)
+        assert c["child_cpu_pct_generate_window_p95"] == pytest.approx(200.0)
+        assert c["generate_windows"] == 2
+
+
+def test_generate_windows_never_span_two_children() -> None:
+    from llm_spike.summary import cpu_windows  # noqa: PLC0415
+
+    rows: list[dict[str, Any]] = [
+        {"t": 0.0, "phase": "generate", "pid": 1, "child_cpu_s": 1.0},
+        {"t": 1.0, "phase": "generate", "pid": 1, "child_cpu_s": 2.0},
+        {"t": 2.0, "phase": "generate", "pid": 2, "child_cpu_s": 9.0},
+        {"t": 3.0, "phase": "generate", "pid": 2, "child_cpu_s": 10.0},
+        {"t": 4.0, "phase": "between_turns", "pid": 2, "child_cpu_s": 10.0},
+        {"t": 5.0, "phase": "generate", "pid": 2, "child_cpu_s": 11.0},
+    ]
+    child, _ = cpu_windows(rows, phase="generate")
+    assert child == pytest.approx([100.0, 100.0])
+
+
+def test_implausible_child_cpu_is_dropped_and_counted() -> None:
+    from llm_spike.summary import child_cpu_pct_limit  # noqa: PLC0415
+
+    assert child_cpu_pct_limit(8) == pytest.approx(880.0)
+    assert child_cpu_pct_limit(None) is None
+    data = results(host={"cpu_count": 2})  # at most 220 % of a core
+    data["memory"]["timeline"] = [
+        {"t": 0.0, "phase": "generate", "pid": 5, "child_cpu_s": 0.0},
+        {"t": 1.0, "phase": "generate", "pid": 5, "child_cpu_s": 1.5},  # 150 %
+        {"t": 2.0, "phase": "generate", "pid": 5, "child_cpu_s": 6.5},  # 500 %: impossible
+        {"t": 3.0, "phase": "generate", "pid": 5, "child_cpu_s": 8.5},  # 200 %
+    ]
+    for i, t in enumerate(data["turns"]):
+        t["child_cpu_pct"] = 900.0 if i == 0 else 100.0
+    c = summarise(data)["cpu"]
+    assert c["child_cpu_pct_max"] == 200.0 and c["child_cpu_pct_mean"] == 175.0
+    assert c["child_cpu_pct_generate_window_mean"] == 175.0
+    assert c["child_cpu_pct_generate_mean"] == 100.0
+    # One whole-run window, the same generate window, and one turn.
+    assert c["implausible_windows"] == 3
+    # Without a CPU count nothing can be judged, so nothing is dropped.
+    data["host"] = {}
+    c = summarise(data)["cpu"]
+    assert c["child_cpu_pct_max"] == 500.0 and c["implausible_windows"] == 0
 
 
 # --- recovery after unload -----------------------------------------------------------

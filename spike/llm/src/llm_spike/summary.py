@@ -18,6 +18,7 @@ import math
 import statistics
 import sys
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -525,56 +526,84 @@ def model_memory(results: dict[str, Any]) -> dict[str, Any]:
 
 
 CPU_WINDOW_S = 1.0  # CPU use is measured over windows of about this long
+GENERATE_PHASE = "generate"  # the sampler's phase while a scored turn generates
+# A child CPU % above 100 x CPU count x this factor cannot be real (a counter read from
+# the wrong process, a clock jump): such a value is dropped and counted.
+IMPLAUSIBLE_CPU_FACTOR = 1.1
 CPU_KEYS = (
     "child_cpu_pct_mean",
     "child_cpu_pct_p95",
     "child_cpu_pct_max",
     "child_cpu_pct_generate_mean",
+    "child_cpu_pct_generate_window_mean",
+    "child_cpu_pct_generate_window_p95",
     "system_cpu_pct_mean",
     "system_cpu_pct_max",
+    "system_cpu_pct_generate_mean",
+    "generate_windows",
+    "implausible_windows",
     "cpu_count",
 )
 
 
+def _windows(
+    rows: list[dict[str, Any]],
+    window_s: float,
+    phase: str | None,
+    *,
+    has: Callable[[dict[str, Any]], bool],
+    same: Callable[[dict[str, Any], dict[str, Any]], bool],
+    measure: Callable[[dict[str, Any], dict[str, Any]], float | None],
+) -> list[float]:
+    """`measure(start, end)` over consecutive windows of at least `window_s` seconds. A
+    row without the reading (`has`), in another phase (with `phase`), or not `same` as
+    the window's first row starts over."""
+    out: list[float] = []
+    start: dict[str, Any] | None = None
+    for row in rows:
+        t = row.get("t")
+        if not _is_num(t):
+            continue
+        if (phase is not None and row.get("phase") != phase) or not has(row):
+            start = None
+        elif start is None or not same(start, row):
+            start = row
+        elif t - start["t"] >= window_s:
+            value = measure(start, row)
+            if value is not None:
+                out.append(value)
+            start = row
+    return out
+
+
 def cpu_windows(
-    rows: list[dict[str, Any]], window_s: float = CPU_WINDOW_S
+    rows: list[dict[str, Any]], window_s: float = CPU_WINDOW_S, *, phase: str | None = None
 ) -> tuple[list[float], list[float]]:
     """Child CPU % of one core and system CPU busy % over consecutive windows of at least
     `window_s` seconds of the sampler's timeline. A row without the child's CPU time (no
     child, or it exited) ends the child's window, and so does a row for another child
     (its `pid` differs; rows from before the pid was recorded have none); counters that
-    go backwards (another child, a wrapped counter) give no value."""
-    child: list[float] = []
-    system: list[float] = []
-    c_start: dict[str, Any] | None = None
-    s_start: dict[str, Any] | None = None
-    for row in rows:
-        t = row.get("t")
-        if not _is_num(t):
-            continue
-        if _is_num(row.get("child_cpu_s")):
-            if c_start is None or c_start.get("pid") != row.get("pid"):
-                c_start = row
-            elif t - c_start["t"] >= window_s:
-                pct = cpu_pct(row["child_cpu_s"] - c_start["child_cpu_s"], t - c_start["t"])
-                if pct is not None:
-                    child.append(pct)
-                c_start = row
-        else:
-            c_start = None
-        if _is_num(row.get("cpu_busy_ticks")) and _is_num(row.get("cpu_total_ticks")):
-            if s_start is None:
-                s_start = row
-            elif t - s_start["t"] >= window_s:
-                pct = busy_pct(
-                    row["cpu_busy_ticks"] - s_start["cpu_busy_ticks"],
-                    row["cpu_total_ticks"] - s_start["cpu_total_ticks"],
-                )
-                if pct is not None:
-                    system.append(pct)
-                s_start = row
-        else:
-            s_start = None
+    go backwards (another child, a wrapped counter) give no value. With `phase`, only
+    windows whose rows are all in that phase count: a row in any other phase ends both
+    windows."""
+    child = _windows(
+        rows,
+        window_s,
+        phase,
+        has=lambda r: _is_num(r.get("child_cpu_s")),
+        same=lambda a, b: a.get("pid") == b.get("pid"),
+        measure=lambda a, b: cpu_pct(b["child_cpu_s"] - a["child_cpu_s"], b["t"] - a["t"]),
+    )
+    system = _windows(
+        rows,
+        window_s,
+        phase,
+        has=lambda r: _is_num(r.get("cpu_busy_ticks")) and _is_num(r.get("cpu_total_ticks")),
+        same=lambda a, b: True,
+        measure=lambda a, b: busy_pct(
+            b["cpu_busy_ticks"] - a["cpu_busy_ticks"], b["cpu_total_ticks"] - a["cpu_total_ticks"]
+        ),
+    )
     return child, system
 
 
@@ -582,23 +611,60 @@ def _mean(values: list[float]) -> float | None:
     return round(statistics.fmean(values), 1) if values else None
 
 
+def child_cpu_pct_limit(cpu_count: Any) -> float | None:
+    """The highest plausible child CPU % (of one core) on `cpu_count` CPUs; None when the
+    count is unknown (nothing is dropped then)."""
+    if not _is_num(cpu_count) or cpu_count <= 0:
+        return None
+    return 100.0 * cpu_count * IMPLAUSIBLE_CPU_FACTOR
+
+
+def _plausible(values: list[float], limit: float | None) -> tuple[list[float], int]:
+    """The values at or under `limit`, and how many were dropped."""
+    if limit is None:
+        return values, 0
+    kept = [v for v in values if v <= limit]
+    return kept, len(values) - len(kept)
+
+
 def cpu_use(results: dict[str, Any]) -> dict[str, Any]:
-    """CPU use from the load on (the samples before the load are left out): the child's
-    CPU % of one core over ~1 s windows (mean, p95, max), its mean over the turns (CPU
-    time / wall time of each turn), the system's busy % over all CPUs (mean, max), and
-    the CPU count. None where it could not be read."""
+    """CPU use from the load on (the samples before the load are left out).
+
+    - whole run: the child's CPU % of one core over ~1 s windows (mean, p95, max) and the
+      system's busy % over all CPUs (mean, max). These windows include the load, the
+      scoring between turns, the trials, the unload wait and the settle period, so they
+      depend on how long each of those took.
+    - generate phase: the same windows, counting only those whose rows are all in the
+      `generate` phase (one child): the child's mean and p95, the system's mean, and the
+      number of child windows. Comparable between runs of different lengths.
+    - per turn: the child's mean over the turns (CPU time / wall time of each turn).
+
+    Child values above 100 x CPU count x IMPLAUSIBLE_CPU_FACTOR are dropped and counted in
+    `implausible_windows` (whole-run windows, generate windows and per-turn figures, each
+    counted where it was dropped). None where it could not be read."""
     timeline = results.get("memory", {}).get("timeline", [])
     rows = [r for r in timeline if r.get("phase") != "idle_before_load"]
+    cpu_count = results.get("host", {}).get("cpu_count")
+    limit = child_cpu_pct_limit(cpu_count)
     child, system = cpu_windows(rows)
+    child, dropped = _plausible(child, limit)
+    gen_child, gen_system = cpu_windows(rows, phase=GENERATE_PHASE)
+    gen_child, gen_dropped = _plausible(gen_child, limit)
     per_turn = _num([t.get("child_cpu_pct") for t in results.get("turns", [])])
+    per_turn, turn_dropped = _plausible(per_turn, limit)
     return {
         "child_cpu_pct_mean": _mean(child),
         "child_cpu_pct_p95": percentile(child, 95),
         "child_cpu_pct_max": max(child) if child else None,
         "child_cpu_pct_generate_mean": _mean(per_turn),
+        "child_cpu_pct_generate_window_mean": _mean(gen_child),
+        "child_cpu_pct_generate_window_p95": percentile(gen_child, 95),
         "system_cpu_pct_mean": _mean(system),
         "system_cpu_pct_max": max(system) if system else None,
-        "cpu_count": results.get("host", {}).get("cpu_count"),
+        "system_cpu_pct_generate_mean": _mean(gen_system),
+        "generate_windows": len(gen_child),
+        "implausible_windows": dropped + gen_dropped + turn_dropped,
+        "cpu_count": cpu_count,
     }
 
 
@@ -1330,13 +1396,20 @@ def _cpu_md(full: list[dict[str, Any]]) -> list[str]:
     lines = [
         "## 7a. CPU",
         "",
-        "Child CPU as a percentage of one core (100 = one core busy; up to 100 x CPU count), "
-        "over ~1 s windows from the load on, and per turn (CPU time / wall time of the turn, "
-        "mean over the turns). System busy % is over all CPUs together (0-100).",
+        "Child CPU as a percentage of one core (100 = one core busy; up to 100 x CPU count). "
+        "**Generating**: over ~1 s windows that lie wholly in the generate phase of one child "
+        "(n = how many); comparable between runs. **Whole run**: over ~1 s windows from the "
+        "load on, including the load, scoring between turns, trials, unload wait and settle, "
+        "so it depends on how long each took. **Per turn**: CPU time / wall time of each "
+        "turn, mean over the turns. System busy % is over all CPUs together (0-100). Child "
+        f"values above 100 x CPU count x {IMPLAUSIBLE_CPU_FACTOR:g} are dropped as "
+        "implausible.",
         "",
-        "| Run | Backend | Threads / batch | Child % mean / p95 / max | Child % per turn "
-        "| System busy % mean / max | CPUs |",
-        "|---|---|---|---|---|---|---|",
+        "| Run | Backend | Threads / batch | Child % generating mean / p95 (n) "
+        "| System busy % generating mean | Child % per turn "
+        "| Child % whole run mean / p95 / max | System busy % whole run mean / max | CPUs "
+        "| Implausible dropped |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for s in full:
         c = s.get("cpu") or {}
@@ -1346,10 +1419,15 @@ def _cpu_md(full: list[dict[str, Any]]) -> list[str]:
         )
         lines.append(
             f"| {_title(s)} | {st.get('backend') or '-'} | {threads} "
+            f"| {_fmt(c.get('child_cpu_pct_generate_window_mean'))} / "
+            f"{_fmt(c.get('child_cpu_pct_generate_window_p95'))} "
+            f"({_fmt(c.get('generate_windows'))}) "
+            f"| {_fmt(c.get('system_cpu_pct_generate_mean'))} "
+            f"| {_fmt(c.get('child_cpu_pct_generate_mean'))} "
             f"| {_fmt(c.get('child_cpu_pct_mean'))} / {_fmt(c.get('child_cpu_pct_p95'))} / "
-            f"{_fmt(c.get('child_cpu_pct_max'))} | {_fmt(c.get('child_cpu_pct_generate_mean'))} "
+            f"{_fmt(c.get('child_cpu_pct_max'))} "
             f"| {_fmt(c.get('system_cpu_pct_mean'))} / {_fmt(c.get('system_cpu_pct_max'))} "
-            f"| {_fmt(c.get('cpu_count'))} |"
+            f"| {_fmt(c.get('cpu_count'))} | {_fmt(c.get('implausible_windows'))} |"
         )
     return [*lines, ""]
 
