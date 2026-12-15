@@ -142,8 +142,9 @@ def run_settings(run: Run) -> dict[str, Any]:
     return {
         "backend": backend,
         "n_gpu_layers": layers,
-        "n_threads": _int(_setting(run, "n_threads")),
-        "n_threads_batch": _int(_setting(run, "n_threads_batch")),
+        # What llama.cpp reported using, else the run's --threads / --threads-batch.
+        "n_threads": _int(_setting(run, "n_threads", "threads")),
+        "n_threads_batch": _int(_setting(run, "n_threads_batch", "threads_batch")),
     }
 
 
@@ -204,12 +205,10 @@ def _ui_tick_max(summary: dict[str, Any]) -> float | None:
 
 
 def _swap_growth(memory: Any) -> float | None:
-    """Peak swap used during the run minus the pre-load figure; else the end-of-run change."""
-    peak = _number(_get(memory, "swap_used_max_mb"))
-    base = _number(_get(memory, "baseline_swap_used_mb"))
-    if peak is not None and base is not None:
-        return round(peak - base, 1)
-    return _number(_get(memory, "run_delta_swap_used_mb"))
+    """The summary's peak swap used during the run minus the pre-load figure; None when
+    the summary has no such figure (the end-of-run change is a different measure: swap
+    grown and given back during the run would not show)."""
+    return _number(_get(memory, "swap_used_max_increase_mb"))
 
 
 def _quality(summary: dict[str, Any]) -> dict[str, Any]:
@@ -574,7 +573,8 @@ def render_markdown(comparison: dict[str, Any]) -> str:
         "turn). Total latency: whole-reply time of every scored warm turn.",
         "- Memory: the summary's peak child footprint, peak wired increase over the pre-load "
         "baseline, lowest free %, seconds at warn and critical pressure; swap growth is the "
-        "peak swap used minus the pre-load figure.",
+        "peak swap used minus the pre-load figure (`memory.swap_used_max_increase_mb`; "
+        f"{DASH} when the summary lacks it).",
         "- CPU and recovery after unload: the summary's `cpu` and `recovery` blocks.",
         "- UI tick: the budget row (generate phase, tick included). Cancel: stop-flag "
         "latency, worst trial.",

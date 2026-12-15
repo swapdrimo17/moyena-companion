@@ -53,6 +53,7 @@ def full_summary(**overrides: Any) -> dict[str, Any]:
             "seconds_at_critical": 0.0,
             "swap_used_max_mb": 6250.0,
             "baseline_swap_used_mb": 6000.0,
+            "swap_used_max_increase_mb": 250.0,
         },
         "cpu": {
             "child_cpu_pct_mean": 85.0,
@@ -159,13 +160,15 @@ def test_missing_fields_print_a_dash(tmp_path: Path) -> None:
 
 def test_partial_cpu_and_recovery_blocks(tmp_path: Path) -> None:
     summary = full_summary(cpu={"child_cpu_pct_mean": 50.0}, recovery={"stages": {}})
-    del summary["memory"]["swap_used_max_mb"]
+    del summary["memory"]["swap_used_max_increase_mb"]
     summary["memory"]["run_delta_swap_used_mb"] = 30.0
     out = compare([load_run(write_run(tmp_path, "r", summary))])
     m = out["runs"][0]["metrics"]
     assert m["child_cpu_pct_mean"] == 50.0 and m["child_cpu_pct_max"] is None
     assert m["recover_s"] is None
-    assert m["swap_growth_mb"] == 30.0  # no peak: the end-of-run change
+    # Only the summary's peak increase counts: not peak minus baseline worked out here,
+    # and not the end-of-run change.
+    assert m["swap_growth_mb"] is None
     md = render_markdown(out)
     assert f"| 50 / {DASH} / {DASH} |" in md
 
@@ -179,6 +182,26 @@ def test_backend_from_gpu_layers_when_not_recorded(tmp_path: Path) -> None:
     # Offloaded layers alone don't say which GPU backend ran.
     folder = write_run(tmp_path, "r2", summary, settings={"gpu_layers": -1})
     assert compare([load_run(folder)])["runs"][0]["settings"]["backend"] is None
+
+
+def test_threads_from_the_settings_when_llama_cpp_did_not_report_them(tmp_path: Path) -> None:
+    summary = full_summary(
+        settings={"backend": "cpu", "n_gpu_layers": 0, "threads": 4, "threads_batch": 8},
+        runtime={},
+    )
+    row = compare([load_run(write_run(tmp_path, "r", summary))])["runs"][0]
+    assert row["settings"]["n_threads"] == 4 and row["settings"]["n_threads_batch"] == 8
+    assert row["label"] == "CPU 4 threads (batch 8), camera off"
+    # Raw results only (no summary): the runner's settings keys.
+    folder = write_run(
+        tmp_path, "raw", None, settings={"gpu_layers": 0, "threads": 2}, model={"id": "m"}
+    )
+    raw = compare([load_run(folder)])["runs"][0]
+    assert raw["settings"]["n_threads"] == 2 and raw["settings"]["n_threads_batch"] is None
+    # What llama.cpp reported wins over the request.
+    summary["runtime"] = {"n_threads": 6}
+    row = compare([load_run(write_run(tmp_path, "r2", summary))])["runs"][0]
+    assert row["settings"]["n_threads"] == 6 and row["settings"]["n_threads_batch"] == 8
 
 
 def test_quality_difference_is_flagged(tmp_path: Path) -> None:
