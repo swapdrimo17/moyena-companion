@@ -1,6 +1,7 @@
 """Compare benchmark runs side by side: one row per run, labelled by backend, threads and camera.
 
-    uv run llm-spike-compare RUN_A RUN_B [...] --out ~/Desktop/llm-compare.md
+    uv run llm-spike-compare RUN_A RUN_B [...] --out ~/Desktop/llm-compare.md \
+        [--perception FILE.csv ...] [--app FILE.csv ...]
 
 Each RUN is a results folder written by llm-spike-run (or the results.json inside one).
 The numbers come from the summary stored in results.json; a results.json without one, or a
@@ -12,13 +13,22 @@ figures, the recovery after unload) are read defensively: missing means "—" in
 and null in the JSON. The first run is the quality reference: quality must not change with
 the backend, so any run whose displayed format rate or reasoning-leak counts differ from
 the first run's is flagged.
+
+Optional per-run CSV files of samples taken while the run went on: `--perception` (the
+app's camera pipeline: updates_per_s_all, updates_per_s_valid, inference_ms) and `--app`
+(the Moyena app: cpu_pct, animation_fps, frame_ms). Each option is repeatable. A plain
+FILE.csv goes to the runs in the order given (`-` skips a run); RUN=FILE.csv names the run
+by its results folder's name. Rates are summarised by minimum and median, costs by median
+and p95; a column the file lacks is missing, not zero.
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
+import statistics
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -311,10 +321,17 @@ def _notes(run: Run) -> list[str]:
     return notes
 
 
-def compare(runs: list[Run]) -> dict[str, Any]:
-    """The comparison as JSON-ready data: one entry per run, in the order given."""
+def compare(
+    runs: list[Run],
+    perception: list[Path | None] | None = None,
+    app: list[Path | None] | None = None,
+) -> dict[str, Any]:
+    """The comparison as JSON-ready data: one entry per run, in the order given.
+    `perception` and `app` hold one CSV path (or None) per run."""
+    perception = perception or [None] * len(runs)
+    app = app or [None] * len(runs)
     rows: list[dict[str, Any]] = []
-    for run in runs:
+    for run, perception_csv, app_csv in zip(runs, perception, app, strict=True):
         settings = run_settings(run)
         camera = run.summary.get("camera") or run.results.get("camera")
         rows.append(
@@ -329,6 +346,10 @@ def compare(runs: list[Run]) -> dict[str, Any]:
                 "settings": settings,
                 "summary_recomputed": run.recomputed,
                 "metrics": run_metrics(run),
+                "perception": (
+                    csv_stats(perception_csv, PERCEPTION_COLUMNS) if perception_csv else None
+                ),
+                "app": csv_stats(app_csv, APP_COLUMNS) if app_csv else None,
                 "notes": _notes(run),
             }
         )
@@ -337,6 +358,86 @@ def compare(runs: list[Run]) -> dict[str, Any]:
             quality_differences(rows[0]["metrics"], row["metrics"]) if row is not rows[0] else []
         )
     return {"reference_run": rows[0]["run"] if rows else None, "runs": rows}
+
+
+# --- perception and app samples (CSV) -----------------------------------------------
+
+# (column, kind): a "rate" (higher is better) is summarised by its minimum and median, a
+# "cost" (lower is better) by its median and p95.
+PERCEPTION_COLUMNS = (
+    ("updates_per_s_all", "rate"),
+    ("updates_per_s_valid", "rate"),
+    ("inference_ms", "cost"),
+)
+APP_COLUMNS = (("cpu_pct", "cost"), ("animation_fps", "rate"), ("frame_ms", "cost"))
+SKIP = "-"
+
+
+def _parse(cell: Any) -> float | None:
+    if not isinstance(cell, str):
+        return None
+    try:
+        number = float(cell.strip())
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _round(value: float | None) -> float | None:
+    return None if value is None else round(value, 2)
+
+
+def csv_stats(path: Path, columns: tuple[tuple[str, str], ...]) -> dict[str, Any]:
+    """Minimum and median of each rate column, median and p95 of each cost column.
+    Headers are matched without case or surrounding spaces; empty or non-numeric cells
+    are skipped."""
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        raise CompareError(f"{home_relative(path)}: cannot read: {exc}") from exc
+    values: dict[str, list[float]] = {name: [] for name, _ in columns}
+    for row in rows:
+        for key, cell in row.items():
+            name = key.strip().lower() if isinstance(key, str) else None
+            number = _parse(cell)
+            if name in values and number is not None:
+                values[name].append(number)
+    out: dict[str, Any] = {"file": path.name, "samples": len(rows)}
+    for name, kind in columns:
+        found = values[name]
+        middle = statistics.median(found) if found else None
+        if kind == "rate":
+            out[f"{name}_min"] = _round(min(found) if found else None)
+            out[f"{name}_median"] = _round(middle)
+        else:
+            out[f"{name}_median"] = _round(middle)
+            out[f"{name}_p95"] = _round(percentile(found, 95))
+    return out
+
+
+def assign_files(values: list[str], names: list[str], option: str) -> list[Path | None]:
+    """One file (or none) per run. RUN=FILE.csv names the run by its folder's name; a plain
+    FILE.csv goes to the next run in order, and `-` leaves that run without one."""
+    out: list[Path | None] = [None] * len(names)
+    position = 0
+    for value in values:
+        run, sep, rest = value.partition("=")
+        if sep and run in names:
+            index, path = names.index(run), Path(rest)
+        elif sep and not Path(value).exists():
+            raise CompareError(f"{option} {value}: no run folder named {run!r}")
+        else:
+            index, position = position, position + 1
+            if index >= len(names):
+                raise CompareError(f"{option}: more files than runs ({len(names)})")
+            if value == SKIP:
+                continue
+            path = Path(value)
+        if out[index] is not None:
+            raise CompareError(f"{option}: two files for run {names[index]}")
+        out[index] = path
+    return out
 
 
 # --- markdown ------------------------------------------------------------------------
@@ -392,13 +493,39 @@ COLUMNS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-def column_headers() -> list[str]:
-    return ["Run", "Model", "Folder", *(h for h, _ in COLUMNS), "Notes"]
+PERCEPTION_TABLE: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Camera updates/s all min / median", ("updates_per_s_all_min", "updates_per_s_all_median")),
+    (
+        "Camera updates/s valid min / median",
+        ("updates_per_s_valid_min", "updates_per_s_valid_median"),
+    ),
+    ("Inference ms median / p95", ("inference_ms_median", "inference_ms_p95")),
+)
+APP_TABLE: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("App CPU % median / p95", ("cpu_pct_median", "cpu_pct_p95")),
+    ("App fps min / median", ("animation_fps_min", "animation_fps_median")),
+    ("App frame ms median / p95", ("frame_ms_median", "frame_ms_p95")),
+)
+
+
+def _columns(comparison: dict[str, Any]) -> list[tuple[str, str, tuple[str, ...]]]:
+    """(block, header, keys) for every number column; the camera and app columns only
+    when some run has such a file."""
+    out = [("metrics", header, keys) for header, keys in COLUMNS]
+    for block, table in (("perception", PERCEPTION_TABLE), ("app", APP_TABLE)):
+        if any(row.get(block) for row in comparison["runs"]):
+            out += [(block, header, keys) for header, keys in table]
+    return out
+
+
+def column_headers(comparison: dict[str, Any]) -> list[str]:
+    return ["Run", "Model", "Folder", *(h for _, h, _ in _columns(comparison)), "Notes"]
 
 
 def render_markdown(comparison: dict[str, Any]) -> str:
     rows = comparison["runs"]
-    headers = column_headers()
+    columns = _columns(comparison)
+    headers = column_headers(comparison)
     lines = [
         "# Run comparison",
         "",
@@ -410,7 +537,6 @@ def render_markdown(comparison: dict[str, Any]) -> str:
         "|" + "---|" * len(headers),
     ]
     for row in rows:
-        m = row["metrics"]
         notes = list(row["notes"])
         if row["quality_differs_from_first"]:
             notes.insert(
@@ -421,7 +547,7 @@ def render_markdown(comparison: dict[str, Any]) -> str:
             row["label"],
             str(row["model"] or DASH),
             f"`{row['run']}`",
-            *(_cells(*(m.get(k) for k in keys)) for _, keys in COLUMNS),
+            *(_cells(*((row.get(block) or {}).get(k) for k in keys)) for block, _, keys in columns),
             "; ".join(notes) or DASH,
         ]
         lines.append("| " + " | ".join(_cell(c) for c in cells) + " |")
@@ -453,8 +579,15 @@ def render_markdown(comparison: dict[str, Any]) -> str:
         "latency, worst trial.",
         f"- Quality: `{QUALITY_MODE}:all` in the raw-vs-displayed block (raw and displayed "
         "format-valid rate, fallback rate, reasoning-leak turns).",
-        "",
     ]
+    lines += [
+        f"- {title} samples (`{row[block]['file']}`, {row[block]['samples']} rows): "
+        f"{row['label']} (`{row['run']}`)"
+        for block, title in (("perception", "Camera"), ("app", "App"))
+        for row in rows
+        if row.get(block)
+    ]
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -482,13 +615,32 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="FILE.md (writes FILE.md and FILE.json) or a folder (comparison.md and .json)",
     )
+    parser.add_argument(
+        "--perception",
+        action="append",
+        default=[],
+        metavar="[RUN=]FILE.csv",
+        help="camera samples (updates_per_s_all, updates_per_s_valid, inference_ms) for one "
+        "run; repeatable: plain files go to the runs in order ('-' skips a run), RUN=FILE "
+        "names the run's results folder",
+    )
+    parser.add_argument(
+        "--app",
+        action="append",
+        default=[],
+        metavar="[RUN=]FILE.csv",
+        help="Moyena app samples (cpu_pct, animation_fps, frame_ms); matched like --perception",
+    )
     args = parser.parse_args(argv)
     try:
         runs = [load_run(path) for path in args.runs]
+        names = [run.name for run in runs]
+        perception = assign_files(args.perception, names, "--perception")
+        app = assign_files(args.app, names, "--app")
+        comparison = compare(runs, perception, app)
     except CompareError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    comparison = compare(runs)
     md_path, json_path = output_paths(args.out)
     md_path.parent.mkdir(parents=True, exist_ok=True)
     md_path.write_text(render_markdown(comparison), encoding="utf-8")

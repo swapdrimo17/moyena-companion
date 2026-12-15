@@ -9,8 +9,13 @@ from typing import Any
 import pytest
 
 from llm_spike.compare import (
+    APP_COLUMNS,
     DASH,
+    PERCEPTION_COLUMNS,
+    CompareError,
+    assign_files,
     compare,
+    csv_stats,
     load_run,
     main,
     output_paths,
@@ -289,3 +294,95 @@ def test_unreadable_run_is_an_error(tmp_path: Path, capsys: pytest.CaptureFixtur
     (bad / "results.json").write_text("{not json", encoding="utf-8")
     assert main([str(bad), "--out", str(tmp_path / "c.md")]) == 2
     assert not (tmp_path / "c.md").exists()
+
+
+def write_csv(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_perception_csv_is_summarised(tmp_path: Path) -> None:
+    rows = "\n".join(f"{20 + i},{18 + i},{30 + i}" for i in range(20))
+    path = write_csv(
+        tmp_path / "cam.csv", f" Updates_per_s_all ,updates_per_s_valid,inference_ms\n{rows}\n"
+    )
+    stats = csv_stats(path, PERCEPTION_COLUMNS)
+    assert stats["samples"] == 20
+    assert stats["updates_per_s_all_min"] == 20.0
+    assert stats["updates_per_s_all_median"] == 29.5
+    assert stats["updates_per_s_valid_min"] == 18.0
+    assert stats["inference_ms_median"] == 39.5
+    assert stats["inference_ms_p95"] == 48.0  # nearest rank: the 19th of 20
+
+
+def test_app_csv_with_missing_columns_and_bad_cells(tmp_path: Path) -> None:
+    path = write_csv(tmp_path / "app.csv", "t,cpu_pct,note\n0,12.5,x\n1,,y\n2,n/a\n3,20,z,extra\n")
+    stats = csv_stats(path, APP_COLUMNS)
+    assert stats["samples"] == 4
+    assert stats["cpu_pct_median"] == 16.25 and stats["cpu_pct_p95"] == 20.0
+    assert stats["animation_fps_min"] is None and stats["frame_ms_p95"] is None
+
+
+def test_unreadable_csv_is_an_error(tmp_path: Path) -> None:
+    with pytest.raises(CompareError, match="cannot read"):
+        csv_stats(tmp_path / "missing.csv", APP_COLUMNS)
+
+
+def test_assign_files_by_order_and_by_name(tmp_path: Path) -> None:
+    names = ["run-a", "run-b", "run-c"]
+    assert assign_files(["x.csv", "-", "z.csv"], names, "--perception") == [
+        Path("x.csv"),
+        None,
+        Path("z.csv"),
+    ]
+    assert assign_files(["run-c=c.csv"], names, "--app") == [None, None, Path("c.csv")]
+    assert assign_files([], names, "--app") == [None, None, None]
+    with pytest.raises(CompareError, match="more files than runs"):
+        assign_files(["1", "2", "3", "4"], names, "--app")
+    with pytest.raises(CompareError, match="two files for run run-a"):
+        assign_files(["run-a=a.csv", "b.csv"], names, "--app")
+    with pytest.raises(CompareError, match="no run folder named 'run-x'"):
+        assign_files(["run-x=a.csv"], names, "--app")
+    # A file whose own name has "=" in it still goes by order.
+    odd = write_csv(tmp_path / "k=v.csv", "cpu_pct\n1\n")
+    assert assign_files([str(odd)], names, "--app")[0] == odd
+
+
+def test_samples_columns_in_the_table(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    a = write_run(tmp_path, "a", full_summary())
+    b = write_run(tmp_path, "b", full_summary(camera="on"))
+    cam = write_csv(tmp_path / "cam.csv", "updates_per_s_all,inference_ms\n24,30\n22,50\n")
+    app = write_csv(tmp_path / "app.csv", "cpu_pct,animation_fps\n15,60\n25,58\n")
+    out = tmp_path / "c.md"
+    code = main(
+        [
+            str(a),
+            str(b),
+            "--out",
+            str(out),
+            "--perception",
+            f"b={cam}",
+            "--app",
+            "-",
+            "--app",
+            str(app),
+        ]
+    )
+    assert code == 0
+    data = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
+    assert data["runs"][0]["perception"] is None and data["runs"][0]["app"] is None
+    assert data["runs"][1]["perception"]["updates_per_s_all_min"] == 22.0
+    assert data["runs"][1]["perception"]["updates_per_s_valid_min"] is None
+    assert data["runs"][1]["app"]["animation_fps_min"] == 58.0
+    md = out.read_text(encoding="utf-8")
+    assert "Camera updates/s all min / median" in md and "App fps min / median" in md
+    line_a = next(x for x in md.splitlines() if x.startswith("| ") and "`a`" in x)
+    line_b = next(x for x in md.splitlines() if x.startswith("| ") and "`b`" in x)
+    assert f"| {DASH} | {DASH} | {DASH} | {DASH} | {DASH} | {DASH} |" in line_a
+    assert f"| 22 / 23 | {DASH} | 40 / 50 | 20 / 25 | 58 / 59 | {DASH} |" in line_b
+    assert "Camera samples (`cam.csv`, 2 rows)" in md
+    # Without any sample file the table has no camera or app columns.
+    assert main([str(a), "--out", str(tmp_path / "plain.md")]) == 0
+    assert "Camera updates/s" not in (tmp_path / "plain.md").read_text(encoding="utf-8")
+    assert main([str(a), "--out", str(out), "--app", "nope=x.csv"]) == 2
+    assert "no run folder named 'nope'" in capsys.readouterr().err
