@@ -55,6 +55,7 @@ from enum import Enum
 from PySide6.QtCore import QObject
 
 from moyena.appearance.expressions import Expression
+from moyena.awareness.model import AppCategory
 from moyena.character.movement import Rect
 from moyena.character.state import CharacterModel
 from moyena.core.event_bus import EventBus
@@ -70,6 +71,7 @@ from moyena.dialogue.catalogue import (
     Durations,
     LineChooser,
     app_label,
+    category_for,
     elapsed_minutes,
     lead_in,
     leave_out_for,
@@ -260,11 +262,14 @@ class SpeechController(QObject):
         # may be named: a line that names none. A break mentioned recently
         # (or turned down): a line that suggests none.
         breaks = self._policy.break_mention_allowed(self._clock())
-        line = self.chooser.choose(
-            topic,
-            leave_out_for(topic, elapsed_known=elapsed is not None, app=app),
-            break_mentions=breaks,
-        )
+        leave_out = leave_out_for(topic, elapsed_known=elapsed is not None, app=app)
+        # Milestone 1.1: an app that may be named also says what kind of app
+        # it is, for the topics with lines for one kind (``category_for``).
+        category = self.app_category(rid, topic) if app else None
+        if category is None:
+            line = self.chooser.choose(topic, leave_out, break_mentions=breaks)
+        else:
+            line = self.chooser.choose(topic, leave_out, break_mentions=breaks, category=category)
         if line.break_themed and rid is not None:
             self._policy.note_break_mention(rid)
         text = render(line, self.durations(elapsed), app)
@@ -294,6 +299,16 @@ class SpeechController(QObject):
         if context is None:
             return ""
         return app_label(context.app, generic=context.generic_names)
+
+    def app_category(self, request_id: int | None, topic: Topic) -> AppCategory | None:
+        """The kind of app this request's line may lean on (None when it may
+        name no app, or the topic has no lines for kinds of app). A category
+        says what kind of app it is, never what the user does in it, and it
+        only ever picks a line: it is never shown or logged."""
+        if request_id is None:
+            return None
+        context = self._policy.speech_context(request_id)
+        return category_for(topic, context.app if context is not None else None)
 
     def _show(self, spoken: Spoken, timeout: float | None) -> None:
         self.spoken = spoken
