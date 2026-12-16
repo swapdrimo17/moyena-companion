@@ -311,9 +311,8 @@ def test_cpu_reading_leaves_out_what_it_cannot_read(monkeypatch: pytest.MonkeyPa
     assert sysmem.cpu_reading(7) == {}
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="live /proc readings")
 def test_cpu_is_read_here() -> None:
-    if sys.platform != "linux":
-        pytest.skip("live /proc readings")
     t0 = sysmem.process_cpu_seconds(os.getpid())
     sum(i * i for i in range(200_000))  # burn a little CPU
     t1 = sysmem.process_cpu_seconds(os.getpid())
