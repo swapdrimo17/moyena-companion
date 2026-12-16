@@ -859,6 +859,11 @@ class SpeechBubble(QWidget):
         self.lines = ()
         self._content = replace(self._content, lines=())
         self._hover = None
+        # The page's images (window size x pixel ratio squared, ~2 MB on a
+        # Retina screen): the next line almost always has another plan or
+        # tail, so they would be painted again anyway.
+        self._body_img = self._body_key = None
+        self._backdrop = self._backdrop_key = None
 
     # -- theme --------------------------------------------------------------------------
 

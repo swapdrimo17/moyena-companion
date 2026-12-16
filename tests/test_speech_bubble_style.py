@@ -756,6 +756,21 @@ def test_without_animation_it_hides_at_once(qt: QApplication) -> None:
     bubble.close()
 
 
+def test_a_hidden_bubble_keeps_no_page_images(qt: QApplication) -> None:
+    """The page images (about 2 MB on a Retina screen) go when the bubble
+    hides; the next line would almost always paint them again anyway."""
+    bubble = SpeechBubble(animate=False)
+    bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA])
+    render_bubble(bubble, 2.0)
+    assert bubble._body_img is not None and bubble._backdrop is not None
+    bubble.dismiss()
+    assert bubble._body_img is None and bubble._backdrop is None
+    bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA])
+    render_bubble(bubble, 2.0)
+    assert bubble._backdrop is not None
+    bubble.close()
+
+
 # -- the window's mask ----------------------------------------------------------------------
 
 
