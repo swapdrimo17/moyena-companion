@@ -61,10 +61,13 @@ def default_path() -> Path:
 
 
 def _time(value: object) -> float | None:
-    """A plausible wall-clock time, or None."""
+    """A plausible wall-clock time, or None (a huge integer included)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    t = float(value)
+    try:
+        t = float(value)
+    except (OverflowError, ValueError):
+        return None
     return t if math.isfinite(t) and t > 0 else None
 
 
