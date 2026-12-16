@@ -192,6 +192,33 @@ def test_a_lookalike_bundle_id_is_not_moyena() -> None:
     assert read_app(sensor) is not None
 
 
+@pytest.mark.parametrize(
+    "bundle_id",
+    [
+        "com.apple.loginwindow",
+        "COM.APPLE.LOGINWINDOW",
+        "com.apple.ScreenSaver.Engine",
+        "com.apple.ScreenSaver.Engine.legacyScreenSaver",
+        "com.apple.screensaver",
+    ],
+)
+def test_the_login_window_and_screen_saver_are_not_apps(bundle_id: str) -> None:
+    # They come to the front around a lock, sometimes a tick before the lock is
+    # seen: reported like Moyena itself, so no stint starts, ends or is named.
+    sensor, rt = make(FakeRuntime(bundle_id=bundle_id, name="loginwindow"))
+    sensor.set_settings(ON)
+    assert sensor.read(1.0, SWITCH) is None
+    assert sensor.read(2.0, POLL) is None
+    assert b"localizedName" not in rt.calls
+
+
+@pytest.mark.parametrize("bundle_id", ["com.apple.loginwindowhelper", "com.example.screensaver"])
+def test_lookalikes_of_the_login_window_are_apps(bundle_id: str) -> None:
+    sensor, _ = make(FakeRuntime(bundle_id=bundle_id))
+    sensor.set_settings(ON)
+    assert read_app(sensor) is not None
+
+
 @pytest.mark.parametrize("listed", [CANARY_ID, CANARY_ID.upper(), " Com.ZZCanary.App "])
 def test_private_app_is_private_and_its_name_is_never_read(listed: str) -> None:
     sensor, rt = make()
