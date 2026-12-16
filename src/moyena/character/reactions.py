@@ -97,9 +97,9 @@ __all__ = [
 
 class ReactionKind(Enum):
     WIND_UP = "wind_up"  # before a proactive bubble
-    HAPPY_HOP = "happy_hop"  # "Take a break"
-    NOD = "nod"  # "Still working", "Just browsing"
-    SETTLE = "settle"  # "Quiet time", "Skip", "Remind me later"
+    HAPPY_HOP = "happy_hop"  # "Take a break", "Just saying hi"
+    NOD = "nod"  # "Still working", "Just browsing", "Sure", "What do you know?"
+    SETTLE = "settle"  # "Quiet time", "Skip", "Remind me later", "Not now", "Not in this app"
 
 
 class Motion(Enum):
@@ -115,6 +115,13 @@ _REPLY_REACTIONS: dict[Reply, ReactionKind] = {
     Reply.DONT_DISTURB: ReactionKind.SETTLE,
     Reply.SKIP: ReactionKind.SETTLE,
     Reply.REMIND_LATER: ReactionKind.SETTLE,
+    # Milestone 1: context moments and the conversation.
+    Reply.SURE: ReactionKind.NOD,
+    Reply.NOT_NOW: ReactionKind.SETTLE,
+    Reply.REMIND_IN_A_BIT: ReactionKind.SETTLE,
+    Reply.JUST_SAYING_HI: ReactionKind.HAPPY_HOP,
+    Reply.QUIET_HERE: ReactionKind.SETTLE,
+    Reply.WHAT_DO_YOU_KNOW: ReactionKind.NOD,
 }
 # Reactions to an answer: they replace the click hop of the REACTING that follows.
 _ANSWERS = frozenset({ReactionKind.HAPPY_HOP, ReactionKind.NOD, ReactionKind.SETTLE})

@@ -36,7 +36,7 @@ from moyena.state.schema import (
     SensorReport,
     SensorStatus,
 )
-from tests.conftest import FakeClock
+from tests.conftest import FakeClock, per_kind_rules
 
 OC = InteractionOutcome
 T0 = 1000.0
@@ -461,6 +461,9 @@ class FakeModel:
     def check_in(self) -> bool:
         return self._enter(CharacterState.CHECKING_IN)
 
+    def converse(self) -> bool:
+        return self._enter(CharacterState.CONVERSING)
+
     def next_deadline(self) -> float | None:
         return self._deadline if self._state is not CharacterState.IDLE else None
 
@@ -751,3 +754,10 @@ def test_long_random_session_is_bounded_and_never_loops() -> None:  # noqa: PLR0
     assert snap.totals.get("displayed", 0) == sum(len(v) for v in displayed.values())
     for outcome in ("expired", "cancelled", "rejected", "displayed"):
         assert snap.totals.get(outcome, 0) > 0, outcome
+
+
+@pytest.fixture(autouse=True)
+def _per_kind_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests check the per-kind rules; the Milestone 1 gate has its own
+    tests (``tests.conftest.per_kind_rules``)."""
+    per_kind_rules(monkeypatch)

@@ -11,6 +11,8 @@ States:
     CHECKING_IN  Phase 5C.1: a check-in bubble with options; like the break
               offer, a click dismisses it, an option answers it, and it ends by
               itself after ``check_in_duration`` (ignored is not a "no")
+    CONVERSING  M1: the user clicked her and she answers with a bubble and
+              replies; ends by itself after ``conversation_duration``
 
 Which state may follow which is decided by the transition table in
 ``moyena.character.transitions``; the methods here only name the trigger and
@@ -75,6 +77,7 @@ class CharacterModel:
         greeting_duration: float = 1.6,
         suggestion_duration: float = 45.0,
         check_in_duration: float = 30.0,
+        conversation_duration: float = 30.0,
         clock: Clock = time.monotonic,
         ambient: bool = False,
         personality: Personality | None = None,
@@ -91,6 +94,7 @@ class CharacterModel:
         self._greeting_duration = greeting_duration
         self._suggestion_duration = suggestion_duration
         self._check_in_duration = check_in_duration
+        self._conversation_duration = conversation_duration
         self._awareness = Awareness.OFF
         self._revision = 0
         self.last_interruption = ""  # why the last timed state was cut off, for diagnostics
@@ -171,6 +175,8 @@ class CharacterModel:
             return self._suggestion_duration
         if self._state is CharacterState.CHECKING_IN:
             return self._check_in_duration
+        if self._state is CharacterState.CONVERSING:
+            return self._conversation_duration
         return self._reaction_duration
 
     def click(self) -> bool:
@@ -192,9 +198,16 @@ class CharacterModel:
         offer. True if it is now shown."""
         return self._fire(Trigger.CHECK_IN)
 
+    def converse(self) -> bool:
+        """M1: the user clicked the character: start the one conversation.
+        From IDLE, over a click reaction, or over a proactive bubble (which
+        ends INTERRUPTED, never DISMISSED). Refused while dragged, asleep or
+        already conversing. True if the conversation is now shown."""
+        return self._fire(Trigger.CONVERSE)
+
     def answer(self) -> bool:
-        """Phase 5C.1: the user clicked an option on the check-in or break
-        offer. It ends ANSWERED and a short acknowledgement reaction plays.
+        """Phase 5C.1: the user clicked an option on the check-in, break
+        offer or (M1) conversation. It ends ANSWERED and a short acknowledgement reaction plays.
         True if an offer with options was showing."""
         return self._fire(Trigger.ANSWER)
 
@@ -207,8 +220,8 @@ class CharacterModel:
         return self._fire(Trigger.DEADLINE)
 
     def dismiss_suggestion(self) -> bool:
-        """The user dismissed the break offer or check-in. Returns True if one
-        was showing."""
+        """The user dismissed the break offer, check-in or (M1) conversation.
+        Returns True if one was showing."""
         return self._fire(Trigger.DISMISS)
 
     def withdraw_suggestion(self) -> bool:
