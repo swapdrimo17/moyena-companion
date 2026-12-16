@@ -34,6 +34,7 @@ from moyena.awareness.model import (
 )
 from moyena.character.interactions import InteractionKind, InteractionOutcome
 from moyena.core.events import CharacterState
+from moyena.dialogue.catalogue import Line
 from moyena.dialogue.feedback import Outcome, QuietAppRequested, TransparencyRequested
 from moyena.dialogue.feedback_store import FILENAME as FEEDBACK_FILENAME
 from moyena.state.activity import ActivitySample, SystemEvent, SystemEventKind
@@ -351,6 +352,56 @@ def test_turning_off_withdraws_a_bubble_that_may_name_an_app(
     monkeypatch.setattr(app.state.policy, "forget_app_context", lambda now: [41])
     app.toggle_awareness()
     assert [e.request_id for e in withdrawn.events] == [41]  # type: ignore[attr-defined]
+
+
+def _name_the_app_in_a_conversation(app: MoyenaApp, sensor: FakeSensor) -> None:
+    """Switch to the canary and click her: the conversation names it."""
+    chooser = app.speech.chooser
+    plain = chooser.choose
+
+    def naming(topic: Topic, leave_out: frozenset[str] = frozenset(), **kw: bool) -> Line:
+        line = plain(topic, leave_out, **kw)
+        for _ in range(100):  # a line that names the app, when one may
+            if "app" in leave_out or "{app}" in line.text:
+                break
+            line = plain(topic, leave_out, **kw)
+        return line
+
+    chooser.choose = naming  # type: ignore[method-assign]
+    sensor.app = identity(OTHER_ID, "Editor")
+    turn_on(app)
+    sensor.app = identity()
+    app._on_switched()
+    app.state.tick()
+    app._on_click()
+    assert app.model.state is CharacterState.CONVERSING
+    assert CANARY_NAME in app.speech.bubble.text
+
+
+@pytest.mark.parametrize("how", ["private", "off", "pause", "clear"])
+def test_a_conversation_naming_the_app_goes_at_once(
+    app: MoyenaApp, sensor: FakeSensor, how: str
+) -> None:
+    """Through the real wiring: making the app private, turning App Awareness
+    off, pausing or clearing it takes down a bubble that names the app, with
+    no event loop run in between."""
+    _name_the_app_in_a_conversation(app, sensor)
+    talk = app.speech.spoken
+    assert talk is not None and talk.request_id is not None
+    if how == "private":
+        app._refresh_menu()
+        app.menu.mark_private_action.trigger()
+    elif how == "off":
+        app.toggle_awareness()
+    elif how == "pause":
+        app.pause_awareness()
+    else:
+        app.clear_awareness()
+    assert app.model.state is not CharacterState.CONVERSING
+    assert app.speech.spoken is None
+    context = app.state.policy.speech_context(talk.request_id)
+    assert context is None or context.app is None
+    assert app.speech.app_words(talk.request_id) == ""
 
 
 @pytest.mark.parametrize("how", ["private", "off", "pause", "clear"])
