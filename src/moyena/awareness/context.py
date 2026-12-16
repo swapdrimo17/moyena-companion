@@ -54,7 +54,11 @@ A short pause (``Moment.SHORT_PAUSE``) is a pause of one to three minutes
 while a named app has had at least ``short_pause_after_seconds`` of active
 time since the last moment the rules offered (any ``mark_offered`` starts the
 count again), so a long session in one app has a natural opening now and
-then.
+then. A return to an app (``Moment.RETURN_TO_APP``) is proposed at most once
+every ``RETURN_SPACING`` seconds, and only to an app last used for a real
+stretch (``RETURN_STINT_SECONDS``), not one glanced at now and then; frequent
+switching is proposed at most once every ``SWITCHING_SPACING``. Neither
+crowds out the rest.
 """
 
 from __future__ import annotations
@@ -90,6 +94,8 @@ BREAK_WINDOW_SECONDS = 30.0  # a break point for this long after a switch or a r
 FRESH_SECONDS = 120.0  # switch- and return-based moments stay available this long
 FIRST_ACTIVITY_WINDOW = 15 * 60.0  # first-activity-of-day stays available this long
 SWITCHING_SPACING = 30 * 60.0  # frequent switching is proposed at most this often
+RETURN_SPACING = 20 * 60.0  # a return to an app is proposed at most this often
+RETURN_STINT_SECONDS = 5 * 60.0  # active time in the app's last stint before a return
 USED_EARLIER_SECONDS = 60.0  # active time that makes an app "used earlier today"
 INPUT_JITTER = 0.5  # sampling noise in (time - idle) that is not new input
 IDLE_JUMP_SECONDS = 5.0  # idle growing this much faster than the clock: time passed unseen
@@ -391,6 +397,7 @@ class WorkingMemory:
         self._first_input_at: float | None = None
         self._switching_since: float | None = None
         self._switching_offered_at: float | None = None
+        self._return_offered_at: float | None = None
         # Today's active time per app when the rules last offered a moment.
         self._offered_base: dict[str, float] = {}
         # Offered episodes, each with the app it was about (``None`` if none).
@@ -688,13 +695,19 @@ class WorkingMemory:
     ) -> _Return | None:
         """A return to an app used earlier today, after enough time in other apps.
 
-        Time "in other apps" is only time another known, non-private app was in
-        front, as the tracker timed it: locked, asleep, unknown and private time
-        is not counted, and is never shown as anything.
+        Picking something up again means the app's last stint was a real
+        stretch (``RETURN_STINT_SECONDS`` of active time), not a glance: coming
+        back to a chat checked now and then is not a return. Time "in other
+        apps" is only time another known, non-private app was in front, as the
+        tracker timed it: locked, asleep, unknown and private time is not
+        counted, and is never shown as anything.
         """
         key = _app_key(to)
         record = self._apps.get(key)
         if record is None or record.last_ended is None or record.active < USED_EARLIER_SECONDS:
+            return None
+        last = next((d for d in recent if _app_key(d.app) == key), None)
+        if last is None or last.active_seconds < RETURN_STINT_SECONDS:
             return None
         left = record.last_ended
         away = sum(
@@ -933,6 +946,9 @@ class WorkingMemory:
         stint = self._named_stint()
         if ret is None or stint is None or now - ret.switched > FRESH_SECONDS:
             return None
+        offered = self._return_offered_at
+        if offered is not None and now - offered < RETURN_SPACING:
+            return None
         if _app_key(stint.app) != _app_key(ret.app):
             return None
         back_in = _item(
@@ -1036,6 +1052,8 @@ class WorkingMemory:
         self._spend(spends | {own}, app)
         if candidate.moment is Moment.FREQUENT_SWITCHING:
             self._switching_offered_at = candidate.at
+        elif candidate.moment is Moment.RETURN_TO_APP:
+            self._return_offered_at = candidate.at
         self._offered_base = self._totals()  # a short pause counts from here
 
     def _spend(self, keys: Iterable[tuple[str, float]], app: AppIdentity | None) -> None:

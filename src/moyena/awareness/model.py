@@ -355,7 +355,7 @@ class MomentThresholds:
     back_after_seconds: float = 5 * 60  # input returning after this long without any
     long_stretch_seconds: float = 50 * 60
     switching_count: int = 8  # switches within five minutes
-    return_after_seconds: float = 10 * 60  # elsewhere at least this long before a return
+    return_after_seconds: float = 15 * 60  # elsewhere at least this long before a return
     settled_seconds: float = 10 * 60  # active time in an app not used earlier today
     long_day_seconds: float = 4 * 3600  # active time today
     short_pause_min_seconds: float = 60.0  # a brief pause, shorter than a real one

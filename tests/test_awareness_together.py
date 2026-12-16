@@ -311,12 +311,12 @@ def test_only_known_time_counts_as_time_in_other_apps() -> None:
     m.switch(EDITOR)
     assert Moment.RETURN_TO_APP not in m.kinds()
     assert not any("other apps" in label for _, label in m.panel().values())
-    m.use(MIN)
+    m.use(6 * MIN)
     m.switch(BROWSER)
-    m.use(11 * MIN)
+    m.use(16 * MIN)
     m.switch(CANARY)
     m.use(20 * MIN)
     m.switch(EDITOR)
     ret = next(c for c in m.now() if c.moment is Moment.RETURN_TO_APP)
     back = next(f.label for f in ret.facts if f.key == "back_in_app")
-    assert back == "Back in Editor after 11 min in other apps"
+    assert back == "Back in Editor after 16 min in other apps"

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import random
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -578,14 +579,14 @@ def test_return_to_an_app_used_earlier_today() -> None:
     d = desk()
     d.use(5 * MIN)
     d.switch(BROWSER)
-    d.use(11 * MIN)
+    d.use(16 * MIN)
     d.switch(EDITOR)
     ret = d.get(Moment.RETURN_TO_APP)
     assert ret is not None
     assert ret.app == EDITOR
     assert ret.episode == d.since
     assert ret.at_breakpoint
-    assert ret.minutes is not None and 11 <= ret.minutes < 11.2
+    assert ret.minutes is not None and 16 <= ret.minutes < 16.2
     assert "back_in_app" in {f.key for f in ret.facts}
     d.memory.mark_offered(ret)
     assert d.get(Moment.RETURN_TO_APP) is None
@@ -601,7 +602,7 @@ def test_no_return_after_a_short_time_elsewhere_or_a_brief_earlier_visit() -> No
     d.switch(MAIL)
     d.use(20)  # a glance
     d.switch(EDITOR)
-    d.use(11 * MIN)
+    d.use(16 * MIN)
     d.switch(MAIL)
     assert d.get(Moment.RETURN_TO_APP) is None  # mail was only glanced at
 
@@ -635,21 +636,54 @@ def test_time_in_other_apps_skips_a_private_app_between() -> None:
     d = desk()
     d.use(5 * MIN)
     d.switch(BROWSER)
-    d.use(11 * MIN)
+    d.use(16 * MIN)
     d.switch(PRIVATE_APP)
     d.use(20 * MIN)
     d.switch(EDITOR)
     ret = d.get(Moment.RETURN_TO_APP)
-    assert ret is not None and ret.minutes is not None and 11 <= ret.minutes < 11.2
+    assert ret is not None and ret.minutes is not None and 16 <= ret.minutes < 16.2
     facts = {f.key: f.label for f in ret.facts}
-    assert facts["back_in_app"] == "Back in Editor after 11 min in other apps"
+    assert facts["back_in_app"] == "Back in Editor after 16 min in other apps"
+
+
+def test_a_return_is_proposed_at_most_once_in_20_minutes() -> None:
+    d = desk()
+    d.use(5 * MIN)
+    d.switch(BROWSER)
+    d.use(16 * MIN)
+    d.switch(EDITOR)
+    first = d.get(Moment.RETURN_TO_APP)
+    assert first is not None
+    d.memory.mark_offered(first)
+    d.use(16 * MIN)
+    d.switch(BROWSER)  # a return to the browser, 16 min after the first offer
+    assert d.get(Moment.RETURN_TO_APP) is None
+    d.use(16 * MIN)
+    d.switch(EDITOR)  # 32 min after the first offer
+    assert d.get(Moment.RETURN_TO_APP) is not None
+
+
+def test_no_return_to_an_app_only_glanced_at_last_time() -> None:
+    d = desk()
+    d.use(5 * MIN)
+    d.switch(CHAT)
+    d.use(4 * MIN)  # a quick look at the chat
+    d.switch(BROWSER)
+    d.use(16 * MIN)
+    d.switch(CHAT)
+    assert d.get(Moment.RETURN_TO_APP) is None
+    d.use(6 * MIN)  # a real stretch this time
+    d.switch(BROWSER)
+    d.use(16 * MIN)
+    d.switch(CHAT)
+    assert d.get(Moment.RETURN_TO_APP) is not None
 
 
 def test_return_to_app_expires() -> None:
     d = desk()
     d.use(5 * MIN)
     d.switch(BROWSER)
-    d.use(11 * MIN)
+    d.use(16 * MIN)
     d.switch(EDITOR)
     d.use(2 * MIN + 2)
     assert d.get(Moment.RETURN_TO_APP) is None
@@ -815,7 +849,7 @@ def _scenario_items() -> list[ContextItem]:
         lambda: d.idle(6 * MIN - 90),
         lambda: d.use(2),
         lambda: d.switch(BROWSER),
-        lambda: d.use(11 * MIN),
+        lambda: d.use(16 * MIN),
         lambda: d.switch(EDITOR),
         lambda: _switch_around(d, 8),
         lambda: d.switch(NOTES),
@@ -1318,7 +1352,7 @@ def test_a_companion_day_has_moments_at_a_sensible_rate() -> None:
     d.idle(4 * MIN, collect=False)
     d.work_in(25 * MIN)
     d.switch(BROWSER)
-    d.work_in(12 * MIN)
+    d.work_in(15 * MIN + 30)
     d.switch(EDITOR)
     d.work_in(2 * MIN)
     eventful_end = d.t
@@ -1359,3 +1393,133 @@ def test_a_companion_day_has_moments_at_a_sensible_rate() -> None:
     assert len(set(shown)) == len(shown)
     # Each moment at most once per episode, even with the rules asking every second.
     assert len(shown) <= 12
+
+
+# -- Simulated three-hour sessions in Companion mode ------------------------------------
+
+
+class Session(Day):
+    """A day that also notes whether each bubble came during continuous input."""
+
+    run_since: float
+    last_switch: float
+    during_input: list[bool]
+
+    def tick(self, *, typing: bool = True) -> None:
+        before = self.last_input
+        Desk.tick(self, typing=typing)
+        if self.last_input == self.t and self.t - before >= 5:
+            self.run_since = self.t  # input after a gap: a new run of input
+        if self.locked:
+            return
+        shown = len(self.rules.shown)
+        self.rules.consider(self.memory, self.t)
+        if len(self.rules.shown) > shown:
+            idle = self.t - self.last_input
+            run = self.t - max(self.run_since, self.last_switch)
+            self.during_input.append(idle < 5 and run >= 10)
+
+    def switch(self, app: AppIdentity | None) -> None:
+        super().switch(app)
+        self.last_switch = self.t
+
+
+def _session() -> Session:
+    d = Session(WorkingMemory(enabled=True))
+    d.rules = CompanionRules()
+    d.run_since = d.last_switch = d.t
+    d.during_input = []
+    d.app, d.since = EDITOR, d.t
+    d.push()
+    return d
+
+
+def _minutes(rng: random.Random, low: float, high: float) -> int:
+    return int(rng.uniform(low, high) * MIN)
+
+
+def _focus_session(seed: int) -> Session:
+    """Three hours mostly in the editor: a few minutes of typing at a time, then
+    a thinking pause (usually a minute or two, sometimes a glance away, now and
+    then a longer break), and a short look at the browser every 35-55 minutes."""
+    rng = random.Random(seed)
+    d = _session()
+    end = d.t + 180 * MIN
+    look = d.t + _minutes(rng, 35, 55)
+    while d.t < end:
+        d.work_in(_minutes(rng, 4, 10))
+        r = rng.random()
+        if r < 0.6:
+            d.idle(int(rng.uniform(60, 150)), collect=False)
+        elif r < 0.9:
+            d.idle(int(rng.uniform(20, 45)), collect=False)
+        else:
+            d.idle(_minutes(rng, 4, 7), collect=False)
+        if d.t > look:
+            d.switch(BROWSER)
+            d.work_in(_minutes(rng, 2, 5))
+            d.switch(EDITOR)
+            look = d.t + _minutes(rng, 35, 55)
+    return d
+
+
+def _mixed_session(seed: int) -> Session:
+    """Three hours of coding, the browser and chat in turns: the editor for 5-12
+    minutes, the browser for a few minutes with some reading, often the chat
+    for a minute or two, sometimes waiting there for a reply."""
+    rng = random.Random(seed)
+    d = _session()
+    end = d.t + 180 * MIN
+    while d.t < end:
+        d.work_in(_minutes(rng, 5, 12))
+        if rng.random() < 0.4:
+            d.idle(int(rng.uniform(60, 120)), collect=False)
+        d.switch(BROWSER)
+        for _ in range(rng.randint(1, 3)):
+            d.work_in(int(rng.uniform(60, 150)))
+            if rng.random() < 0.5:
+                d.idle(int(rng.uniform(30, 90)), collect=False)
+        if rng.random() < 0.6:
+            d.switch(CHAT)
+            d.work_in(int(rng.uniform(40, 150)))
+            if rng.random() < 0.4:
+                d.idle(int(rng.uniform(60, 120)), collect=False)
+        d.switch(EDITOR)
+    return d
+
+
+def _check_companion_limits(d: Session) -> None:
+    times = [t for t, _ in d.rules.shown]
+    assert all(b - a >= 5 * MIN for a, b in itertools.pairwise(times))
+    assert all(sum(1 for u in times if t <= u < t + 3600) <= 6 for t in times)
+    assert not any(d.during_input)  # never during continuous input
+    assert len(d.during_input) == len(times)
+
+
+SEEDS = (0, 1, 2, 3)
+
+
+def test_a_focus_session_has_an_opening_about_every_20_active_minutes() -> None:
+    total_active = 0.0
+    total_shown = 0
+    for seed in SEEDS:
+        d = _focus_session(seed)
+        _check_companion_limits(d)
+        active = d.memory._day_active / MIN
+        shown = [m for _, m in d.rules.shown]
+        assert active / len(shown) <= 24, (seed, active, shown)
+        assert shown.count(Moment.SHORT_PAUSE) >= len(shown) // 2  # short pauses carry it
+        total_active += active
+        total_shown += len(shown)
+    assert total_active / total_shown <= 21
+
+
+def test_returns_do_not_crowd_out_a_mixed_session() -> None:
+    for seed in SEEDS:
+        d = _mixed_session(seed)
+        _check_companion_limits(d)
+        shown = [m for _, m in d.rules.shown]
+        assert shown, seed
+        assert shown.count(Moment.RETURN_TO_APP) <= max(1, round(len(shown) / 3)), (seed, shown)
+        returns = [t for t, m in d.rules.shown if m is Moment.RETURN_TO_APP]
+        assert all(b - a >= 20 * MIN for a, b in itertools.pairwise(returns))
