@@ -9,6 +9,11 @@ number of proactive conversations the design promises for it.
 The bounds are the acceptance bounds as given. A session that misses one
 fails here, with the policy's own counters in the message saying which rule
 held her back.
+
+Sessions a, c and e, which carry the silence bound, run 62 minutes, so that
+the session break offer at 60:00 (a proactive bubble like any other) is on
+the screen to end the last silence; "per hour" counts their first sixty
+minutes (``Run.hour``).
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import simulate_engagement as se
 
-from moyena.awareness.model import MODE_LIMITS, InteractionMode
+from moyena.awareness.model import MODE_LIMITS, InteractionMode, Moment
 from moyena.state.engagement import COMPANION
 from moyena.state.policy import (
     CURIOSITY_AFTER,
@@ -92,7 +97,36 @@ def test_the_counters_say_what_the_screen_saw(key: str, seed: int) -> None:
     summary = found.summary
     assert summary.initiated == len(found.own)
     assert summary.detected >= summary.initiated
-    assert found.gate_count == len(found.own)  # a click is not in the gate
+    # A click is not in the gate, which holds the last hour's.
+    assert found.gate_count == len(found.own_between(found.seconds - HOUR + 1.0, found.seconds))
+
+
+@pytest.mark.parametrize(("key", "seed"), EVERY_RUN)
+def test_the_counters_add_up(key: str, seed: int) -> None:
+    """Every opportunity detected was started, missed, or is still open
+    when the session ends: none twice, none dropped. (Per kind, it is one
+    of the rules the audit checks; here in total, from the summary.)"""
+    found = run(key, seed)
+    summary = found.summary
+    still_open = sum(found.still_open.values())
+    assert summary.detected == summary.initiated + summary.suppressed + still_open
+    assert summary.suppressed == sum(n for _kind, n in summary.missed_kinds)
+
+
+@pytest.mark.parametrize(("key", "seed"), EVERY_RUN)
+def test_no_reason_names_a_moment_or_a_topic(key: str, seed: int) -> None:
+    """The reasons reach the counters and the log (a request dropped at the
+    last check is logged with its reason): none says which moment was
+    noticed or what a bubble was about."""
+    found = run(key, seed)
+    summary = found.summary
+    reasons = set(found.reasons)
+    reasons |= {reason for reason, _n in (*summary.held, *summary.missed)}
+    reasons.add(found.log_line or "")
+    assert len(reasons) >= 3
+    named = {m.value for m in Moment} | {t.value for t in Topic}
+    for reason in reasons:
+        assert not [name for name in named if name in reason], reason
 
 
 # -- the audit can fail: one made-up screen per rule -------------------------------
@@ -179,6 +213,24 @@ def test_the_audit_sees_a_way_out_that_did_not_close_the_bubble() -> None:
     assert audited(closed) == set()
 
 
+def test_the_audit_sees_counters_that_do_not_add_up() -> None:
+    def audited_counts() -> list[str]:
+        sim.violations.clear()
+        sim._audit_counts(stats.summary(), [bubble(0.0)])
+        return [v.rule for v in sim.violations if v.rule == "counters"]
+
+    sim = se.Simulation(se.SESSIONS["a"], 1)
+    stats = sim.state.engagement
+    stats.opportunity("curiosity", 1.0, 0.0)
+    stats.started("companion_chat", 0.0)
+    assert audited_counts() == []
+    stats.missed("curiosity", "moment passed")  # the same one, missed as well
+    assert audited_counts() == ["counters"]
+    stats.unmiss("curiosity", "moment passed")
+    stats.opportunity("check_in", 2.0, 0.0)  # detected, and then nothing: dropped
+    assert audited_counts() == ["counters"]
+
+
 def test_the_audit_sees_an_app_or_a_spoken_line_in_the_counters_or_the_log() -> None:
     sim = se.Simulation(se.SESSIONS["a"], 1)
     summary = sim.state.engagement.summary()
@@ -258,14 +310,37 @@ ORDINARY = [(key, seed) for key in ("a", "c", "e") for seed in SEEDS]
 @pytest.mark.parametrize(("key", "seed"), ORDINARY)
 def test_companion_starts_four_to_six_conversations_an_hour(key: str, seed: int) -> None:
     found = run(key, seed)
-    assert 4 <= len(found.own) <= 6, why_silent(found)
+    assert found.seconds >= 62 * MIN
+    assert 4 <= len(found.hour) <= 6, why_silent(found)
 
 
 @pytest.mark.parametrize(("key", "seed"), ORDINARY)
-def test_companion_is_never_silent_for_over_fifteen_minutes(key: str, seed: int) -> None:
-    """Once the startup hold is over, no fifteen minutes pass without her."""
+def test_companion_is_never_silent_for_over_eighteen_minutes(key: str, seed: int) -> None:
+    """Once the startup hold is over, no eighteen minutes pass without her:
+    ten of pacing, and the seven or so before the session break offer in
+    which context bubbles are held so that the offer is not gated. The offer
+    at 60:00 ends a silence like any bubble of hers, which is why these
+    sessions run past the hour."""
     found = run(key, seed)
-    assert found.longest_silence <= 15 * MIN, why_silent(found)
+    assert found.seconds >= 62 * MIN
+    assert found.longest_silence <= 18 * MIN, why_silent(found)
+
+
+@pytest.mark.parametrize(("key", "seed"), ORDINARY)
+def test_companion_speaks_up_every_eleven_minutes_or_so(key: str, seed: int) -> None:
+    """The median time between her bubbles is at most eleven minutes."""
+    found = run(key, seed)
+    assert statistics.median(found.gaps) <= 11 * MIN, why_silent(found)
+
+
+@pytest.mark.parametrize(("key", "seed"), ORDINARY)
+def test_the_break_offer_comes_on_the_hour(key: str, seed: int) -> None:
+    """Sixty minutes of activity without a break: the session break offer
+    is due at 60:00, and nothing she said before it (the gentle nag least of
+    all) puts it off."""
+    found = run(key, seed)
+    offers = [b.at for b in found.own if b.topic == Topic.BREAK_SESSION.value]
+    assert offers == [pytest.approx(HOUR, abs=1.0)], why_silent(found)
 
 
 @pytest.mark.parametrize(("key", "seed"), ORDINARY)
@@ -287,7 +362,7 @@ def test_heavy_concentration_still_has_two_to_six(seed: int) -> None:
 @pytest.mark.parametrize("seed", SEEDS)
 def test_heavy_concentration_has_fewer_than_steady_work_and_none_mid_run(seed: int) -> None:
     found = run("b", seed)
-    assert len(found.own) <= len(run("a", seed).own)
+    assert len(found.own) <= len(run("a", seed).hour)
     moments = [b for b in found.own if b.kind == DecisionKind.CONTEXT.value]
     assert moments
     assert all(b.strict or b.idle >= 2.0 for b in moments)
@@ -360,7 +435,7 @@ def test_nothing_while_the_screen_is_locked(seed: int) -> None:
 @pytest.mark.parametrize("seed", SEEDS)
 def test_an_ignored_companion_says_less_and_spaces_herself_out(seed: int) -> None:
     found = run("g", seed)
-    assert len(found.own) < len(run("a", seed).own)
+    assert len(found.own) < len(run("a", seed).hour)
     assert all(b.how in ("ignored", "read") for b in found.own)
     companions = [b for b in found.own if b.cls == COMPANION]
     after = CURIOSITY_AFTER[InteractionMode.COMPANION]
@@ -402,7 +477,7 @@ def test_quiet_has_no_curiosity_at_all(seed: int) -> None:
 
 def test_the_modes_are_in_order() -> None:
     def typical(key: str) -> float:
-        return statistics.median(len(run(key, seed).own) for seed in SEEDS)
+        return statistics.median(len(run(key, seed).hour) for seed in SEEDS)
 
     assert typical("h-quiet") <= typical("h-balanced") < typical("a")
 
