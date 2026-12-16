@@ -586,6 +586,10 @@ def test_conversations_and_app_bubbles_log_no_app_and_none_of_their_words(
     assert any("ZZCANARY" in words for words in said), said  # a bubble named it
     assert "zzcanary" not in text.lower()
     assert said and not any(words in text for words in said)
+    # The moment is logged as a neutral reason: what Moyena noticed in an app
+    # (here, settling into a new one) is not.
+    assert "Character: context (a natural moment to talk)" in text
+    assert not [m for m in Moment if m.value in text]
     _no_interaction_history(text)
 
 

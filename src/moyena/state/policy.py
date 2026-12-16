@@ -2125,7 +2125,7 @@ class BehaviourPolicy:
         app = c.app if _named(c.app) else None
         req = self.interactions.issue(
             InteractionKind.CONTEXT,
-            f"a natural moment to talk ({c.moment.value})",
+            "a natural moment to talk",  # never which moment: that is about an app
             (f"moment:{c.moment.value}", c.episode),
             now,
             self.config.context_request_ttl,
