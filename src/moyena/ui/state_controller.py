@@ -18,22 +18,47 @@ observation; an offer the policy withdraws is announced as ``OfferWithdrawn``.
 Logging: only categorical text reaches the log (``out.transitions``,
 ``decision.reason``). Measurements stay in ``transition_details`` and
 ``decision.detail``, which only the diagnostics panel shows.
+
+Milestone 1, App Awareness. The controller owns the app sensor, the app
+tracker and the working memory, and feeds them on the same tick, before the
+policy decides: ``tracker.sample`` with the activity sample and the date,
+``memory.update`` with the tracker's ``activity`` and whether the camera sees
+a face (None when the camera is off or unsure), then ``policy.set_context``
+with the memory's moments and front app. The sensor is read (a poll) when
+awareness turns on, which doubles as the warm-up read that keeps the first
+real switch from being a cold read, right after a wake or an unlock, and
+every ``APP_POLL_SECONDS`` while it is on; ``on_app_switched`` reads it on
+every switch notification. While awareness is off, suspended (Moyena paused
+or hidden, or "Pause App Awareness") or the screen is locked, the sensor is
+never read. Turning it off, clearing it or making an app private reaches the
+tracker, the memory and the policy in one call, and any bubble on screen
+that may name an app is withdrawn (``OfferWithdrawn``) in that same call.
+No app name or bundle id is ever logged here.
 """
 
 from __future__ import annotations
 
 import logging
+import statistics
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import replace
+from datetime import date
 
 from PySide6.QtCore import QObject, QTimer
 
+from moyena.awareness.apps import AppSensor, create_app_sensor
+from moyena.awareness.context import WorkingMemory
+from moyena.awareness.model import AwarenessSettings, ForegroundSource
+from moyena.awareness.tracker import AppTracker
 from moyena.core.event_bus import EventBus
 from moyena.core.events import PausedChanged, VisibilityChanged
+from moyena.dialogue.feedback import FeedbackSink
 from moyena.interpretation.presence import PresenceChanged
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
 from moyena.state.activity import (
+    ActivitySample,
     ActivitySource,
     SleepDetector,
     SystemEvent,
@@ -48,6 +73,9 @@ log = logging.getLogger(__name__)
 
 Clock = Callable[[], float]
 
+APP_POLL_SECONDS = 30.0  # a reconciliation read of the front app while awareness is on
+SWITCH_TIMES_KEPT = 4096  # switch-handler timings kept for the summary at quit
+
 
 class StateController(QObject):
     def __init__(
@@ -60,17 +88,42 @@ class StateController(QObject):
         interval: float = 1.0,
         clock: Clock = time.monotonic,
         absence_confirmed: Callable[[], bool] = lambda: False,
+        app_sensor: AppSensor | None = None,
+        feedback: FeedbackSink | None = None,
+        camera_present: Callable[[], bool | None] = lambda: None,
+        today: Callable[[], date] = date.today,
     ) -> None:
         """``absence_confirmed``: the presence logic's verdict that nobody is
-        in view (``PresenceTracker.absence_confirmed``)."""
+        in view (``PresenceTracker.absence_confirmed``). ``app_sensor``: the
+        front-app sensor (``create_app_sensor()`` by default; constructing it
+        reads nothing). ``feedback``: the policy's feedback sink (the opt-in
+        ``FeedbackStore``). ``camera_present``: a face in view (True), none
+        (False), or None when the camera is off or unsure."""
         super().__init__()
         self._bus = bus
         self._clock = clock
+        self._today = today
         self._absence_confirmed = absence_confirmed
+        self._camera_present = camera_present
         self.source = activity_source or create_activity_source()
         self._sleep = sleep_detector or SleepDetector()
+        # Milestone 1: App Awareness, off until ``set_awareness`` says otherwise.
+        self.sensor: AppSensor = app_sensor if app_sensor is not None else create_app_sensor()
+        self.tracker = AppTracker()
+        self.memory = WorkingMemory()
+        self._awareness = AwarenessSettings()  # the user's settings
+        self._applied = AwarenessSettings()  # what the parts run with (off while suspended)
+        self._suspended: set[str] = set()  # "paused", "hidden", "pause_hour"
+        self._next_poll: float | None = None
+        self._locked: bool | None = None
+        self._switch_ms: deque[float] = deque(maxlen=SWITCH_TIMES_KEPT)
+        self._switch_first_ms: float | None = None
+        self._switch_count = 0
+        self._switch_max_ms = 0.0
         self.engine = HumanStateEngine(
-            policy=BehaviourPolicy(policy_config),
+            policy=BehaviourPolicy(
+                policy_config, feedback=feedback, mark_offered=self.memory.mark_offered
+            ),
             activity_available=self.source.idle_available,
             lock_available=self.source.lock_available,
         )
@@ -102,7 +155,12 @@ class StateController(QObject):
         for unsubscribe in self._unsubscribe:
             unsubscribe()
         self._unsubscribe = []
-        self.engine.forget_camera_data(self._clock())  # nothing biometric outlives the session
+        now = self._clock()
+        self.engine.forget_camera_data(now)  # nothing biometric outlives the session
+        self._suspended.add("quit")
+        self._apply(now)  # no app is read or kept after quit
+        self.tracker.clear()
+        self.memory.clear(now)
         self.last = None
         closer = getattr(self.source, "close", None)
         if callable(closer):
@@ -123,6 +181,157 @@ class StateController(QObject):
     def reset_baseline(self) -> None:
         self.engine.reset_baseline()
         log.info("Personal baseline reset")
+
+    # -- Milestone 1: App Awareness --------------------------------------------
+
+    @property
+    def policy(self) -> BehaviourPolicy:
+        return self.engine.policy
+
+    @property
+    def awareness(self) -> AwarenessSettings:
+        """The user's App Awareness settings, as last given to ``set_awareness``."""
+        return self._awareness
+
+    @property
+    def awareness_active(self) -> bool:
+        """On and not suspended: the sensor may be read."""
+        return self._applied.enabled
+
+    @property
+    def awareness_suspended(self) -> frozenset[str]:
+        return frozenset(self._suspended)
+
+    def set_awareness(self, settings: AwarenessSettings) -> list[int]:
+        """Apply the user's App Awareness settings at once (start and every
+        change). Returns the ids of bubbles withdrawn because they might
+        name an app (already published as ``OfferWithdrawn``)."""
+        self._awareness = settings
+        return self._apply(self._clock())
+
+    def suspend_awareness(self, reason: str, suspended: bool) -> list[int]:
+        """Hold App Awareness off for ``reason`` ("hidden", "pause_hour", ...)
+        without changing the user's setting; resuming starts from nothing."""
+        if suspended == (reason in self._suspended):
+            return []
+        if suspended:
+            self._suspended.add(reason)
+        else:
+            self._suspended.discard(reason)
+        return self._apply(self._clock())
+
+    def clear_awareness(self) -> list[int]:
+        """ "Clear what Moyena knows": every app record in the tracker, the
+        memory and the policy goes now; settings stay."""
+        now = self._clock()
+        self.tracker.clear()
+        self.memory.clear(now)
+        log.info("App Awareness data cleared")
+        return self._forget(now, "app context cleared")
+
+    def _apply(self, now: float) -> list[int]:
+        old = self._applied
+        user = self._awareness
+        new = replace(user, enabled=user.enabled and not self._suspended)
+        self._applied = new
+        # The order matters: nothing may be read for an app made private
+        # before the sensor knows, and the policy last, once the memory is right.
+        self.sensor.set_settings(new)
+        self.tracker.set_settings(new)
+        self.memory.set_settings(new, now)
+        self.engine.policy.apply_awareness(new)
+        added_private = {b.casefold() for b in new.private_apps} - {
+            b.casefold() for b in old.private_apps
+        }
+        withdrawn: list[int] = []
+        if old.enabled and not new.enabled:
+            withdrawn = self._forget(now, "app awareness off")
+        elif added_private:
+            # The working memory keeps no private list of its own: an app made
+            # private may still be named in today's records, so they go too.
+            self.memory.clear(now)
+            withdrawn = self._forget(now, "app made private")
+        if new.enabled and not old.enabled:
+            self._next_poll = None
+            self.poll_app(now)  # the warm-up read, and the first reading
+        elif not new.enabled:
+            self._next_poll = None
+        if old.enabled != new.enabled:
+            log.info("App Awareness %s", "on" if new.enabled else "off")
+        return withdrawn
+
+    def _forget(self, now: float, reason: str) -> list[int]:
+        ids = self.engine.policy.forget_app_context(now)
+        for request_id in ids:
+            log.info("Offer #%d withdrawn: %s", request_id, reason)  # categorical
+            self._bus.publish(OfferWithdrawn(request_id, reason))
+        return ids
+
+    def poll_app(self, now: float | None = None) -> None:
+        """A reconciliation read of the front app (start, turn-on, wake,
+        unlock, every ``APP_POLL_SECONDS``). Nothing is read while awareness
+        is off or suspended or the screen is known to be locked."""
+        if not self._applied.enabled or self._locked is True:
+            return
+        at = self._clock() if now is None else now
+        self._next_poll = at + APP_POLL_SECONDS
+        obs = self.sensor.read(at, ForegroundSource.POLL)
+        if obs is not None:
+            self.tracker.observe(obs)
+
+    def on_app_switched(self) -> bool:
+        """The switch watcher's callback: read the front app (SWITCH) and
+        hand it to the tracker. False (and nothing read) while awareness is
+        off or suspended or the screen is locked."""
+        if not self._applied.enabled or self._locked is True:
+            return False
+        obs = self.sensor.read(self._clock(), ForegroundSource.SWITCH)
+        if obs is not None:
+            self.tracker.observe(obs)
+        return True
+
+    def note_switch_time(self, ms: float) -> None:
+        """The switch handler's time on the UI thread, for the summary at quit."""
+        if self._switch_first_ms is None:
+            self._switch_first_ms = ms
+        self._switch_count += 1
+        self._switch_max_ms = max(self._switch_max_ms, ms)
+        self._switch_ms.append(ms)
+
+    def switch_timing_summary(self) -> str | None:
+        """Count, first, median and maximum time (ms) of the switch handler
+        on the UI thread; numbers only. None before the first switch."""
+        if self._switch_first_ms is None:
+            return None
+        return (
+            f"App switch reads: {self._switch_count}, first {self._switch_first_ms:.2f} ms, "
+            f"median {statistics.median(self._switch_ms):.2f} ms, "
+            f"max {self._switch_max_ms:.2f} ms"
+        )
+
+    def _camera_face(self) -> bool | None:
+        try:
+            value = self._camera_present()
+        except Exception as exc:  # unknown rather than a broken tick
+            log.warning("Camera presence unavailable (%s)", type(exc).__name__)
+            return None
+        return value if isinstance(value, bool) else None
+
+    def _feed_awareness(self, now: float, sample: ActivitySample, woke: SystemEvent | None) -> None:
+        """Tracker, memory and policy context, before the policy decides."""
+        tracker, memory = self.tracker, self.memory
+        if woke is not None:
+            tracker.system_event(SystemEventKind.WOKE, now, woke.seconds)
+            memory.note_wake(now)
+        was_locked, self._locked = self._locked, sample.screen_locked
+        today = self._today()
+        tracker.sample(now, sample.idle_seconds, sample.screen_locked, today=today)
+        if woke is not None or (was_locked is True and sample.screen_locked is False):
+            self.poll_app(now)  # after a wake or an unlock the front app is unknown
+        elif self._applied.enabled and (self._next_poll is None or now >= self._next_poll):
+            self.poll_app(now)
+        memory.update(tracker.activity(now), today=today, camera_present=self._camera_face())
+        self.engine.policy.set_context(now, memory.moments(now), memory.front_app(now))
 
     # -- events --------------------------------------------------------------
 
@@ -147,10 +356,12 @@ class StateController(QObject):
     def _on_paused(self, event: PausedChanged) -> None:
         kind = SystemEventKind.APP_PAUSED if event.paused else SystemEventKind.APP_RESUMED
         self.engine.on_system(SystemEvent(kind, self._clock()))
+        self.suspend_awareness("paused", event.paused)  # paused: no app is read
 
     def _on_visibility(self, event: VisibilityChanged) -> None:
         kind = SystemEventKind.APP_SHOWN if event.visible else SystemEventKind.APP_HIDDEN
         self.engine.on_system(SystemEvent(kind, self._clock()))
+        self.suspend_awareness("hidden", not event.visible)  # hidden: no app is read
 
     def tick(self) -> None:
         pc = time.perf_counter
@@ -162,9 +373,11 @@ class StateController(QObject):
         t1 = pc()
         sample = self.source.sample()
         t2 = pc()
+        now = self._clock()
         self.engine.on_activity(sample)
         self.engine.on_camera_absence(self._absence_confirmed())
-        out = self.engine.tick(self._clock())
+        self._feed_awareness(now, sample, woke)
+        out = self.engine.tick(now)
         t3 = pc()
         self.last = out
         for t in out.transitions:  # categorical: never a measurement
