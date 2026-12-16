@@ -840,7 +840,23 @@ class MoyenaApp:
         log.info("Interaction mode %s", mode.value)
 
     def toggle_generic_names(self) -> None:
-        self._set_awareness("generic names", generic_names=not self.config.awareness.generic_names)
+        """An explicit preference applies at once: a bubble on screen that
+        shows the app's name is taken down (CANCELLED, no snooze) when
+        generic names are turned on."""
+        generic = not self.config.awareness.generic_names
+        before = self._bubble_app_words() if generic else ""
+        self._set_awareness("generic names", generic_names=generic)
+        if before and before != self._bubble_app_words() and self.model.withdraw_suggestion():
+            log.info("Bubble withdrawn: generic app names turned on")  # categorical
+            self.overlay.sync()
+
+    def _bubble_app_words(self) -> str:
+        """How the bubble on screen names its app ("" when it names none)."""
+        spoken = self.speech.spoken
+        if spoken is None:
+            return ""
+        words = self.speech.app_words(spoken.request_id)
+        return words if words and words in spoken.text else ""
 
     def toggle_feedback_store(self) -> None:
         enabled = not self.config.awareness.feedback_store

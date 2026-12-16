@@ -364,8 +364,9 @@ def test_turning_off_withdraws_a_bubble_that_may_name_an_app(
     assert [e.request_id for e in withdrawn.events] == [41]  # type: ignore[attr-defined]
 
 
-def _name_the_app_in_a_conversation(app: MoyenaApp, sensor: FakeSensor) -> None:
-    """Switch to the canary and click her: the conversation names it."""
+def _name_the_app_in_a_conversation(app: MoyenaApp, sensor: FakeSensor, named: bool = True) -> None:
+    """Switch to the canary and click her: the conversation names it (by
+    name unless ``named`` is False)."""
     chooser = app.speech.chooser
     plain = chooser.choose
 
@@ -385,7 +386,7 @@ def _name_the_app_in_a_conversation(app: MoyenaApp, sensor: FakeSensor) -> None:
     app.state.tick()
     app._on_click()
     assert app.model.state is CharacterState.CONVERSING
-    assert CANARY_NAME in app.speech.bubble.text
+    assert (CANARY_NAME in app.speech.bubble.text) is named
 
 
 @pytest.mark.parametrize("how", ["private", "off", "pause", "clear"])
@@ -412,6 +413,32 @@ def test_a_conversation_naming_the_app_goes_at_once(
     context = app.state.policy.speech_context(talk.request_id)
     assert context is None or context.app is None
     assert app.speech.app_words(talk.request_id) == ""
+
+
+def test_generic_names_take_down_a_bubble_showing_the_name(
+    app: MoyenaApp, sensor: FakeSensor
+) -> None:
+    _name_the_app_in_a_conversation(app, sensor)
+    talk = app.speech.spoken
+    assert talk is not None and talk.request_id is not None
+    app.menu.generic_names_action.trigger()
+    assert app.config.awareness.generic_names
+    assert app.model.state is not CharacterState.CONVERSING
+    assert app.speech.spoken is None
+    assert not app.state.policy.in_conversation(time.monotonic())
+    # Turned off again, nothing on screen to take down; a new one may name it.
+    app.menu.generic_names_action.trigger()
+    assert not app.config.awareness.generic_names
+
+
+def test_generic_names_turned_off_leave_the_bubble_alone(
+    app: MoyenaApp, sensor: FakeSensor
+) -> None:
+    app.toggle_generic_names()
+    _name_the_app_in_a_conversation(app, sensor, named=False)
+    assert app.speech.app_words(app.speech.spoken.request_id) in app.speech.bubble.text  # type: ignore[union-attr]
+    app.toggle_generic_names()
+    assert app.model.state is CharacterState.CONVERSING and app.speech.spoken is not None
 
 
 @pytest.mark.parametrize("how", ["private", "off", "pause", "clear"])
