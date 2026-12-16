@@ -98,13 +98,67 @@ Camera (release fixes).
   goes (the last human state, the camera-seen absence, the fatigue episode),
   and a fatigue break offer, pending or on screen, is withdrawn: its basis is
   gone. Computer-activity timers (session, check-ins, cooldowns) stay.
+
+Milestone 1, desktop awareness and contextual engagement.
+
+* One gate for every unsolicited bubble (greetings, check-ins, break offers,
+  context moments): the selected ``InteractionMode``'s minimum gap and its
+  cap in any rolling hour (``MODE_LIMITS``). It counts a bubble when it is
+  DISPLAYED and is checked when a request is issued, retried and
+  revalidated; a withdrawal never gives a count back. A mode change applies
+  at once, both ways, because the gate is computed from the shown times.
+  With ``startup_hold`` the time the policy first decides counts as a shown
+  bubble for the gap (not the cap): nothing unsolicited starts before the
+  mode's minimum gap after a start or restart. Requested bubbles (a break
+  reminder, a follow-up the user asked for) are neither held nor counted by
+  the gate, but never pass silence: quiet mode, Don't disturb, pause, a
+  quiet, meeting or private app in front. The spacing between kinds above
+  (``bubble_gap``) still applies to every proactive bubble, and also runs
+  after a conversation closes.
+* Context. Before each ``decide`` the app calls ``set_context(now, moments,
+  front_app)`` with the working memory's ``MomentCandidate`` list and the
+  front app (an ``AppIdentity``, ``PRIVATE_APP`` or None). A context moment
+  becomes a CONTEXT request only at a break point (``at_breakpoint``), with
+  no meeting, quiet or private app in front, after every other proactive
+  rule. Only ``PAUSE_AFTER_STRETCH`` is ever said while the computer is idle.
+  The working memory is told a moment was used (``mark_offered``) when its
+  bubble is DISPLAYED. Lines may name the app only through ``{app}``, from
+  ``speech_context``; nothing here logs or stores a name.
+* The conversation. A click calls ``start_conversation``: never limited by
+  the gate (and never counted), and answered in quiet mode and Don't disturb
+  too (which stay on); refused only while paused or hidden, or while a
+  conversation is already open (double clicks). A proactive bubble on screen
+  ends INTERRUPTED (never a "not now"), and a pending one is cancelled and
+  given back, so it never appears on top of the conversation. ``offerable``
+  says which of a line's replies to show: at most three on a proactive
+  bubble, four in a conversation, and only promises the policy can keep.
+* Learning, session-only unless the opt-in feedback store seeds it.
+  Accepted or snoozed outcomes raise a moment topic's preference weight,
+  which only orders simultaneous candidates and never shortens a wait. Two
+  dismissals or ignores in a row hold a topic for ``topic_hold`` and then
+  it recovers in full. Nothing here goes below the mode's gap or above its
+  cap.
+* Privacy. ``forget_app_context`` (awareness cleared, disabled, or quiet
+  mode) drops every app identity the policy holds, cancels pending context
+  requests and returns the ids of bubbles on screen that may show an app
+  name, for the app to take down. Reasons stay categorical.
 """
 
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 
+from moyena.awareness.model import (
+    MODE_LIMITS,
+    AppCategory,
+    AppIdentity,
+    AwarenessSettings,
+    InteractionMode,
+    Moment,
+    MomentCandidate,
+)
 from moyena.character.interactions import (
     CHARACTER_OUTCOMES,
     InteractionKind,
@@ -113,13 +167,17 @@ from moyena.character.interactions import (
     InteractionRequest,
 )
 from moyena.dialogue.feedback import (
+    OUTCOME_OF,
     REPLIES_FOR,
     FeedbackRecord,
     FeedbackSink,
     NullFeedbackSink,
+    Outcome,
+    OutcomeSink,
     Reply,
 )
 from moyena.state.schema import (
+    MOMENT_TOPICS,
     ActivityState,
     BehaviourDecision,
     ComputerState,
@@ -128,6 +186,7 @@ from moyena.state.schema import (
     GreetTrigger,
     HumanState,
     PresenceState,
+    SensorStatus,
     Topic,
 )
 
@@ -148,6 +207,54 @@ ON_SCREEN = 60.0
 # A bubble whose end was never reported counts as closed this long after it
 # was shown, so a lost acknowledgement cannot hold every other bubble forever.
 _MAX_ON_SCREEN = 600.0
+
+# Milestone 1. The rolling window of the mode's cap: an entry shown at t
+# leaves it at exactly t + HOUR.
+HOUR = 3600.0
+MOMENT_TOPIC: dict[Moment, Topic] = {
+    Moment.PAUSE_AFTER_STRETCH: Topic.MOMENT_PAUSE,
+    Moment.BACK_FROM_PAUSE: Topic.MOMENT_BACK,
+    Moment.LONG_STRETCH: Topic.MOMENT_LONG_STRETCH,
+    Moment.FREQUENT_SWITCHING: Topic.MOMENT_SWITCHING,
+    Moment.FIRST_ACTIVITY_OF_DAY: Topic.MOMENT_FIRST,
+    Moment.RETURN_TO_APP: Topic.MOMENT_RETURN,
+    Moment.SETTLED_IN: Topic.MOMENT_SETTLED,
+    Moment.LONG_DAY: Topic.MOMENT_LONG_DAY,
+}
+# Which of several simultaneous moments comes first when their preference
+# weights are equal.
+MOMENT_ORDER: tuple[Moment, ...] = (
+    Moment.PAUSE_AFTER_STRETCH,
+    Moment.BACK_FROM_PAUSE,
+    Moment.LONG_STRETCH,
+    Moment.SETTLED_IN,
+    Moment.RETURN_TO_APP,
+    Moment.FREQUENT_SWITCHING,
+    Moment.FIRST_ACTIVITY_OF_DAY,
+    Moment.LONG_DAY,
+)
+# Preference weight of a moment topic: 1 plus this per accepted or snoozed
+# outcome, up to WEIGHT_COUNTS of them. It only orders candidates.
+WEIGHT_STEP = 0.1
+WEIGHT_COUNTS = 10
+_UNSOLICITED = frozenset(
+    {
+        InteractionKind.GREET,
+        InteractionKind.SUGGEST_BREAK,
+        InteractionKind.CHECK_IN,
+        InteractionKind.CONTEXT,
+    }
+)
+# Topics whose outcomes may hold them back (two dismissals or ignores in a
+# row) or, for moments, raise their weight.
+_LEARNED = MOMENT_TOPICS | {Topic.CHECK_IN_ACTIVE}
+# Topics whose bubble asks nothing: timing out is reading, not ignoring.
+_ASKS_NOTHING = frozenset({Topic.GREET_RETURN, Topic.GREET_RESUMED, Topic.CHECK_IN_RESUMED})
+# Answers on one bubble: three keep a proactive bubble in proportion beside
+# her; a conversation the user opened may offer four.
+_MOST_REPLIES = 3
+_MOST_IN_CONVERSATION = 4
+_FOLLOW_UP = "follow_up"  # episode kind of a requested follow-up
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,16 +294,58 @@ class PolicyConfig:
     # not do it. Twenty seconds is well past such moments and still well
     # within the time an offer stays up (check-in 30 s, break offer 45 s).
     camera_withdraw_after: float = 20.0
+    # Milestone 1 (see the module docstring).
+    mode: InteractionMode = InteractionMode.BALANCED
+    startup_hold: bool = True  # nothing unsolicited within the mode's gap after a start
+    context_request_ttl: float = 60.0
+    conversation_request_ttl: float = 10.0
+    follow_up_window: float = 1800.0  # a follow-up not shown this long after it is due is dropped
+    topic_hold: float = 7200.0  # two dismissals or ignores in a row hold a topic this long
+    switched_recently: float = 60.0  # a click this soon after a switch talks about it
 
 
 _CANCELLED = InteractionOutcome.CANCELLED
 _AWAY = "user away (camera)"
+_LIMIT = "interaction limit"
+_TALKING = "user started a conversation"
 
 _NAMES = {
     InteractionKind.GREET: "greet",
     InteractionKind.SUGGEST_BREAK: "break",
     InteractionKind.CHECK_IN: "check-in",
+    InteractionKind.CONTEXT: "context",
+    InteractionKind.CONVERSATION: "conversation",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class SpeechContext:
+    """What the words of a context bubble or conversation may use: the app
+    (named and not private, else None) and whether to name it generically.
+    ``repr`` never shows the app."""
+
+    app: AppIdentity | None
+    generic_names: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Context:
+    """What a CONTEXT or CONVERSATION request is about. RAM only, never in
+    the ledger; ``repr`` hides the candidate (its facts may name an app)."""
+
+    candidate: MomentCandidate | None = field(default=None, repr=False)
+    app: AppIdentity | None = field(default=None, repr=False)
+    follow_ups: int = 0  # follow-ups already asked for in this chain
+
+
+@dataclass(frozen=True, slots=True)
+class _FollowUp:
+    """A follow-up the user asked for ("Remind me in a bit")."""
+
+    topic: Topic
+    due: float
+    count: int  # follow-ups asked for in this chain, this one included
+    app: AppIdentity | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,20 +389,32 @@ class _Spent:
     resumed: tuple[float, float, float] | None = None  # the input return it covered
     shown_at: float | None = None  # when it was displayed (its cooldown started)
     cooldown_before: float | None = None  # the cooldown's start before that
+    follow_up: _FollowUp | None = None  # M1: the follow-up it fulfilled
 
 
 class BehaviourPolicy:
     def __init__(
-        self, config: PolicyConfig | None = None, *, feedback: FeedbackSink | None = None
+        self,
+        config: PolicyConfig | None = None,
+        *,
+        feedback: FeedbackSink | None = None,
+        mark_offered: Callable[[MomentCandidate], None] | None = None,
     ) -> None:
         self.config = config or PolicyConfig()
         if self.config.frequency not in FREQUENCIES:
             raise ValueError(f"frequency must be one of {FREQUENCIES}")
         if self.config.bubble_gap < 0:
             raise ValueError("bubble_gap must not be negative")
+        if not isinstance(self.config.mode, InteractionMode):
+            raise ValueError("mode must be an InteractionMode")
         self.quiet = False
         self.interactions = InteractionLedger()
         self.feedback_sink: FeedbackSink = feedback or NullFeedbackSink()
+        # M1: told when a context moment's bubble was shown (working memory).
+        self.mark_offered = mark_offered
+        self.generic_names = False  # AwarenessSettings.generic_names
+        self._quiet_apps: frozenset[str] = frozenset()  # AwarenessSettings.quiet_apps
+        self._positive: dict[Topic, int] = {}  # accepted or snoozed, per moment topic
         self.reset()
 
     def reset(self) -> None:
@@ -293,13 +454,194 @@ class BehaviourPolicy:
         self._camera_away_since: float | None = None  # see set_camera_away()
         self._withdrawn: list[tuple[int, str]] = []  # closed on screen, not yet taken down
         self._spent: dict[int, _Spent] = {}  # by request id, see _release()
+        # Milestone 1 (see the module docstring).
+        self._shown_times: deque[float] = deque(maxlen=32)  # unsolicited, DISPLAYED
+        self._gate_from: float | None = None  # startup hold: the first decision
+        self._last_context: float | None = None
+        self._front_app: AppIdentity | None = None
+        self._moments: tuple[MomentCandidate, ...] = ()
+        self._switched_at: float | None = None
+        self._contexts: dict[int, _Context] = {}  # by request id, RAM only
+        self._moments_offered: deque[tuple[Moment, float]] = deque(maxlen=64)
+        self._follow_up: _FollowUp | None = None
+        self._session_quiet: set[str] = set()  # "Not in this app", until the settings have it
+        self._streak: dict[Topic, int] = {}  # dismissals or ignores in a row
+        self._topic_hold: dict[Topic, float] = {}  # held until
         for req in self.interactions.undelivered():
             self.interactions.record(req.id, InteractionOutcome.CANCELLED, req.created_at, "reset")
 
     # -- user controls -----------------------------------------------------
 
-    def set_quiet(self, quiet: bool) -> None:
+    def set_quiet(self, quiet: bool, now: float | None = None) -> None:
+        """Quiet mode. Turning it on cancels every pending proactive request
+        at once (``now``: when; the last decision's time if None). A bubble on
+        screen is the app's to take down; a conversation stays the user's."""
         self.quiet = quiet
+        if quiet:
+            at = now if now is not None else self._now_or_zero()
+            for req in self.interactions.undelivered():
+                if req.kind is not InteractionKind.CONVERSATION:
+                    self._close(req, _CANCELLED, at, "quiet mode")
+
+    def _now_or_zero(self) -> float:
+        s = self._last_state
+        return s.timestamp if s is not None else 0.0
+
+    # -- Milestone 1: mode, context and settings ------------------------------
+
+    @property
+    def mode(self) -> InteractionMode:
+        return self.config.mode
+
+    def set_mode(self, mode: InteractionMode) -> None:
+        """The user's interaction mode. Applies at once, both ways: the gate is
+        worked out from the shown times on every check."""
+        if not isinstance(mode, InteractionMode):
+            raise ValueError("mode must be an InteractionMode")
+        self.config = replace(self.config, mode=mode)
+
+    def apply_awareness(self, settings: AwarenessSettings) -> None:
+        """The user's App Awareness settings: mode, generic names, quiet apps.
+        A quiet app the settings now hold is no longer kept separately."""
+        self.set_mode(settings.mode)
+        self.generic_names = settings.generic_names
+        self._quiet_apps = frozenset(settings.quiet_apps)
+        self._session_quiet -= self._quiet_apps
+
+    def set_context(
+        self,
+        now: float,
+        moments: Sequence[MomentCandidate] = (),
+        front_app: AppIdentity | None = None,
+    ) -> None:
+        """What the working memory knows, before each ``decide``: the moments
+        it proposes now and the front app (``PRIVATE_APP`` for a private one,
+        None when unknown or awareness is off)."""
+        old = self._front_app
+        if front_app is not None and (old is None or old.bundle_id != front_app.bundle_id):
+            self._switched_at = now
+        elif front_app is None:
+            self._switched_at = None
+        self._front_app = front_app
+        self._moments = tuple(moments)
+
+    def forget_app_context(self, now: float) -> list[int]:
+        """Awareness was cleared or disabled (or quiet mode wants every name
+        gone): drop every app identity and moment held here. Pending context
+        requests are cancelled; bubbles on screen that may show an app name
+        are cancelled too, and their ids returned for the app to take down
+        (``OfferWithdrawn``). Session-only quiet apps go as well: the settings
+        keep the user's own list."""
+        self._front_app = None
+        self._moments = ()
+        self._switched_at = None
+        self._session_quiet.clear()
+        if self._follow_up is not None:
+            self._follow_up = replace(self._follow_up, app=None)
+        on_screen: list[int] = []
+        for req in [*self.interactions.undelivered(), *self.interactions.displayed()]:
+            ctx = self._contexts.get(req.id)
+            if req.undelivered and req.kind is InteractionKind.CONTEXT:
+                self._close(req, _CANCELLED, now, "app context cleared")
+            elif req.status is InteractionOutcome.DISPLAYED and ctx is not None and ctx.app:
+                self._close(req, _CANCELLED, now, "app context cleared")
+                on_screen.append(req.id)
+        self._contexts = {r: _Context(follow_ups=c.follow_ups) for r, c in self._contexts.items()}
+        return on_screen
+
+    def speech_context(self, request_id: int) -> SpeechContext | None:
+        """The app a context bubble or conversation may name (None when it is
+        about no app, or the app is private or unknown)."""
+        ctx = self._contexts.get(request_id)
+        if ctx is None:
+            return None
+        return SpeechContext(ctx.app if _named(ctx.app) else None, self.generic_names)
+
+    def quiet_app_for(self, request_id: int) -> AppIdentity | None:
+        """The app "Not in this app" would make quiet for this request: named,
+        not private, and not quiet already. None: the reply is not offered."""
+        ctx = self._contexts.get(request_id)
+        app = ctx.app if ctx is not None else None
+        if not _named(app) or app is None or self._is_quiet_app(app):
+            return None
+        return app
+
+    def seed_preferences(self, counts: Mapping[Topic, int]) -> None:
+        """Accepted plus snoozed counts per topic from the opt-in feedback store
+        (``FeedbackStore.positive_counts``). Only moment topics take them; they
+        order simultaneous moments and never shorten any wait."""
+        for topic, n in counts.items():
+            if topic in MOMENT_TOPICS and isinstance(n, int) and n > 0:
+                self._positive[topic] = min(n, WEIGHT_COUNTS)
+
+    def preference_weight(self, topic: Topic) -> float:
+        return 1.0 + WEIGHT_STEP * min(self._positive.get(topic, 0), WEIGHT_COUNTS)
+
+    def topic_held(self, topic: Topic, now: float) -> float:
+        """Seconds a topic is still held after two dismissals or ignores in a
+        row (0 when not held). A hold that has run out is gone: full recovery."""
+        until = self._topic_hold.get(topic)
+        if until is None:
+            return 0.0
+        if now >= until:
+            del self._topic_hold[topic]
+            return 0.0
+        return until - now
+
+    def gate_wait(self, now: float) -> float:
+        """Seconds before an unsolicited bubble may show under the mode's gap
+        and rolling-hour cap (0: it may)."""
+        lim = MODE_LIMITS[self.config.mode]
+        waits = [0.0]
+        if self.config.startup_hold and self._gate_from is not None:
+            waits.append(self._gate_from + lim.min_gap_seconds - now)
+        recent = sorted(t for t in self._shown_times if now - t < HOUR)
+        if recent:
+            waits.append(recent[-1] + lim.min_gap_seconds - now)
+        if len(recent) >= lim.max_per_hour:
+            waits.append(recent[len(recent) - lim.max_per_hour] + HOUR - now)
+        return max(waits)
+
+    def _gate(self, now: float) -> str | None:
+        return _LIMIT if self.gate_wait(now) > 0 else None
+
+    def _gate_note(self, now: float) -> str:
+        return f"{_LIMIT} ({self.config.mode.value}), {self.gate_wait(now):.0f} s left"
+
+    @staticmethod
+    def _requested(req: InteractionRequest) -> bool:
+        """The user asked for this one: a break reminder or a follow-up."""
+        return req.topic == Topic.BREAK_REMINDER.value or req.episode[0] == _FOLLOW_UP
+
+    def _unsolicited(self, req: InteractionRequest) -> bool:
+        return req.kind in _UNSOLICITED and not self._requested(req)
+
+    def _is_quiet_app(self, app: AppIdentity) -> bool:
+        return app.bundle_id in self._quiet_apps or app.bundle_id in self._session_quiet
+
+    def _front_silence(self) -> str | None:
+        """Why the app in front keeps Moyena from starting anything, or None."""
+        app = self._front_app
+        if app is None:
+            return None
+        if app.is_private:
+            return "private app in front"
+        if app.category is AppCategory.MEETING:
+            return "meeting app in front"
+        if self._is_quiet_app(app):
+            return "quiet app in front"
+        return None
+
+    def in_conversation(self, now: float) -> bool:
+        """Whether the user's conversation is pending or on screen."""
+        for req in self.interactions.displayed():
+            if req.kind is InteractionKind.CONVERSATION:
+                shown = req.displayed_at if req.displayed_at is not None else now
+                if now - shown < _MAX_ON_SCREEN:
+                    return True
+        return any(
+            now < r.expires_at for r in self.interactions.undelivered(InteractionKind.CONVERSATION)
+        )
 
     def set_session_reminder(self, enabled: bool, minutes: float | None = None) -> None:
         """Apply the user's time-on-task reminder preference."""
@@ -395,7 +737,8 @@ class BehaviourPolicy:
         since = self._camera_away_since
         if since is not None and now - since >= self.config.camera_withdraw_after:
             for req in self.interactions.displayed():
-                if req.kind is not InteractionKind.GREET:  # a greeting asks nothing
+                # A greeting asks nothing; a conversation is the user's own.
+                if req.kind not in (InteractionKind.GREET, InteractionKind.CONVERSATION):
                     self._close(req, _CANCELLED, now, _AWAY)
                     self._release(req)
                     self._withdrawn.append((req.id, _AWAY))
@@ -426,6 +769,8 @@ class BehaviourPolicy:
                     self._offered_until[kind] = before
         if spent.reminder is not None and self._reminder is None:
             self._reminder = spent.reminder  # already due: offered again on the return
+        if spent.follow_up is not None and self._follow_up is None:
+            self._follow_up = spent.follow_up
         if spent.shown_at is not None:
             if req.kind is InteractionKind.CHECK_IN and self._last_check_in == spent.shown_at:
                 self._last_check_in = spent.cooldown_before
@@ -447,7 +792,7 @@ class BehaviourPolicy:
             self._unavailable_since = r.unavailable_since
             self._unavailable_credit = r.unavailable_credit
 
-    def _blocked(self, now: float) -> str | None:
+    def _blocked(self, now: float) -> str | None:  # noqa: PLR0911 (rule list)
         if self._camera_away:
             return _AWAY
         if self.quiet:
@@ -458,7 +803,9 @@ class BehaviourPolicy:
             return "app hidden"
         if self.do_not_disturb_left(now) > 0:
             return "don't disturb"
-        return None
+        if self.in_conversation(now):
+            return "conversation open"
+        return self._front_silence()
 
     def _scaled(self, seconds: float) -> float:
         return seconds * FREQUENCY_SCALE[self.config.frequency]
@@ -478,21 +825,21 @@ class BehaviourPolicy:
             return False
         self._track_bubble(req, outcome, now)
         if outcome is InteractionOutcome.DISPLAYED:
-            # Delivered: the cooldown starts now, at presentation.
-            before: float | None = None
-            if req.kind is InteractionKind.GREET:
-                before, self._last_greet = self._last_greet, now
-            elif req.kind is InteractionKind.CHECK_IN:
-                before, self._last_check_in = self._last_check_in, now
-            else:
-                before, self._last_break = self._last_break, now
-            spent = self._spent.get(req.id)
-            if spent is not None:
-                self._spent[req.id] = replace(spent, shown_at=now, cooldown_before=before)
-        elif outcome is InteractionOutcome.DISMISSED and req.kind is InteractionKind.SUGGEST_BREAK:
-            # Closing a break offer means "not now". Closing a check-in is not
-            # an answer: the cooldown already runs, nothing else happens.
-            self.dismiss(now)
+            self._displayed(req, now)
+        elif outcome is InteractionOutcome.DISMISSED:
+            # Closing a break offer means "not now". Closing a check-in or a
+            # context bubble is not an answer: the cooldown already runs, and
+            # only the topic's own bounded hold may follow (``_learn``).
+            if req.kind is InteractionKind.SUGGEST_BREAK:
+                self.dismiss(now)
+            self._outcome(req, Outcome.DISMISSED, now)
+        elif outcome is InteractionOutcome.COMPLETED:
+            topic = _topic_of(req)
+            if topic is not None and topic not in _ASKS_NOTHING:
+                self._outcome(req, Outcome.IGNORED, now)  # timed out unanswered
+        elif outcome is InteractionOutcome.REJECTED and req.kind is InteractionKind.CONVERSATION:
+            # A click is answered now or not at all: never retried later.
+            self.interactions.record(request_id, _CANCELLED, now, "character busy")
         elif outcome is InteractionOutcome.REJECTED:
             if req.attempts >= self.config.delivery_attempts:
                 self.interactions.record(
@@ -501,6 +848,25 @@ class BehaviourPolicy:
             elif now >= req.expires_at:
                 self.interactions.record(request_id, InteractionOutcome.EXPIRED, now, "too late")
         return True
+
+    def _displayed(self, req: InteractionRequest, now: float) -> None:
+        """Delivered: the cooldown starts now, at presentation, and an
+        unsolicited bubble counts in the mode's gate."""
+        before: float | None = None
+        if req.kind is InteractionKind.GREET:
+            before, self._last_greet = self._last_greet, now
+        elif req.kind is InteractionKind.CHECK_IN:
+            before, self._last_check_in = self._last_check_in, now
+        elif req.kind is InteractionKind.SUGGEST_BREAK:
+            before, self._last_break = self._last_break, now
+        elif req.kind is InteractionKind.CONTEXT:
+            self._last_context = now
+            self._moment_shown(req)
+        if self._unsolicited(req):
+            self._shown_times.append(now)  # the gate: never given back
+        spent = self._spent.get(req.id)
+        if spent is not None:
+            self._spent[req.id] = replace(spent, shown_at=now, cooldown_before=before)
 
     def _track_bubble(
         self, req: InteractionRequest, outcome: InteractionOutcome, now: float
@@ -512,6 +878,46 @@ class BehaviourPolicy:
             self._last_bubble = _Bubble(req.id, req.kind, now)
         elif req.terminal and last is not None and last.request_id == req.id:
             self._last_bubble = replace(last, ended=now)
+
+    # -- Milestone 1: outcomes and learning ---------------------------------------
+
+    def _moment_shown(self, req: InteractionRequest) -> None:
+        """A context moment's bubble is on screen: that moment is used."""
+        ctx = self._contexts.get(req.id)
+        if ctx is None or ctx.candidate is None:
+            return
+        c = ctx.candidate
+        self._moments_offered.append((c.moment, c.episode))
+        if self.mark_offered is not None:
+            self.mark_offered(c)
+
+    def _outcome(self, req: InteractionRequest, outcome: Outcome, now: float) -> None:
+        """An offer ended ``outcome`` without a reply (closed or ignored):
+        to the opt-in store, and to the topic's bounded hold."""
+        topic = _topic_of(req)
+        if topic is None or req.kind is InteractionKind.CONVERSATION:
+            return
+        self._learn(topic, outcome, now)
+        sink = self.feedback_sink
+        if isinstance(sink, OutcomeSink):
+            sink.record_outcome(topic, outcome)
+
+    def _learn(self, topic: Topic, outcome: Outcome, now: float) -> None:
+        """Accepted or snoozed: a moment topic's weight rises (it only orders
+        candidates). Dismissed or ignored twice in a row: the topic is held for
+        ``topic_hold``, then recovers fully. Nothing changes any gap or cap."""
+        if topic not in _LEARNED:
+            return
+        if outcome in (Outcome.ACCEPTED, Outcome.SNOOZED):
+            self._streak.pop(topic, None)
+            if topic in MOMENT_TOPICS:
+                self._positive[topic] = min(self._positive.get(topic, 0) + 1, WEIGHT_COUNTS)
+            return
+        streak = self._streak.get(topic, 0) + 1
+        if streak >= 2:
+            self._topic_hold[topic] = now + self.config.topic_hold
+            streak = 0
+        self._streak[topic] = streak
 
     def _already_offered(self, episode: tuple[str, float]) -> bool:
         kind, start = episode
@@ -539,12 +945,23 @@ class BehaviourPolicy:
         if req.kind is InteractionKind.GREET:
             self._greet_trigger = None
 
-    def _maintain_requests(self, s: HumanState, presence: str, computer: str) -> None:
+    def _maintain_requests(  # noqa: PLR0912 (rule list)
+        self, s: HumanState, presence: str, computer: str
+    ) -> None:
         """Expire or cancel undelivered requests whose moment has passed."""
         now = s.timestamp
+        for req in self.interactions.displayed():
+            # A conversation whose end was never reported is over.
+            shown = req.displayed_at if req.displayed_at is not None else now
+            if req.kind is InteractionKind.CONVERSATION and now - shown >= _MAX_ON_SCREEN:
+                self._close(req, InteractionOutcome.COMPLETED, now, "end never reported")
         for req in self.interactions.undelivered():
+            silence = self._front_silence()
             if now >= req.expires_at:
                 self._close(req, InteractionOutcome.EXPIRED, now, "not shown in time")
+            elif req.kind is InteractionKind.CONVERSATION:
+                if self._paused or self._hidden:
+                    self._close(req, _CANCELLED, now, "app paused or hidden")
             elif self._camera_away:  # never held over: given back, offered on the return
                 self._close(req, InteractionOutcome.CANCELLED, now, _AWAY)
                 self._release(req)
@@ -552,6 +969,14 @@ class BehaviourPolicy:
                 self._close(req, InteractionOutcome.CANCELLED, now, "quiet mode")
             elif self.do_not_disturb_left(now) > 0:
                 self._close(req, InteractionOutcome.CANCELLED, now, "don't disturb")
+            elif silence is not None or self.in_conversation(now):
+                # Not the user's answer to this request: given back.
+                self._close(req, _CANCELLED, now, silence or _TALKING)
+                self._release(req)
+            elif req.kind is InteractionKind.CONTEXT:
+                why = self._context_invalid(req, s, presence, computer)
+                if why is not None:
+                    self._close(req, _CANCELLED, now, why)
             elif req.kind is InteractionKind.CHECK_IN:
                 why = self._check_in_invalid(req, s, presence, computer)
                 if why is not None:
@@ -572,7 +997,7 @@ class BehaviourPolicy:
             elif self._break_reason(s)[1] != req.episode:
                 self._close(req, InteractionOutcome.CANCELLED, now, "break episode over")
 
-    def _retry(
+    def _retry(  # noqa: PLR0911 (rule list)
         self,
         kind: InteractionKind,
         now: float,
@@ -592,6 +1017,9 @@ class BehaviourPolicy:
             return None
         if blocked:
             suppressed.append(f"{name}: retry held, {blocked}")
+            return None
+        if self._unsolicited(req) and self._gate(now):
+            suppressed.append(f"{name}: retry held, {self._gate_note(now)}")
             return None
         wait = req.last_attempt_at + self.config.retry_interval - now
         if wait > 0:
@@ -644,6 +1072,15 @@ class BehaviourPolicy:
         gap = self._gap_left(None, now)
         if gap > 0:
             out["bubble_gap"] = round(gap, 1)  # for bubbles of another kind
+        limit = self.gate_wait(now)
+        if limit > 0:
+            out["interaction_limit"] = round(limit, 1)  # the mode's gap or cap
+        if self._follow_up is not None:
+            out["follow_up"] = round(max(0.0, self._follow_up.due - now), 1)
+        for topic in list(self._topic_hold):
+            held = self.topic_held(topic, now)
+            if held > 0:
+                out[f"held:{topic.value}"] = round(held, 1)
         return out
 
     def _track_session(self, s: HumanState) -> None:
@@ -668,7 +1105,11 @@ class BehaviourPolicy:
     # -- decision ----------------------------------------------------------
 
     def decide(self, s: HumanState) -> BehaviourDecision:  # noqa: PLR0911, PLR0912, PLR0915 (flat rule list)
+        """What to do now. Call ``set_context`` first when awareness is on:
+        the moments and front app it gives are used here."""
         now = s.timestamp
+        if self._gate_from is None and self.config.startup_hold:
+            self._gate_from = now  # nothing unsolicited within the mode's gap of a start
         self._last_state = s
         self._track_session(s)
         presence = s.presence.state
@@ -703,6 +1144,8 @@ class BehaviourPolicy:
                 suppressed.append(f"greet: cooldown {cooldowns['greet']:.0f} s")
             elif (held := self._held_for_others(InteractionKind.GREET, s)) is not None:
                 suppressed.append(f"greet: {held}")
+            elif self._gate(now):
+                suppressed.append(f"greet: {self._gate_note(now)}")
             elif self._check_in_first(s, presence, blocked, cooldowns):
                 # One bubble on a return, the higher one: like a greeting
                 # before a break offer, this one is skipped, not moved.
@@ -745,8 +1188,15 @@ class BehaviourPolicy:
         if retry is not None:
             return self._request(DecisionKind.GREET, retry, now, suppressed, self._greet_trigger)
 
-        # 2. Quiet while idle or away.
+        # 2. Quiet while idle or away. Milestone 1: one moment may be said in
+        #    a pause, a pause after a long stretch, and nothing else.
         if presence == PresenceState.ABSENT.value or s.activity.state == ActivityState.IDLE.value:
+            if presence != PresenceState.ABSENT.value:
+                pause = self._context_step(s, presence, computer, blocked, suppressed, idle=True)
+                if pause is not None:
+                    return self._request(
+                        DecisionKind.CONTEXT, pause, now, suppressed, detail=self._ctx_detail(pause)
+                    )
             why = "user away" if presence == PresenceState.ABSENT.value else "user idle"
             return self._out(DecisionKind.STAY_QUIET, why, now, suppressed)
         if self._camera_away:
@@ -807,6 +1257,9 @@ class BehaviourPolicy:
             elif held is not None:
                 # Delayed, not lost: the episode is not spoken for yet.
                 suppressed.append(f"break: {held}")
+            elif self._gate(now):
+                # Delayed the same way.
+                suppressed.append(f"break: {self._gate_note(now)}")
             else:
                 before = self._offered_until.get(episode_key[0])
                 self._offered_until[episode_key[0]] = episode_key[1]  # spoken for
@@ -832,6 +1285,14 @@ class BehaviourPolicy:
         if check is not None:
             return self._request(
                 DecisionKind.CHECK_IN, check, now, suppressed, detail=self._check_in_detail
+            )
+
+        # 5. Milestone 1: a follow-up the user asked for, then a context
+        #    moment from the working memory.
+        moment = self._context_step(s, presence, computer, blocked, suppressed, idle=False)
+        if moment is not None:
+            return self._request(
+                DecisionKind.CONTEXT, moment, now, suppressed, detail=self._ctx_detail(moment)
             )
         if s.fatigue.state == FatigueEvidence.INSUFFICIENT.value:
             why = "nothing to do (fatigue evidence insufficient)"
@@ -999,11 +1460,15 @@ class BehaviourPolicy:
             return blocked
         if "check_in" in cooldowns:
             return f"cooldown {cooldowns['check_in']:.0f} s"
+        if self.topic_held(Topic.CHECK_IN_ACTIVE, s.timestamp) > 0 and episode[0] == "check_in":
+            return "topic on hold after two unanswered check-ins"
         if presence != PresenceState.PRESENT.value:
             return "presence not confirmed"
         if s.activity.state != ActivityState.ACTIVE.value:
             return "computer not active"
-        return self._held_for_others(InteractionKind.CHECK_IN, s)
+        if (held := self._held_for_others(InteractionKind.CHECK_IN, s)) is not None:
+            return held
+        return self._gate_note(s.timestamp) if self._gate(s.timestamp) else None
 
     def _check_in_first(
         self, s: HumanState, presence: str, blocked: str | None, cooldowns: dict[str, float]
@@ -1110,7 +1575,10 @@ class BehaviourPolicy:
         the diagnostics panel only (``suppressed`` is never logged)."""
         c = self.config
         if kind is not InteractionKind.SUGGEST_BREAK:
-            ttl = c.greet_request_ttl if kind is InteractionKind.GREET else c.check_in_request_ttl
+            ttl = {
+                InteractionKind.GREET: c.greet_request_ttl,
+                InteractionKind.CONTEXT: c.context_request_ttl,
+            }.get(kind, c.check_in_request_ttl)
             if self._break_ahead(s, c.bubble_gap + ttl + ON_SCREEN + WORDS_LINGER):
                 return "a break offer comes first"
         left = self._gap_left(kind, s.timestamp)
@@ -1122,7 +1590,7 @@ class BehaviourPolicy:
         """A break offer is being issued: an undelivered check-in or greeting
         gives way to it (rule 3)."""
         for req in self.interactions.undelivered():
-            if req.kind is not InteractionKind.SUGGEST_BREAK:
+            if req.kind not in (InteractionKind.SUGGEST_BREAK, InteractionKind.CONVERSATION):
                 self._close(req, _CANCELLED, now, "a break offer comes first")
 
     # -- Phase 5C.1: revalidation and feedback --------------------------------
@@ -1138,16 +1606,25 @@ class BehaviourPolicy:
         if why is not None:
             outcome = InteractionOutcome.EXPIRED if why == "too late" else _CANCELLED
             self._close(req, outcome, now, f"revalidated: {why}")
-            if why == _AWAY:
-                self._release(req)
+            if why in (_AWAY, _LIMIT):
+                self._release(req)  # not the user's answer: given back
         return why
 
-    def _invalid(self, req: InteractionRequest, now: float) -> str | None:  # noqa: PLR0911 (rule list)
+    def _invalid(self, req: InteractionRequest, now: float) -> str | None:  # noqa: PLR0911, PLR0912 (rule list)
+        if req.kind is InteractionKind.CONVERSATION:
+            # The user's own click: only a pause (or a hidden app) stops it.
+            if self._paused:
+                return "app paused"
+            if self._hidden:
+                return "app hidden"
+            return "too late" if now >= req.expires_at else None
         blocked = self._blocked(now)
         if blocked:
             return blocked
         if now >= req.expires_at:
             return "too late"
+        if self._unsolicited(req) and self._gate(now):
+            return _LIMIT
         s = self._last_state
         if s is None:
             return None
@@ -1155,6 +1632,8 @@ class BehaviourPolicy:
         computer = s.computer.state if s.computer is not None else ComputerState.UNKNOWN.value
         if req.kind is InteractionKind.CHECK_IN:
             return self._check_in_invalid(req, s, presence, computer)
+        if req.kind is InteractionKind.CONTEXT:
+            return self._context_invalid(req, s, presence, computer)
         if computer == ComputerState.LOCKED.value:
             return "screen locked"
         if presence != PresenceState.PRESENT.value:
@@ -1184,9 +1663,45 @@ class BehaviourPolicy:
             return False
         if req.status not in (InteractionOutcome.DISPLAYED, InteractionOutcome.ANSWERED):
             return False
-        return reply in REPLIES_FOR[req.kind]
+        if reply is Reply.QUIET_HERE and self.quiet_app_for(request_id) is None:
+            return False
+        return reply in REPLIES_FOR.get(req.kind, frozenset())
 
-    def feedback(self, request_id: int, reply: Reply, now: float) -> bool:
+    def follow_ups_left(self, request_id: int) -> int:
+        """How many more "Remind me in a bit" this chain allows."""
+        req = self.interactions.get(request_id)
+        if req is None or req.kind not in (InteractionKind.CONTEXT, InteractionKind.CONVERSATION):
+            return 0
+        ctx = self._contexts.get(request_id)
+        return max(0, self.config.max_reminders - (ctx.follow_ups if ctx is not None else 0))
+
+    def offerable(self, request_id: int, replies: Iterable[Reply]) -> tuple[Reply, ...]:
+        """The replies of a line that this request may offer now, in order, at
+        most three (four in a conversation): each must fit the kind, and a promise must be one the
+        policy can keep (a re-offer left, quiet not already on, an app that
+        can be made quiet). Never more than the line has."""
+        req = self.interactions.get(request_id)
+        if req is None:
+            return ()
+        allowed = REPLIES_FOR.get(req.kind, frozenset())
+        silenced = self.quiet or self.do_not_disturb_left(self._now_or_zero()) > 0
+        out: list[Reply] = []
+        for r in replies:
+            if r not in allowed or r in out:
+                continue
+            if r is Reply.REMIND_LATER and self.reminders_left(request_id) < 1:
+                continue
+            if r is Reply.REMIND_IN_A_BIT and (silenced or self.follow_ups_left(request_id) < 1):
+                continue
+            if r is Reply.DONT_DISTURB and silenced:
+                continue
+            if r is Reply.QUIET_HERE and self.quiet_app_for(request_id) is None:
+                continue
+            out.append(r)
+        most = _MOST_IN_CONVERSATION if req.kind is InteractionKind.CONVERSATION else _MOST_REPLIES
+        return tuple(out[:most])
+
+    def feedback(self, request_id: int, reply: Reply, now: float) -> bool:  # noqa: PLR0912 (one branch per reply)
         """The user clicked ``reply`` on a request's bubble. Applies its
         session-only effect and passes it to the feedback sink. Returns False
         (and does nothing) unless ``accepts`` holds."""
@@ -1199,8 +1714,22 @@ class BehaviourPolicy:
         if reply is Reply.DONT_DISTURB:
             self._dnd_until = now + c.do_not_disturb
             self._reminder = None
+            self._follow_up = None
             for pending in self.interactions.undelivered():
                 self._close(pending, _CANCELLED, now, "don't disturb")
+        elif reply is Reply.QUIET_HERE:
+            app = self.quiet_app_for(request_id)
+            if app is not None:  # at once, for this session; the app saves the setting
+                self._session_quiet.add(app.bundle_id)
+        elif reply is Reply.REMIND_IN_A_BIT:
+            ctx = self._contexts.get(request_id)
+            count = (ctx.follow_ups if ctx is not None else 0) + 1
+            topic = _topic_of(req)
+            if req.kind is InteractionKind.CONVERSATION or topic is None:
+                topic = Topic.FOLLOW_UP
+            if count <= c.max_reminders:
+                app = ctx.app if ctx is not None else None
+                self._follow_up = _FollowUp(topic, now + c.remind_later, count, app)
         elif reply is Reply.REMIND_LATER:
             left = self.reminders_left(request_id)
             if left > 0:
@@ -1214,8 +1743,273 @@ class BehaviourPolicy:
             self.dismiss(now)
         elif reply is Reply.TAKE_BREAK:
             self._reminder = None
+        outcome = OUTCOME_OF.get(reply)
+        topic = _topic_of(req) if req.kind is not InteractionKind.CONVERSATION else None
+        if outcome is not None and topic is not None:
+            self._learn(topic, outcome, now)
         self.feedback_sink.record(FeedbackRecord(now, req.id, req.kind, req.topic, reply))
         return True
+
+    # -- Milestone 1: the conversation after a click ------------------------------
+
+    def start_conversation(self, now: float) -> BehaviourDecision | None:
+        """The user clicked the character. Returns the conversation to show
+        (DecisionKind.CONVERSATION, a request like any other), or None: the
+        app is paused or hidden, or a conversation is already open (a double
+        click, or clicks while it shows). Never held by the gate or counted in
+        it; answered in quiet mode and Don't disturb, which stay on. A
+        proactive bubble on screen ends INTERRUPTED (not a "not now", so no
+        snooze); a pending one is cancelled and given back."""
+        if self._paused or self._hidden or self.in_conversation(now):
+            return None
+        for req in self.interactions.displayed():
+            self._close(req, InteractionOutcome.INTERRUPTED, now, _TALKING)
+        for req in self.interactions.undelivered():
+            self._close(req, _CANCELLED, now, _TALKING)
+            self._release(req)
+        topic = self._chat_topic(now)
+        app = self._front_app if _named(self._front_app) else None
+        req = self.interactions.issue(
+            InteractionKind.CONVERSATION,
+            "user clicked",
+            ("conversation", now),
+            now,
+            self.config.conversation_request_ttl,
+            topic=topic.value,
+        )
+        self._keep_context(req, _Context(app=app))
+        return BehaviourDecision(
+            DecisionKind.CONVERSATION,
+            req.reason,
+            now,
+            (),
+            self.cooldowns(now),
+            request_id=req.id,
+            attempt=req.attempts,
+            topic=topic,
+        )
+
+    def _chat_topic(self, now: float) -> Topic:
+        """What the conversation is about: a pause, a long stretch, a switch
+        just now, the camera seeing the user, or nothing notable."""
+        s = self._last_state
+        moments = {c.moment for c in self._moments}
+        if (
+            (s is not None and s.activity.state == ActivityState.IDLE.value)
+            or self._resumed is not None
+            or moments & {Moment.PAUSE_AFTER_STRETCH, Moment.BACK_FROM_PAUSE}
+        ):
+            return Topic.CHAT_PAUSE
+        if moments & {Moment.LONG_STRETCH, Moment.LONG_DAY} or (
+            self.session_seconds(now) >= self.config.check_in_after
+        ):
+            return Topic.CHAT_STRETCH
+        switched = self._switched_at
+        if switched is not None and now - switched <= self.config.switched_recently:
+            return Topic.CHAT_SWITCHED
+        camera_sees = any(c.camera_present for c in self._moments) or (
+            s is not None
+            and s.sensors.camera is SensorStatus.AVAILABLE
+            and s.presence.state == PresenceState.PRESENT.value
+            and not self._camera_away
+        )
+        return Topic.CHAT_PRESENT if camera_sees else Topic.CHAT_PLAIN
+
+    def _keep_context(self, req: InteractionRequest, ctx: _Context) -> None:
+        """Note what ``req`` is about; entries of finished requests are dropped
+        here, so this stays small."""
+        for rid in list(self._contexts):
+            known = self.interactions.get(rid)
+            if known is None or (known.terminal and rid != req.id):
+                del self._contexts[rid]
+        self._contexts[req.id] = ctx
+
+    # -- Milestone 1: context moments and follow-ups -------------------------------
+
+    def _context_step(  # noqa: PLR0911 (rule list)
+        self,
+        s: HumanState,
+        presence: str,
+        computer: str,
+        blocked: str | None,
+        suppressed: list[str],
+        *,
+        idle: bool,
+    ) -> InteractionRequest | None:
+        """A pending context request's retry, a follow-up the user asked for,
+        or a new context moment, if the rules allow it now. ``idle``: the
+        computer is idle, and only a pause after a long stretch may be said."""
+        now = s.timestamp
+        if self._pending(InteractionKind.CONTEXT) is not None:
+            return self._retry(InteractionKind.CONTEXT, now, blocked, suppressed, s)
+        if not idle:
+            follow = self._follow_up_step(s, presence, computer, blocked, suppressed)
+            if follow is not None or self._follow_up is not None:
+                return follow
+        found = self._candidates(now, idle=idle)
+        if not found:
+            if self._moments and not idle:
+                suppressed.append("context: no moment at a break point")
+            return None
+        if self.config.frequency == "off":
+            suppressed.append("context: check-ins off")
+            return None
+        if blocked:
+            suppressed.append(f"context: {blocked}")
+            return None
+        if self._gate(now):
+            suppressed.append(f"context: {self._gate_note(now)}")
+            return None
+        if computer == ComputerState.LOCKED.value:
+            suppressed.append("context: screen locked")
+            return None
+        if not idle and (
+            presence != PresenceState.PRESENT.value
+            or s.activity.state != ActivityState.ACTIVE.value
+        ):
+            suppressed.append("context: user not active")
+            return None
+        if self.interactions.undelivered():
+            suppressed.append("context: another request pending")
+            return None
+        if (held := self._held_for_others(InteractionKind.CONTEXT, s)) is not None:
+            suppressed.append(f"context: {held}")
+            return None
+        c = found[0]
+        app = c.app if _named(c.app) else None
+        req = self.interactions.issue(
+            InteractionKind.CONTEXT,
+            f"a natural moment to talk ({c.moment.value})",
+            (f"moment:{c.moment.value}", c.episode),
+            now,
+            self.config.context_request_ttl,
+            topic=MOMENT_TOPIC[c.moment].value,
+        )
+        self._keep_context(req, _Context(candidate=c, app=app))
+        return req
+
+    def _candidates(self, now: float, *, idle: bool) -> list[MomentCandidate]:
+        """The moments that may be said now, best first: at a break point, not
+        used yet, the topic not held, and the app neither private nor quiet.
+        While idle only a pause after a long stretch; otherwise never that."""
+        offered = set(self._moments_offered)
+        out = []
+        for c in self._moments:
+            if (c.moment, c.episode) in offered or not c.at_breakpoint:
+                continue
+            if (c.moment is Moment.PAUSE_AFTER_STRETCH) is not idle:
+                continue
+            if self.topic_held(MOMENT_TOPIC[c.moment], now) > 0:
+                continue
+            if c.app is not None and (c.app.is_private or self._is_quiet_app(c.app)):
+                continue
+            out.append(c)
+        out.sort(
+            key=lambda c: (
+                -self.preference_weight(MOMENT_TOPIC[c.moment]),
+                MOMENT_ORDER.index(c.moment),
+            )
+        )
+        return out
+
+    def _follow_up_step(
+        self,
+        s: HumanState,
+        presence: str,
+        computer: str,
+        blocked: str | None,
+        suppressed: list[str],
+    ) -> InteractionRequest | None:
+        """Issue the follow-up the user asked for once it is due: not held or
+        counted by the mode's gate, but never past silence."""
+        fu = self._follow_up
+        if fu is None:
+            return None
+        now = s.timestamp
+        if now < fu.due:
+            suppressed.append(f"follow-up: due in {fu.due - now:.0f} s")
+            return None
+        if now - fu.due > self.config.follow_up_window:
+            self._follow_up = None
+            suppressed.append("follow-up: dropped, not shown in time")
+            return None
+        why = blocked
+        if why is None and (
+            computer == ComputerState.LOCKED.value
+            or presence != PresenceState.PRESENT.value
+            or s.activity.state != ActivityState.ACTIVE.value
+        ):
+            why = "user not active"
+        if why is None and self.interactions.undelivered():
+            why = "another request pending"
+        if why is None:
+            why = self._held_for_others(InteractionKind.CONTEXT, s)
+        if why is not None:
+            suppressed.append(f"follow-up: held, {why}")
+            return None
+        front = self._front_app
+        same = fu.app is not None and front is not None and front.bundle_id == fu.app.bundle_id
+        req = self.interactions.issue(
+            InteractionKind.CONTEXT,
+            "a follow-up the user asked for",
+            (_FOLLOW_UP, fu.due),
+            now,
+            self.config.context_request_ttl,
+            topic=fu.topic.value,
+        )
+        self._keep_context(req, _Context(app=fu.app if same else None, follow_ups=fu.count))
+        self._spend(req, _Spent(follow_up=fu))
+        self._follow_up = None
+        return req
+
+    def _context_invalid(  # noqa: PLR0911 (rule list)
+        self, req: InteractionRequest, s: HumanState, presence: str, computer: str
+    ) -> str | None:
+        """Why a context request no longer fits the moment, or None."""
+        if computer == ComputerState.LOCKED.value:
+            return "screen locked"
+        ctx = self._contexts.get(req.id)
+        if self._requested(req) or ctx is None or ctx.candidate is None:
+            if (
+                presence != PresenceState.PRESENT.value
+                or s.activity.state != ActivityState.ACTIVE.value
+            ):
+                return "user no longer active"
+            return None
+        if self.config.frequency == "off":
+            return "check-ins off"
+        c = ctx.candidate
+        now_c = next(
+            (x for x in self._moments if x.moment is c.moment and x.episode == c.episode), None
+        )
+        if now_c is None:
+            return "moment passed"
+        if not now_c.at_breakpoint:
+            return "not at a break point"
+        if self.topic_held(MOMENT_TOPIC[c.moment], s.timestamp) > 0:
+            return "topic on hold"
+        front = self._front_app
+        if ctx.app is not None and (front is None or front.bundle_id != ctx.app.bundle_id):
+            return "app changed"
+        if c.moment is Moment.PAUSE_AFTER_STRETCH:
+            if presence == PresenceState.ABSENT.value:
+                return "user away"
+        elif (
+            presence != PresenceState.PRESENT.value
+            or s.activity.state != ActivityState.ACTIVE.value
+        ):
+            return "user no longer active"
+        return None
+
+    def _ctx_detail(self, req: InteractionRequest) -> str:
+        """For the on-screen diagnostics only: which moment, and its estimate.
+        Never an app name."""
+        ctx = self._contexts.get(req.id)
+        if self._requested(req) or ctx is None or ctx.candidate is None:
+            return "a follow-up the user asked for"
+        c = ctx.candidate
+        about = f", about {int(c.minutes)} min (estimated)" if c.minutes is not None else ""
+        return f"moment {c.moment.value}{about}"
 
     def _request(
         self,
@@ -1255,3 +2049,15 @@ class BehaviourPolicy:
             attempt=0 if req is None else req.attempts,
             topic=Topic(req.topic) if req is not None and req.topic else None,
         )
+
+
+def _named(app: AppIdentity | None) -> bool:
+    """An app Moyena may talk about: known, not private."""
+    return app is not None and not app.is_private and bool(app.bundle_id)
+
+
+def _topic_of(req: InteractionRequest) -> Topic | None:
+    try:
+        return Topic(req.topic) if req.topic else None
+    except ValueError:
+        return None

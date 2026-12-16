@@ -8,6 +8,8 @@ episode is ever offered twice, including old episodes seen again.
 
 from __future__ import annotations
 
+import pytest
+
 from moyena.character.interactions import InteractionOutcome
 from moyena.state.policy import BehaviourPolicy, PolicyConfig
 from moyena.state.schema import (
@@ -18,6 +20,7 @@ from moyena.state.schema import (
     SensorReport,
     SensorStatus,
 )
+from tests.conftest import per_kind_rules
 
 OC = InteractionOutcome
 
@@ -52,13 +55,15 @@ def test_thousands_of_fatigue_episodes_keep_one_entry_and_offer_each_once() -> N
     t = 0.0
     for _ in range(5000):
         start = t
-        for step in range(0, 400, 20):  # 400 s of elevated evidence, polled every 20 s
+        # 580 s of elevated evidence, polled every 20 s: one episode every ten
+        # minutes, which Companion's six an hour (Milestone 1) always allows.
+        for step in range(0, 580, 20):
             now = start + step
             d = pol.decide(_human(now, fatigue="elevated", fsince=start))
             if d.kind is DecisionKind.SUGGEST_BREAK:
                 offered[start] = offered.get(start, 0) + 1
                 _deliver(pol, d.request_id, now)
-        t = start + 400
+        t = start + 580
         pol.decide(_human(t, fatigue="normal", fsince=t))  # the episode ends
         t += 20
         assert len(pol.offered_episodes()) <= 2
@@ -131,3 +136,10 @@ def test_an_undelivered_offer_still_holds_its_episode() -> None:
     for now in range(1000, 20000, 500):  # long past its time to live
         d = pol.decide(_human(float(now), fatigue="elevated", fsince=0.0))
         assert d.kind is not DecisionKind.SUGGEST_BREAK
+
+
+@pytest.fixture(autouse=True)
+def _per_kind_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests check the per-kind rules; the Milestone 1 gate has its own
+    tests (``tests.conftest.per_kind_rules``)."""
+    per_kind_rules(monkeypatch)

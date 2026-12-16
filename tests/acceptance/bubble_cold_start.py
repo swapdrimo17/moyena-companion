@@ -14,6 +14,7 @@ import os
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -71,7 +72,11 @@ def main() -> int:
                 now,
                 est("computer", "available", now - 600),
             )
-            decision = app.state.engine.policy.decide(state)
+            policy = app.state.engine.policy
+            # A fresh app holds unsolicited bubbles for the mode's minimum gap
+            # (Milestone 1); this probe times the bubble, not that hold.
+            policy.config = replace(policy.config, startup_hold=False)
+            decision = policy.decide(state)
             if decision.kind is not DecisionKind.SUGGEST_BREAK:
                 print(f"unexpected decision {decision}", file=sys.stderr)
                 return 1
