@@ -130,9 +130,26 @@ def test_switch_reads_only_while_on() -> None:
     sc.note_switch_time(0.5)
     sc.note_switch_time(1.5)
     sc.note_switch_time(0.25)
-    assert sc.switch_timing_summary() == (
-        "App switch reads: 3, first 0.50 ms, median 0.50 ms, max 1.50 ms"
+    summary = sc.switch_timing_summary()
+    assert summary is not None
+    assert summary.startswith(
+        "App switch reads: 3, first 0.50 ms, median 0.50 ms, max 1.50 ms; slowest: read "
     )
+
+
+def test_the_switch_summary_says_where_the_slowest_switch_went() -> None:
+    sc, _clock = build([])
+    sc.set_awareness(AwarenessSettings(enabled=True))
+    assert sc.on_app_switched() is True
+    sc.note_switch_time(9.0)
+    sc._switch_parts = (0.2, 0.1, 0.3)
+    sc.note_switch_time(1.0)  # faster: the slowest one's parts are kept
+    summary = sc.switch_timing_summary()
+    assert summary is not None
+    assert summary.startswith("App switch reads: 2, first 9.00 ms, median 5.00 ms, max 9.00 ms")
+    assert "; slowest: read " in summary and " ms, tracker " in summary
+    assert summary.endswith(" ms") and "CPU time " in summary
+    assert "read 0.20 ms" not in summary
 
 
 def test_the_switch_summary_keeps_the_arrival_jump_apart() -> None:

@@ -132,6 +132,8 @@ class StateController(QObject):
         self._handler_ms: deque[float] = deque(maxlen=SWITCH_TIMES_KEPT)
         self._handler_first_ms: float | None = None
         self._handler_max_ms = 0.0
+        self._switch_parts: tuple[float, float, float] | None = None  # read, tracker, CPU (ms)
+        self._slowest_parts: tuple[float, float, float] | None = None  # of the slowest switch
         self._held_ticks: Counter[str] = Counter()  # reason kind: ticks held back
         self._moment_ticks: Counter[str] = Counter()  # moment: ticks it was proposed
         self._aware_ticks = 0
@@ -297,9 +299,19 @@ class StateController(QObject):
         off or suspended or the screen is locked."""
         if not self._applied.enabled or self._locked is True:
             return False
+        pc = time.perf_counter
+        started, cpu0 = pc(), time.thread_time()
         obs = self.sensor.read(self._clock(), ForegroundSource.SWITCH)
+        read = pc()
         if obs is not None:
             self.tracker.observe(obs)
+        # Where this switch's time went: a long read with little CPU time is
+        # the UI thread waiting (on macOS, or for its turn), not work.
+        self._switch_parts = (
+            (read - started) * 1000.0,
+            (pc() - read) * 1000.0,
+            (time.thread_time() - cpu0) * 1000.0,
+        )
         return True
 
     def note_switch_time(self, ms: float, handler_ms: float | None = None) -> None:
@@ -311,7 +323,9 @@ class StateController(QObject):
         if self._switch_first_ms is None:
             self._switch_first_ms = ms
         self._switch_count += 1
-        self._switch_max_ms = max(self._switch_max_ms, ms)
+        if ms >= self._switch_max_ms:
+            self._switch_max_ms = ms
+            self._slowest_parts = self._switch_parts
         self._switch_ms.append(ms)
         if handler_ms is not None:
             if self._handler_first_ms is None:
@@ -321,8 +335,9 @@ class StateController(QObject):
 
     def switch_timing_summary(self) -> str | None:
         """Count, first, median and maximum time (ms) of the awareness work
-        per switch, then the same for the whole handler when it was timed;
-        numbers only. None before the first switch."""
+        per switch, where the slowest one's time went, then the same figures
+        for the whole handler when it was timed; numbers only. None before
+        the first switch."""
         if self._switch_first_ms is None:
             return None
         summary = (
@@ -330,6 +345,11 @@ class StateController(QObject):
             f"median {statistics.median(self._switch_ms):.2f} ms, "
             f"max {self._switch_max_ms:.2f} ms"
         )
+        if self._slowest_parts is not None:
+            read, tracker, cpu = self._slowest_parts
+            summary += (
+                f"; slowest: read {read:.2f} ms, tracker {tracker:.2f} ms, CPU time {cpu:.2f} ms"
+            )
         if self._handler_first_ms is not None:
             summary += (
                 f"; whole handler with arrival jump: first {self._handler_first_ms:.2f} ms, "
