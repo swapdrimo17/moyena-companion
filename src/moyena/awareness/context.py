@@ -1221,7 +1221,12 @@ class WorkingMemory:
             self._switching_offered_at = candidate.at
         elif candidate.moment is Moment.RETURN_TO_APP:
             self._return_offered_at = candidate.at
-        self._offered_base = self._totals()  # a short pause counts from here
+        if candidate.moment is not Moment.CURIOSITY:
+            # A short pause counts from here. Not from a curiosity bubble: in
+            # Companion one comes every ten minutes or so, and the question
+            # for a pause would then never be asked at all. The mode's gap
+            # still keeps the two apart.
+            self._offered_base = self._totals()
         # So does the curiosity moment, in a new window. The memory's own
         # clock names it, so a candidate reported late cannot bring an older
         # window back.

@@ -167,7 +167,8 @@ holds: the mode's gap and cap and every silence rule apply unchanged on top.
   needs a named app in front that is neither private nor quiet.
   ``COMPANION_NUDGE`` is break-themed: only ``NUDGE_AFTER_SESSION`` into a
   session and while a break may be mentioned (never with break reminders
-  off, after a "not now" to breaks, or soon after a break offer). It is not
+  off, after a "not now" to breaks, soon after a break offer, or within
+  ``NUDGE_BEFORE_BREAK`` of one that is coming). It is not
   a break offer, though: showing it, leaving it unanswered, closing it or
   "Not now" to it changes nothing for the break offers, which come exactly
   when they would without it. It keeps a spacing of its own (``_nudge_until``:
@@ -344,7 +345,10 @@ BREAKPOINT_TIERS: dict[InteractionMode, BreakpointTiers | None] = {
     InteractionMode.COMPANION: BreakpointTiers(90.0, 5.0, 240.0, 2.0),
 }
 # The gentle nag (``Topic.COMPANION_NUDGE``) only this far into a session.
-NUDGE_AFTER_SESSION = 40 * 60.0
+NUDGE_AFTER_SESSION = 25 * 60.0
+# ... and never when a break offer is due within this long: a sip of water
+# asked ten minutes before "time for a break?" is nagging twice.
+NUDGE_BEFORE_BREAK = 20 * 60.0
 # The order the companion topics are tried in while none has been shown yet;
 # after that the least recently shown comes first (``_companion_topic``).
 COMPANION_ORDER: tuple[Topic, ...] = (
@@ -974,10 +978,12 @@ class BehaviourPolicy:
                     and front.bundle_id == c.app.bundle_id
                 )
             if topic is Topic.COMPANION_NUDGE:
+                state = self._last_state
                 return (
                     self.break_mention_allowed(now)
                     and self.session_seconds(now) >= NUDGE_AFTER_SESSION
                     and (self._nudge_until is None or now >= self._nudge_until)
+                    and not (state is not None and self._break_ahead(state, NUDGE_BEFORE_BREAK))
                 )
             return True
 

@@ -44,6 +44,7 @@ from moyena.state.policy import (
     CURIOSITY_MAX_FACTOR,
     MOMENT_TOPIC,
     NUDGE_AFTER_SESSION,
+    NUDGE_BEFORE_BREAK,
     WORDS_LINGER,
     BehaviourPolicy,
     PolicyConfig,
@@ -1214,13 +1215,15 @@ def nudges(desk: Desk, since: float) -> list[float]:
     return [at for at, topic in desk.shown if topic is NUDGE and at >= since]
 
 
-def test_the_nudge_comes_only_forty_minutes_into_a_session() -> None:
-    pol, desk = nudging()
-    assert NUDGE_AFTER_SESSION == 2400.0
-    assert pol.break_mention_allowed(2399.0)
-    assert desk.say(2399.0) is CHAT  # a second short of forty minutes
-    assert pol.session_seconds(3700.0) >= NUDGE_AFTER_SESSION
-    assert desk.say(3700.0) is NUDGE
+def test_the_nudge_comes_only_twenty_five_minutes_into_a_session() -> None:
+    assert NUDGE_AFTER_SESSION == 1500.0
+    pol = BehaviourPolicy(config(C, session_reminder=True, session_limit=10 * HOUR))
+    desk = Desk(pol, app=None, front=None)
+    assert [desk.say(t) for t in (0.0, 600.0)] == [CHAT, PLAY]
+    assert pol.break_mention_allowed(1499.0)
+    assert desk.say(1499.0) is CHEER  # a second short of twenty-five minutes
+    assert pol.session_seconds(2100.0) >= NUDGE_AFTER_SESSION
+    assert desk.say(2100.0) is NUDGE
 
 
 def test_while_other_topics_have_not_been_shown_the_nudge_waits_its_turn() -> None:
@@ -1235,7 +1238,7 @@ def test_while_other_topics_have_not_been_shown_the_nudge_waits_its_turn() -> No
     ]
 
 
-def test_a_pause_of_five_minutes_starts_the_forty_minutes_again() -> None:
+def test_a_pause_of_five_minutes_starts_the_session_time_again() -> None:
     pol, desk = nudging()
     pol.decide(human(1500.0, activity="idle"))
     pol.decide(human(1900.0))  # back after a real break: a new session
@@ -1302,24 +1305,47 @@ def test_a_nudge_left_unanswered_waits_twice_as_long_and_break_offers_do_not() -
 
 @pytest.mark.parametrize("how", [Reply.GOOD_IDEA, Reply.NOT_NOW, "close", None])
 def test_the_break_offer_comes_when_it_would_without_the_nudge(how: Reply | str | None) -> None:
-    """An hour in one sitting with the session break offer due at sixty
-    minutes. The nudge appears at forty; answered, turned down, closed or
-    left to run out, the offer still comes at sixty to the second. (The
+    """Seventy minutes in one sitting with the session break offer due at
+    seventy. The nudge appears at forty; answered, turned down, closed or
+    left to run out, the offer still comes at seventy to the second. (The
     nudge used to start the break spacing, double it when it timed out and
     snooze break offers for an hour when it was closed or declined: the
     offer came 32 to 77 minutes late.)"""
-    pol = BehaviourPolicy(config(C, session_reminder=True, session_limit=HOUR))
+    limit = 70 * 60.0
+    pol = BehaviourPolicy(config(C, session_reminder=True, session_limit=limit))
     desk = Desk(pol)
     t = 0.0
-    while t < HOUR + 60.0:
+    while t < limit + 60.0:
         nudge_up = desk.open is not None and desk.open[1] is NUDGE
         desk.reply = how if nudge_up else Reply.GOING_WELL
         desk.tick(t)
         t += 1.0
     assert nudges(desk, 0.0) == [2400.0]
     offers = [at for at, topic in desk.shown if topic is Topic.BREAK_SESSION]
-    assert offers == [HOUR]
+    assert offers == [limit]
     assert [x for x in pol.interactions.log if x.kind is InteractionKind.SUGGEST_BREAK]
+
+
+def test_no_nudge_when_a_break_offer_is_coming() -> None:
+    """A sip of water asked ten minutes before "time for a break?" would be
+    nagging twice: no nudge within ``NUDGE_BEFORE_BREAK`` of a break offer
+    that is due, so in an hour's sitting with the offer at sixty minutes
+    the last moment for it is forty. She says something else instead."""
+    assert NUDGE_BEFORE_BREAK == 1200.0
+    pol = BehaviourPolicy(config(C, session_reminder=True, session_limit=HOUR))
+    desk = Desk(pol)
+    desk.run(0.0, HOUR + 60.0)
+    assert nudges(desk, 0.0) == []
+    said = [topic for _at, topic in desk.shown]
+    assert said[-1] is Topic.BREAK_SESSION and desk.shown[-1][0] == HOUR
+    assert len(said) >= 5  # she did talk through the hour
+
+
+def test_the_nudge_is_said_while_the_break_offer_is_still_far() -> None:
+    pol = BehaviourPolicy(config(C, session_reminder=True, session_limit=HOUR))
+    desk = Desk(pol, app=None, front=None)
+    assert [desk.say(t) for t in (0.0, 600.0, 1200.0)] == [CHAT, PLAY, CHEER]
+    assert desk.say(2399.0) is NUDGE  # more than twenty minutes before the offer at sixty
 
 
 def test_a_break_offer_just_shown_still_keeps_the_nudge_away() -> None:

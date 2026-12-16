@@ -120,8 +120,9 @@ reminder.
   "your eyes" or "your shoulders", and never eyes to rest or shoulders to
   unroll, which would claim to know how they are.
   All of its lines are ``Tone.NUDGE`` and ``break_themed``: the policy
-  offers the topic only while a break mention is allowed, and saying one
-  starts the shared break spacing like any other break mention.
+  offers the topic only while a break mention is allowed and no break
+  offer is coming soon. It has a spacing of its own: saying one does not
+  start the break offers' spacing, so it never puts a break offer off.
 * "A kind word" is answered with one (``KIND_WORDS``), as "Tell me a joke"
   is answered with a joke: her own fondness, never praise for anything the
   user did.

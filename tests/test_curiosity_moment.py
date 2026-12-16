@@ -379,19 +379,26 @@ def test_offering_curiosity_uses_up_no_other_moment() -> None:
     assert d.kinds() == {Moment.CURIOSITY}
 
 
-def test_an_offered_curiosity_starts_the_short_pause_count_like_any_offer() -> None:
-    # The short pause's own rule: 15 active minutes since the last offered moment.
+def test_an_offered_curiosity_leaves_the_short_pause_count_alone() -> None:
+    """The short pause's own rule is 15 active minutes in the app since the
+    last offered moment. A curiosity bubble does not start that again: in
+    Companion one comes every ten minutes or so, and the question for a
+    pause would never be asked. Any other offer still does."""
     d = desk()
     d.use(16 * MIN)
     d.idle(90)
     assert {Moment.SHORT_PAUSE, Moment.CURIOSITY} <= d.kinds()
     d.memory.mark_offered(_curiosity(d))
+    assert d.kinds() == {Moment.SHORT_PAUSE}  # its own window is used; the pause's is not
+    pause = d.get(Moment.SHORT_PAUSE)
+    assert pause is not None
+    d.memory.mark_offered(pause)
     assert d.kinds() == set()
     d.use(MIN)
     d.idle(4 * MIN)  # a real pause: the stretch starts again (no short pause in a long one)
     d.use(11 * MIN)
     d.idle(90)
-    assert d.kinds() == {Moment.CURIOSITY}  # 13 active minutes since the offer
+    assert d.kinds() == {Moment.CURIOSITY}  # 13 active minutes since the short pause was offered
     d.use(2 * MIN)
     d.idle(90)
     assert d.kinds() == {Moment.SHORT_PAUSE, Moment.CURIOSITY}
