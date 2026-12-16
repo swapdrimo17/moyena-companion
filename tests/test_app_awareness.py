@@ -14,6 +14,7 @@ import time
 import tomllib
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -376,7 +377,7 @@ def _name_the_app_in_a_conversation(app: MoyenaApp, sensor: FakeSensor, named: b
     chooser = app.speech.chooser
     plain = chooser.choose
 
-    def naming(topic: Topic, leave_out: frozenset[str] = frozenset(), **kw: bool) -> Line:
+    def naming(topic: Topic, leave_out: frozenset[str] = frozenset(), **kw: Any) -> Line:
         line = plain(topic, leave_out, **kw)
         for _ in range(100):  # a line that names the app, when one may
             if "app" in leave_out or "{app}" in line.text:
@@ -787,8 +788,8 @@ def test_the_engagement_log_appears_once_at_quit_and_only_when_something_was_cou
     stats.missed(Moment.CURIOSITY.value, "episode over after 300 s")
     stats.held("context: min gap, 12 s left")
     assert stats.log_line() == (
-        "Engagement: opportunities 2 (curiosity 2). "
-        "Started 2 (companion_chat 1; curiosity_app 1). "
+        "Engagement: opportunities 2 (companion 2). "
+        "Started 2 (companion 2). "
         "Missed 1 (episode over after N s 1). "
         "Held back: context: min gap, N s left 1. "
         "Gaps between her conversations: 1, min 7.0 min, median 7.0 min, max 7.0 min"
@@ -798,7 +799,7 @@ def test_the_engagement_log_appears_once_at_quit_and_only_when_something_was_cou
     app.lifecycle.stop()
     lines = engagement_lines(caplog)
     assert len(lines) == 1
-    assert lines[0].startswith("Engagement: opportunities 2 (curiosity 2). Started 2 (")
+    assert lines[0].startswith("Engagement: opportunities 2 (companion 2). Started 2 (")
     for record in caplog.records:
         assert "Ticks with App Awareness on" not in record.getMessage()  # folded into the line
         assert record.getMessage().count("Held back: ") <= 1

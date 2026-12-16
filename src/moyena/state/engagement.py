@@ -28,6 +28,9 @@ import statistics
 from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
 
+from moyena.awareness.model import Moment
+from moyena.state.schema import COMPANION_TOPICS, MOMENT_TOPICS, Topic
+
 KINDS_KEPT = 64  # distinct kinds and reasons counted, per counter
 KEY_CHARS = 80  # of a kind or a reason kind
 EPISODES_KEPT = 512  # opportunities remembered, so each is counted once
@@ -40,6 +43,42 @@ def reason_kind(reason: str) -> str:
     """A reason without its numbers ("cooldown 41 s" and "cooldown 40 s" are
     one kind), so a session has a handful of kinds."""
     return _NUMBER.sub("N", reason[:KEY_CHARS])
+
+
+COMPANION = "companion"  # the curiosity moment and what it becomes
+APP_MOMENT = "app moment"  # every other moment the working memory proposes
+_LOG_CLASS: dict[str, str] = {
+    "greet": "greet",
+    "check_in": "check_in",
+    "break": "break",
+    Topic.GREET_RETURN.value: "greet",
+    Topic.GREET_RESUMED.value: "greet",
+    Topic.CHECK_IN_ACTIVE.value: "check_in",
+    Topic.CHECK_IN_RESUMED.value: "check_in",
+    Topic.BREAK_SESSION.value: "break",
+    Topic.BREAK_FATIGUE.value: "break",
+    Topic.BREAK_REMINDER.value: "break",
+    **{moment.value: APP_MOMENT for moment in Moment},
+    **{topic.value: APP_MOMENT for topic in MOMENT_TOPICS},
+    **{topic.value: COMPANION for topic in COMPANION_TOPICS},
+    Moment.CURIOSITY.value: COMPANION,
+}
+
+
+def log_class(kind: str) -> str:
+    """The class ``kind`` is written to the log under. The log keeps what it
+    kept before Milestone 1.1: the kind of interaction, never the topic of a
+    bubble (one topic stands for camera evidence) nor which moment the
+    working memory noticed in an app. The diagnostics panel, which is not
+    saved, shows the kinds themselves."""
+    return _LOG_CLASS.get(kind, OTHER)
+
+
+def _classed(counts: tuple[tuple[str, int], ...]) -> tuple[tuple[str, int], ...]:
+    classes: Counter[str] = Counter()
+    for kind, n in counts:
+        classes[log_class(kind)] += n
+    return tuple(classes.most_common())
 
 
 def minutes(seconds: float) -> str:
@@ -182,14 +221,15 @@ class EngagementStats:
         )
 
     def log_line(self) -> str | None:
-        """The counters as one line for the log at quit: kinds, reason kinds
-        and numbers only. None when nothing was counted."""
+        """The counters as one line for the log at quit: classes of kind
+        (``log_class``), reason kinds and numbers only. None when nothing was
+        counted."""
         s = self.summary()
         if s.empty:
             return None
         line = (
-            f"Engagement: opportunities {_counted(s.opportunities)}. "
-            f"Started {_counted(s.started)}. Missed {_counted(s.missed)}. "
+            f"Engagement: opportunities {_counted(_classed(s.opportunities))}. "
+            f"Started {_counted(_classed(s.started))}. Missed {_counted(s.missed)}. "
             f"Held back: {_listed(s.held) or 'nothing'}. "
             f"Gaps between her conversations: {s.gaps}"
         )

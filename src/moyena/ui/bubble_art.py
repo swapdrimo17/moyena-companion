@@ -953,6 +953,21 @@ _ICONS: dict[Reply, Callable[[QPainterPath], None]] = {
     Reply.LOOKING_FOR: _ink_looking_glass,
     Reply.TIDYING_UP: _ink_broom,
     Reply.KEEP_GOING: _ink_onwards,
+    # Milestone 1.1: the companionship answers share the drawings that say
+    # the same thing.
+    Reply.SOMETHING_NEW: _ink_sparkle,
+    Reply.FIXING_UP: _ink_pencil,
+    Reply.EXPLORING: _ink_looking_glass,
+    Reply.YES: _ink_tick,
+    Reply.NOT_YET: _ink_clock,
+    Reply.SUNNY: _ink_sun,
+    Reply.CLOUDY: _ink_cloud,
+    Reply.STORMY: _ink_wave,
+    Reply.TORTOISE: _ink_leaf,
+    Reply.HARE: _ink_chevrons,
+    Reply.GOOD_IDEA: _ink_tick,
+    Reply.JUST_DID: _ink_tick,
+    Reply.KIND_WORD: _ink_heart,
 }
 """Each answer's drawing. Kept to one ink line like the chapter-head pictures."""
 

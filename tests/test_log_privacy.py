@@ -79,6 +79,16 @@ MEASUREMENT = re.compile(
     r"|BaselineSnapshot|WindowEvidence)\(",  # a dumped event or snapshot
     re.IGNORECASE,
 )
+# Milestone 1.1: the one line at quit with the engagement counters ends with
+# the time between Moyena's own bubbles, in minutes. That is her timing and
+# not a measurement of anyone, so that clause alone is left out of the check;
+# the rest of the line is checked like every other line.
+_HER_GAPS = re.compile(r"Gaps between her conversations: .*$")
+
+
+def _measured(text: str) -> list[str]:
+    """The lines of ``text`` that hold a measurement."""
+    return [ln for ln in text.splitlines() if MEASUREMENT.search(_HER_GAPS.sub("", ln))]
 
 
 class ScriptedActivity:
@@ -518,7 +528,7 @@ def test_the_speech_bubble_logs_no_measurement_and_none_of_its_words(
     _no_interaction_history(text)
     assert "Character busy (" in text
     assert "Not shown, check_in no longer fits: quiet mode" in text
-    assert [line for line in text.splitlines() if MEASUREMENT.search(line)] == []
+    assert _measured(text) == []
     assert said and not any(words in text for words in said)
 
 
@@ -614,10 +624,17 @@ class _Offering(LineChooser):
         self.reply = reply
 
     def choose(
-        self, topic: Topic, leave_out: frozenset[str] = frozenset(), *, break_mentions: bool = True
+        self,
+        topic: Topic,
+        leave_out: frozenset[str] = frozenset(),
+        *,
+        break_mentions: bool = True,
+        category: AppCategory | None = None,
     ) -> Line:
         for _ in range(60):
-            line = super().choose(topic, leave_out, break_mentions=break_mentions)
+            line = super().choose(
+                topic, leave_out, break_mentions=break_mentions, category=category
+            )
             if self.reply in line.replies:
                 return line
         return line

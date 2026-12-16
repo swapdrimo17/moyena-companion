@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import dataclasses
 
+from moyena.awareness.model import Moment
 from moyena.state.engagement import (
+    COMPANION,
     EPISODES_KEPT,
     GAPS_KEPT,
     KEY_CHARS,
@@ -13,9 +15,11 @@ from moyena.state.engagement import (
     OTHER,
     EngagementStats,
     EngagementSummary,
+    log_class,
     minutes,
     reason_kind,
 )
+from moyena.state.schema import Topic
 
 CANARY_ID = "com.zzcanary.app"
 CANARY_NAME = "ZZCANARY App"
@@ -203,8 +207,8 @@ def test_the_log_line_has_the_five_counters() -> None:
     stats.held("context: min gap, 11 s left")
     stats.held("greet: cooldown 41 s")
     assert stats.log_line() == (
-        "Engagement: opportunities 4 (curiosity 3; greet 1). "
-        "Started 3 (companion_chat 2; curiosity_app 1). "
+        "Engagement: opportunities 4 (companion 3; greet 1). "
+        "Started 3 (companion 3). "
         "Missed 1 (episode over after N s 1). "
         "Held back: context: min gap, N s left 2; greet: cooldown N s 1. "
         "Gaps between her conversations: 2, min 6.2 min, median 7.1 min, max 8.0 min"
@@ -221,7 +225,7 @@ def test_the_log_line_appears_as_soon_as_anything_is_counted() -> None:
     seen = EngagementStats()
     seen.opportunity("curiosity", 1.0, 1.0)
     assert seen.log_line() == (
-        "Engagement: opportunities 1 (curiosity 1). Started 0. Missed 0. "
+        "Engagement: opportunities 1 (companion 1). Started 0. Missed 0. "
         "Held back: nothing. Gaps between her conversations: 0"
     )
     started, missed = EngagementStats(), EngagementStats()
@@ -253,3 +257,32 @@ def test_the_summary_is_plain_text_and_numbers() -> None:
             assert value is None or type(value) in (int, float)
     for text in (repr(s), repr(stats), repr(vars(stats)), stats.log_line() or ""):
         assert CANARY_ID not in text and CANARY_NAME not in text
+
+
+def test_the_log_line_names_classes_never_a_topic_or_a_moment() -> None:
+    """The log keeps its Milestone 1 rule: which topic a bubble had (one
+    stands for camera evidence) and which moment was noticed in an app are
+    not written down. Only the panel, which is not saved, shows them."""
+    stats = EngagementStats()
+    at = 0.0
+    for moment in Moment:
+        at += 1.0
+        stats.opportunity(moment.value, at, at)
+        stats.missed(moment.value, "quiet mode")
+    for topic in Topic:
+        at += 400.0
+        stats.started(topic.value, at)
+    for kind in ("greet", "check_in", "break", "something new"):
+        stats.opportunity(kind, at, at)
+    line = stats.log_line()
+    assert line is not None
+    for topic in Topic:
+        assert topic.value not in line
+    for moment in Moment:
+        assert moment.value not in line
+    shown = dict(stats.summary().started)
+    assert shown[Topic.BREAK_FATIGUE.value] == 1  # the panel still tells them apart
+    assert log_class(Moment.CURIOSITY.value) == log_class(Topic.COMPANION_PLAY.value) == COMPANION
+    assert log_class(Moment.SETTLED_IN.value) == log_class(Topic.MOMENT_SETTLED.value)
+    assert log_class("something new") == OTHER
+    assert f"{OTHER} 1" in line

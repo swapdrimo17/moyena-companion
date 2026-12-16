@@ -134,6 +134,20 @@ _REPLY_REACTIONS: dict[Reply, ReactionKind] = {
     Reply.LOOKING_FOR: ReactionKind.NOD,
     Reply.TIDYING_UP: ReactionKind.NOD,
     Reply.KEEP_GOING: ReactionKind.SETTLE,
+    # Milestone 1.1: answers to the companionship questions.
+    Reply.SOMETHING_NEW: ReactionKind.HAPPY_HOP,
+    Reply.FIXING_UP: ReactionKind.NOD,
+    Reply.EXPLORING: ReactionKind.NOD,
+    Reply.YES: ReactionKind.HAPPY_HOP,
+    Reply.NOT_YET: ReactionKind.NOD,
+    Reply.SUNNY: ReactionKind.HAPPY_HOP,
+    Reply.CLOUDY: ReactionKind.NOD,
+    Reply.STORMY: ReactionKind.SETTLE,
+    Reply.TORTOISE: ReactionKind.NOD,
+    Reply.HARE: ReactionKind.HAPPY_HOP,
+    Reply.GOOD_IDEA: ReactionKind.HAPPY_HOP,
+    Reply.JUST_DID: ReactionKind.NOD,
+    Reply.KIND_WORD: ReactionKind.NOD,
 }
 # Reactions to an answer: they replace the click hop of the REACTING that follows.
 _ANSWERS = frozenset({ReactionKind.HAPPY_HOP, ReactionKind.NOD, ReactionKind.SETTLE})
