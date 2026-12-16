@@ -65,6 +65,9 @@ stretch (``RETURN_STINT_SECONDS``), not one glanced at now and then; frequent
 switching is proposed at most once every ``SWITCHING_SPACING``. Neither
 crowds out the rest.
 
+A pause is one episode from its last input on: one unreadable idle sample in
+the middle of it does not start a new one.
+
 An app is said to be "not seen in front earlier today" only when this memory
 covers the whole day: it was running before the day began and was not
 cleared, disabled or suspended since. Otherwise nothing is said about it.
@@ -401,6 +404,7 @@ class WorkingMemory:
         self._day: date | None = None
         self._day_start: float | None = None
         self._day_covered = False  # this memory saw the whole of today
+        self._unknown_idle = 0  # unreadable idle samples in a row
         self._day_active = 0.0
         self._new_day = False
         self._rolled_at: float | None = None  # when the date last moved forward
@@ -736,10 +740,15 @@ class WorkingMemory:
 
     def _take_input(self, at: float, idle: float | None, locked: bool | None) -> None:
         if idle is None:
-            # Unknown is not "no input": a gap is only ever measured between two
-            # known readings, so nothing is said about the time it was unknown.
-            self._run_since = self._last_input_at = None
+            # Unknown is not "no input". One unreadable sample is a blip: the
+            # last input stays known (the next reading's idle time covers the
+            # second it was unknown), so a pause stays the same episode. Two
+            # in a row forget it, and nothing is said about the unknown time.
+            self._unknown_idle += 1
+            if self._unknown_idle > 1:
+                self._run_since = self._last_input_at = None
             return
+        self._unknown_idle = 0
         input_at = at - idle
         if self._last_input_at is None:
             self._last_input_at = input_at

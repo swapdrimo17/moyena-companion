@@ -57,6 +57,7 @@ class Desk:
     last_input: float = 1000.0
     locked: bool | None = False
     idle_known: bool = True
+    idle_jitter: float = 0.0  # sampling noise added to the idle reading
     camera: bool | None = None
     switch_times: list[float] = field(default_factory=list)
     recent: list[AppStint] = field(default_factory=list)
@@ -80,7 +81,7 @@ class Desk:
             current_since=self.since if self.app is not None else None,
             current_active_seconds=self.active if self.app is not None else 0.0,
             switches_last_5_min=len(window),
-            idle_seconds=(self.t - self.last_input) if self.idle_known else None,
+            idle_seconds=(self.t - self.last_input + self.idle_jitter) if self.idle_known else None,
             locked=self.locked,
             recent=tuple(self.recent[:20]),
         )
@@ -1172,6 +1173,38 @@ def test_with_awareness_off_no_moment_is_proposed_at_all() -> None:
     assert d.seen == []
     inferred = {i.key for i in d.snapshot().items if i.knowledge is Knowledge.INFERRED}
     assert inferred <= {"maybe_quiet"}
+
+
+def test_one_unreadable_idle_sample_does_not_start_a_second_pause() -> None:
+    d = desk()
+    d.use(26 * MIN)
+    d.idle(3 * MIN + 5)
+    pause = d.get(Moment.PAUSE_AFTER_STRETCH)
+    assert pause is not None
+    d.memory.mark_offered(pause)
+    d.idle_known = False
+    d.tick(typing=False)  # one sample the idle time could not be read
+    d.idle_known = True
+    d.idle_jitter = 0.3  # real idle readings are never exact
+    d.idle(2 * MIN)
+    pause_kinds = {Moment.PAUSE_AFTER_STRETCH, Moment.SHORT_PAUSE, Moment.LONG_STRETCH}
+    assert not pause_kinds & {c.moment for c in d.seen if c.at > pause.at}
+    d.use(2)
+    assert d.get(Moment.BACK_FROM_PAUSE) is None
+
+
+def test_two_unreadable_idle_samples_forget_the_last_input() -> None:
+    d = desk()
+    d.use(26 * MIN)
+    d.idle(MIN)
+    d.idle_known = False
+    d.tick(typing=False)
+    d.tick(typing=False)
+    d.idle_known = True
+    d.idle(3 * MIN)
+    d.use(2)
+    # The gap is not measured across the unknown time: no "back" from it.
+    assert d.get(Moment.BACK_FROM_PAUSE) is None
 
 
 # -- Clear, disable, day rollover ----------------------------------------------------
