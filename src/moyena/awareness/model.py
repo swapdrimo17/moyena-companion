@@ -258,12 +258,19 @@ class ContextItem:
 
     ``label`` is plain text for the transparency panel ("In front: Xcode",
     "Active in it: about 25 minutes (estimated)", "Why the pause: unknown").
-    It never names a private app.
+    It never names a private app. It may name another app, so ``repr`` hides
+    the label: an accidental ``%r`` of an item, a snapshot or a candidate
+    cannot put an app's name in a log.
     """
 
     key: str
     knowledge: Knowledge
     label: str
+
+    def __repr__(self) -> str:
+        return f"ContextItem(key={self.key!r}, knowledge={self.knowledge.value}, label=<hidden>)"
+
+    __str__ = __repr__
 
 
 @dataclass(frozen=True, slots=True)
