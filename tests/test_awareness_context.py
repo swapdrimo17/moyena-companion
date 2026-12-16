@@ -240,6 +240,103 @@ def test_continuous_input_is_never_a_break_point() -> None:
     assert not d.get(Moment.SETTLED_IN).at_breakpoint  # type: ignore[union-attr]
 
 
+# -- SHORT_PAUSE ---------------------------------------------------------------------
+
+
+def test_a_short_pause_in_a_long_session_is_offered_once() -> None:
+    d = desk()
+    d.use(16 * MIN)
+    assert Moment.SHORT_PAUSE not in {c.moment for c in d.seen}  # never during input
+    d.idle(59)
+    assert d.get(Moment.SHORT_PAUSE) is None  # not a pause yet
+    gap_start = d.last_input
+    d.idle(2)
+    short = d.get(Moment.SHORT_PAUSE)
+    assert short is not None
+    assert short.app == EDITOR and short.at_breakpoint
+    assert short.episode == pytest.approx(gap_start)
+    assert short.minutes is not None and 16 <= short.minutes < 17
+    facts = {f.key: f.knowledge for f in short.facts}
+    assert facts["why_pause"] is Knowledge.UNKNOWN
+    assert facts["maybe_short_pause"] is Knowledge.INFERRED
+    d.memory.mark_offered(short)
+    assert d.get(Moment.SHORT_PAUSE) is None
+    # The same pause gets nothing else: not a pause after a stretch, not "back".
+    d.idle(5 * MIN)
+    d.use(2)
+    assert d.kinds().isdisjoint({Moment.PAUSE_AFTER_STRETCH, Moment.BACK_FROM_PAUSE})
+
+
+def test_a_short_pause_only_lasts_one_to_three_minutes() -> None:
+    d = desk()
+    d.use(16 * MIN)
+    d.idle(3 * MIN - 1)
+    assert d.get(Moment.SHORT_PAUSE) is not None
+    d.idle(2)
+    assert d.get(Moment.SHORT_PAUSE) is None
+
+
+def test_a_short_pause_needs_15_minutes_since_the_last_offer() -> None:
+    d = desk()
+    d.use(14 * MIN)
+    d.idle(90)
+    assert d.get(Moment.SHORT_PAUSE) is None  # 14 min: not yet
+    d.use(2 * MIN)
+    d.idle(90)
+    short = d.get(Moment.SHORT_PAUSE)
+    assert short is not None
+    # Any offered moment starts the count again.
+    d.use(MIN)
+    back = MomentCandidate(Moment.LONG_DAY, d.t, float(d.day.toordinal()))
+    d.memory.mark_offered(back)
+    d.use(14 * MIN)
+    d.idle(90)
+    assert d.get(Moment.SHORT_PAUSE) is None
+    d.use(2 * MIN)
+    d.idle(90)
+    assert d.get(Moment.SHORT_PAUSE) is not None
+
+
+@pytest.mark.parametrize("pause_moment", [Moment.PAUSE_AFTER_STRETCH, Moment.LONG_STRETCH])
+def test_a_short_pause_never_shares_a_pause_with_a_stretch_moment(pause_moment: Moment) -> None:
+    # Offered first, the short pause uses up the pause.
+    d = desk()
+    d.use(51 * MIN)
+    d.idle(90)
+    short = d.get(Moment.SHORT_PAUSE)
+    assert short is not None
+    d.memory.mark_offered(short)
+    d.idle(3 * MIN)
+    assert pause_moment not in d.kinds()
+    # At three minutes both hold; a stretch moment offered uses up the short pause.
+    d = desk()
+    d.use(51 * MIN)
+    d.idle(3 * MIN)
+    assert {Moment.SHORT_PAUSE, pause_moment} <= d.kinds()
+    stretch = d.get(pause_moment)
+    assert stretch is not None
+    d.memory.mark_offered(stretch)
+    assert d.get(Moment.SHORT_PAUSE) is None
+
+
+def test_no_short_pause_without_a_named_app_or_while_locked() -> None:
+    for app in (None, PRIVATE_APP):
+        d = desk()
+        d.use(16 * MIN)
+        d.switch(app)
+        d.use(16 * MIN)
+        d.idle(90)
+        assert d.get(Moment.SHORT_PAUSE) is None
+    d = desk()
+    d.use(16 * MIN)
+    d.lock(90)
+    assert d.get(Moment.SHORT_PAUSE) is None
+    d = desk(enabled=False)
+    d.use(16 * MIN)
+    d.idle(90)
+    assert d.get(Moment.SHORT_PAUSE) is None
+
+
 # -- BACK_FROM_PAUSE -----------------------------------------------------------------
 
 
@@ -714,7 +811,8 @@ def _scenario_items() -> list[ContextItem]:
     unnamed = AppIdentity("com.example.blank", "", AppCategory.OTHER)
     steps: tuple[Callable[[], None], ...] = (
         lambda: d.use(51 * MIN),
-        lambda: d.idle(6 * MIN),
+        lambda: d.idle(90),  # a short pause first
+        lambda: d.idle(6 * MIN - 90),
         lambda: d.use(2),
         lambda: d.switch(BROWSER),
         lambda: d.use(11 * MIN),
@@ -1245,10 +1343,12 @@ def test_a_companion_day_has_moments_at_a_sensible_rate() -> None:
     assert {
         Moment.FREQUENT_SWITCHING,
         Moment.SETTLED_IN,
-        Moment.PAUSE_AFTER_STRETCH,
         Moment.LONG_STRETCH,
         Moment.RETURN_TO_APP,
     } <= set(morning_shown)
+    # The pause after half an hour in the editor gets one bubble: a short pause
+    # when one is due (it comes first), or else the pause after a stretch.
+    assert {Moment.SHORT_PAUSE, Moment.PAUSE_AFTER_STRETCH} & set(morning_shown)
     morning_minutes = (eventful_end - morning) / MIN
     assert morning_minutes / len(morning_shown) <= 15  # roughly every 5 to 15 minutes
     gaps = [b - a for a, b in itertools.pairwise(times)]

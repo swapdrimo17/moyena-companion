@@ -46,9 +46,15 @@ Rules it keeps:
 Each moment is proposed at most once per episode (``MomentCandidate.episode``).
 A candidate the rules did not use stays available while its condition holds.
 Offering one moment can use up a related one: a pause gets one bubble, so a
-pause offer, a long-stretch offer during that pause and a "back" offer at its
-end exclude each other; a long-stretch offer uses up the settled-in offer for
-the same stint.
+short-pause offer, a pause offer, a long-stretch offer during that pause and a
+"back" offer at its end exclude each other; a long-stretch offer uses up the
+settled-in offer for the same stint.
+
+A short pause (``Moment.SHORT_PAUSE``) is a pause of one to three minutes
+while a named app has had at least ``short_pause_after_seconds`` of active
+time since the last moment the rules offered (any ``mark_offered`` starts the
+count again), so a long session in one app has a natural opening now and
+then.
 """
 
 from __future__ import annotations
@@ -124,6 +130,7 @@ LABELS: dict[str, str] = {
     "left_app": "Before the switch: about {duration} active in {name} (estimated)",
     "maybe_quiet": "No input for a while: maybe reading, thinking or a break",
     "maybe_pause_after_stretch": "Maybe a pause after a long stretch",
+    "maybe_short_pause": "Maybe a short pause",
     "maybe_long_stretch": "Maybe a long stretch in one app",
     "maybe_back": "Maybe back from a pause",
     "maybe_switching": "Maybe moving between several things",
@@ -145,6 +152,7 @@ _INFERRED_KEY: dict[Moment, str] = {
     Moment.SETTLED_IN: "maybe_settled",
     Moment.LONG_DAY: "maybe_long_day",
     Moment.FIRST_ACTIVITY_OF_DAY: "maybe_new_day",
+    Moment.SHORT_PAUSE: "maybe_short_pause",
 }
 
 
@@ -383,6 +391,8 @@ class WorkingMemory:
         self._first_input_at: float | None = None
         self._switching_since: float | None = None
         self._switching_offered_at: float | None = None
+        # Today's active time per app when the rules last offered a moment.
+        self._offered_base: dict[str, float] = {}
         # Offered episodes, each with the app it was about (``None`` if none).
         self._spent: dict[tuple[str, float], str | None] = {}
         self._spends: dict[tuple[str, float], tuple[frozenset[tuple[str, float]], str | None]] = {}
@@ -447,6 +457,7 @@ class WorkingMemory:
             del self._apps[key]
         self._recorded = {r for r in self._recorded if r[0] not in keys}
         self._stretch_base = {k: v for k, v in self._stretch_base.items() if k not in keys}
+        self._offered_base = {k: v for k, v in self._offered_base.items() if k not in keys}
         if self._prev_key in keys:
             self._prev_key = None
         if self._left is not None and _app_key(self._left.app) in keys:
@@ -578,6 +589,7 @@ class WorkingMemory:
         self._apps = {}
         self._recorded = set()
         self._stretch_base = {}
+        self._offered_base = {}
         self._return = None
         self._left = None
         self._spends = {}
@@ -811,6 +823,7 @@ class WorkingMemory:
                 self._frequent_switching(now),
                 self._return_to_app(now),
                 self._settled_in(),
+                self._short_pause(),
             ]
         return [c for c in found if c is not None]
 
@@ -836,6 +849,29 @@ class WorkingMemory:
             gap_start,
             stint.app,
             stretch,
+            ("front", "idle", "active_app", "why_pause", "at_desk"),
+            tags=(("pause", gap_start),),
+        )
+
+    def _short_pause(self) -> _Condition | None:
+        """A pause of a minute or so in a long session in one named app."""
+        stint = self._named_stint()
+        gap_start, idle, t = self._last_input_at, self._idle, self.thresholds
+        if stint is None or gap_start is None or idle is None:
+            return None
+        if not t.short_pause_min_seconds <= idle <= t.short_pause_max_seconds:
+            return None
+        if self._locked is not False or self._gap_interrupted:
+            return None
+        bundle = _app_key(stint.app)
+        since = self._app_today(bundle) - self._offered_base.get(bundle, 0.0)
+        if since < t.short_pause_after_seconds:
+            return None
+        return _cond(
+            Moment.SHORT_PAUSE,
+            gap_start,
+            stint.app,
+            since,
             ("front", "idle", "active_app", "why_pause", "at_desk"),
             tags=(("pause", gap_start),),
         )
@@ -1000,6 +1036,7 @@ class WorkingMemory:
         self._spend(spends | {own}, app)
         if candidate.moment is Moment.FREQUENT_SWITCHING:
             self._switching_offered_at = candidate.at
+        self._offered_base = self._totals()  # a short pause counts from here
 
     def _spend(self, keys: Iterable[tuple[str, float]], app: AppIdentity | None) -> None:
         app_key = None if app is None or app.is_private else _app_key(app)
