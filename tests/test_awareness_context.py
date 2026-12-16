@@ -121,6 +121,11 @@ class Desk:
         if next_day:
             self.day += timedelta(days=1)
 
+    def midnight(self) -> None:
+        """The date changes between two ordinary updates: the memory saw the day begin."""
+        self.day += timedelta(days=1)
+        self.tick()
+
     def now(self) -> list[MomentCandidate]:
         return self.memory.moments(self.t)
 
@@ -718,6 +723,7 @@ def test_return_to_app_expires() -> None:
 
 def test_settled_in_a_new_app_once() -> None:
     d = desk()
+    d.midnight()  # the memory has seen all of today
     d.use(MIN)
     d.switch(NOTES)
     started = d.since
@@ -757,6 +763,75 @@ def test_settled_in_after_a_brief_earlier_visit_does_not_claim_it_was_never_seen
     facts = {f.key: f for f in settled.facts}
     assert "not_seen_today" not in facts
     assert facts["brief_earlier"].knowledge is Knowledge.ESTIMATED
+
+
+def _settle_in_notes_again(d: Desk, forget: Callable[[], None]) -> MomentCandidate:
+    """An hour in Notes, then the memory forgets (``forget``), then Notes again."""
+    d.switch(NOTES)
+    d.use(60 * MIN)
+    d.switch(EDITOR)
+    d.use(MIN)
+    forget()
+    d.use(MIN)
+    d.switch(NOTES)
+    d.use(10 * MIN + 5)
+    settled = d.get(Moment.SETTLED_IN)
+    assert settled is not None
+    return settled
+
+
+def _off_and_on(d: Desk) -> None:
+    d.memory.disable(d.t)
+    d.memory.enable(d.t)
+
+
+def _suspend(d: Desk) -> None:
+    d.memory.set_settings(_settings(enabled=False), d.t)  # hidden, paused for an hour
+    d.memory.set_settings(_settings(), d.t)
+
+
+@pytest.mark.parametrize("forget", ["clear", "disable", "suspend"])
+def test_not_seen_earlier_today_is_never_said_after_the_memory_forgot(forget: str) -> None:
+    d = desk()
+    d.midnight()
+    actions: dict[str, Callable[[], None]] = {
+        "clear": lambda: d.memory.clear(d.t),
+        "disable": lambda: _off_and_on(d),
+        "suspend": lambda: _suspend(d),
+    }
+    settled = _settle_in_notes_again(d, actions[forget])
+    keys = {f.key for f in settled.facts}
+    assert "not_seen_today" not in keys  # used for an hour: she cannot know otherwise
+    assert "not_seen_today" not in {i.key for i in d.snapshot().items}
+    # Once the memory sees a whole day again, it may be said.
+    d.midnight()
+    d.switch(MAIL)
+    d.use(10 * MIN + 5)
+    again = d.get(Moment.SETTLED_IN)
+    assert again is not None
+    assert "not_seen_today" in {f.key for f in again.facts}
+
+
+def test_not_seen_earlier_today_is_not_said_on_the_day_moyena_started() -> None:
+    d = desk()  # started part way through the day: earlier today is unseen
+    d.use(MIN)
+    d.switch(NOTES)
+    d.use(10 * MIN + 5)
+    settled = d.get(Moment.SETTLED_IN)
+    assert settled is not None
+    keys = {f.key for f in settled.facts}
+    assert "not_seen_today" not in keys and "brief_earlier" not in keys
+
+
+def test_a_date_going_back_does_not_count_as_seeing_the_whole_day() -> None:
+    d = desk()
+    d.day -= timedelta(days=1)  # the clock was set back
+    d.use(MIN)
+    d.switch(NOTES)
+    d.use(10 * MIN + 5)
+    settled = d.get(Moment.SETTLED_IN)
+    assert settled is not None
+    assert "not_seen_today" not in {f.key for f in settled.facts}
 
 
 # -- LONG_DAY ------------------------------------------------------------------------
@@ -868,6 +943,7 @@ def _scenario_items() -> list[ContextItem]:
 
     unnamed = AppIdentity("com.example.blank", "", AppCategory.OTHER)
     steps: tuple[Callable[[], None], ...] = (
+        d.midnight,  # the memory sees the whole day: "not seen earlier today" can be said
         lambda: d.use(16 * MIN),
         lambda: d.idle(90),  # a short pause first
         lambda: d.use(35 * MIN),

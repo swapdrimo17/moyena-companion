@@ -64,6 +64,10 @@ every ``RETURN_SPACING`` seconds, and only to an app last used for a real
 stretch (``RETURN_STINT_SECONDS``), not one glanced at now and then; frequent
 switching is proposed at most once every ``SWITCHING_SPACING``. Neither
 crowds out the rest.
+
+An app is said to be "not seen in front earlier today" only when this memory
+covers the whole day: it was running before the day began and was not
+cleared, disabled or suspended since. Otherwise nothing is said about it.
 """
 
 from __future__ import annotations
@@ -396,6 +400,7 @@ class WorkingMemory:
         self._gap_interrupted = False
         self._day: date | None = None
         self._day_start: float | None = None
+        self._day_covered = False  # this memory saw the whole of today
         self._day_active = 0.0
         self._new_day = False
         self._rolled_at: float | None = None  # when the date last moved forward
@@ -595,6 +600,8 @@ class WorkingMemory:
         if previous is None:
             return
         self._new_day = today > previous
+        # Only a forward rollover seen by this memory means it saw the day begin.
+        self._day_covered = self._new_day
         self._rolled_at = at if self._new_day else None
         self._first_input_at = None
         self._day_active = 0.0
@@ -984,10 +991,14 @@ class WorkingMemory:
         earlier = self._apps.get(_app_key(stint.app))
         if earlier is not None and earlier.active >= USED_EARLIER_SECONDS:
             return None
-        if earlier is None:
-            seen = _item("not_seen_today", Knowledge.OBSERVED, "not_seen_today")
-        else:  # in front earlier today, but only briefly
-            seen = _item("brief_earlier", Knowledge.ESTIMATED, "brief_earlier")
+        if earlier is not None:  # in front earlier today, but only briefly
+            extra: tuple[ContextItem, ...] = (
+                _item("brief_earlier", Knowledge.ESTIMATED, "brief_earlier"),
+            )
+        elif self._day_covered:
+            extra = (_item("not_seen_today", Knowledge.OBSERVED, "not_seen_today"),)
+        else:
+            extra = ()  # part of today is unseen: whether it was used is unknown
         return _cond(
             Moment.SETTLED_IN,
             stint.started,
@@ -995,7 +1006,7 @@ class WorkingMemory:
             stint.today_active,
             ("front", "active_app", "what_in_app"),
             tags=(("settle", stint.started),),
-            extra=(seen,),
+            extra=extra,
         )
 
     def _first_activity(self, now: float) -> _Condition | None:
