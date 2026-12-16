@@ -12,7 +12,9 @@ written (a lone surrogate) fails the save and leaves the old file in place.
 
 from __future__ import annotations
 
+import datetime
 import logging
+import math
 import os
 import re
 import sys
@@ -136,6 +138,16 @@ class Config:
     # short explanation was shown once, when the user first turned it on.
     awareness: AwarenessSettings = field(default_factory=AwarenessSettings)
     awareness_explained: bool = False
+    # Entries of awareness.private_apps that could not be read, kept as found
+    # and written back by every save, so no save drops one silently. While any
+    # is here App Awareness stays off (``private_apps_damaged``): the entry
+    # may be an app the user made private. Never in the repr or a log.
+    damaged_private_apps: tuple[Any, ...] = field(default=(), repr=False)
+
+    @property
+    def private_apps_damaged(self) -> bool:
+        """The private-app list in the file has an entry Moyena cannot read."""
+        return bool(self.damaged_private_apps)
 
     def with_position(self, position: Point | None) -> Config:
         return replace(self, position=position)
@@ -150,10 +162,19 @@ class Config:
         return replace(self, movement=replace(self.movement, **changes))
 
     def with_awareness(self, **changes: Any) -> Config:
-        """Bundle-id lists in ``changes`` are validated (``bundle_ids``)."""
+        """Bundle-id lists in ``changes`` are validated (``bundle_ids``).
+
+        ``ValueError`` for a list over ``MAX_LISTED_APPS`` apps: which one to
+        drop is not this method's choice (callers refuse the new one first).
+        With the private-app list damaged, App Awareness stays off."""
         for key in ("private_apps", "quiet_apps"):
             if key in changes:
-                changes[key] = bundle_ids(changes[key])[0]
+                kept, _refused, over = _sort_bundle_ids(changes[key])
+                if over:
+                    raise ValueError(f"more than {MAX_LISTED_APPS} {key}")
+                changes[key] = frozenset(kept.values())
+        if self.damaged_private_apps and changes.get("enabled"):
+            changes["enabled"] = False
         return replace(self, awareness=replace(self.awareness, **changes))
 
 
@@ -364,9 +385,36 @@ def _toml_string(value: str) -> str:
     return '"' + "".join(out) + '"'
 
 
-def _toml_list(values: frozenset[str]) -> str:
-    items = sorted(values, key=lambda v: (v.casefold(), v))
-    return "[" + ", ".join(_toml_string(v) for v in items) + "]"
+def _toml_list(values: frozenset[str], extra: tuple[Any, ...] = ()) -> str:
+    """The sorted ``values``, then ``extra`` (entries kept as found)."""
+    items = [_toml_string(v) for v in sorted(values, key=lambda v: (v.casefold(), v))]
+    items += [_toml_value(v) for v in extra]
+    return "[" + ", ".join(items) + "]"
+
+
+def _toml_value(value: Any) -> str:  # noqa: PLR0911 (one return per TOML type)
+    """Any value ``tomllib`` reads, written back as a TOML inline value that
+    reads as the same. ``ValueError`` for anything else (nothing is saved)."""
+    if isinstance(value, bool):
+        return _toml_bool(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "nan"
+        if math.isinf(value):
+            return "inf" if value > 0 else "-inf"
+        return repr(value)
+    if isinstance(value, str):
+        return _toml_string(value)
+    if isinstance(value, datetime.date | datetime.time):  # datetime is a date
+        return value.isoformat()
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        pairs = (f"{_toml_string(str(k))} = {_toml_value(v)}" for k, v in value.items())
+        return "{" + ", ".join(pairs) + "}"
+    raise ValueError("a config value cannot be written")
 
 
 # -- Milestone 1: App Awareness ----------------------------------------------------
@@ -383,50 +431,65 @@ def valid_bundle_id(value: object) -> bool:
     return isinstance(value, str) and _BUNDLE_ID.fullmatch(value) is not None
 
 
-def bundle_ids(values: object) -> tuple[frozenset[str], int]:
-    """The valid, casefold-distinct bundle ids in ``values`` (the first
-    spelling of each wins) and how many entries were refused. Never logs."""
+def _sort_bundle_ids(values: object) -> tuple[dict[str, str], list[Any], bool]:
+    """The valid, casefold-distinct bundle ids in ``values`` by casefolded
+    key (surrounding whitespace trimmed; the first spelling of each wins),
+    the entries refused as found, and whether any was refused only because
+    the list was full (``MAX_LISTED_APPS``)."""
     if isinstance(values, str | bytes) or not hasattr(values, "__iter__"):
-        return frozenset(), 1
+        return {}, [values], False
     kept: dict[str, str] = {}
-    refused = 0
+    refused: list[Any] = []
+    over = False
     for value in values:
-        if not valid_bundle_id(value):
-            refused += 1
+        bundle_id = value.strip() if isinstance(value, str) else value
+        if not valid_bundle_id(bundle_id):
+            refused.append(value)
             continue
-        key = value.casefold()
+        key = bundle_id.casefold()
         if key not in kept:
             if len(kept) >= MAX_LISTED_APPS:
-                refused += 1
+                refused.append(value)
+                over = True
                 continue
-            kept[key] = value
-    return frozenset(kept.values()), refused
+            kept[key] = bundle_id
+    return kept, refused, over
 
 
-def _app_list(table: dict[str, Any], key: str) -> tuple[frozenset[str], bool]:
-    """A bundle-id list from the config, and whether it was read cleanly."""
+def bundle_ids(values: object) -> tuple[frozenset[str], int]:
+    """The valid, casefold-distinct bundle ids in ``values`` (surrounding
+    whitespace trimmed; the first spelling of each wins) and how many
+    entries were refused. Never logs."""
+    kept, refused, _over = _sort_bundle_ids(values)
+    return frozenset(kept.values()), len(refused)
+
+
+def _app_list(table: dict[str, Any], key: str) -> tuple[frozenset[str], tuple[Any, ...]]:
+    """A bundle-id list from the config, and the entries refused, as found
+    (a value that is not a list is one refused entry)."""
     if key not in table:
-        return frozenset(), True
+        return frozenset(), ()
     raw = table[key]
     if not isinstance(raw, list):
         log.warning("Config awareness.%s is not a list; ignoring it", key)
-        return frozenset(), False
-    ids, refused = bundle_ids(raw)
+        return frozenset(), (raw,)
+    kept, refused, _over = _sort_bundle_ids(raw)
     if refused:
-        log.warning("Config awareness.%s: %d entries refused (not bundle ids)", key, refused)
-    return ids, refused == 0
+        log.warning("Config awareness.%s: %d entries refused (not bundle ids)", key, len(refused))
+    return frozenset(kept.values()), tuple(refused)
 
 
-def _awareness(table: dict[str, Any]) -> tuple[AwarenessSettings, bool]:
-    """The [awareness] table. Anything wrong-typed reads as its default, and
-    App Awareness stays off unless ``enabled`` is exactly ``true`` and the
-    private-app list was read without a refused entry (a broken list must
-    not let an app the user made private be read)."""
+def _awareness(table: dict[str, Any]) -> tuple[AwarenessSettings, bool, tuple[Any, ...]]:
+    """The [awareness] table, whether the explanation was shown, and the
+    private-app entries refused. Anything wrong-typed reads as its default,
+    and App Awareness stays off unless ``enabled`` is exactly ``true`` and
+    the private-app list was read without a refused entry (a broken list
+    must not let an app the user made private be read)."""
     d = AwarenessSettings()
-    private, private_ok = _app_list(table, "private_apps")
+    private, damaged = _app_list(table, "private_apps")
     quiet, _ = _app_list(table, "quiet_apps")
     enabled = _bool(table, "enabled", d.enabled)
-    if enabled and not private_ok:
+    if damaged:
         log.warning("Config awareness.private_apps is damaged; App Awareness stays off")
         enabled = False
     settings = AwarenessSettings(
@@ -437,14 +500,14 @@ def _awareness(table: dict[str, Any]) -> tuple[AwarenessSettings, bool]:
         mode=InteractionMode(_choice(table, "mode", d.mode.value, MODES)),
         feedback_store=_bool(table, "feedback_store", d.feedback_store),
     )
-    return settings, _bool(table, "explained", False)
+    return settings, _bool(table, "explained", False), damaged
 
 
 def from_dict(data: dict[str, Any]) -> Config:
     d = Config()
     window = _table(data, "window")
     anim = _table(data, "animation")
-    awareness, explained = _awareness(_table(data, "awareness"))
+    awareness, explained, damaged = _awareness(_table(data, "awareness"))
     return Config(
         height=_number(window, "height", d.height, int),
         window_mode=_choice(window, "mode", d.window_mode, WINDOW_MODES),
@@ -458,6 +521,7 @@ def from_dict(data: dict[str, Any]) -> Config:
         movement=_movement(_table(data, "movement")),
         awareness=awareness,
         awareness_explained=explained,
+        damaged_private_apps=damaged,
     )
 
 
@@ -553,7 +617,7 @@ def to_toml(config: Config) -> str:
         f"mode = {_toml_string(a.mode.value)}",
         "# Bundle identifiers. Private: never named, timed or kept. Quiet: Moyena stays",
         "# silent while one is in front.",
-        f"private_apps = {_toml_list(a.private_apps)}",
+        f"private_apps = {_toml_list(a.private_apps, config.damaged_private_apps)}",
         f"quiet_apps = {_toml_list(a.quiet_apps)}",
         "# Keep counts of your replies (no app, no time, no words) in feedback.json.",
         f"feedback_store = {_toml_bool(a.feedback_store)}",
@@ -592,7 +656,10 @@ def save(config: Config, path: Path) -> None:
 
     ``ValueError`` (a string that cannot be written) is raised before any
     file is touched."""
-    text = to_toml(config)
+    try:
+        text = to_toml(config)
+    except RecursionError:
+        raise ValueError("a config value is nested too deeply to write") from None
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=path.parent)
     try:

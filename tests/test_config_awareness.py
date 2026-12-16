@@ -114,7 +114,6 @@ def test_all_settings_round_trip(tmp_path: Path) -> None:
         "",
         "has space",
         "new\nline",
-        "com.app\n",
         "tab\tid",
         "del\x7f",
         "nul\x00",
@@ -213,3 +212,72 @@ def test_the_canary_appears_only_in_the_two_lists(tmp_path: Path) -> None:
     cfg.save(cfg.Config().with_awareness(private_apps=[CANARY], quiet_apps=[CANARY]), path)
     lines = [ln for ln in path.read_text().splitlines() if CANARY in ln]
     assert lines == [f'private_apps = ["{CANARY}"]', f'quiet_apps = ["{CANARY}"]']
+
+
+# -- a damaged private list is never saved over ----------------------------------------
+
+
+def test_surrounding_whitespace_is_trimmed_before_validating(tmp_path: Path) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text(
+        '[awareness]\nenabled = true\nprivate_apps = ["com.zzcanary.app ", "\\torg.example.b\\n"]\n'
+    )
+    loaded = cfg.load(path)
+    assert loaded.awareness.enabled and not loaded.private_apps_damaged
+    assert loaded.awareness.private_apps == frozenset({CANARY, "org.example.b"})
+    assert not cfg.valid_bundle_id(CANARY + " ")  # the stored form has none
+    cfg.save(loaded, path)
+    assert f'private_apps = ["{CANARY}", "org.example.b"]' in path.read_text()
+
+
+DAMAGED = (
+    "[awareness]\nenabled = true\n"
+    'private_apps = ["com.ok.app", "com.zz canary", 7, { a = 1, "b c" = [1.5, inf, -inf] },'
+    " 1979-05-27T07:32:00Z, 1979-05-27, true]\n"
+)
+
+
+def test_a_damaged_private_list_keeps_awareness_off_and_survives_every_save(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text(DAMAGED)
+    loaded = cfg.load(path)
+    assert not loaded.awareness.enabled and loaded.private_apps_damaged
+    assert loaded.awareness.private_apps == frozenset({"com.ok.app"})
+    assert "zz canary" not in repr(loaded)
+    on = loaded.with_awareness(enabled=True, generic_names=True)
+    assert not on.awareness.enabled and on.awareness.generic_names  # the rest applies
+    cfg.save(on.with_awareness(private_apps=[*on.awareness.private_apps, CANARY]), path)
+    again = cfg.load(path)
+    assert not again.awareness.enabled and again.private_apps_damaged
+    assert again.awareness.private_apps == frozenset({"com.ok.app", CANARY})
+    raw = tomllib.loads(path.read_text())["awareness"]["private_apps"]
+    assert raw[2:] == tomllib.loads(DAMAGED)["awareness"]["private_apps"][1:]
+    assert raw[2] == "com.zz canary"
+
+
+def test_a_private_list_that_is_not_a_list_is_kept_too(tmp_path: Path) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text(f'[awareness]\nenabled = true\nprivate_apps = "{CANARY} "\n')
+    loaded = cfg.load(path)
+    assert not loaded.awareness.enabled and loaded.private_apps_damaged
+    cfg.save(loaded, path)
+    # Written back as the one entry of a list: from now on a private app.
+    assert cfg.load(path).awareness.private_apps == frozenset({CANARY})
+
+
+def test_a_list_is_never_cut_to_fit(tmp_path: Path) -> None:
+    full = [f"org.example.app{i}" for i in range(cfg.MAX_LISTED_APPS)]
+    config = cfg.Config().with_awareness(private_apps=full)
+    assert len(config.awareness.private_apps) == cfg.MAX_LISTED_APPS
+    with pytest.raises(ValueError):
+        config.with_awareness(private_apps=[*full, CANARY])
+    with pytest.raises(ValueError):
+        config.with_awareness(quiet_apps=[*full, CANARY])
+    path = tmp_path / "c.toml"
+    path.write_text(f"[awareness]\nenabled = true\nprivate_apps = {[*full, CANARY]!r}\n")
+    loaded = cfg.load(path)  # one too many in the file: kept, and awareness stays off
+    assert loaded.private_apps_damaged and not loaded.awareness.enabled
+    cfg.save(loaded, path)
+    assert CANARY in tomllib.loads(path.read_text())["awareness"]["private_apps"]
