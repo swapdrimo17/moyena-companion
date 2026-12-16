@@ -765,14 +765,16 @@ class MoyenaApp:
             log.info("No arrival jump after a switch: %s", reason)
 
     def _log_switch_timing(self) -> None:
-        """At quit only: how long the switch handler took, and why bubbles
-        were held back (reasons and numbers, no app)."""
+        """At quit only: how long the switch handler took, and the engagement
+        counters: opportunities, conversations she started, what was missed
+        or held back and why, and the gaps between her conversations (kinds,
+        reasons and numbers; no app, no words)."""
         summary = self.state.switch_timing_summary()
         if summary is not None:
             log.info("%s", summary)
-        held = self.state.held_back_summary()
-        if held is not None:
-            log.info("%s", held)
+        engagement = self.state.engagement.log_line()
+        if engagement is not None:
+            log.info("%s", engagement)
 
     # -- Milestone 1: App Awareness ------------------------------------------
 

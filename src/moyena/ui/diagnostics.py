@@ -12,6 +12,12 @@ random seed) and how the policy's interaction requests were delivered. Its
 developer preview plays one ambient animation on demand; it simulates no
 human-state event and never touches the behaviour policy, the human state or
 the camera.
+
+The Engagement tab (Milestone 1.1) shows the policy's session counters:
+opportunities detected, conversations she started, opportunities suppressed
+and why, and the time between her conversations. Kinds, reason kinds and
+numbers only: never an app, a line or a reply. They are read from the policy
+on each refresh of that tab; nothing is collected for it otherwise.
 """
 
 from __future__ import annotations
@@ -47,6 +53,7 @@ from moyena.core.events import CharacterState
 from moyena.interpretation.presence import Presence
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
 from moyena.perception.schema import CameraState
+from moyena.state.engagement import EngagementSummary, minutes
 from moyena.state.engine import EngineOutput
 from moyena.state.events import HumanStateUpdated
 from moyena.state.schema import Estimate
@@ -108,6 +115,15 @@ STATE_ROWS = (
     ("tick", "Engine tick mean / max"),
 )
 
+ENGAGEMENT_ROWS = (
+    ("en_opportunities", "Opportunities detected"),
+    ("en_started", "Conversations she started"),
+    ("en_suppressed", "Opportunities suppressed"),
+    ("en_reasons", "Reasons for suppression"),
+    ("en_held", "Held back, decisions by reason"),
+    ("en_gaps", "Time between her conversations"),
+)
+
 CHARACTER_ROWS = (
     ("ch_mode", "Mode (priority)"),
     ("ch_state", "Character state"),
@@ -166,6 +182,34 @@ NO_AMBIENT = "ambient behaviour off"
 
 def _on(flag: bool) -> str:
     return "on" if flag else "off"
+
+
+def _counts(counts: tuple[tuple[str, int], ...]) -> str:
+    return "\n".join(f"{kind} {n}" for kind, n in counts)
+
+
+def _total(n: int, counts: tuple[tuple[str, int], ...]) -> str:
+    return f"{n}\n{_counts(counts)}" if counts else "0"
+
+
+def engagement_text(s: EngagementSummary) -> dict[str, str]:
+    """Label text for the Engagement tab: totals, then counts by kind or by
+    reason kind, most common first."""
+    if s.gap_min is None or s.gap_median is None or s.gap_max is None or s.last_gap is None:
+        gaps = "none measured yet"
+    else:
+        gaps = (
+            f"{s.gaps} measured: min {minutes(s.gap_min)}, median {minutes(s.gap_median)}, "
+            f"max {minutes(s.gap_max)}; last {minutes(s.last_gap)}"
+        )
+    return {
+        "en_opportunities": _total(s.detected, s.opportunities),
+        "en_started": _total(s.initiated, s.started),
+        "en_suppressed": _total(s.suppressed, s.missed_kinds),
+        "en_reasons": _counts(s.missed) or "none",
+        "en_held": _counts(s.held) or "nothing",
+        "en_gaps": gaps,
+    }
 
 
 def character_text(snap: CharacterSnapshot) -> dict[str, str]:
@@ -361,6 +405,7 @@ class DiagnosticsPanel(QWidget):
             self.reset_button = QPushButton("Forget personal baseline")
             self.reset_button.clicked.connect(self._reset_baseline)
             layout.addRow("", self.reset_button)
+            self._add_page("Engagement", ENGAGEMENT_ROWS, scroll=True)
         self._add_page("Character", CHARACTER_ROWS, scroll=True, top=self._preview_box())
         self.tabs.currentChanged.connect(lambda _index: self.refresh())
         # Wide enough for the longest values (camera description, three angles).
@@ -554,6 +599,8 @@ class DiagnosticsPanel(QWidget):
             self._refresh_perception(now)
         elif self._showing("Human state"):
             self._refresh_state()
+        elif self._showing("Engagement"):
+            self._refresh_engagement()
         elif self._showing("Character"):
             self._refresh_character(now)
 
@@ -569,6 +616,14 @@ class DiagnosticsPanel(QWidget):
         rows = character_text(self._model.snapshot())
         rows.update(ledger_text(None if ledger is None else ledger.snapshot(), now))
         for key, text in rows.items():
+            self._set(key, text)
+
+    def _refresh_engagement(self) -> None:
+        """Read from the policy's counters on request (a few short sorted
+        lists); nothing is collected while the tab is not showing."""
+        if self._state is None:
+            return
+        for key, text in engagement_text(self._state.engagement.summary()).items():
             self._set(key, text)
 
     def _refresh_perception(self, now: float) -> None:
