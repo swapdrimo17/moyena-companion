@@ -58,12 +58,20 @@ class Knowledge(Enum):
 # -- App identity ---------------------------------------------------------------
 
 DISPLAY_NAME_MAX = 32
+RAW_NAME_MAX = 1024  # a raw name is cut to this before any other work
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _SPACES = re.compile(r"\s+")
 # Characters that could change how a bubble line reads or renders: braces would
 # look like a placeholder, angle brackets like markup, and the rest are quote or
 # escape characters. Removed outright rather than escaped.
 _UNSAFE = re.compile(r"[{}<>\\`\"]")
+# Characters that draw nothing but are letters or symbols to Unicode, so a name
+# made of them would look blank: Hangul fillers, the blank Braille pattern,
+# Khmer inherent vowels, the combining grapheme joiner and the Mongolian free
+# variation selectors. They are treated like spaces.
+BLANK_FILLERS = frozenset(
+    "\u115f\u1160\u3164\uffa0\u2800\u17b4\u17b5\u034f\u180b\u180c\u180d\u180f"
+)
 # Combining marks kept in a row after one base character. Real scripts need a
 # few (Vietnamese, Thai, Devanagari); a long run stacks above and below the
 # line and would draw outside the bubble.
@@ -86,27 +94,42 @@ def _limit_combining(text: str) -> str:
     return "".join(out)
 
 
-def sanitize_display_name(name: str | None) -> str:
-    """Make an app's display name safe to show in a bubble.
-
-    NFC-normalised; control and format characters (bidi overrides, zero-width
-    characters) removed; braces, angle brackets, quotes and backslashes
-    removed; at most ``MAX_COMBINING_RUN`` combining marks after a base
-    character (none without one); whitespace collapsed; at most
-    ``DISPLAY_NAME_MAX`` characters, cut at a character boundary with a
-    trailing ellipsis. Returns "" when nothing printable is left, and the
-    caller then uses generic wording.
-    """
-    if not name:
-        return ""
-    text = unicodedata.normalize("NFC", name)
+def _sanitize_once(text: str) -> str:
+    text = unicodedata.normalize("NFC", text)
+    # Line breaks, tabs and other spacing controls (including U+2028 and U+2029)
+    # and blank fillers separate words: they become a space, not nothing.
+    text = "".join(" " if ch.isspace() or ch in BLANK_FILLERS else ch for ch in text)
     text = "".join(ch for ch in text if unicodedata.category(ch) not in {"Cf", "Cc", "Co", "Cs"})
     text = _CONTROL.sub("", text)
     text = _UNSAFE.sub("", text)
     text = _limit_combining(text)
     text = _SPACES.sub(" ", text).strip()
     if len(text) > DISPLAY_NAME_MAX:
-        text = text[: DISPLAY_NAME_MAX - 1].rstrip() + "…"
+        text = text[: DISPLAY_NAME_MAX - 1].rstrip() + "\u2026"
+    return text
+
+
+def sanitize_display_name(name: str | None) -> str:
+    """Make an app's display name safe to show in a bubble.
+
+    Cut to ``RAW_NAME_MAX`` characters first; NFC-normalised; line breaks,
+    tabs, other whitespace and blank fillers (``BLANK_FILLERS``) turned into a
+    space; control and format characters (bidi overrides, zero-width
+    characters) removed; braces, angle brackets, quotes and backslashes
+    removed; at most ``MAX_COMBINING_RUN`` combining marks after a base
+    character (none without one); whitespace collapsed; at most
+    ``DISPLAY_NAME_MAX`` characters, cut at a character boundary with a
+    trailing ellipsis. Returns "" when nothing printable is left, and the
+    caller then uses generic wording. Applying it twice changes nothing.
+    """
+    if not name:
+        return ""
+    text = name[:RAW_NAME_MAX]
+    for _ in range(3):  # one pass is enough for real names; this makes it certain
+        again = _sanitize_once(text)
+        if again == text:
+            break
+        text = again
     return text
 
 
@@ -115,15 +138,32 @@ class AppIdentity:
     """One app, as Moyena may know it. Never logged; ``repr`` hides it.
 
     ``bundle_id`` is the stable key (``com.apple.dt.Xcode``). ``display_name``
-    is already sanitised (``sanitize_display_name``) and may be "" when the
-    app has no usable name. ``category`` is a coarse kind from a built-in
+    is sanitised (``sanitize_display_name``) and may be "" when the app has no
+    usable name: build one from raw text with ``AppIdentity.create``, and an
+    unsanitised name is refused. ``category`` is a coarse kind from a built-in
     table (``AppCategory``), used for generic wording and meeting-app silence.
+
+    The only private identity is ``PRIVATE_APP``: one marked private but still
+    carrying a bundle id or a name is refused, so a private app cannot travel
+    with its identity attached. Errors never include the refused values.
     """
 
     bundle_id: str
     display_name: str
     category: AppCategory
     is_private: bool = False
+
+    def __post_init__(self) -> None:
+        if self.is_private:
+            if self.bundle_id or self.display_name or self.category is not AppCategory.OTHER:
+                raise ValueError("a private app must be PRIVATE_APP, with no identity")
+        elif sanitize_display_name(self.display_name) != self.display_name:
+            raise ValueError("display_name is not sanitised: use AppIdentity.create")
+
+    @classmethod
+    def create(cls, bundle_id: str, raw_name: str | None, category: AppCategory) -> AppIdentity:
+        """An app identity with ``raw_name`` sanitised for display."""
+        return cls(bundle_id, sanitize_display_name(raw_name), category)
 
     def __repr__(self) -> str:
         if self.is_private:
@@ -194,6 +234,17 @@ class AwarenessSettings:
     quiet_apps: frozenset[str] = frozenset()  # bundle ids: Moyena stays silent in them
     mode: InteractionMode = InteractionMode.BALANCED
     feedback_store: bool = False  # opt-in: keep aggregate reply counts on disk
+
+    def __repr__(self) -> str:
+        # The app lists are bundle ids: shown as counts, never as ids.
+        return (
+            f"AwarenessSettings(enabled={self.enabled}, generic_names={self.generic_names}, "
+            f"private_apps=<{len(self.private_apps)} hidden>, "
+            f"quiet_apps=<{len(self.quiet_apps)} hidden>, mode={self.mode.value}, "
+            f"feedback_store={self.feedback_store})"
+        )
+
+    __str__ = __repr__
 
 
 # -- Sensor -> tracker ----------------------------------------------------------
@@ -304,7 +355,7 @@ class MomentThresholds:
     back_after_seconds: float = 5 * 60  # input returning after this long without any
     long_stretch_seconds: float = 50 * 60
     switching_count: int = 8  # switches within five minutes
-    return_after_seconds: float = 10 * 60  # elsewhere at least this long before a return
+    return_after_seconds: float = 15 * 60  # elsewhere at least this long before a return
     settled_seconds: float = 10 * 60  # active time in an app not used earlier today
     long_day_seconds: float = 4 * 3600  # active time today
     short_pause_min_seconds: float = 60.0  # a brief pause, shorter than a real one

@@ -18,6 +18,7 @@ from moyena.awareness.apps import (
 )
 from moyena.awareness.categories import category_for
 from moyena.awareness.model import (
+    BLANK_FILLERS,
     DISPLAY_NAME_MAX,
     PRIVATE_APP,
     AppCategory,
@@ -351,6 +352,16 @@ HOSTILE_NAMES: list[str | None] = [
     "`tick`",
     "C1\x85\x9bcontrol",
     "Wide\u3000space",
+    "Tab\tbed",
+    "Vertical\x0bTab\x0cFeed",
+    "Next\x85Line",
+    "\u3164",
+    "\u115f\u1160",
+    "\uffa0\uffa0",
+    "\u2800\u2800\u2800",
+    "\u17b4\u17b5",
+    "\u034f\u180b",
+    "\u3164Hidden\u2800Filler\uffa0",
 ]
 
 
@@ -363,6 +374,7 @@ def _assert_plain_line(text: str) -> None:
         cat = unicodedata.category(ch)
         assert cat not in {"Cc", "Cf", "Co", "Cs", "Zl", "Zp"}, repr(ch)
         assert ch not in '{}<>\\`"\n\r\t'
+        assert ch not in BLANK_FILLERS, repr(ch)
     run = 0
     for ch in text:
         run = run + 1 if unicodedata.category(ch).startswith("M") else 0
@@ -386,7 +398,17 @@ def test_hostile_names_become_one_bounded_plain_line(name: str | None) -> None:
         (None, ""),
         ("   ", ""),
         ("\u200b", ""),
-        ("Line\nBreak", "LineBreak"),
+        ("Line\nBreak", "Line Break"),
+        ("Carriage\r\nReturn", "Carriage Return"),
+        ("Tab\tbed", "Tab bed"),
+        ("Next\x85Line", "Next Line"),
+        ("Para\u2029Separator", "Para Separator"),
+        ("Nul\x00Byte", "NulByte"),
+        ("\u3164", ""),
+        ("\u115f\u1160\uffa0\u2800", ""),
+        ("\u3164 \u2800 \u17b4", ""),
+        ("Hangul\u3164Filler", "Hangul Filler"),
+        ("\u2800Braille\u2800", "Braille"),
         ("Line\u2028Separator", "Line Separator"),
         ("\u202eSafari", "Safari"),
         ("\u2066Unclosed", "Unclosed"),
@@ -410,6 +432,81 @@ def test_hostile_names_become_one_bounded_plain_line(name: str | None) -> None:
 )
 def test_sanitize_examples(raw: str | None, expected: str) -> None:
     assert sanitize_display_name(raw) == expected
+
+
+@pytest.mark.parametrize("name", HOSTILE_NAMES)
+def test_sanitizing_twice_changes_nothing(name: str | None) -> None:
+    once = sanitize_display_name(name)
+    assert sanitize_display_name(once) == once
+
+
+@pytest.mark.parametrize(
+    "blank", ["\u3164", "\u115f", "\u1160", "\uffa0", "\u2800", "\u3164 \u2800"]
+)
+def test_a_name_that_draws_blank_is_no_name(blank: str) -> None:
+    assert sanitize_display_name(blank) == ""
+    sensor, _ = make(FakeRuntime(name=blank))
+    sensor.set_settings(ON)
+    found = read_app(sensor)
+    assert found is not None and found.display_name == ""  # generic wording, not a blank
+
+
+# -- the identity contract ----------------------------------------------------------
+
+
+def test_only_private_app_may_be_private() -> None:
+    assert PRIVATE_APP.is_private
+    for bundle_id, name, category in [
+        (CANARY_ID, CANARY_NAME, AppCategory.OTHER),
+        (CANARY_ID, "", AppCategory.OTHER),
+        ("", CANARY_NAME, AppCategory.OTHER),
+        ("", "", AppCategory.CODE),
+    ]:
+        with pytest.raises(ValueError) as caught:
+            AppIdentity(bundle_id, name, category, is_private=True)
+        assert "zzcanary" not in str(caught.value).casefold()
+    assert AppIdentity("", "", AppCategory.OTHER, True) == PRIVATE_APP
+
+
+@pytest.mark.parametrize("raw", ["Line\nBreak", " padded ", "\u202eSafari", "{x}", "x" * 40])
+def test_an_unsanitised_name_is_refused_and_create_sanitises(raw: str) -> None:
+    with pytest.raises(ValueError) as caught:
+        AppIdentity(CANARY_ID, raw, AppCategory.OTHER)
+    assert raw not in str(caught.value)
+    app = AppIdentity.create(CANARY_ID, raw, AppCategory.OTHER)
+    assert app.display_name == sanitize_display_name(raw)
+    assert app.bundle_id == CANARY_ID and not app.is_private
+    assert AppIdentity.create(CANARY_ID, None, AppCategory.CODE).display_name == ""
+
+
+def test_the_sensor_builds_identities_through_create(monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[str | None] = []
+    real = AppIdentity.create.__func__  # type: ignore[attr-defined]
+
+    def spy(
+        cls: type[AppIdentity], bundle_id: str, raw: str | None, cat: AppCategory
+    ) -> AppIdentity:
+        made.append(raw)
+        return real(cls, bundle_id, raw, cat)  # type: ignore[no-any-return]
+
+    monkeypatch.setattr(AppIdentity, "create", classmethod(spy))
+    sensor, _ = make(FakeRuntime(name="Line\nBreak"))
+    sensor.set_settings(ON)
+    found = read_app(sensor)
+    assert made == ["Line\nBreak"]
+    assert found is not None and found.display_name == "Line Break"
+
+
+def test_settings_repr_hides_the_app_lists() -> None:
+    settings = AwarenessSettings(
+        enabled=True,
+        private_apps=frozenset({CANARY_ID}),
+        quiet_apps=frozenset({"com.zzcanary.quiet", "com.zzcanary.other"}),
+    )
+    for text in (repr(settings), str(settings), f"{settings!r}"):
+        assert "zzcanary" not in text.casefold()
+        assert "private_apps=<1 hidden>" in text and "quiet_apps=<2 hidden>" in text
+        assert "enabled=True" in text
 
 
 def test_names_with_marks_and_emoji_are_cut_at_the_limit() -> None:

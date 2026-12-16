@@ -28,20 +28,37 @@ Rules it keeps:
 * Sleep is seen in three ways, whichever comes first: ``note_wake`` from the
   app's sleep detector, a gap between updates longer than ``MAX_TICK_GAP``,
   or idle time growing faster than the clock (time passed unseen).
-* A private app is ``PRIVATE_APP`` here (any identity marked private is
-  replaced on the way in). It is never named, timed per app or recorded, and
-  no moment is proposed while it is in front.
+* A private app is ``PRIVATE_APP`` here: an identity marked private, or one
+  whose bundle id is on the private list this memory was given with
+  ``set_settings``, is replaced on the way in. It is never named, timed per
+  app, listed or counted toward "other apps"; the panel shows it exactly like
+  an unknown front app; and no moment is proposed while it is in front.
+* ``set_settings`` applies the user's settings at once. An app made private
+  is scrubbed from every record in the same call, before any later update:
+  the current stint, today's totals, the app just left or returned to, and
+  the offered episodes that belong to it.
 * With App Awareness off, no app identity is kept, even if one is passed in.
   ``disable`` and ``clear`` drop everything at once.
+* Apps are told apart by bundle id, ignoring case, like the tracker does.
 * App identities are never logged; log lines name reasons only. ``repr``
   hides everything about apps.
 
 Each moment is proposed at most once per episode (``MomentCandidate.episode``).
 A candidate the rules did not use stays available while its condition holds.
 Offering one moment can use up a related one: a pause gets one bubble, so a
-pause offer, a long-stretch offer during that pause and a "back" offer at its
-end exclude each other; a long-stretch offer uses up the settled-in offer for
-the same stint.
+short-pause offer, a pause offer, a long-stretch offer during that pause and a
+"back" offer at its end exclude each other; a long-stretch offer uses up the
+settled-in offer for the same stint.
+
+A short pause (``Moment.SHORT_PAUSE``) is a pause of one to three minutes
+while a named app has had at least ``short_pause_after_seconds`` of active
+time since the last moment the rules offered (any ``mark_offered`` starts the
+count again), so a long session in one app has a natural opening now and
+then. A return to an app (``Moment.RETURN_TO_APP``) is proposed at most once
+every ``RETURN_SPACING`` seconds, and only to an app last used for a real
+stretch (``RETURN_STINT_SECONDS``), not one glanced at now and then; frequent
+switching is proposed at most once every ``SWITCHING_SPACING``. Neither
+crowds out the rest.
 """
 
 from __future__ import annotations
@@ -64,8 +81,6 @@ from moyena.awareness.model import (
     Moment,
     MomentCandidate,
     MomentThresholds,
-    NullStintSink,
-    StintSink,
 )
 
 log = logging.getLogger(__name__)
@@ -79,6 +94,8 @@ BREAK_WINDOW_SECONDS = 30.0  # a break point for this long after a switch or a r
 FRESH_SECONDS = 120.0  # switch- and return-based moments stay available this long
 FIRST_ACTIVITY_WINDOW = 15 * 60.0  # first-activity-of-day stays available this long
 SWITCHING_SPACING = 30 * 60.0  # frequent switching is proposed at most this often
+RETURN_SPACING = 20 * 60.0  # a return to an app is proposed at most this often
+RETURN_STINT_SECONDS = 5 * 60.0  # active time in the app's last stint before a return
 USED_EARLIER_SECONDS = 60.0  # active time that makes an app "used earlier today"
 INPUT_JITTER = 0.5  # sampling noise in (time - idle) that is not new input
 IDLE_JUMP_SECONDS = 5.0  # idle growing this much faster than the clock: time passed unseen
@@ -94,7 +111,6 @@ LABELS: dict[str, str] = {
     "awareness_off": "App awareness: off",
     "front": "In front: {name}",
     "front_unnamed": "In front: an app without a usable name",
-    "front_private": "Front app: not tracked",
     "front_unknown": "Front app: unknown",
     "front_off": "Front app: not read while App Awareness is off",
     "in_front_for": "In front for {duration}",
@@ -113,12 +129,14 @@ LABELS: dict[str, str] = {
     "first_input": "First input since the date changed",
     "back_in_app": "Back in {name} after {duration} in other apps",
     "not_seen_today": "Not seen in front earlier today",
+    "brief_earlier": "Earlier today: under a minute active in it (estimated)",
     "active_app": "Active in it: about {duration} (estimated)",
     "app_today": "In it today: about {duration} (estimated)",
     "active_today": "Active at the computer today: about {duration} (estimated)",
     "left_app": "Before the switch: about {duration} active in {name} (estimated)",
     "maybe_quiet": "No input for a while: maybe reading, thinking or a break",
     "maybe_pause_after_stretch": "Maybe a pause after a long stretch",
+    "maybe_short_pause": "Maybe a short pause",
     "maybe_long_stretch": "Maybe a long stretch in one app",
     "maybe_back": "Maybe back from a pause",
     "maybe_switching": "Maybe moving between several things",
@@ -140,6 +158,7 @@ _INFERRED_KEY: dict[Moment, str] = {
     Moment.SETTLED_IN: "maybe_settled",
     Moment.LONG_DAY: "maybe_long_day",
     Moment.FIRST_ACTIVITY_OF_DAY: "maybe_new_day",
+    Moment.SHORT_PAUSE: "maybe_short_pause",
 }
 
 
@@ -163,7 +182,27 @@ def _item(key: str, knowledge: Knowledge, label_key: str, **values: object) -> C
 
 
 def _app_key(app: AppIdentity) -> str:
-    return "" if app.is_private else app.bundle_id
+    """How apps are told apart: by bundle id, ignoring case. "" for a private app."""
+    return "" if app.is_private else app.bundle_id.strip().casefold()
+
+
+def _bundle_keys(bundle_ids: Iterable[str]) -> frozenset[str]:
+    return frozenset(key for b in bundle_ids if (key := b.strip().casefold()))
+
+
+# Moments about one app: when that app is made private, their offered episodes
+# are forgotten with everything else about it. Spending a pause is never
+# forgotten, so a pause still gets one bubble at most.
+_APP_MOMENTS = frozenset(
+    m.value
+    for m in (
+        Moment.PAUSE_AFTER_STRETCH,
+        Moment.LONG_STRETCH,
+        Moment.RETURN_TO_APP,
+        Moment.SETTLED_IN,
+        Moment.SHORT_PAUSE,
+    )
+) | {"settle"}
 
 
 # -- Internal records -------------------------------------------------------------
@@ -303,12 +342,13 @@ class WorkingMemory:
     """Today's desktop context, in RAM only. See the module docstring.
 
     The app calls ``update`` on every tick with the tracker's ``AppActivity``,
-    ``note_wake`` when its sleep detector reports a wake, and ``enable``,
-    ``disable`` or ``clear`` when the user changes App Awareness or clears it.
-    The engagement rules call ``front_app`` and ``moments`` and report each
-    candidate they turn into a bubble with ``mark_offered``. The transparency
-    panel calls ``snapshot``; later milestones listen with ``add_observer`` and
-    receive finished, non-private stints through ``stint_sink``.
+    ``note_wake`` when its sleep detector reports a wake, ``set_settings`` on
+    every change to the App Awareness settings, and ``clear`` when the user
+    clears it. The engagement rules call ``front_app`` and ``moments`` and
+    report each candidate they turn into a bubble with ``mark_offered``. The
+    transparency panel calls ``snapshot``; later milestones listen with
+    ``add_observer``. Finished stints reach later milestones from the app
+    tracker, which owns the ``StintSink``: this memory sends nothing anywhere.
     """
 
     def __init__(
@@ -316,18 +356,19 @@ class WorkingMemory:
         thresholds: MomentThresholds | None = None,
         *,
         enabled: bool = False,
-        stint_sink: StintSink | None = None,
     ) -> None:
         self.thresholds = thresholds or MomentThresholds()
         self._enabled = enabled
-        self._sink: StintSink = stint_sink or NullStintSink()
+        self._private: frozenset[str] = frozenset()  # casefolded bundle ids
         self._observers: list[ContextObserver] = []
-        self._last_signature: tuple[object, ...] | None = None
+        self._generation = 0  # moves on every reset or scrub: older snapshots are stale
         self._reset(None)
 
     # -- lifecycle ----------------------------------------------------------------
 
     def _reset(self, at: float | None) -> None:
+        self._generation += 1
+        self._last_signature: tuple[object, ...] | None = None
         self._since = at  # this memory's start: nothing from before it is used
         self._last_at: float | None = None
         self._idle: float | None = None
@@ -340,6 +381,7 @@ class WorkingMemory:
         self._recorded: set[tuple[str, float]] = set()
         self._stretch_base: dict[str, float] = {}
         self._left: _Left | None = None
+        self._prev_key: str | None = None  # last known non-private app, for switches
         self._return: _Return | None = None
         self._back: _Back | None = None
         self._last_switch_at: float | None = None
@@ -355,8 +397,12 @@ class WorkingMemory:
         self._first_input_at: float | None = None
         self._switching_since: float | None = None
         self._switching_offered_at: float | None = None
-        self._spent: set[tuple[str, float]] = set()
-        self._spends: dict[tuple[str, float], frozenset[tuple[str, float]]] = {}
+        self._return_offered_at: float | None = None
+        # Today's active time per app when the rules last offered a moment.
+        self._offered_base: dict[str, float] = {}
+        # Offered episodes, each with the app it was about (``None`` if none).
+        self._spent: dict[tuple[str, float], str | None] = {}
+        self._spends: dict[tuple[str, float], tuple[frozenset[tuple[str, float]], str | None]] = {}
 
     @property
     def enabled(self) -> bool:
@@ -385,13 +431,67 @@ class WorkingMemory:
     def set_settings(self, settings: AwarenessSettings, at: float) -> None:
         """Apply the user's App Awareness settings at once, before any update.
 
-        Turning awareness off drops everything. A newly private app must be
-        scrubbed from every record in the same call (see the review notes).
+        The integration calls this on every settings change. Turning awareness
+        off drops everything (``disable``); turning it on starts from an empty
+        memory (``enable``). An app newly on the private list is scrubbed from
+        every record in this same call, so nothing later names, times or
+        counts it. Other settings (generic names, quiet apps, the mode) are the
+        engagement rules' business and change nothing here.
         """
+        private = _bundle_keys(settings.private_apps)
+        newly = private - self._private
+        self._private = private
         if settings.enabled and not self._enabled:
             self.enable(at)
         elif not settings.enabled and self._enabled:
             self.disable(at)
+        elif newly:
+            self._scrub(newly)
+            log.debug("working memory: apps made private were scrubbed")
+            self._notify(at)
+
+    def _scrub(self, keys: frozenset[str]) -> None:
+        """Forget everything about the apps with these keys, at once."""
+        self._generation += 1
+        self._last_signature = None
+        front = self._front
+        if front is not None and _app_key(front) in keys:
+            self._front = PRIVATE_APP
+        stint = self._stint
+        if stint is not None and _app_key(stint.app) in keys:
+            self._stint = _Stint(PRIVATE_APP, stint.started, 0.0, 0.0, 0.0, fresh=False)
+        for key in keys & self._apps.keys():
+            del self._apps[key]
+        self._recorded = {r for r in self._recorded if r[0] not in keys}
+        self._stretch_base = {k: v for k, v in self._stretch_base.items() if k not in keys}
+        self._offered_base = {k: v for k, v in self._offered_base.items() if k not in keys}
+        if self._prev_key in keys:
+            self._prev_key = None
+        if self._left is not None and _app_key(self._left.app) in keys:
+            self._left = None
+        if self._return is not None and _app_key(self._return.app) in keys:
+            self._return = None
+        self._spent = {k: a for k, a in self._spent.items() if a not in keys}
+        self._spends = {k: v for k, v in self._spends.items() if v[1] not in keys}
+
+    def _screen(self, app: AppIdentity | None) -> AppIdentity | None:
+        """The app as this memory may keep it: private ones become ``PRIVATE_APP``."""
+        if app is None:
+            return None
+        if app.is_private:
+            return PRIVATE_APP
+        key = _app_key(app)
+        if not key:
+            return None  # no bundle id: cannot be told apart, so unknown
+        return PRIVATE_APP if key in self._private else app
+
+    def _visible(self, recent: Iterable[AppStint]) -> tuple[AppStint, ...]:
+        """The tracker's finished stints this memory may use: none of a private app."""
+        return tuple(
+            s
+            for s in recent
+            if not s.app.is_private and s.ended is not None and _app_key(s.app) not in self._private
+        )
 
     def note_wake(self, at: float) -> None:
         """The computer woke from sleep (from the app's sleep detector).
@@ -448,6 +548,8 @@ class WorkingMemory:
         if self._enabled:
             self._take_app(at, activity)
             self._switches = activity.switches_last_5_min
+            if locked is True:
+                self._prev_key = None  # the first app after the lock is not a switch
         else:
             self._front, self._stint, self._switches = None, None, None
         self._take_input(at, idle, locked)
@@ -471,8 +573,9 @@ class WorkingMemory:
         """Lock or sleep: drop what was available, and mark the gap as interrupted."""
         if self._last_at is not None:
             for cond in self._candidates_raw(self._last_at):
-                self._spent |= cond.spends
+                self._spend(cond.spends, cond.app)
         self._gap_interrupted = True
+        self._prev_key = None  # the first app after a lock or sleep is not a switch
         self._left = self._return = self._back = None
         self._returned_at = None
         self._first_input_at = None
@@ -493,6 +596,7 @@ class WorkingMemory:
         self._apps = {}
         self._recorded = set()
         self._stretch_base = {}
+        self._offered_base = {}
         self._return = None
         self._left = None
         self._spends = {}
@@ -502,64 +606,67 @@ class WorkingMemory:
         log.debug("working memory: new day")
 
     def _take_app(self, at: float, activity: AppActivity) -> None:
-        current = activity.current
-        if current is not None and current.is_private:
-            current = PRIVATE_APP
+        current = self._screen(activity.current)
+        recent = self._visible(activity.recent)
         self._front = current
-        self._import_recent(activity.recent)
+        self._import_recent(recent)
         if current is None:
             return  # unknown: the current stint may go on; nothing is assumed
         key = _app_key(current)
-        started = activity.current_since
+        started = None if current.is_private else activity.current_since
         old = self._stint
         if started is None:
             started = old.started if old is not None and _app_key(old.app) == key else at
         if old is None or _app_key(old.app) != key or old.started != started:
-            switch = old is not None and _app_key(old.app) != key
-            if old is not None:
-                self._finish(old, started, activity.recent, switch=switch)
-            if switch:
-                self._switched(started, current)
+            done = self._finish(old, recent) if old is not None else None
+            self._left = self._return = None
+            # A switch as the tracker counts one: from the last known app to
+            # another, with no lock or sleep between, private apps skipped over.
+            prev = self._prev_key
+            if not current.is_private and prev is not None and prev != key:
+                self._last_switch_at = started
+                self._return = self._returning(current, started, recent)
+                if old is not None and done is not None and _app_key(old.app) == prev:
+                    self._left = _Left(old.app, old.started, old.known_active, done.ended or at)
             before = self._since is not None and started < self._since
-            base = activity.current_active_seconds if before else 0.0
+            active = 0.0 if current.is_private else activity.current_active_seconds
+            base = active if before else 0.0
             fresh = (
                 not before
                 and self._day_start is not None
                 and started >= self._day_start
                 and not (old is None and self._last_at is None)
             )
-            self._stint = _Stint(
-                current, started, activity.current_active_seconds, base, base, fresh
-            )
+            self._stint = _Stint(current, started, active, base, base, fresh)
         else:
             old.app = current  # the display name may have been refreshed
-            old.active = activity.current_active_seconds
+            old.active = 0.0 if current.is_private else activity.current_active_seconds
+        if not current.is_private:
+            self._prev_key = key
 
-    def _finish(
-        self, stint: _Stint, ended: float, recent: Iterable[AppStint], *, switch: bool
-    ) -> None:
-        """Record a stint that ended (never a private one). ``switch``: another app
-        took its place (an app restart is not a switch)."""
-        self._left = None
+    def _finish(self, stint: _Stint, recent: tuple[AppStint, ...]) -> AppStint | None:
+        """Record a stint that ended (never a private one) with the tracker's own
+        figures for it. A stint the tracker does not list (too short to count,
+        or scrubbed) is not recorded: this memory keeps no timing of its own."""
         if stint.app.is_private:
-            return
-        for done in recent:
-            if done.app.bundle_id == stint.app.bundle_id and done.started == stint.started:
-                stint.active = max(stint.active, done.active_seconds)
-                if done.ended is not None:
-                    ended = done.ended
-                break
-        key = (stint.app.bundle_id, stint.started)
-        if key in self._recorded:
-            return
-        self._recorded.add(key)
-        record = self._apps.setdefault(stint.app.bundle_id, _AppDay(stint.app))
-        record.app = stint.app
-        record.active += stint.today_active
-        record.last_ended = ended
-        if switch:
-            self._left = _Left(stint.app, stint.started, stint.known_active, ended)
-        self._sink.record_stint(AppStint(stint.app, stint.started, ended, stint.known_active))
+            return None
+        bundle = _app_key(stint.app)
+        done = next(
+            (d for d in recent if _app_key(d.app) == bundle and d.started == stint.started),
+            None,
+        )
+        if done is None or done.ended is None:
+            return None
+        stint.active = done.active_seconds
+        key = (bundle, stint.started)
+        if key not in self._recorded:
+            self._recorded.add(key)
+            record = self._apps.setdefault(bundle, _AppDay(stint.app))
+            record.app = stint.app
+            record.active += stint.today_active
+            if record.last_ended is None or done.ended > record.last_ended:
+                record.last_ended = done.ended
+        return done
 
     def _import_recent(self, recent: Iterable[AppStint]) -> None:
         """Stints this memory missed (between updates), counted once."""
@@ -571,35 +678,55 @@ class WorkingMemory:
                 continue
             if self._day_start is not None and done.started < self._day_start:
                 continue
-            key = (app.bundle_id, done.started)
+            key = (_app_key(app), done.started)
             if key in self._recorded:
                 continue
             stint = self._stint
             if stint is not None and (_app_key(stint.app), stint.started) == key:
                 continue  # finished in ``_finish`` with the switch it belongs to
             self._recorded.add(key)
-            record = self._apps.setdefault(app.bundle_id, _AppDay(app))
+            record = self._apps.setdefault(key[0], _AppDay(app))
             record.active += done.active_seconds
             if record.last_ended is None or done.ended > record.last_ended:
                 record.last_ended = done.ended
 
-    def _switched(self, at: float, to: AppIdentity) -> None:
-        self._last_switch_at = at
-        self._return = None
-        if to.is_private:
-            return
-        record = self._apps.get(to.bundle_id)
-        if (
-            record is not None
-            and record.last_ended is not None
-            and record.active >= USED_EARLIER_SECONDS
-            and at - record.last_ended >= self.thresholds.return_after_seconds
-        ):
-            self._return = _Return(to, at, at - record.last_ended)
+    def _returning(
+        self, to: AppIdentity, at: float, recent: tuple[AppStint, ...]
+    ) -> _Return | None:
+        """A return to an app used earlier today, after enough time in other apps.
+
+        Picking something up again means the app's last stint was a real
+        stretch (``RETURN_STINT_SECONDS`` of active time), not a glance: coming
+        back to a chat checked now and then is not a return. Time "in other
+        apps" is only time another known, non-private app was in front, as the
+        tracker timed it: locked, asleep, unknown and private time is not
+        counted, and is never shown as anything.
+        """
+        key = _app_key(to)
+        record = self._apps.get(key)
+        if record is None or record.last_ended is None or record.active < USED_EARLIER_SECONDS:
+            return None
+        last = next((d for d in recent if _app_key(d.app) == key), None)
+        if last is None or last.active_seconds < RETURN_STINT_SECONDS:
+            return None
+        left = record.last_ended
+        away = sum(
+            d.ended - d.started
+            for d in recent
+            if d.ended is not None
+            and _app_key(d.app) != key
+            and d.started >= left
+            and d.ended <= at
+        )
+        if away < self.thresholds.return_after_seconds:
+            return None
+        return _Return(to, at, away)
 
     def _take_input(self, at: float, idle: float | None, locked: bool | None) -> None:
         if idle is None:
-            self._run_since = None
+            # Unknown is not "no input": a gap is only ever measured between two
+            # known readings, so nothing is said about the time it was unknown.
+            self._run_since = self._last_input_at = None
             return
         input_at = at - idle
         if self._last_input_at is None:
@@ -638,7 +765,7 @@ class WorkingMemory:
         totals = {bundle: record.active for bundle, record in self._apps.items()}
         stint = self._stint
         if stint is not None and not stint.app.is_private:
-            bundle = stint.app.bundle_id
+            bundle = _app_key(stint.app)
             totals[bundle] = totals.get(bundle, 0.0) + stint.today_active
         return totals
 
@@ -709,6 +836,7 @@ class WorkingMemory:
                 self._frequent_switching(now),
                 self._return_to_app(now),
                 self._settled_in(),
+                self._short_pause(),
             ]
         return [c for c in found if c is not None]
 
@@ -716,7 +844,7 @@ class WorkingMemory:
         """The current stint when its app is known, named and in front."""
         front = self._named_front() if self._enabled else None
         stint = self._stint
-        if front is None or stint is None or stint.app.bundle_id != front.bundle_id:
+        if front is None or stint is None or _app_key(stint.app) != _app_key(front):
             return None
         return stint
 
@@ -725,7 +853,7 @@ class WorkingMemory:
         gap_start = self._last_input_at
         if stint is None or gap_start is None or not self._in_pause():
             return None
-        bundle = stint.app.bundle_id
+        bundle = _app_key(stint.app)
         stretch = self._app_today(bundle) - self._stretch_base.get(bundle, 0.0)
         if stretch < self.thresholds.stretch_seconds:
             return None
@@ -734,6 +862,29 @@ class WorkingMemory:
             gap_start,
             stint.app,
             stretch,
+            ("front", "idle", "active_app", "why_pause", "at_desk"),
+            tags=(("pause", gap_start),),
+        )
+
+    def _short_pause(self) -> _Condition | None:
+        """A pause of a minute or so in a long session in one named app."""
+        stint = self._named_stint()
+        gap_start, idle, t = self._last_input_at, self._idle, self.thresholds
+        if stint is None or gap_start is None or idle is None:
+            return None
+        if not t.short_pause_min_seconds <= idle <= t.short_pause_max_seconds:
+            return None
+        if self._locked is not False or self._gap_interrupted:
+            return None
+        bundle = _app_key(stint.app)
+        since = self._app_today(bundle) - self._offered_base.get(bundle, 0.0)
+        if since < t.short_pause_after_seconds:
+            return None
+        return _cond(
+            Moment.SHORT_PAUSE,
+            gap_start,
+            stint.app,
+            since,
             ("front", "idle", "active_app", "why_pause", "at_desk"),
             tags=(("pause", gap_start),),
         )
@@ -795,7 +946,10 @@ class WorkingMemory:
         stint = self._named_stint()
         if ret is None or stint is None or now - ret.switched > FRESH_SECONDS:
             return None
-        if stint.app.bundle_id != ret.app.bundle_id:
+        offered = self._return_offered_at
+        if offered is not None and now - offered < RETURN_SPACING:
+            return None
+        if _app_key(stint.app) != _app_key(ret.app):
             return None
         back_in = _item(
             "back_in_app",
@@ -819,9 +973,13 @@ class WorkingMemory:
             return None
         if stint.today_active < self.thresholds.settled_seconds:
             return None
-        earlier = self._apps.get(stint.app.bundle_id)
+        earlier = self._apps.get(_app_key(stint.app))
         if earlier is not None and earlier.active >= USED_EARLIER_SECONDS:
             return None
+        if earlier is None:
+            seen = _item("not_seen_today", Knowledge.OBSERVED, "not_seen_today")
+        else:  # in front earlier today, but only briefly
+            seen = _item("brief_earlier", Knowledge.ESTIMATED, "brief_earlier")
         return _cond(
             Moment.SETTLED_IN,
             stint.started,
@@ -829,7 +987,7 @@ class WorkingMemory:
             stint.today_active,
             ("front", "active_app", "what_in_app"),
             tags=(("settle", stint.started),),
-            extra=(_item("not_seen_today", Knowledge.OBSERVED, "not_seen_today"),),
+            extra=(seen,),
         )
 
     def _first_activity(self, now: float) -> _Condition | None:
@@ -859,14 +1017,17 @@ class WorkingMemory:
 
     def moments(self, now: float) -> list[MomentCandidate]:
         """Moments available at ``now``: their condition holds and they were not offered."""
-        conditions = [c for c in self._candidates_raw(now) if not (c.blocked_by & self._spent)]
+        conditions = [
+            c for c in self._candidates_raw(now) if not (c.blocked_by & self._spent.keys())
+        ]
         if not conditions:
             return []
         items = {item.key: item for item in self._items(now)}
         breakpoint_now = self._at_breakpoint(now)
         out: list[MomentCandidate] = []
         for cond in conditions:
-            self._spends[_own(cond.moment, cond.episode)] = cond.spends
+            app_key = None if cond.app is None else _app_key(cond.app)
+            self._spends[_own(cond.moment, cond.episode)] = (cond.spends, app_key)
             facts = tuple(items[k] for k in cond.fact_keys if k in items) + cond.extra_facts
             key = _INFERRED_KEY[cond.moment]
             out.append(
@@ -886,10 +1047,19 @@ class WorkingMemory:
     def mark_offered(self, candidate: MomentCandidate) -> None:
         """The rules used ``candidate``: never propose its episode (or what it uses up) again."""
         own = _own(candidate.moment, candidate.episode)
-        self._spent.add(own)
-        self._spent |= self._spends.pop(own, frozenset())
+        app = candidate.app
+        spends, _ = self._spends.pop(own, (frozenset(), None))
+        self._spend(spends | {own}, app)
         if candidate.moment is Moment.FREQUENT_SWITCHING:
             self._switching_offered_at = candidate.at
+        elif candidate.moment is Moment.RETURN_TO_APP:
+            self._return_offered_at = candidate.at
+        self._offered_base = self._totals()  # a short pause counts from here
+
+    def _spend(self, keys: Iterable[tuple[str, float]], app: AppIdentity | None) -> None:
+        app_key = None if app is None or app.is_private else _app_key(app)
+        for key in keys:
+            self._spent[key] = app_key if key[0] in _APP_MOMENTS else None
 
     # -- transparency -------------------------------------------------------------
 
@@ -958,7 +1128,9 @@ class WorkingMemory:
         if front is None:
             return [_item("front", unk, "front_unknown"), switches]
         if front.is_private:
-            return [_item("front", unk, "front_private"), switches]
+            # Shown exactly like an unknown app: the panel must not reveal that a
+            # private app is in use.
+            return [_item("front", unk, "front_unknown"), switches]
         name = _display(front)
         items = [
             _item("front", obs, "front", name=name)
@@ -967,7 +1139,7 @@ class WorkingMemory:
         ]
         stint = self._named_stint()
         if stint is not None:
-            today = self._app_today(front.bundle_id)
+            today = self._app_today(_app_key(front))
             items += [
                 _item(
                     "in_front_for",
@@ -996,7 +1168,10 @@ class WorkingMemory:
         if signature == self._last_signature:
             return
         self._last_signature = signature
+        generation = self._generation
         for observer in list(self._observers):
+            if self._generation != generation:
+                return  # an observer disabled, cleared or scrubbed: this snapshot is stale
             try:
                 observer.on_snapshot(snapshot)
             except Exception as exc:  # an observer must not stop the memory

@@ -10,10 +10,16 @@ Privacy rules kept here (see ``moyena.awareness.model``):
 
 * Nothing is read unless App Awareness is enabled (``set_settings``). While it
   is off, ``read`` returns without touching the runtime at all.
-* Moyena itself (its own process, or a bundle id of its own) is never reported.
+* Moyena itself (its own process, or a bundle id of its own) is never reported:
+  ``read`` returns ``None`` and the tracker is told nothing, so the app that was
+  in front before Moyena keeps its stint. Clicking Moyena neither ends that
+  stint nor adds to it beyond ordinary active-time counting (input while
+  Moyena is in front counts like input anywhere else, as the stint's active
+  time, because the stint goes on).
 * A private app becomes ``PRIVATE_APP`` before its name is even asked for.
-* Names are sanitised (``sanitize_display_name``). Names and bundle ids are
-  never logged, stored or put in an exception: failures log a fixed message.
+* Names are sanitised: every identity is built by ``AppIdentity.create``,
+  which runs ``sanitize_display_name``. Names and bundle ids are never
+  logged, stored or put in an exception: failures log a fixed message.
 
 This is the only module in ``src`` allowed to use the two selectors above
 (``tests/test_privacy.py`` checks it). Everything runs on the main thread.
@@ -30,11 +36,11 @@ from typing import Final, Protocol
 from moyena.awareness.categories import category_for
 from moyena.awareness.model import (
     PRIVATE_APP,
+    RAW_NAME_MAX,
     AppIdentity,
     AwarenessSettings,
     ForegroundObservation,
     ForegroundSource,
-    sanitize_display_name,
 )
 
 log = logging.getLogger(__name__)
@@ -43,7 +49,6 @@ OWN_BUNDLE_ID: Final = "io.github.swapdrimo17.moyena-companion"
 """Moyena's bundle id. It and every id below it (the perception helper) are skipped."""
 
 BUNDLE_ID_MAX = 255  # longer is not a real bundle id: treated as unreadable
-RAW_NAME_MAX = 1024  # a raw name is cut to this before it is sanitised
 IS_MACOS: bool = sys.platform == "darwin"
 
 _SEL_SHARED: Final = b"sharedWorkspace"
@@ -165,8 +170,9 @@ class MacAppSensor:
         if bundle_id.casefold() in self._private:
             return PRIVATE_APP  # its name is never asked for
         raw = rt.string(rt.send_object(front, _SEL_NAME))
-        name = sanitize_display_name(raw[:RAW_NAME_MAX] if raw else None)
-        return AppIdentity(bundle_id=bundle_id, display_name=name, category=category_for(bundle_id))
+        return AppIdentity.create(
+            bundle_id, raw[:RAW_NAME_MAX] if raw else None, category_for(bundle_id)
+        )
 
 
 class NullAppSensor:

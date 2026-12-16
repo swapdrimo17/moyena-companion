@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import random
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -23,6 +24,7 @@ from moyena.awareness.model import (
     AppCategory,
     AppIdentity,
     AppStint,
+    AwarenessSettings,
     ContextItem,
     ContextSnapshot,
     Knowledge,
@@ -40,8 +42,6 @@ MAIL = AppIdentity("com.example.mail", "Mail", AppCategory.MESSAGING)
 CHAT = AppIdentity("com.example.chat", "Chat", AppCategory.MESSAGING)
 NOTES = AppIdentity("com.example.notes", "Notes", AppCategory.DOCUMENTS)
 CANARY = AppIdentity("com.zzcanary.app", "ZZCANARY App", AppCategory.OTHER)
-# A private app as a careless sensor might pass it: marked private but still named.
-LEAKY_PRIVATE = AppIdentity("com.zzcanary.secret", "ZZCANARY Secret", AppCategory.OTHER, True)
 
 
 @dataclass
@@ -241,6 +241,103 @@ def test_continuous_input_is_never_a_break_point() -> None:
     assert not d.get(Moment.SETTLED_IN).at_breakpoint  # type: ignore[union-attr]
 
 
+# -- SHORT_PAUSE ---------------------------------------------------------------------
+
+
+def test_a_short_pause_in_a_long_session_is_offered_once() -> None:
+    d = desk()
+    d.use(16 * MIN)
+    assert Moment.SHORT_PAUSE not in {c.moment for c in d.seen}  # never during input
+    d.idle(59)
+    assert d.get(Moment.SHORT_PAUSE) is None  # not a pause yet
+    gap_start = d.last_input
+    d.idle(2)
+    short = d.get(Moment.SHORT_PAUSE)
+    assert short is not None
+    assert short.app == EDITOR and short.at_breakpoint
+    assert short.episode == pytest.approx(gap_start)
+    assert short.minutes is not None and 16 <= short.minutes < 17
+    facts = {f.key: f.knowledge for f in short.facts}
+    assert facts["why_pause"] is Knowledge.UNKNOWN
+    assert facts["maybe_short_pause"] is Knowledge.INFERRED
+    d.memory.mark_offered(short)
+    assert d.get(Moment.SHORT_PAUSE) is None
+    # The same pause gets nothing else: not a pause after a stretch, not "back".
+    d.idle(5 * MIN)
+    d.use(2)
+    assert d.kinds().isdisjoint({Moment.PAUSE_AFTER_STRETCH, Moment.BACK_FROM_PAUSE})
+
+
+def test_a_short_pause_only_lasts_one_to_three_minutes() -> None:
+    d = desk()
+    d.use(16 * MIN)
+    d.idle(3 * MIN - 1)
+    assert d.get(Moment.SHORT_PAUSE) is not None
+    d.idle(2)
+    assert d.get(Moment.SHORT_PAUSE) is None
+
+
+def test_a_short_pause_needs_15_minutes_since_the_last_offer() -> None:
+    d = desk()
+    d.use(14 * MIN)
+    d.idle(90)
+    assert d.get(Moment.SHORT_PAUSE) is None  # 14 min: not yet
+    d.use(2 * MIN)
+    d.idle(90)
+    short = d.get(Moment.SHORT_PAUSE)
+    assert short is not None
+    # Any offered moment starts the count again.
+    d.use(MIN)
+    back = MomentCandidate(Moment.LONG_DAY, d.t, float(d.day.toordinal()))
+    d.memory.mark_offered(back)
+    d.use(14 * MIN)
+    d.idle(90)
+    assert d.get(Moment.SHORT_PAUSE) is None
+    d.use(2 * MIN)
+    d.idle(90)
+    assert d.get(Moment.SHORT_PAUSE) is not None
+
+
+@pytest.mark.parametrize("pause_moment", [Moment.PAUSE_AFTER_STRETCH, Moment.LONG_STRETCH])
+def test_a_short_pause_never_shares_a_pause_with_a_stretch_moment(pause_moment: Moment) -> None:
+    # Offered first, the short pause uses up the pause.
+    d = desk()
+    d.use(51 * MIN)
+    d.idle(90)
+    short = d.get(Moment.SHORT_PAUSE)
+    assert short is not None
+    d.memory.mark_offered(short)
+    d.idle(3 * MIN)
+    assert pause_moment not in d.kinds()
+    # At three minutes both hold; a stretch moment offered uses up the short pause.
+    d = desk()
+    d.use(51 * MIN)
+    d.idle(3 * MIN)
+    assert {Moment.SHORT_PAUSE, pause_moment} <= d.kinds()
+    stretch = d.get(pause_moment)
+    assert stretch is not None
+    d.memory.mark_offered(stretch)
+    assert d.get(Moment.SHORT_PAUSE) is None
+
+
+def test_no_short_pause_without_a_named_app_or_while_locked() -> None:
+    for app in (None, PRIVATE_APP):
+        d = desk()
+        d.use(16 * MIN)
+        d.switch(app)
+        d.use(16 * MIN)
+        d.idle(90)
+        assert d.get(Moment.SHORT_PAUSE) is None
+    d = desk()
+    d.use(16 * MIN)
+    d.lock(90)
+    assert d.get(Moment.SHORT_PAUSE) is None
+    d = desk(enabled=False)
+    d.use(16 * MIN)
+    d.idle(90)
+    assert d.get(Moment.SHORT_PAUSE) is None
+
+
 # -- BACK_FROM_PAUSE -----------------------------------------------------------------
 
 
@@ -276,6 +373,22 @@ def test_back_from_pause_expires_when_not_used() -> None:
     assert d.get(Moment.BACK_FROM_PAUSE) is not None
     d.use(2 * MIN)
     assert d.get(Moment.BACK_FROM_PAUSE) is None
+
+
+def test_unknown_idle_time_is_not_time_without_input() -> None:
+    d = desk()
+    d.use(MIN)
+    d.idle_known = False
+    d.idle(6 * MIN)
+    d.idle_known = True
+    d.use(3)
+    assert d.get(Moment.BACK_FROM_PAUSE) is None
+    assert "returned" not in labels(d.snapshot())
+    # Known idle time still counts.
+    d.idle(6 * MIN)
+    d.use(2)
+    back = d.get(Moment.BACK_FROM_PAUSE)
+    assert back is not None and back.minutes is not None and back.minutes < 6.2
 
 
 @pytest.mark.parametrize("how", ["lock", "gap", "note_wake", "idle_jump"])
@@ -333,6 +446,23 @@ def test_long_stretch_during_a_pause_uses_up_the_pause() -> None:
     d.use(MIN)
     d.switch(BROWSER)
     assert d.get(Moment.LONG_STRETCH) is None  # once per stint
+
+
+@pytest.mark.parametrize("how", ["sleep", "lock", "note_wake"])
+def test_an_app_change_across_lock_or_sleep_is_not_a_switch(how: str) -> None:
+    d = desk()
+    d.use(51 * MIN)
+    if how == "sleep":
+        d.sleep(8 * 3600)
+    elif how == "lock":
+        d.lock(MIN)
+    else:
+        d.memory.note_wake(d.t)
+    d.switch(MAIL)
+    assert d.get(Moment.LONG_STRETCH) is None
+    assert "left_app" not in labels(d.snapshot())
+    d.use(2)
+    assert d.get(Moment.LONG_STRETCH) is None
 
 
 def test_long_stretch_not_offered_for_a_restart_of_the_same_app() -> None:
@@ -449,14 +579,14 @@ def test_return_to_an_app_used_earlier_today() -> None:
     d = desk()
     d.use(5 * MIN)
     d.switch(BROWSER)
-    d.use(11 * MIN)
+    d.use(16 * MIN)
     d.switch(EDITOR)
     ret = d.get(Moment.RETURN_TO_APP)
     assert ret is not None
     assert ret.app == EDITOR
     assert ret.episode == d.since
     assert ret.at_breakpoint
-    assert ret.minutes is not None and 11 <= ret.minutes < 11.2
+    assert ret.minutes is not None and 16 <= ret.minutes < 16.2
     assert "back_in_app" in {f.key for f in ret.facts}
     d.memory.mark_offered(ret)
     assert d.get(Moment.RETURN_TO_APP) is None
@@ -472,16 +602,88 @@ def test_no_return_after_a_short_time_elsewhere_or_a_brief_earlier_visit() -> No
     d.switch(MAIL)
     d.use(20)  # a glance
     d.switch(EDITOR)
-    d.use(11 * MIN)
+    d.use(16 * MIN)
     d.switch(MAIL)
     assert d.get(Moment.RETURN_TO_APP) is None  # mail was only glanced at
+
+
+def test_locked_asleep_and_private_time_is_not_time_in_other_apps() -> None:
+    # Editor 5 min, mail 5 min, an hour locked, back in the editor: only 5 min elsewhere.
+    d = desk()
+    d.use(5 * MIN)
+    d.switch(MAIL)
+    d.use(5 * MIN)
+    d.lock(60 * MIN)
+    d.switch(EDITOR)
+    assert d.get(Moment.RETURN_TO_APP) is None
+    # 25 min in a private app and nothing else: no time in other apps at all.
+    d.use(5 * MIN)
+    d.switch(PRIVATE_APP)
+    d.use(25 * MIN)
+    d.switch(EDITOR)
+    assert d.get(Moment.RETURN_TO_APP) is None
+    assert "other apps" not in all_labels(d.snapshot().items)
+    # Asleep in between: not counted either.
+    d.use(5 * MIN)
+    d.switch(MAIL)
+    d.use(5 * MIN)
+    d.sleep(30 * MIN)
+    d.switch(EDITOR)
+    assert d.get(Moment.RETURN_TO_APP) is None
+
+
+def test_time_in_other_apps_skips_a_private_app_between() -> None:
+    d = desk()
+    d.use(5 * MIN)
+    d.switch(BROWSER)
+    d.use(16 * MIN)
+    d.switch(PRIVATE_APP)
+    d.use(20 * MIN)
+    d.switch(EDITOR)
+    ret = d.get(Moment.RETURN_TO_APP)
+    assert ret is not None and ret.minutes is not None and 16 <= ret.minutes < 16.2
+    facts = {f.key: f.label for f in ret.facts}
+    assert facts["back_in_app"] == "Back in Editor after 16 min in other apps"
+
+
+def test_a_return_is_proposed_at_most_once_in_20_minutes() -> None:
+    d = desk()
+    d.use(5 * MIN)
+    d.switch(BROWSER)
+    d.use(16 * MIN)
+    d.switch(EDITOR)
+    first = d.get(Moment.RETURN_TO_APP)
+    assert first is not None
+    d.memory.mark_offered(first)
+    d.use(16 * MIN)
+    d.switch(BROWSER)  # a return to the browser, 16 min after the first offer
+    assert d.get(Moment.RETURN_TO_APP) is None
+    d.use(16 * MIN)
+    d.switch(EDITOR)  # 32 min after the first offer
+    assert d.get(Moment.RETURN_TO_APP) is not None
+
+
+def test_no_return_to_an_app_only_glanced_at_last_time() -> None:
+    d = desk()
+    d.use(5 * MIN)
+    d.switch(CHAT)
+    d.use(4 * MIN)  # a quick look at the chat
+    d.switch(BROWSER)
+    d.use(16 * MIN)
+    d.switch(CHAT)
+    assert d.get(Moment.RETURN_TO_APP) is None
+    d.use(6 * MIN)  # a real stretch this time
+    d.switch(BROWSER)
+    d.use(16 * MIN)
+    d.switch(CHAT)
+    assert d.get(Moment.RETURN_TO_APP) is not None
 
 
 def test_return_to_app_expires() -> None:
     d = desk()
     d.use(5 * MIN)
     d.switch(BROWSER)
-    d.use(11 * MIN)
+    d.use(16 * MIN)
     d.switch(EDITOR)
     d.use(2 * MIN + 2)
     assert d.get(Moment.RETURN_TO_APP) is None
@@ -515,6 +717,22 @@ def test_not_settled_in_an_app_used_earlier_or_open_at_start() -> None:
     d.switch(EDITOR)
     d.use(11 * MIN)
     assert d.get(Moment.SETTLED_IN) is None
+
+
+def test_settled_in_after_a_brief_earlier_visit_does_not_claim_it_was_never_seen() -> None:
+    d = desk()
+    d.use(MIN)
+    d.switch(NOTES)
+    d.use(50)  # in front 50 s earlier today
+    d.switch(EDITOR)
+    d.use(MIN)
+    d.switch(NOTES)
+    d.use(10 * MIN + 5)
+    settled = d.get(Moment.SETTLED_IN)
+    assert settled is not None
+    facts = {f.key: f for f in settled.facts}
+    assert "not_seen_today" not in facts
+    assert facts["brief_earlier"].knowledge is Knowledge.ESTIMATED
 
 
 # -- LONG_DAY ------------------------------------------------------------------------
@@ -627,13 +845,16 @@ def _scenario_items() -> list[ContextItem]:
     unnamed = AppIdentity("com.example.blank", "", AppCategory.OTHER)
     steps: tuple[Callable[[], None], ...] = (
         lambda: d.use(51 * MIN),
-        lambda: d.idle(6 * MIN),
+        lambda: d.idle(90),  # a short pause first
+        lambda: d.idle(6 * MIN - 90),
         lambda: d.use(2),
         lambda: d.switch(BROWSER),
-        lambda: d.use(11 * MIN),
+        lambda: d.use(16 * MIN),
         lambda: d.switch(EDITOR),
         lambda: _switch_around(d, 8),
         lambda: d.switch(NOTES),
+        lambda: d.use(6 * MIN),
+        lambda: d.switch(MAIL),  # seen briefly while switching around
         lambda: d.use(6 * MIN),
         lambda: d.switch(unnamed),
         lambda: d.idle(30),
@@ -682,17 +903,9 @@ def test_no_label_claims_phone_use_distraction_or_work() -> None:
 # -- Privacy -------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("private", [PRIVATE_APP, LEAKY_PRIVATE])
-def test_a_private_app_is_never_named_timed_or_proposed(private: AppIdentity) -> None:
-    sink: list[AppStint] = []
-
-    class Sink:
-        def record_stint(self, stint: AppStint) -> None:
-            sink.append(stint)
-
-    d = Desk(
-        WorkingMemory(MomentThresholds(settled_seconds=5 * MIN), enabled=True, stint_sink=Sink())
-    )
+def test_a_private_app_is_never_named_timed_or_proposed() -> None:
+    private = PRIVATE_APP
+    d = Desk(WorkingMemory(MomentThresholds(settled_seconds=5 * MIN), enabled=True))
     d.app, d.since = EDITOR, d.t
     d.push()
     d.use(2 * MIN)
@@ -700,7 +913,7 @@ def test_a_private_app_is_never_named_timed_or_proposed(private: AppIdentity) ->
     assert d.memory.front_app(d.t) is PRIVATE_APP
     d.use(55 * MIN)  # long enough for every per-app moment
     got = labels(d.snapshot())
-    assert got["front"] == (Knowledge.UNKNOWN, "Front app: not tracked")
+    assert got["front"] == (Knowledge.UNKNOWN, "Front app: unknown")  # same as unknown
     assert "active_app" not in got and "in_front_for" not in got
     assert d.now() == []  # nothing while a private app is in front
     d.idle(4 * MIN)
@@ -718,8 +931,91 @@ def test_a_private_app_is_never_named_timed_or_proposed(private: AppIdentity) ->
         + [repr(c) + all_labels(c.facts) for c in d.seen + found]
     )
     assert "ZZCANARY" not in text and "zzcanary" not in text
-    assert all(not s.app.is_private for s in sink)
-    assert [s.app for s in sink] == [EDITOR, BROWSER]
+
+
+def test_a_private_app_shows_exactly_like_an_unknown_one() -> None:
+    def panel(app: AppIdentity | None) -> list[tuple[str, Knowledge, str]]:
+        d = desk(app=EDITOR)
+        d.use(MIN)
+        d.switch(app)
+        d.use(MIN)
+        return [(i.key, i.knowledge, i.label) for i in d.snapshot().items]
+
+    assert panel(PRIVATE_APP) == panel(None)
+
+
+def _settings(*private: str, enabled: bool = True) -> AwarenessSettings:
+    return AwarenessSettings(enabled=enabled, private_apps=frozenset(private))
+
+
+def _memory_text(memory: WorkingMemory) -> str:
+    """Everything the memory holds, except the settings that list private ids."""
+    return repr({k: v for k, v in vars(memory).items() if k != "_private"})
+
+
+def test_an_app_marked_private_in_front_is_scrubbed_at_once() -> None:
+    d = desk(app=CANARY)
+    d.use(33 * MIN)
+    d.memory.set_settings(_settings(CANARY.bundle_id.upper()), d.t)
+    assert d.memory.front_app(d.t) is PRIVATE_APP  # before any update
+    assert "ZZCANARY" not in all_labels(d.snapshot().items)
+    d.use(2 * MIN)  # the fake tracker still names it: screened on the way in
+    d.idle(4 * MIN)
+    assert d.now() == []
+    d.switch(BROWSER)
+    snap = all_labels(d.snapshot().items)
+    assert "ZZCANARY" not in snap and "Before the switch" not in snap
+    assert d.get(Moment.LONG_STRETCH) is None
+    assert "zzcanary" not in _memory_text(d.memory).casefold()
+
+
+def test_an_app_left_and_then_marked_private_is_scrubbed() -> None:
+    d = desk(app=CANARY)
+    d.use(58 * MIN)
+    d.switch(BROWSER)
+    assert d.get(Moment.LONG_STRETCH) is not None  # about the canary
+    d.memory.set_settings(_settings(CANARY.bundle_id), d.t)
+    assert d.now() == []
+    assert "ZZCANARY" not in all_labels(d.snapshot().items)
+    d.use(11 * MIN)
+    d.switch(CANARY)  # a return to it is not a return: it is private now
+    assert d.now() == []
+    assert "zzcanary" not in _memory_text(d.memory).casefold()
+
+
+def test_set_settings_turns_awareness_on_and_off() -> None:
+    d = desk(enabled=False)
+    d.memory.set_settings(_settings(), d.t)
+    assert d.memory.enabled
+    d.use(1)
+    assert d.memory.front_app(d.t) == EDITOR
+    d.memory.set_settings(_settings(enabled=False), d.t)
+    assert not d.memory.enabled and d.memory.front_app(d.t) is None
+    assert "editor" not in _memory_text(d.memory).casefold()
+
+
+def test_apps_are_told_apart_by_bundle_id_in_any_case() -> None:
+    shouting = AppIdentity(EDITOR.bundle_id.upper(), "Editor", AppCategory.CODE)
+    d = desk()
+    d.use(26 * MIN)
+    d.switch(BROWSER)
+    d.use(MIN)
+    d.switch(shouting)
+    d.use(25 * MIN)
+    got = labels(d.snapshot())
+    assert got["app_today"][1] == "In it today: about 51 min (estimated)"  # not 102
+
+
+def test_the_memory_sends_stints_nowhere() -> None:
+    # The tracker owns the stint sink; the memory has none to call or to fail.
+    with pytest.raises(TypeError):
+        WorkingMemory(enabled=True, stint_sink=object())  # type: ignore[call-arg]
+    d = desk()
+    d.use(MIN)
+    d.switch(BROWSER)
+    d.use(MIN)
+    d.switch(EDITOR)
+    assert not any("sink" in name for name in dir(d.memory))
 
 
 def test_app_names_never_reach_logs_or_reprs(caplog: pytest.LogCaptureFixture) -> None:
@@ -758,7 +1054,9 @@ def test_context_item_repr_hides_the_label() -> None:
     snap = ContextSnapshot(1.0, True, (item,))
     assert "ZZCANARY" not in repr(snap)
     cand = MomentCandidate(Moment.SETTLED_IN, 1.0, 1.0, app=CANARY, facts=(item,))
-    assert "ZZCANARY" not in repr(cand) and "zzcanary" not in repr(cand)
+    for thing in (snap, cand, (cand,), [snap]):
+        for text in (repr(thing), str(thing), f"{thing}"):
+            assert "zzcanary" not in text.casefold()
 
 
 # -- Clear, disable, day rollover ----------------------------------------------------
@@ -891,6 +1189,24 @@ def test_unknown_idle_and_lock() -> None:
     assert d.now() == []
 
 
+def test_a_finished_stint_takes_the_trackers_figures() -> None:
+    # A missed switch: the memory saw 5 min of active time, but the tracker
+    # ends the stint where the app was last confirmed, with 2 s. The tracker wins.
+    d = desk(app=NOTES)
+    d.use(MIN)
+    d.switch(EDITOR)
+    started = d.t
+    d.use(5 * MIN)
+    d.recent.insert(0, AppStint(EDITOR, started, started + 2, 2.0))
+    d.app, d.since, d.active = BROWSER, d.t, 0.0
+    d.switch_times.append(d.t)
+    d.use(2)
+    d.switch(EDITOR)
+    d.use(2)
+    got = labels(d.snapshot())["app_today"][1]
+    assert got == "In it today: about under a minute (estimated)"  # not 5 min
+
+
 def test_missed_stints_count_once() -> None:
     d = desk()
     d.use(MIN)
@@ -926,6 +1242,40 @@ def test_observers_hear_only_meaningful_changes() -> None:
     d.memory.remove_observer(w)
     d.use(5 * MIN)
     assert len(heard) == count + 1
+
+
+def test_no_name_is_left_behind_for_observers_after_a_disable() -> None:
+    d = desk(app=CANARY)
+
+    class Watcher:
+        def on_snapshot(self, snapshot: ContextSnapshot) -> None:
+            pass
+
+    w = Watcher()
+    d.memory.add_observer(w)
+    d.use(MIN)
+    d.memory.remove_observer(w)
+    d.memory.disable(d.t)
+    assert "zzcanary" not in _memory_text(d.memory).casefold()
+
+
+def test_an_observer_that_disables_stops_the_old_snapshot_reaching_the_rest() -> None:
+    d = desk(app=CANARY)
+    heard: list[str] = []
+
+    class Disabler:
+        def on_snapshot(self, snapshot: ContextSnapshot) -> None:
+            if snapshot.awareness_enabled:
+                d.memory.disable(snapshot.at)
+
+    class Listener:
+        def on_snapshot(self, snapshot: ContextSnapshot) -> None:
+            heard.append(all_labels(snapshot.items))
+
+    d.memory.add_observer(Disabler())
+    d.memory.add_observer(Listener())
+    d.use(1)
+    assert heard and all("ZZCANARY" not in text for text in heard)
 
 
 def test_a_failing_observer_does_not_stop_the_memory() -> None:
@@ -1002,7 +1352,7 @@ def test_a_companion_day_has_moments_at_a_sensible_rate() -> None:
     d.idle(4 * MIN, collect=False)
     d.work_in(25 * MIN)
     d.switch(BROWSER)
-    d.work_in(12 * MIN)
+    d.work_in(15 * MIN + 30)
     d.switch(EDITOR)
     d.work_in(2 * MIN)
     eventful_end = d.t
@@ -1027,10 +1377,12 @@ def test_a_companion_day_has_moments_at_a_sensible_rate() -> None:
     assert {
         Moment.FREQUENT_SWITCHING,
         Moment.SETTLED_IN,
-        Moment.PAUSE_AFTER_STRETCH,
         Moment.LONG_STRETCH,
         Moment.RETURN_TO_APP,
     } <= set(morning_shown)
+    # The pause after half an hour in the editor gets one bubble: a short pause
+    # when one is due (it comes first), or else the pause after a stretch.
+    assert {Moment.SHORT_PAUSE, Moment.PAUSE_AFTER_STRETCH} & set(morning_shown)
     morning_minutes = (eventful_end - morning) / MIN
     assert morning_minutes / len(morning_shown) <= 15  # roughly every 5 to 15 minutes
     gaps = [b - a for a, b in itertools.pairwise(times)]
@@ -1041,3 +1393,133 @@ def test_a_companion_day_has_moments_at_a_sensible_rate() -> None:
     assert len(set(shown)) == len(shown)
     # Each moment at most once per episode, even with the rules asking every second.
     assert len(shown) <= 12
+
+
+# -- Simulated three-hour sessions in Companion mode ------------------------------------
+
+
+class Session(Day):
+    """A day that also notes whether each bubble came during continuous input."""
+
+    run_since: float
+    last_switch: float
+    during_input: list[bool]
+
+    def tick(self, *, typing: bool = True) -> None:
+        before = self.last_input
+        Desk.tick(self, typing=typing)
+        if self.last_input == self.t and self.t - before >= 5:
+            self.run_since = self.t  # input after a gap: a new run of input
+        if self.locked:
+            return
+        shown = len(self.rules.shown)
+        self.rules.consider(self.memory, self.t)
+        if len(self.rules.shown) > shown:
+            idle = self.t - self.last_input
+            run = self.t - max(self.run_since, self.last_switch)
+            self.during_input.append(idle < 5 and run >= 10)
+
+    def switch(self, app: AppIdentity | None) -> None:
+        super().switch(app)
+        self.last_switch = self.t
+
+
+def _session() -> Session:
+    d = Session(WorkingMemory(enabled=True))
+    d.rules = CompanionRules()
+    d.run_since = d.last_switch = d.t
+    d.during_input = []
+    d.app, d.since = EDITOR, d.t
+    d.push()
+    return d
+
+
+def _minutes(rng: random.Random, low: float, high: float) -> int:
+    return int(rng.uniform(low, high) * MIN)
+
+
+def _focus_session(seed: int) -> Session:
+    """Three hours mostly in the editor: a few minutes of typing at a time, then
+    a thinking pause (usually a minute or two, sometimes a glance away, now and
+    then a longer break), and a short look at the browser every 35-55 minutes."""
+    rng = random.Random(seed)
+    d = _session()
+    end = d.t + 180 * MIN
+    look = d.t + _minutes(rng, 35, 55)
+    while d.t < end:
+        d.work_in(_minutes(rng, 4, 10))
+        r = rng.random()
+        if r < 0.6:
+            d.idle(int(rng.uniform(60, 150)), collect=False)
+        elif r < 0.9:
+            d.idle(int(rng.uniform(20, 45)), collect=False)
+        else:
+            d.idle(_minutes(rng, 4, 7), collect=False)
+        if d.t > look:
+            d.switch(BROWSER)
+            d.work_in(_minutes(rng, 2, 5))
+            d.switch(EDITOR)
+            look = d.t + _minutes(rng, 35, 55)
+    return d
+
+
+def _mixed_session(seed: int) -> Session:
+    """Three hours of coding, the browser and chat in turns: the editor for 5-12
+    minutes, the browser for a few minutes with some reading, often the chat
+    for a minute or two, sometimes waiting there for a reply."""
+    rng = random.Random(seed)
+    d = _session()
+    end = d.t + 180 * MIN
+    while d.t < end:
+        d.work_in(_minutes(rng, 5, 12))
+        if rng.random() < 0.4:
+            d.idle(int(rng.uniform(60, 120)), collect=False)
+        d.switch(BROWSER)
+        for _ in range(rng.randint(1, 3)):
+            d.work_in(int(rng.uniform(60, 150)))
+            if rng.random() < 0.5:
+                d.idle(int(rng.uniform(30, 90)), collect=False)
+        if rng.random() < 0.6:
+            d.switch(CHAT)
+            d.work_in(int(rng.uniform(40, 150)))
+            if rng.random() < 0.4:
+                d.idle(int(rng.uniform(60, 120)), collect=False)
+        d.switch(EDITOR)
+    return d
+
+
+def _check_companion_limits(d: Session) -> None:
+    times = [t for t, _ in d.rules.shown]
+    assert all(b - a >= 5 * MIN for a, b in itertools.pairwise(times))
+    assert all(sum(1 for u in times if t <= u < t + 3600) <= 6 for t in times)
+    assert not any(d.during_input)  # never during continuous input
+    assert len(d.during_input) == len(times)
+
+
+SEEDS = (0, 1, 2, 3)
+
+
+def test_a_focus_session_has_an_opening_about_every_20_active_minutes() -> None:
+    total_active = 0.0
+    total_shown = 0
+    for seed in SEEDS:
+        d = _focus_session(seed)
+        _check_companion_limits(d)
+        active = d.memory._day_active / MIN
+        shown = [m for _, m in d.rules.shown]
+        assert active / len(shown) <= 24, (seed, active, shown)
+        assert shown.count(Moment.SHORT_PAUSE) >= len(shown) // 2  # short pauses carry it
+        total_active += active
+        total_shown += len(shown)
+    assert total_active / total_shown <= 21
+
+
+def test_returns_do_not_crowd_out_a_mixed_session() -> None:
+    for seed in SEEDS:
+        d = _mixed_session(seed)
+        _check_companion_limits(d)
+        shown = [m for _, m in d.rules.shown]
+        assert shown, seed
+        assert shown.count(Moment.RETURN_TO_APP) <= max(1, round(len(shown) / 3)), (seed, shown)
+        returns = [t for t, m in d.rules.shown if m is Moment.RETURN_TO_APP]
+        assert all(b - a >= 20 * MIN for a, b in itertools.pairwise(returns))
