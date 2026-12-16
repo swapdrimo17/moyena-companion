@@ -56,6 +56,7 @@ from moyena.awareness.model import (
     AppActivity,
     AppIdentity,
     AppStint,
+    AwarenessSettings,
     ContextItem,
     ContextObserver,
     ContextSnapshot,
@@ -380,6 +381,17 @@ class WorkingMemory:
         self._reset(at)
         log.debug("working memory enabled")
         self._notify(at)
+
+    def set_settings(self, settings: AwarenessSettings, at: float) -> None:
+        """Apply the user's App Awareness settings at once, before any update.
+
+        Turning awareness off drops everything. A newly private app must be
+        scrubbed from every record in the same call (see the review notes).
+        """
+        if settings.enabled and not self._enabled:
+            self.enable(at)
+        elif not settings.enabled and self._enabled:
+            self.disable(at)
 
     def note_wake(self, at: float) -> None:
         """The computer woke from sleep (from the app's sleep detector).
