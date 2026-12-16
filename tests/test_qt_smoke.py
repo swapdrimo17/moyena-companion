@@ -83,8 +83,20 @@ def test_timers_stop_when_paused_or_hidden(app: MoyenaApp) -> None:
 def test_click_reaction_ends_via_deadline_timer(app: MoyenaApp) -> None:
     app.model._reaction_duration = 0.05
     app.start()
-    app.overlay.clicked.emit()
+    assert app.model.click()
     assert app.model.state is CharacterState.REACTING
+    QTimer.singleShot(300, app.qt.quit)
+    app.qt.exec()
+    assert app.model.state is CharacterState.IDLE
+
+
+def test_click_conversation_ends_via_deadline_timer(app: MoyenaApp) -> None:
+    """Milestone 1: a click opens the conversation; unanswered, it closes by
+    itself at its deadline."""
+    app.model._conversation_duration = 0.05
+    app.start()
+    app.overlay.clicked.emit()
+    assert app.model.state is CharacterState.CONVERSING
     QTimer.singleShot(300, app.qt.quit)
     app.qt.exec()
     assert app.model.state is CharacterState.IDLE

@@ -24,6 +24,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
 from moyena.app import MoyenaApp, create_qt_app
+from moyena.awareness.model import MODE_LIMITS, InteractionMode
 from moyena.character.interactions import InteractionKind, InteractionOutcome
 from moyena.core.event_bus import EventBus
 from moyena.core.events import CharacterState
@@ -38,7 +39,7 @@ from moyena.state.policy import BehaviourPolicy, PolicyConfig
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
 from moyena.state.simulation import Generator, Kind, Phase, drive
 from moyena.ui.state_controller import StateController
-from tests.conftest import FakeClock, Recorder
+from tests.conftest import FakeClock, Recorder, per_kind_rules
 from tests.test_interactions import T0, break_request, fatigue, greet_request, human, rid, status
 from tests.test_log_privacy import MEASUREMENT
 
@@ -157,7 +158,9 @@ def test_a_look_away_leaves_an_offer_on_screen(kind: str) -> None:
 @pytest.mark.parametrize("kind", ["check-in", "break"])
 def test_a_withdrawn_offer_is_not_spent_and_comes_back(kind: str) -> None:
     """B1: taken down by the camera, not answered by the user: the episode is
-    not offered, no cooldown runs, and the same offer comes back once."""
+    not offered, no cooldown runs, and the same offer comes back once. Since
+    Milestone 1 the mode's gate keeps its count (a withdrawal never gives it
+    back), so it comes back as soon as the mode's gap allows."""
     check = kind == "check-in"
     pol = checking_policy() if check else BehaviourPolicy(PolicyConfig(frequency="off"))
     d = check_in(pol) if check else break_request(pol)
@@ -167,13 +170,14 @@ def test_a_withdrawn_offer_is_not_spent_and_comes_back(kind: str) -> None:
     assert pol.withdrawals(away + HOLD) == [(rid(d), AWAY)]
     now = away + 2 * HOLD
     assert pol.offered_episodes() == {}
-    assert set(pol.cooldowns(now)) <= {"bubble_gap"}
+    assert set(pol.cooldowns(now)) <= {"bubble_gap", "interaction_limit"}
     pol.set_camera_away(None)  # back
     state = human if check else fatigue
     back = [pol.decide(state(now + t)) for t in range(0, 1800, 10)]  # before the hour
     offers = [x for x in back if x.proactive]
     assert [x.kind for x in offers] == [d.kind] and offers[0].topic == d.topic
-    assert offers[0].timestamp == now  # at once, not after a cooldown
+    due = max(now, d.timestamp + MODE_LIMITS[pol.mode].min_gap_seconds)
+    assert due <= offers[0].timestamp < due + 10  # the gate, not a cooldown
     assert pol.offered_episodes() != {}  # this time it is spoken for
 
 
@@ -377,7 +381,10 @@ class Acted(HumanStateEngine):
 
 
 START = 1000.0
-BREAK_ONLY = PolicyConfig(session_limit=120.0, frequency="off")
+# Built at import, so the per-kind settings are given here (``per_kind_rules``).
+BREAK_ONLY = PolicyConfig(
+    session_limit=120.0, frequency="off", mode=InteractionMode.COMPANION, startup_hold=False
+)
 
 
 def test_a_look_away_leaves_the_break_offer_up_and_it_is_not_lost() -> None:
@@ -396,7 +403,10 @@ def test_a_break_offer_withdrawn_for_a_real_absence_is_offered_again_on_the_retu
     assert len(eng.withdrawn) == 1
     back = START + 225
     assert [topic for _t, topic in eng.shown] == [Topic.BREAK_SESSION] * 2
-    assert back <= eng.shown[1][0] < back + 5  # on the return, and only once
+    # On the return, once; the first showing still counts in the mode's gate
+    # (Milestone 1: a withdrawal never gives the count back).
+    due = max(back, eng.shown[0][0] + MODE_LIMITS[InteractionMode.COMPANION].min_gap_seconds)
+    assert due <= eng.shown[1][0] < due + 5
 
 
 def test_a_look_away_does_not_lose_an_offer_waiting_to_be_shown() -> None:
@@ -774,3 +784,10 @@ def test_the_diagnostics_panel_drops_camera_values_when_the_camera_ends(
         assert not any(MEASUREMENT.search(label.text()) for label in rig.panel.labels.values())
     finally:
         rig.close()
+
+
+@pytest.fixture(autouse=True)
+def _per_kind_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests check the per-kind rules; the Milestone 1 gate has its own
+    tests (``tests.conftest.per_kind_rules``)."""
+    per_kind_rules(monkeypatch)

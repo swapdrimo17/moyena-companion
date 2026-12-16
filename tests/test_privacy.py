@@ -147,10 +147,22 @@ DIALOGUE_FORBIDDEN = (
 )
 
 
+# Milestone 1: the one file that may keep anything on disk is the opt-in
+# aggregate feedback store (off by default, counts only; its own tests are in
+# tests/test_feedback_store.py). No other file of the dialogue package may
+# even touch a file.
+FEEDBACK_STORE = SOURCE / "dialogue" / "feedback_store.py"
+FILE_CALLS = ("tempfile", "os.replace", "os.write", "unlink", "read_text", "Path(")
+
+
 def test_dialogue_uses_no_network_microphone_storage_or_rich_text() -> None:
     assert len(DIALOGUE_SOURCES) >= 6  # the scan reaches the dialogue package
+    assert FEEDBACK_STORE in DIALOGUE_SOURCES
     hits = []
     for path in DIALOGUE_SOURCES:
         text = path.read_text(encoding="utf-8")
-        hits += [f"{path.relative_to(SOURCE)}: {w}" for w in DIALOGUE_FORBIDDEN if w in text]
+        forbidden: tuple[str, ...] = DIALOGUE_FORBIDDEN
+        if path.parent.name == "dialogue" and path != FEEDBACK_STORE:
+            forbidden = (*forbidden, *FILE_CALLS)
+        hits += [f"{path.relative_to(SOURCE)}: {w}" for w in forbidden if w in text]
     assert hits == []

@@ -31,11 +31,18 @@ pytest.importorskip("PySide6.QtWidgets")
 
 from moyena.__main__ import setup_logging
 from moyena.app import MoyenaApp, create_qt_app
+from moyena.awareness.model import AppCategory, AppIdentity, Moment, MomentCandidate
 from moyena.character.interactions import InteractionKind, InteractionOutcome
 from moyena.character.state_reactions import StateReactions
 from moyena.core.event_bus import EventBus
 from moyena.core.events import CharacterState
-from moyena.dialogue.feedback import FeedbackRecord, Reply
+from moyena.dialogue.catalogue import LineChooser
+from moyena.dialogue.feedback import (
+    FeedbackRecord,
+    QuietAppRequested,
+    Reply,
+    TransparencyRequested,
+)
 from moyena.interpretation.presence import PresenceTracker
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
 from moyena.perception.schema import CameraState
@@ -56,7 +63,7 @@ from moyena.state.schema import (
 )
 from moyena.state.simulation import Generator, Kind, Phase, drive
 from moyena.ui.state_controller import StateController
-from tests.conftest import FakeClock
+from tests.conftest import FakeClock, per_kind_rules
 
 # A number followed by a unit of a body measurement, or a measured quantity.
 MEASUREMENT = re.compile(
@@ -105,6 +112,9 @@ class Presenter:
         return self._show()
 
     def check_in(self) -> bool:  # Phase 5C check-ins
+        return self._show()
+
+    def converse(self) -> bool:  # Milestone 1 conversations
         return self._show()
 
     def next_deadline(self) -> float | None:
@@ -159,7 +169,9 @@ def _run_session(bus: EventBus) -> StateController:
         Phase(Kind.FATIGUE, 840),
         Phase(Kind.AWAY, 30),
         Phase(Kind.FATIGUE, 30),
-        Phase(Kind.WORK, 120, camera=False),
+        # Long enough for the time-on-task offer after the mode's gap
+        # (Milestone 1) that follows the fatigue offer shown on the return.
+        Phase(Kind.WORK, 420, camera=False),
     ]
     camera = CameraState.DISABLED
     for kind, payload in Generator(phases):
@@ -461,6 +473,7 @@ def test_the_speech_bubble_logs_no_measurement_and_none_of_its_words(
             episode = ("test", now)
             req = policy.interactions.issue(kind, d.reason, episode, now, 60.0, topic=d.topic.value)
             policy._last_state = None  # revalidation then checks the switches only
+            policy._shown_times.clear()  # the M1 gate has its own tests (test_interaction_gate)
             app.bus.publish(
                 BehaviourDecided(
                     BehaviourDecision(
@@ -510,6 +523,73 @@ def test_the_speech_bubble_logs_no_measurement_and_none_of_its_words(
     assert said and not any(words in text for words in said)
 
 
+def _converse(app: MoyenaApp, reply: Reply) -> list[str]:
+    """Click the character, answer ``reply``; the words shown."""
+    app._on_click()
+    spoken = app.speech.spoken
+    assert spoken is not None and app.model.state is CharacterState.CONVERSING
+    assert 2 <= len(spoken.replies) <= 4 and reply in spoken.replies
+    app.speech.bubble.replied.emit(reply)
+    ack = app.speech.spoken
+    assert ack is not None
+    app.speech.hide("test over")
+    app.model._reaction_started = (app.model._reaction_started or 0.0) - 60.0
+    app.overlay.sync()
+    return [spoken.text, ack.text]
+
+
+def test_conversations_and_app_bubbles_log_no_app_and_none_of_their_words(
+    log_file: Path, tmp_path: Path
+) -> None:
+    """Milestone 1: a click conversation about a named app, its replies ("Not
+    in this app", "What do you know?") and a context moment naming the app:
+    the log has neither the app's name nor its bundle id, nor any words."""
+    canary = AppIdentity("com.zzcanary.app", "ZZCANARY App", AppCategory.CODE)
+    other = AppIdentity("com.example.other", "Other", AppCategory.BROWSER)
+    app = MoyenaApp(create_qt_app([]), tmp_path / "config.toml")
+    app.lifecycle.start()
+    said: list[str] = []
+    events: list[object] = []
+    app.bus.subscribe(QuietAppRequested, events.append)
+    app.bus.subscribe(TransparencyRequested, events.append)
+    try:
+        app.overlay.place(None)
+        app.overlay.show()
+        app.speech.chooser = LineChooser(seed=3)
+        policy = app.state.engine.policy
+        for reply in (Reply.QUIET_HERE, Reply.WHAT_DO_YOU_KNOW):
+            now = time.monotonic()
+            policy.set_context(now - 5, (), other)
+            policy.set_context(now, (), canary)  # switched just now
+            said += _converse(app, reply)
+        assert [type(e) for e in events] == [QuietAppRequested, TransparencyRequested]
+        # A context moment that names the app (not quiet: another one).
+        named = AppIdentity("com.zzcanary.two", "ZZCANARY Two", AppCategory.CODE)
+        now = time.monotonic()
+        cand = MomentCandidate(Moment.SETTLED_IN, now, now, named, 12.0)
+        policy.set_context(now, (cand,), named)
+        policy._shown_times.clear()  # the M1 gate has its own tests
+        policy._last_bubble = None  # nor the spacing after the conversation
+        policy._gate_from = None
+        d = policy.decide(_human(now))
+        assert d.kind.value == "context", d
+        app.bus.publish(BehaviourDecided(d))
+        spoken = app.speech.spoken
+        assert spoken is not None
+        said.append(spoken.text)
+        for rid in policy.forget_app_context(time.monotonic()):
+            app.speech.hide("app context forgotten")
+            assert rid > 0
+    finally:
+        app.lifecycle.stop()
+    text = _file_text(log_file)
+    assert any("ZZCANARY" in words for words in said), said  # a bubble named it
+    assert "zzcanary" not in text.lower()
+    assert said and not any(words in text for words in said)
+    answered = [line for line in text.splitlines() if " answered" in line]
+    assert answered and not [ln for ln in answered for r in Reply if r.value in ln]
+
+
 @pytest.mark.parametrize(
     "state", [CameraState.DISABLED, CameraState.STOPPING, CameraState.ISOLATION_UNAVAILABLE]
 )
@@ -552,3 +632,10 @@ def test_the_policy_keeps_no_measurement_once_the_camera_has_ended(state: Camera
     assert not any(MEASUREMENT.search(fact) for fact in fatigue.evidence)
     assert "reminder" not in pol.cooldowns(now + 1.0)
     assert later.transitions == ("fatigue: elevated -> insufficient (camera off)",)
+
+
+@pytest.fixture(autouse=True)
+def _per_kind_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests check the per-kind rules; the Milestone 1 gate has its own
+    tests (``tests.conftest.per_kind_rules``)."""
+    per_kind_rules(monkeypatch)

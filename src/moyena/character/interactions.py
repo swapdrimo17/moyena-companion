@@ -31,6 +31,11 @@ opaque label from the issuer (the dialogue topic), so a retry speaks about the
 same thing. Ledger entries never hold the words shown or the user's answer
 text; ANSWERED's detail is the option id at most.
 
+Milestone 1 adds two kinds: CONTEXT (a natural moment the working memory
+proposed, or a follow-up the user asked for) and CONVERSATION (the user
+clicked the character). Reasons, details and topics stay categorical: no app
+name or bundle id ever enters the ledger, and ``clear`` empties it.
+
 No Qt, no clocks of its own (every call takes ``now``), bounded memory.
 """
 
@@ -47,6 +52,8 @@ class InteractionKind(Enum):
     GREET = "greet"
     SUGGEST_BREAK = "suggest_break"
     CHECK_IN = "check_in"  # Phase 5C.1
+    CONTEXT = "context"  # M1: a context moment from working memory, or a requested follow-up
+    CONVERSATION = "conversation"  # M1: the user clicked the character (never unsolicited)
 
 
 class InteractionOutcome(Enum):
@@ -278,6 +285,17 @@ class InteractionLedger:
             if victim is None:  # cannot happen with one pending request per kind
                 return
             del self._requests[victim]
+
+    def clear(self) -> None:
+        """Forget every finished request and the outcome log (the user cleared
+        what Moyena knows). Open requests stay: the policy still has to end
+        them. Ids keep counting up, so an old id is never reused."""
+        for rid in [rid for rid, r in self._requests.items() if r.terminal]:
+            del self._requests[rid]
+        self._log.clear()
+        self._totals.clear()
+        self._ignored = 0
+        self._last_interruption = None
 
     # -- diagnostics ---------------------------------------------------------
 

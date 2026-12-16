@@ -88,6 +88,7 @@ _OWN_FACE = frozenset({CharacterState.DRAGGING, CharacterState.SLEEPING})
 _OFFER_SWAY: dict[CharacterState, tuple[float, float, float]] = {
     CharacterState.SUGGESTING_BREAK: (3.0, 0.02, 0.0),
     CharacterState.CHECKING_IN: (3.6, 0.012, 0.2),
+    CharacterState.CONVERSING: (3.6, 0.012, 0.2),  # M1: waits for a reply like a check-in
 }
 # Phase 5C.2: the widest a reaction makes the body, on top of the widest
 # breath or offer sway under it. ``hit_rect`` keeps this much room at the

@@ -88,7 +88,7 @@ from moyena.ui.speech import SpeechController
 from moyena.ui.speech_bubble import ENTER_MS, BubbleTone, SpeechBubble
 from moyena.ui.state_controller import StateController
 from tests.acceptance.conftest import ScriptedActivity, pump, refusing_camera
-from tests.conftest import FakeClock
+from tests.conftest import FakeClock, per_kind_rules
 from tests.synthetic import FakeCamera, FakeExtractor, make_face, result
 
 OC = InteractionOutcome
@@ -1329,3 +1329,10 @@ def test_r7_in_the_app_the_model_rate_recovers_when_the_user_returns(
         assert stats_now()[1] == skipped, "frames still skipped with the user back"
     finally:
         rig.stop()
+
+
+@pytest.fixture(autouse=True)
+def _per_kind_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests check the per-kind rules; the Milestone 1 gate has its own
+    tests (``tests.conftest.per_kind_rules``)."""
+    per_kind_rules(monkeypatch)

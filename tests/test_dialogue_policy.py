@@ -31,7 +31,7 @@ from moyena.state.schema import (
     SensorStatus,
     Topic,
 )
-from tests.conftest import FakeClock
+from tests.conftest import FakeClock, per_kind_rules
 
 OC = InteractionOutcome
 MIN = 60.0
@@ -366,7 +366,13 @@ def test_revalidation_drops_a_check_in_whose_moment_has_passed(change: object, w
     pol = BehaviourPolicy()
     d = run(pol, 0.0, 26 * MIN)[0]
     change(pol)  # type: ignore[operator]
-    assert pol.revalidate(d.request_id or 0, d.timestamp) == why
+    if why == "quiet mode":
+        # Milestone 1: turning quiet mode on cancels a pending request at
+        # once, so revalidation finds nothing left to show.
+        req = pol.interactions.get(d.request_id or 0)
+        assert req is not None and req.detail == why
+    else:
+        assert pol.revalidate(d.request_id or 0, d.timestamp) == why
     assert status(pol, d.request_id or 0) is OC.CANCELLED
     assert pol.revalidate(d.request_id or 0, d.timestamp) == "not pending"
 
@@ -838,3 +844,10 @@ def test_skip_and_close_are_session_only() -> None:
     pol.reset()
     assert "dismissed" not in pol.cooldowns(offer.timestamp + 2)
     assert pol.config == PolicyConfig(frequency="off")
+
+
+@pytest.fixture(autouse=True)
+def _per_kind_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests check the per-kind rules; the Milestone 1 gate has its own
+    tests (``tests.conftest.per_kind_rules``)."""
+    per_kind_rules(monkeypatch)

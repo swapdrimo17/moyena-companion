@@ -47,9 +47,28 @@ Rules the lines keep (``tests/test_dialogue_catalogue.py`` checks them):
   placeholder. The bubble never guesses one from the text.
 * Plain text only. The bubble draws text literally; markup is not markup.
   The only character outside ASCII is the ellipsis.
-* No line is said twice in a row (``LineChooser``).
+* No line is said twice in a row (``LineChooser``), and none twice in a day
+  while another is left.
 
-Nothing from the user or a model is inserted into a line.
+Milestone 1, context moments and the conversation after a click:
+
+* Every moment topic and every conversation topic has at least eight
+  variants, each tagged with a ``Tone``: warm, curious, playful or nudge.
+  Lines ask; they never state what the user is doing: every one of them is a
+  question. Nothing says the user is on their phone, distracted, productive,
+  lazy or wasting time, or what they should do.
+* A nudge ("occasionally nagging") is said only after that topic was snoozed
+  today, and at most once per topic per day (``LineChooser.note_snoozed``).
+* The app may be named only through ``{app}``, and only in ``APP_TOPICS``.
+  The name is a value given to ``render`` (``app_label``: the sanitised
+  display name of a non-private app, or generic wording by category when the
+  user prefers it or the name is empty), never part of a template, so no
+  name can be read as a placeholder or markup. Each such topic keeps lines
+  without ``{app}`` for when the app is unknown or private, and ``{app}``
+  never starts a line.
+
+Nothing from the user or a model is inserted into a line; an app's name is
+inserted only as plain text through ``{app}``.
 """
 
 from __future__ import annotations
@@ -58,28 +77,50 @@ import random
 import re
 import string
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import date
+from enum import Enum
 
 from moyena.appearance.expressions import Expression
+from moyena.awareness.model import (
+    DISPLAY_NAME_MAX,
+    AppCategory,
+    AppIdentity,
+    sanitize_display_name,
+)
 from moyena.dialogue.feedback import Reply
-from moyena.state.schema import Topic
+from moyena.state.schema import APP_TOPICS, Topic
 
 E = Expression
 R = Reply
 
-MAX_LINE = 80  # characters, after the durations are filled in
+MAX_LINE = 80  # characters, after the durations (and the longest app name) are filled in
 MAX_LABEL = 16
+
+
+class Tone(Enum):
+    """How a line sounds. A nudge is the "occasionally nagging" one: said only
+    after its topic was snoozed today, at most once per topic per day."""
+
+    WARM = "warm"
+    CURIOUS = "curious"
+    PLAYFUL = "playful"
+    NUDGE = "nudge"
+
+
+W, C, P, N = Tone.WARM, Tone.CURIOUS, Tone.PLAYFUL, Tone.NUDGE
 
 
 @dataclass(frozen=True, slots=True)
 class Line:
-    text: str  # may hold {minutes}, {duration}, {snooze} or {quiet} (see above)
+    text: str  # may hold {minutes}, {duration}, {snooze}, {quiet} or {app} (see above)
     expression: Expression
     replies: tuple[Reply, ...] = ()
     # The line's lead-in ("Psst\u2026", "Hehe,"), if it has one: exactly how
     # the text starts, drawn in the bubble's accent (``lead_in``).
     lead: str = ""
+    tone: Tone = Tone.WARM
 
 
 REPLY_LABELS: dict[Reply, str] = {
@@ -89,10 +130,27 @@ REPLY_LABELS: dict[Reply, str] = {
     R.TAKE_BREAK: "Take a break",
     R.REMIND_LATER: "Remind me later",
     R.SKIP: "Skip",
+    R.SURE: "Sure",
+    R.NOT_NOW: "Not now",
+    R.REMIND_IN_A_BIT: "Ask me in a bit",  # "Remind me in a bit", in the width a bubble allows
+    R.JUST_SAYING_HI: "Just saying hi",
+    R.QUIET_HERE: "Not in this app",  # "Not while I'm in this app"
+    R.WHAT_DO_YOU_KNOW: "What's known?",  # "What do you know?", in the width a bubble allows
 }
 
 _CHECK = (R.STILL_WORKING, R.JUST_BROWSING, R.DONT_DISTURB)
 _BREAK = (R.TAKE_BREAK, R.REMIND_LATER, R.SKIP)
+# Milestone 1. The policy offers the ones that fit (``BehaviourPolicy.offerable``):
+# "Not in this app" only with a named app in front, "Ask me in a bit"
+# while a follow-up is left and nothing is silenced; at most three on a
+# proactive bubble, four in a conversation. On a moment: "Not in this app"
+# when an app may be made quiet, else "Ask me in a bit".
+_MOMENT = (R.SURE, R.NOT_NOW, R.QUIET_HERE, R.REMIND_IN_A_BIT)
+_FOLLOW = (R.SURE, R.REMIND_IN_A_BIT, R.NOT_NOW)
+# Four at most; "Ask me in a bit" takes the last place when no app can be
+# made quiet, and the silence replies go while quiet or Don't disturb is on.
+_CHAT = (R.JUST_SAYING_HI, R.QUIET_HERE, R.DONT_DISTURB, R.WHAT_DO_YOU_KNOW, R.REMIND_IN_A_BIT)
+_PSST = "Psst\u2026"
 
 CATALOGUE: dict[Topic, tuple[Line, ...]] = {
     # Camera on: it saw the user leave and come back. The only topic that
@@ -187,6 +245,189 @@ CATALOGUE: dict[Topic, tuple[Line, ...]] = {
         Line("Ding! That's the reminder you asked for.", E.EXCITED, _BREAK, lead="Ding!"),
         Line("You said later, so here I am. Break time?", E.CURIOUS, _BREAK),
     ),
+    # -- Milestone 1: context moments. Every line asks. ---------------------------
+    # A pause after a long stretch: the only thing said while the computer is
+    # idle. Nobody is said to have left or to be doing anything.
+    Topic.MOMENT_PAUSE: (
+        Line(f"{_PSST} little pause? Want a sip of water?", E.CURIOUS, _MOMENT, _PSST, C),
+        Line("Quiet moment? How about a stretch while it lasts?", E.HAPPY, _MOMENT, tone=W),
+        Line("Taking a breather? Shall I keep the desk warm?", E.PLAYFUL, _MOMENT, tone=P),
+        Line("Is this a good spot for a tea refill?", E.THINKING, _MOMENT, tone=C),
+        Line("Hey, mind if I stretch with you?", E.PLAYFUL, _MOMENT, "Hey,", P),
+        Line("A pause at last? Window break, maybe?", E.CURIOUS, _MOMENT, tone=C),
+        Line("Time to wander to the window for a bit?", E.HAPPY, _MOMENT, tone=W),
+        Line("Good moment to refill a mug, maybe?", E.EXCITED, _MOMENT, tone=W),
+        Line("Me again. Still up for that little stretch?", E.CONCERNED, _MOMENT, tone=N),
+        Line("Okay, okay, once more. Pause for real?", E.PLAYFUL, _MOMENT, tone=N),
+    ),
+    # Input again after a pause. Not "welcome back": a quiet computer is not
+    # proof that anyone left.
+    Topic.MOMENT_BACK: (
+        Line("Oh, hi! Ready to pick things up again?", E.HAPPY, _MOMENT, "Oh, hi!", W),
+        Line("Hello again. Shall we ease in gently?", E.CURIOUS, _MOMENT, tone=W),
+        Line("All set for the next bit?", E.HAPPY, _MOMENT, tone=C),
+        Line("Hey there. Anything fun happen in the pause?", E.PLAYFUL, _MOMENT, "Hey there.", C),
+        Line("Straight to the keys, or coffee first?", E.THINKING, _MOMENT, tone=C),
+        Line("Did the pause do some good?", E.CURIOUS, _MOMENT, tone=C),
+        Line("Want a quick plan for what comes next?", E.THINKING, _MOMENT, tone=W),
+        Line("Shall I hum something while you settle in?", E.PLAYFUL, _MOMENT, tone=P),
+        Line(f"{_PSST} slow start or full speed?", E.PLAYFUL, _MOMENT, _PSST, P),
+        Line("Me, as promised. Ready to dive in?", E.EXCITED, _MOMENT, tone=N),
+    ),
+    # A long time in one app, said at a break point. A stretch is offered,
+    # never prescribed; the app proves nothing about what is being done in it.
+    Topic.MOMENT_LONG_STRETCH: (
+        Line("Long stretch in {app}? How about a stretch?", E.CURIOUS, _MOMENT, tone=C),
+        Line("Still happy in {app}, or time for a pause?", E.HAPPY, _MOMENT, tone=C),
+        Line(f"{_PSST} look up from {{app}} for a bit?", E.PLAYFUL, _MOMENT, _PSST, P),
+        Line("How about a sip of water before more {app}?", E.HAPPY, _MOMENT, tone=W),
+        Line("Shall we take a mini break from {app}?", E.THINKING, _MOMENT, tone=W),
+        Line("Window, water or wiggle?", E.PLAYFUL, _MOMENT, tone=P),
+        Line("Is it a good moment for a stretch?", E.CURIOUS, _MOMENT, tone=W),
+        Line("Want me to guard {app} while you stand up?", E.PLAYFUL, _MOMENT, tone=P),
+        Line("Hey, about that stretch. Still a maybe?", E.CONCERNED, _MOMENT, "Hey,", N),
+        Line("Could {app} spare you for a little while?", E.THINKING, _MOMENT, tone=C),
+    ),
+    # Many switches in a few minutes. Never "distracted": a search, a
+    # comparison or a tidy-up looks the same.
+    Topic.MOMENT_SWITCHING: (
+        Line("Hopping between windows? Need a hand?", E.CURIOUS, _MOMENT, tone=C),
+        Line("Juggling lots of things at once? Want a cheer?", E.PLAYFUL, _MOMENT, tone=P),
+        Line("Lively little desktop, huh?", E.EXCITED, _MOMENT, tone=P),
+        Line("Looking for something, or just tidying up?", E.CURIOUS, _MOMENT, tone=C),
+        Line("Want a calm little plan for what's next?", E.THINKING, _MOMENT, tone=W),
+        Line(
+            "Window shuffle! Want a breath before the next?",
+            E.PLAYFUL,
+            _MOMENT,
+            "Window shuffle!",
+            P,
+        ),
+        Line("Is it an everything-at-once kind of moment?", E.CURIOUS, _MOMENT, tone=C),
+        Line("Fancy a tiny pause to sort things out?", E.CONCERNED, _MOMENT, tone=W),
+        Line("Me again. Still keen on that tiny pause?", E.HAPPY, _MOMENT, tone=N),
+    ),
+    # The first activity of the day. The time of day is not known.
+    Topic.MOMENT_FIRST: (
+        Line("First hello today? Hi! Ready when you are?", E.EXCITED, _MOMENT, tone=W),
+        Line("Hi, hi. Shall we start the day gently?", E.HAPPY, _MOMENT, "Hi, hi.", W),
+        Line("Hello, desk buddy. What's on the menu today?", E.PLAYFUL, _MOMENT, tone=C),
+        Line("Want to set a tiny goal for today?", E.THINKING, _MOMENT, tone=C),
+        Line("Oh, hello. Tea first, or straight in?", E.CURIOUS, _MOMENT, "Oh, hello.", C),
+        Line("New day, fresh start. Shall I cheer from here?", E.PLAYFUL, _MOMENT, tone=P),
+        Line("How about a little stretch to warm up?", E.HAPPY, _MOMENT, tone=W),
+        Line("Ready for a nice, calm start?", E.CURIOUS, _MOMENT, tone=W),
+        Line("Ahem. Still up for that tiny goal?", E.PLAYFUL, _MOMENT, "Ahem.", N),
+    ),
+    # Back to an app used earlier today.
+    Topic.MOMENT_RETURN: (
+        Line("In {app} once more? Same thing as earlier?", E.CURIOUS, _MOMENT, tone=C),
+        Line("Oh, {app} again? Old friends, huh?", E.PLAYFUL, _MOMENT, "Oh,", P),
+        Line("Another round with {app}?", E.PLAYFUL, _MOMENT, tone=P),
+        Line("Need anything before diving into {app}?", E.HAPPY, _MOMENT, tone=W),
+        Line("Shall I wish you luck in {app}?", E.HAPPY, _MOMENT, tone=W),
+        Line("Ah, a familiar place. Comfy?", E.THINKING, _MOMENT, "Ah,", C),
+        Line("Hello again, {app}. Want a stretch first?", E.EXCITED, _MOMENT, tone=W),
+        Line("A sip of water before you settle in?", E.CURIOUS, _MOMENT, tone=W),
+        Line("Me again. That stretch before {app}, maybe?", E.CONCERNED, _MOMENT, tone=N),
+    ),
+    # A while in an app not used earlier today.
+    Topic.MOMENT_SETTLED: (
+        Line("Settling into {app}? How's it treating you?", E.CURIOUS, _MOMENT, tone=C),
+        Line("New place, {app}! Need a tour guide?", E.PLAYFUL, _MOMENT, tone=P),
+        Line("Getting comfy in {app}?", E.HAPPY, _MOMENT, tone=W),
+        Line("Ooh, {app}. Anything fun in there?", E.EXCITED, _MOMENT, "Ooh,", C),
+        Line("How's {app} so far?", E.THINKING, _MOMENT, tone=C),
+        Line("Want a little break before going deeper?", E.HAPPY, _MOMENT, tone=W),
+        Line("Is the new spot treating you well?", E.CURIOUS, _MOMENT, tone=W),
+        Line("Shall I keep you company while you explore {app}?", E.PLAYFUL, _MOMENT, tone=P),
+        Line(f"{_PSST} still up for that little break?", E.CONCERNED, _MOMENT, _PSST, N),
+    ),
+    # Many active hours today. No number is said, and no verdict.
+    Topic.MOMENT_LONG_DAY: (
+        Line("Long day at the desk? Want to call it soon?", E.CONCERNED, _MOMENT, tone=W),
+        Line("Big day so far? Something nice planned later?", E.HAPPY, _MOMENT, tone=C),
+        Line(f"{_PSST} shall we wrap up gently at some point?", E.PLAYFUL, _MOMENT, _PSST, W),
+        Line("Quite the day, huh? Fancy a short walk?", E.PLAYFUL, _MOMENT, tone=P),
+        Line("What's the best thing that happened today?", E.CURIOUS, _MOMENT, tone=C),
+        Line("Want me to tell you when it's a good stopping point?", E.THINKING, _MOMENT, tone=W),
+        Line("Shall we plan something cosy for later?", E.HAPPY, _MOMENT, tone=W),
+        Line("Snack o'clock, maybe?", E.EXCITED, _MOMENT, tone=P),
+        Line(
+            "Okay, gentle nudge: wrap up soon-ish?", E.THINKING, _MOMENT, "Okay, gentle nudge:", N
+        ),
+    ),
+    # The user asked for this ("Ask me in a bit" in a conversation).
+    Topic.FOLLOW_UP: (
+        Line("Back as promised. Got a moment?", E.HAPPY, _FOLLOW, tone=W),
+        Line("Knock knock. Ready for that chat?", E.PLAYFUL, _FOLLOW, "Knock knock.", P),
+        Line("Hi again! Is now a better time?", E.EXCITED, _FOLLOW, tone=W),
+        Line("Here's your little follow-up. Time for a chat?", E.CURIOUS, _FOLLOW, tone=W),
+        Line("That bit is up. Chat now?", E.CURIOUS, _FOLLOW, tone=C),
+        Line("Ding, it's me. Is now okay?", E.PLAYFUL, _FOLLOW, "Ding,", P),
+        Line("Checking in, as asked. Okay to chat?", E.THINKING, _FOLLOW, tone=W),
+        Line("Right on time. Fancy a quick chat?", E.HAPPY, _FOLLOW, tone=W),
+        Line("Me once more. Still want that chat?", E.CONCERNED, _FOLLOW, tone=N),
+    ),
+    # -- Milestone 1: the conversation after a click, by context ------------------
+    Topic.CHAT_SWITCHED: (
+        Line("Oh, hi! Just hopped into {app}?", E.EXCITED, _CHAT, "Oh, hi!", C),
+        Line("New window, new plan? What's up?", E.CURIOUS, _CHAT, tone=C),
+        Line("Hello from the sidelines. How's {app} looking?", E.HAPPY, _CHAT, tone=W),
+        Line(f"{_PSST} need anything for {{app}}?", E.PLAYFUL, _CHAT, _PSST, P),
+        Line("You clicked? I'm all ears. What's new?", E.PLAYFUL, _CHAT, tone=W),
+        Line("Switching gears? Want to chat for a sec?", E.THINKING, _CHAT, tone=C),
+        Line("Hey! Fresh start in {app}?", E.HAPPY, _CHAT, "Hey!", P),
+        Line("Moving along? Anything I can cheer for?", E.CURIOUS, _CHAT, tone=W),
+        Line("Ready for {app}, or ready for a chat?", E.PLAYFUL, _CHAT, tone=P),
+    ),
+    Topic.CHAT_STRETCH: (
+        Line("Hi! A long stretch in {app}, huh? Time for a chat?", E.EXCITED, _CHAT, "Hi!", W),
+        Line("Still going strong? Want a stretch with me?", E.PLAYFUL, _CHAT, tone=P),
+        Line("Hey you. How's the long haul going?", E.HAPPY, _CHAT, "Hey you.", C),
+        Line("Need a pep talk or a pause?", E.CURIOUS, _CHAT, tone=W),
+        Line("How about a water break together?", E.HAPPY, _CHAT, tone=W),
+        Line("Deep in {app}? Quiet or company?", E.THINKING, _CHAT, tone=C),
+        Line("Mm, quite a stretch. Snack time, maybe?", E.PLAYFUL, _CHAT, "Mm,", P),
+        Line("What's the best bit so far?", E.CURIOUS, _CHAT, tone=C),
+        Line("Shall I hum while you stretch?", E.PLAYFUL, _CHAT, tone=P),
+    ),
+    # In or just after a pause. Nobody is said to have left or to be doing anything.
+    Topic.CHAT_PAUSE: (
+        Line("Oh, hello! Quiet moment?", E.EXCITED, _CHAT, "Oh, hello!", C),
+        Line("Hi. Taking it slow for a bit?", E.HAPPY, _CHAT, tone=C),
+        Line(f"{_PSST} want company during the pause?", E.PLAYFUL, _CHAT, _PSST, W),
+        Line("A little lull? Shall I tell you a cloud joke?", E.PLAYFUL, _CHAT, tone=P),
+        Line("How's the pause treating you?", E.CURIOUS, _CHAT, tone=C),
+        Line("Want to plan what comes next, or just float?", E.THINKING, _CHAT, tone=W),
+        Line("Hey there. Tea break, maybe?", E.HAPPY, _CHAT, "Hey there.", W),
+        Line("Is this a stretch-your-legs kind of pause?", E.CURIOUS, _CHAT, tone=C),
+        Line("Hello, friend. Need anything?", E.HAPPY, _CHAT, tone=W),
+    ),
+    # The camera is on and the user is present. Still never "I see you".
+    Topic.CHAT_PRESENT: (
+        Line("Hi there! Nice to have company. What's up?", E.EXCITED, _CHAT, "Hi there!", W),
+        Line("Oh, hello. Want to chat for a moment?", E.HAPPY, _CHAT, tone=W),
+        Line("Hey, friend. How's it going?", E.HAPPY, _CHAT, tone=C),
+        Line("You poked me? What can I do?", E.PLAYFUL, _CHAT, tone=P),
+        Line(f"{_PSST} got something to tell me?", E.PLAYFUL, _CHAT, _PSST, C),
+        Line("Hello, hello. Need a little cheer?", E.PLAYFUL, _CHAT, "Hello, hello.", W),
+        Line("What shall we talk about?", E.CURIOUS, _CHAT, tone=C),
+        Line("Want a stretch buddy for a moment?", E.THINKING, _CHAT, tone=W),
+        Line("How's the day treating you?", E.CURIOUS, _CHAT, tone=C),
+    ),
+    # Nothing notable.
+    Topic.CHAT_PLAIN: (
+        Line("Hi! You rang?", E.EXCITED, _CHAT, tone=P),
+        Line("Hello there. What's up?", E.HAPPY, _CHAT, tone=W),
+        Line("Oh! A visitor. How can I help?", E.SURPRISED, _CHAT, "Oh!", C),
+        Line("Hey. Want to chat for a bit?", E.CURIOUS, _CHAT, tone=W),
+        Line(f"{_PSST} is everything okay?", E.THINKING, _CHAT, _PSST, W),
+        Line("Boop received. What can I do?", E.PLAYFUL, _CHAT, tone=P),
+        Line("Need a hand with anything?", E.HAPPY, _CHAT, tone=W),
+        Line("Just saying hi too, or something more?", E.PLAYFUL, _CHAT, tone=P),
+        Line("How's your day so far?", E.CURIOUS, _CHAT, tone=C),
+    ),
 }
 
 # What Moyena says after a click, with its face for the little reaction.
@@ -260,7 +501,105 @@ ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
         Line("All good. I'll just float here.", E.PLAYFUL),
         Line("Righto, skipping it.", E.NEUTRAL),
     ),
+    # -- Milestone 1 ---------------------------------------------------------------
+    R.SURE: (
+        Line("Yay. Let's do it.", E.EXCITED, lead="Yay."),
+        Line("Lovely. Off we go.", E.HAPPY),
+        Line("Great, I'll be right here.", E.HAPPY),
+        Line("Nice. Have fun with it.", E.PLAYFUL),
+        Line("Okay! Cheering from my corner.", E.EXCITED),
+        Line("Wonderful. Enjoy!", E.HAPPY),
+        Line("Hooray, good plan.", E.PLAYFUL),
+        Line("Sounds good to me.", E.NEUTRAL),
+        Line("Perfect. I'll float nearby.", E.HAPPY),
+    ),
+    R.NOT_NOW: (
+        Line("Got it, not now.", E.NEUTRAL),
+        Line("All right, no worries.", E.HAPPY),
+        Line("Fair enough, no pressure.", E.NEUTRAL),
+        Line("Okay, another time maybe.", E.THINKING),
+        Line("Sure, I'll let it be.", E.HAPPY),
+        Line("Understood. Carry on.", E.NEUTRAL),
+        Line("No pressure at all.", E.PLAYFUL),
+        Line("Righty. As you like.", E.PLAYFUL),
+        Line("That's fine by me.", E.HAPPY),
+    ),
+    # Only offered while a follow-up is left and nothing is silenced.
+    R.REMIND_IN_A_BIT: (
+        Line("Okay, I'll check back in {snooze}.", E.HAPPY),
+        Line("Sure thing. Talk in {snooze}.", E.HAPPY),
+        Line("Noted. I'll pop up again in {snooze}.", E.THINKING),
+        Line("Got it, in {snooze} then.", E.NEUTRAL),
+        Line("Alright, a little later it is.", E.PLAYFUL),
+        Line("Deal, I'll come find you in {snooze}.", E.PLAYFUL, lead="Deal,"),
+        Line("No rush. I'll knock in {snooze}.", E.PLAYFUL),
+        Line("Righto. I'll be around in {snooze}.", E.HAPPY),
+    ),
+    R.JUST_SAYING_HI: (
+        Line("Hi back!", E.EXCITED),
+        Line("Aww, hi to you too.", E.HAPPY, lead="Aww,"),
+        Line("Hello, hello right to you.", E.PLAYFUL),
+        Line("Yay, a visit. Hi!", E.EXCITED),
+        Line("Hehe, hi.", E.PLAYFUL, lead="Hehe,"),
+        Line("Thanks for stopping by.", E.HAPPY),
+        Line("Hi! Made my day.", E.HAPPY),
+        Line("Waving at you right now.", E.PLAYFUL),
+        Line("Hi, friend.", E.HAPPY),
+    ),
+    # The policy keeps Moyena quiet in that app at once; the app saves it.
+    R.QUIET_HERE: (
+        Line("Got it. I'll stay quiet in this app.", E.NEUTRAL),
+        Line("Okay, not a peep while you're in here.", E.PLAYFUL),
+        Line("Noted. Quiet here from now on.", E.NEUTRAL),
+        Line("Understood. This app is a quiet zone.", E.HAPPY),
+        Line("Sure. I'll hush whenever you're in here.", E.HAPPY),
+        Line("Of course. I'll keep to myself in here.", E.SLEEPY),
+        Line("Deal. No chatter in this app.", E.PLAYFUL),
+        Line("Okay, shh while you're here.", E.SLEEPY, lead="Okay, shh"),
+    ),
+    # The app opens the transparency panel.
+    R.WHAT_DO_YOU_KNOW: (
+        Line("Here's what I know so far.", E.HAPPY),
+        Line("Opening my little notebook.", E.PLAYFUL),
+        Line("Sure, take a look.", E.HAPPY),
+        Line("All of it, right here.", E.NEUTRAL),
+        Line("Good question. Have a peek.", E.CURIOUS),
+        Line("Nothing hidden. See for yourself.", E.THINKING),
+        Line("Let me show you.", E.HAPPY),
+        Line("Here you go, everything I know.", E.PLAYFUL),
+    ),
 }
+
+# Generic wording for an app, by category: said instead of the name when the
+# user prefers it (``AwarenessSettings.generic_names``) or the name is empty.
+# Each reads after "in" and after "from".
+GENERIC_APP: dict[AppCategory, str] = {
+    AppCategory.CODE: "your editor",
+    AppCategory.BROWSER: "the browser",
+    AppCategory.CHAT_AI: "the assistant",
+    AppCategory.MESSAGING: "your messages",
+    AppCategory.MEETING: "the call app",
+    AppCategory.DOCUMENTS: "your document",
+    AppCategory.DESIGN: "your design app",
+    AppCategory.MEDIA: "the player",
+    AppCategory.GAMES: "the game",
+    AppCategory.SYSTEM: "this app",
+    AppCategory.OTHER: "this app",
+}
+THIS_APP = "this app"
+
+
+def app_label(app: AppIdentity | None, *, generic: bool = False) -> str:
+    """How a line names ``app``: its display name, sanitised again here and
+    plain, or generic wording by category when ``generic`` or the name has
+    nothing printable. "" for no app or a private one: then the line must not
+    name an app at all (``LineChooser.choose`` leaves ``{app}`` lines out)."""
+    if app is None or app.is_private:
+        return ""
+    name = plain_text(sanitize_display_name(app.display_name), DISPLAY_NAME_MAX)
+    if generic or not any(ch.isalnum() for ch in name):
+        return GENERIC_APP.get(app.category, THIS_APP)
+    return name
 
 
 def duration_phrase(minutes: float) -> str:
@@ -354,13 +693,18 @@ def placeholders(text: str) -> frozenset[str]:
 # Characters a bubble never draws: control characters (other than plain
 # spaces) and the bidirectional overrides and isolates that can disguise text.
 _BIDI = re.compile("[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
+# Invisible or unprintable: format characters (zero-width, soft hyphen, byte
+# order mark, tags), private use, lone surrogates and unassigned code points.
+_INVISIBLE = frozenset({"Cf", "Co", "Cs", "Cn"})
 
 
 def plain_text(text: str, limit: int = 160) -> str:
-    """Text as a bubble shows it: no control or bidi-override characters, runs
-    of whitespace as one space, at most ``limit`` characters. Markup and
-    links stay literal characters; nothing is interpreted."""
+    """Text as a bubble shows it: no control, bidi-override or invisible
+    characters, runs of whitespace as one space, at most ``limit``
+    characters. Markup and links stay literal characters; nothing is
+    interpreted."""
     text = _BIDI.sub("", text)
+    text = "".join(ch for ch in text if unicodedata.category(ch) not in _INVISIBLE)
     text = "".join(" " if unicodedata.category(ch) in ("Cc", "Zl", "Zp") else ch for ch in text)
     text = " ".join(text.split())
     if len(text) > limit:
@@ -375,46 +719,108 @@ def lead_in(line: Line, text: str) -> str:
     return lead if lead and text.startswith(lead + " ") else ""
 
 
-def render(line: Line, durations: Durations) -> str:
-    """The line's text with its durations filled in, first letter capitalised."""
-    text = line.text.format_map(durations.values())
+def render(line: Line, durations: Durations, app: str = "") -> str:
+    """The line's text with its durations filled in, first letter capitalised.
+
+    ``app`` fills ``{app}`` (``app_label``): a value, never read as a
+    template, and sanitised once more (``sanitize_display_name``), so a name
+    that slipped past ``app_label`` still draws as one plain, bounded line. A
+    line with ``{app}`` but no ``app`` says "this app"."""
+    values = durations.values()
+    if "app" in placeholders(line.text):
+        values["app"] = plain_text(sanitize_display_name(app), DISPLAY_NAME_MAX) or THIS_APP
+    text = line.text.format_map(values)
     text = text[:1].upper() + text[1:]
     return plain_text(text)
 
 
 class LineChooser:
-    """Picks a variant for a topic or reply, never the line it said last
-    (per topic, and the very last line overall), when another one exists.
-    Seeded, so a run can be replayed."""
+    """Picks a variant for a topic or reply: never the line it said last (per
+    topic, and the very last line overall) when another one exists, and no
+    line twice in a day while another one is left (then the one said longest
+    ago). A nudge only after the topic was snoozed today, at most once per
+    topic per day (``note_snoozed``). Seeded, so a run can be replayed."""
 
     def __init__(
         self,
         seed: int | None = None,
         catalogue: Mapping[Topic, tuple[Line, ...]] = CATALOGUE,
         acknowledgements: Mapping[Reply, tuple[Line, ...]] = ACKNOWLEDGEMENTS,
+        *,
+        today: Callable[[], date] = date.today,
     ) -> None:
         self._rng = random.Random(seed)
         self._catalogue = catalogue
         self._acks = acknowledgements
+        self._today = today
         self._last: dict[object, Line] = {}
         self._previous: Line | None = None  # the last line chosen, any topic
+        self._day: date | None = None
+        self._said: dict[Line, int] = {}  # today: line -> when (a counter)
+        self._count = 0
+        self._snoozed: set[Topic] = set()  # topics snoozed today
+        self._nudged: set[Topic] = set()  # topics nudged today
+
+    def _roll(self) -> None:
+        day = self._today()
+        if day != self._day:
+            self._day = day
+            self._said.clear()
+            self._snoozed.clear()
+            self._nudged.clear()
 
     def _pick(self, key: object, lines: tuple[Line, ...]) -> Line:
         if not lines:
             raise KeyError(f"no lines for {key!r}")
-        fresh = [x for x in lines if x is not self._last.get(key) and x is not self._previous]
-        line = self._rng.choice(fresh or list(lines))
+        self._roll()
+        others = [x for x in lines if x is not self._last.get(key) and x is not self._previous]
+        pool = others or list(lines)
+        fresh = [x for x in pool if x not in self._said]
+        # Every line said today: the one said longest ago.
+        line = self._rng.choice(fresh) if fresh else min(pool, key=lambda x: self._said[x])
+        self._count += 1
+        self._said[line] = self._count
         self._last[key] = line
         self._previous = line
         return line
 
+    def note_snoozed(self, topic: Topic) -> None:
+        """The user snoozed ``topic`` ("Remind me later" or "Remind me in a
+        bit"): its next offer today may be a nudge. A snoozed break offer
+        comes back as the break reminder."""
+        self._roll()
+        self._snoozed.add(topic)
+        if topic in (Topic.BREAK_SESSION, Topic.BREAK_FATIGUE):
+            self._snoozed.add(Topic.BREAK_REMINDER)
+
+    def nudge_allowed(self, topic: Topic) -> bool:
+        self._roll()
+        return topic in self._snoozed and topic not in self._nudged
+
     def choose(self, topic: Topic, leave_out: frozenset[str] = frozenset()) -> Line:
         """A variant for ``topic``; with ``leave_out``, only one without any
-        of those placeholders (``ELAPSED_FIELDS`` when the time is uncertain)."""
+        of those placeholders (``ELAPSED_FIELDS`` when the time is uncertain,
+        ``{"app"}`` when no app may be named). A nudge when one is due (the
+        topic was snoozed today and not nudged yet), otherwise never one."""
         lines = self._catalogue[topic]
         if leave_out:
             lines = tuple(x for x in lines if not placeholders(x.text) & leave_out)
-        return self._pick(topic, lines)
+        nudges = tuple(x for x in lines if x.tone is Tone.NUDGE)
+        if nudges and self.nudge_allowed(topic):
+            self._nudged.add(topic)
+            return self._pick(topic, nudges)
+        return self._pick(topic, tuple(x for x in lines if x.tone is not Tone.NUDGE) or lines)
 
     def acknowledgement(self, reply: Reply) -> Line:
         return self._pick(reply, self._acks[reply])
+
+
+def leave_out_for(topic: Topic, *, elapsed_known: bool, app: str) -> frozenset[str]:
+    """The placeholders a line for ``topic`` must not have: the elapsed time
+    when it is uncertain, the app when none may be named."""
+    out: set[str] = set()
+    if not elapsed_known:
+        out |= ELAPSED_FIELDS
+    if not app or topic not in APP_TOPICS:
+        out.add("app")
+    return frozenset(out)

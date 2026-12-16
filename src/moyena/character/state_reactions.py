@@ -19,6 +19,12 @@ request that no longer fits the moment is dropped there and never shown.
 Once the character shows it, ``on_presented`` puts the words on screen (the
 speech bubble) before DISPLAYED is reported, so "delivered" still means
 "presented". An option clicked on the bubble ends it ANSWERED.
+
+Milestone 1: a context moment is shown like a check-in (CHECKING_IN), and a
+conversation the user started with a click is shown as CONVERSING. A click
+on a proactive bubble turns it into the conversation: the character leaves
+the proactive state INTERRUPTED (already closed by the policy) and the
+conversation is the one request on screen.
 """
 
 from __future__ import annotations
@@ -44,6 +50,8 @@ _SHOWN_AS = {
     DecisionKind.GREET: CharacterState.GREETING,
     DecisionKind.SUGGEST_BREAK: CharacterState.SUGGESTING_BREAK,
     DecisionKind.CHECK_IN: CharacterState.CHECKING_IN,
+    DecisionKind.CONTEXT: CharacterState.CHECKING_IN,
+    DecisionKind.CONVERSATION: CharacterState.CONVERSING,
 }
 _EXIT = {
     ExitCause.COMPLETED: InteractionOutcome.COMPLETED,
@@ -66,6 +74,8 @@ class Presenter(Protocol):
     def suggest_break(self) -> bool: ...
 
     def check_in(self) -> bool: ...
+
+    def converse(self) -> bool: ...
 
     def next_deadline(self) -> float | None: ...
 
@@ -170,6 +180,8 @@ class StateReactions:
             return self._model.greet()
         if target is CharacterState.CHECKING_IN:
             return self._model.check_in()
+        if target is CharacterState.CONVERSING:
+            return self._model.converse()
         return self._model.suggest_break()
 
     def on_state_changed(self, event: CharacterStateChanged) -> None:

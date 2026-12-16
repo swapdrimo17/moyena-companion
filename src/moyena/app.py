@@ -39,7 +39,7 @@ from moyena.interpretation.presence import PresenceTracker
 from moyena.perception.isolation.errors import WORKER_LOST_HELP
 from moyena.perception.schema import CameraState
 from moyena.state.activity import ActivitySource
-from moyena.state.events import HumanStateUpdated, OfferWithdrawn
+from moyena.state.events import BehaviourDecided, HumanStateUpdated, OfferWithdrawn
 from moyena.state.policy import PolicyConfig
 from moyena.state.schema import ActivityState, ComputerState
 from moyena.ui.diagnostics import DiagnosticsPanel
@@ -504,14 +504,16 @@ class MoyenaApp:
         )
 
     def dismiss_offer(self) -> bool:
-        """A click on the character or its bubble during a break offer or
-        check-in. True if one was showing."""
+        """A click on the bubble's words: it closes the break offer, check-in,
+        context moment or (M1) conversation. True if one was showing. (A
+        click on the character starts the conversation: ``_on_click``.)"""
         offer = self.model.state is CharacterState.SUGGESTING_BREAK
         if not self.model.dismiss_suggestion():
             return False
         if offer:
-            self.state.dismiss()  # a click on a break offer means "not now"
-        # Closing a check-in is no answer: its cooldown already runs.
+            self.state.dismiss()  # closing a break offer's words means "not now"
+        # Closing a check-in, moment or conversation is no answer: its
+        # cooldown already runs, and a conversation has none.
         self.overlay.sync()
         return True
 
@@ -671,8 +673,22 @@ class MoyenaApp:
             self.overlay.sync()
 
     def _on_click(self) -> None:
-        if self.dismiss_offer():
-            pass
+        """M1: a click on the character opens the one conversation, at once:
+        not held by the proactive gap or hourly cap and not counted in them,
+        and also in quiet mode and Don't disturb (which stay on). A proactive
+        bubble on screen becomes the conversation (INTERRUPTED, never the
+        break offer's "not now" snooze); one still pending is dropped. While
+        a conversation is open, more clicks (a double click, a burst) change
+        nothing. Paused or hidden: no conversation, a plain reaction."""
+        policy = self.state.engine.policy
+        now = time.monotonic()
+        decision = policy.start_conversation(now)
+        if decision is not None:
+            log.info("Decision %s: %s", decision.kind.value, decision.reason)  # categorical
+            self.bus.publish(BehaviourDecided(decision))
+            self.overlay.sync()
+        elif policy.in_conversation(now):
+            pass  # the conversation on screen is the one
         elif self.model.click():
             self.overlay.sync()
 
