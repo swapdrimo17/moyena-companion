@@ -55,6 +55,26 @@ AWARENESS_EXPLANATION = (
 )
 """Shown once, the first time App Awareness is turned on (plain text)."""
 
+PRIVATE_LIST_DAMAGED = (
+    "App Awareness stays off: the private apps list in Moyena's config.toml has "
+    "an entry she cannot read, so she could not keep that app private.\n\n"
+    "Quit Moyena, fix or remove that entry in private_apps, then turn App "
+    "Awareness on again. Moyena keeps the entry as it is until then."
+)
+"""Shown when App Awareness is turned on with a damaged private-app list."""
+
+PRIVATE_LIST_DAMAGED_STATUS = "App Awareness: off (fix the private apps list in config.toml)"
+
+
+def list_full_message(kind: str, limit: int) -> str:
+    """Why an app was not added to the private or quiet list (plain text)."""
+    title = "Private Apps" if kind == "private" else "Quiet Apps"
+    return (
+        f"{title} already holds {limit} apps, the most Moyena keeps. "
+        f"Remove one from {title} first; nothing was added."
+    )
+
+
 MAX_MENU_NAME = 40
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+import tomllib
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -40,7 +41,14 @@ from moyena.dialogue.feedback_store import FILENAME as FEEDBACK_FILENAME
 from moyena.state.activity import ActivitySample, SystemEvent, SystemEventKind
 from moyena.state.events import BehaviourDecided, OfferWithdrawn
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
-from moyena.ui.tray import AWARENESS_EXPLANATION, MODE_LABELS, menu_text
+from moyena.ui.tray import (
+    AWARENESS_EXPLANATION,
+    MODE_LABELS,
+    PRIVATE_LIST_DAMAGED,
+    PRIVATE_LIST_DAMAGED_STATUS,
+    list_full_message,
+    menu_text,
+)
 from tests.conftest import Recorder
 
 CANARY_ID = "com.zzcanary.app"
@@ -469,6 +477,67 @@ def test_marking_the_current_app_private_hides_it_everywhere(
     assert list(app.menu.private_app_actions) == [CANARY_ID]
     app.menu.private_app_actions[CANARY_ID].trigger()
     assert app.config.awareness.private_apps == frozenset()
+
+
+def test_a_private_entry_with_surrounding_spaces_still_keeps_the_app_private(
+    tmp_path: Path, make_app: type[MoyenaApp], sensor: FakeSensor
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f'[awareness]\nenabled = true\nexplained = true\nprivate_apps = ["{CANARY_ID} "]\n'
+    )
+    app = make_app()  # type: ignore[call-arg]
+    assert app.config.awareness.enabled
+    app._on_switched()
+    app.state.tick()
+    assert front(app) is PRIVATE_APP
+    app.toggle_generic_names()  # any save keeps the entry
+    assert cfg.load(path).awareness.private_apps == frozenset({CANARY_ID})
+    assert CANARY_NAME not in knows_text(app)
+
+
+def test_a_damaged_private_list_keeps_awareness_off_until_fixed(
+    tmp_path: Path, make_app: type[MoyenaApp], sensor: FakeSensor
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text('[awareness]\nenabled = true\nprivate_apps = ["com.zz canary", 7]\n')
+    app = make_app()  # type: ignore[call-arg]
+    told: list[str] = []
+    app.tell_user = told.append
+    sensor.armed = True
+    app._refresh_menu()
+    assert app.menu.awareness_status_action.text() == PRIVATE_LIST_DAMAGED_STATUS
+    app.menu.awareness_action.trigger()
+    assert told == [PRIVATE_LIST_DAMAGED]
+    assert not app.config.awareness.enabled and not app.state.awareness_active
+    assert not app.menu.awareness_action.isChecked()
+    app._on_switched()
+    app.state.tick()
+    assert sensor.reads == []
+    app.toggle_generic_names()  # a save of another setting
+    app._on_moved(app.overlay.pos())
+    raw = tomllib.loads(path.read_text())["awareness"]
+    assert raw["private_apps"] == ["com.zz canary", 7] and raw["enabled"] is False
+    assert app.menu.awareness_status_action.text() == PRIVATE_LIST_DAMAGED_STATUS
+
+
+def test_a_full_private_list_refuses_the_new_app_and_says_so(
+    tmp_path: Path, make_app: type[MoyenaApp], sensor: FakeSensor
+) -> None:
+    full = [f"org.example.app{i}" for i in range(cfg.MAX_LISTED_APPS)]
+    path = tmp_path / "config.toml"
+    cfg.save(cfg.Config(awareness_explained=True).with_awareness(private_apps=full), path)
+    app = make_app()  # type: ignore[call-arg]
+    told: list[str] = []
+    app.tell_user = told.append
+    turn_on(app)
+    app._refresh_menu()
+    app.menu.mark_private_action.trigger()
+    assert told == [list_full_message("private", cfg.MAX_LISTED_APPS)]
+    assert app.config.awareness.private_apps == frozenset(full)
+    assert cfg.load(path).awareness.private_apps == frozenset(full)
+    app.bus.publish(QuietAppRequested(app=identity()))  # the quiet list is not full
+    assert app.config.awareness.quiet_apps == frozenset({CANARY_ID})
 
 
 def test_mark_quiet_and_remove(app: MoyenaApp) -> None:

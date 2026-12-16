@@ -81,11 +81,14 @@ from moyena.ui.speech import SpeechController
 from moyena.ui.state_controller import StateController
 from moyena.ui.tray import (
     AWARENESS_EXPLANATION,
+    PRIVATE_LIST_DAMAGED,
+    PRIVATE_LIST_DAMAGED_STATUS,
     AwarenessActions,
     AwarenessMenuState,
     ControlMenu,
     Tray,
     character_icon,
+    list_full_message,
 )
 
 log = logging.getLogger(__name__)
@@ -279,6 +282,7 @@ class MoyenaApp:
         policy.on_pacing_change = self._save_pacing
         self.lifecycle.add_shutdown_hook("save pacing", self._save_pacing)
         self.confirm_awareness: Callable[[str], bool] = self._ask_to_turn_on_awareness
+        self.tell_user: Callable[[str], None] = self._show_message
         self.knows_panel: KnowsPanel | None = None
         self._awareness_pause_timer = QTimer(self.qt)
         self._awareness_pause_timer.setSingleShot(True)
@@ -788,6 +792,13 @@ class MoyenaApp:
         """Turn App Awareness on or off. The first time it is turned on, a
         short explanation says what is and is not read; Cancel leaves it off."""
         enabled = not self.config.awareness.enabled
+        if enabled and self.config.private_apps_damaged:
+            # An entry Moyena cannot read may be an app the user made
+            # private: nothing is read until they fix or remove it.
+            self.focus_guard.user_acted()
+            self.tell_user(PRIVATE_LIST_DAMAGED)
+            self._refresh_menu()  # the item unchecks again
+            return
         if enabled and not self.config.awareness_explained:
             self.focus_guard.user_acted()
             if not self.confirm_awareness(AWARENESS_EXPLANATION):
@@ -806,6 +817,14 @@ class MoyenaApp:
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.exec()
         return box.clickedButton() is turn_on
+
+    def _show_message(self, text: str) -> None:
+        box = QMessageBox()
+        box.setWindowTitle("App Awareness")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(text)
+        box.exec()
 
     def set_interaction_mode(self, mode: InteractionMode) -> None:
         self._set_awareness("interaction mode", mode=mode)
@@ -874,6 +893,12 @@ class MoyenaApp:
         current: frozenset[str] = getattr(self.config.awareness, key)
         if bundle_id.casefold() in {b.casefold() for b in current}:
             return
+        if len(current) >= config_mod.MAX_LISTED_APPS:
+            # Refuse the new one: never drop an app already on the list.
+            log.warning("App not added to the %s list: the list is full", kind)
+            self.focus_guard.user_acted()
+            self.tell_user(list_full_message(kind, config_mod.MAX_LISTED_APPS))
+            return
         self._set_awareness(f"{kind} apps", **{key: current | {bundle_id}})
         log.info("An app was added to the %s list", kind)
 
@@ -936,6 +961,8 @@ class MoyenaApp:
     def _awareness_status(self) -> str:
         settings = self.config.awareness
         if not settings.enabled:
+            if self.config.private_apps_damaged:
+                return PRIVATE_LIST_DAMAGED_STATUS
             return "App Awareness: off"
         suspended = self.state.awareness_suspended
         if "pause_hour" in suspended:
