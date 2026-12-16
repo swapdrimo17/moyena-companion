@@ -17,9 +17,12 @@ from moyena.awareness.model import (
     AwarenessSettings,
     ForegroundObservation,
     ForegroundSource,
+    Moment,
+    MomentCandidate,
 )
 from moyena.core.event_bus import EventBus
 from moyena.state.activity import ActivitySample
+from moyena.state.policy import MOMENT_TOPIC
 from moyena.ui.state_controller import StateController
 from tests.conftest import FakeClock
 
@@ -127,3 +130,26 @@ def test_switch_reads_only_while_on() -> None:
     assert sc.switch_timing_summary() == (
         "App switch reads: 3, first 0.50 ms, median 0.50 ms, max 1.50 ms"
     )
+
+
+def test_a_moment_the_policy_has_no_topic_for_is_held_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    sc, clock = build(calls)
+    sc.set_awareness(AwarenessSettings(enabled=True))
+    known = next(iter(MOMENT_TOPIC))
+    unknown = [m for m in Moment if m not in MOMENT_TOPIC]
+    offered = [MomentCandidate(m, clock(), 1.0) for m in [known, *unknown]]
+    monkeypatch.setattr(sc.memory, "moments", lambda now: offered)
+    seen: list[list[Moment]] = []
+    original = sc.policy.set_context
+
+    def record(now: float, moments: Any = (), front_app: Any = None) -> None:
+        seen.append([m.moment for m in moments])
+        original(now, moments, front_app)
+
+    monkeypatch.setattr(sc.policy, "set_context", record)
+    clock.advance(1.0)
+    sc.tick()
+    assert seen == [[known]]

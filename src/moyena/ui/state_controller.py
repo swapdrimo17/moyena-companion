@@ -67,7 +67,7 @@ from moyena.state.activity import (
 )
 from moyena.state.engine import CAMERA_OFF, EngineOutput, HumanStateEngine
 from moyena.state.events import BehaviourDecided, HumanStateUpdated, OfferWithdrawn
-from moyena.state.policy import BehaviourPolicy, PolicyConfig
+from moyena.state.policy import MOMENT_TOPIC, BehaviourPolicy, PolicyConfig
 
 log = logging.getLogger(__name__)
 
@@ -331,7 +331,10 @@ class StateController(QObject):
         elif self._applied.enabled and (self._next_poll is None or now >= self._next_poll):
             self.poll_app(now)
         memory.update(tracker.activity(now), today=today, camera_present=self._camera_face())
-        self.engine.policy.set_context(now, memory.moments(now), memory.front_app(now))
+        # Only moments the policy has a topic for: a newer moment kind waits
+        # for its dialogue rather than stopping the tick.
+        moments = [m for m in memory.moments(now) if m.moment in MOMENT_TOPIC]
+        self.engine.policy.set_context(now, moments, memory.front_app(now))
 
     # -- events --------------------------------------------------------------
 
