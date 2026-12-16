@@ -274,6 +274,79 @@ def test_a_stall_seen_first_by_an_observation() -> None:
     assert a.switches_last_5_min == 0
 
 
+def test_an_unlock_seen_in_samples_then_as_an_event_keeps_the_app_read_between() -> None:
+    t = tracker()
+    see(t, 0.0, EDITOR)
+    run(t, 0.0, 10.0)
+    t.system_event(LOCKED, 11.0)
+    run(t, 11.0, 50.0, locked=True)
+    t.sample(51.0, 0.0, False)  # the samples see the unlock first
+    see(t, 51.0, BROWSER, POLL)  # and the app is read
+    t.system_event(UNLOCKED, 51.5)  # the event arrives late
+    run(t, 52.0, 55.0)
+    a = t.activity(55.0)
+    assert a.current == BROWSER and a.current_since == 51.0
+    assert a.switches_last_5_min == 0
+
+
+def test_an_unlock_event_first_then_the_samples_reads_after_the_event() -> None:
+    t = tracker()
+    see(t, 0.0, EDITOR)
+    run(t, 0.0, 10.0)
+    t.system_event(LOCKED, 11.0)
+    run(t, 11.0, 50.0, locked=True)
+    t.system_event(UNLOCKED, 51.0)
+    see(t, 51.0, BROWSER, POLL)  # the integration polls after handling the event
+    run(t, 51.0, 55.0)  # the samples then show the unlock too
+    assert t.activity(55.0).current == BROWSER
+
+
+def test_an_unlock_event_long_after_the_samples_saw_one_still_closes() -> None:
+    t = tracker()
+    see(t, 0.0, EDITOR)
+    t.sample(0.0, 0.0, True)
+    t.sample(1.0, 0.0, False)
+    see(t, 1.0, BROWSER, POLL)
+    run(t, 2.0, 60.0)
+    t.system_event(UNLOCKED, 60.0)  # not the unlock at 1 s: a lock was missed
+    assert t.activity(60.0).current is None
+
+
+def test_a_wake_seen_as_a_stall_then_as_an_event_keeps_the_app_read_between() -> None:
+    t = tracker()
+    see(t, 0.0, EDITOR)
+    run(t, 0.0, 10.0)
+    t.sample(500.0, 0.0, False)  # the stall: the samples see the wake first
+    see(t, 500.0, BROWSER, POLL)
+    t.system_event(WOKE, 501.0, seconds=490.0)
+    run(t, 501.0, 505.0)
+    a = t.activity(505.0)
+    assert a.current == BROWSER and a.current_active_seconds == 5.0
+    assert a.recent == (AppStint(EDITOR, 0.0, 10.0, 10.0),)
+
+
+def test_moyena_in_front_neither_ends_nor_inflates_the_stint() -> None:
+    # The sensor reports nothing while Moyena is in front, so the tracker is
+    # told nothing: the editor's stint goes on, and only the samples count.
+    t = tracker()
+    see(t, 0.0, EDITOR)
+    run(t, 0.0, 10.0)
+    # Moyena clicked at 10 s, input for 5 s, then 20 s without any.
+    run(t, 11.0, 15.0)
+    run(t, 16.0, 35.0, idle=ACTIVE_BELOW + 1)
+    see(t, 35.0, EDITOR)  # back to the editor: the same stint
+    run(t, 36.0, 40.0)
+    a = t.activity(40.0)
+    assert a.current == EDITOR and a.current_since == 0.0
+    assert a.current_active_seconds == pytest.approx(20.0)  # ordinary counting only
+    assert a.switches_last_5_min == 0 and a.recent == ()
+    # From Moyena straight to another app: a switch from the editor, at that time.
+    see(t, 41.0, BROWSER)
+    a = t.activity(41.0)
+    assert a.recent == (AppStint(EDITOR, 0.0, 41.0, 20.0),)
+    assert a.switches_last_5_min == 1
+
+
 def test_other_system_events_are_ignored() -> None:
     t = tracker()
     see(t, 0.0, EDITOR)
