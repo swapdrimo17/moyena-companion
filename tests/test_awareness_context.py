@@ -23,6 +23,7 @@ from moyena.awareness.model import (
     AppCategory,
     AppIdentity,
     AppStint,
+    AwarenessSettings,
     ContextItem,
     ContextSnapshot,
     Knowledge,
@@ -690,7 +691,7 @@ def test_a_private_app_is_never_named_timed_or_proposed() -> None:
     assert d.memory.front_app(d.t) is PRIVATE_APP
     d.use(55 * MIN)  # long enough for every per-app moment
     got = labels(d.snapshot())
-    assert got["front"] == (Knowledge.UNKNOWN, "Front app: not tracked")
+    assert got["front"] == (Knowledge.UNKNOWN, "Front app: unknown")  # same as unknown
     assert "active_app" not in got and "in_front_for" not in got
     assert d.now() == []  # nothing while a private app is in front
     d.idle(4 * MIN)
@@ -708,6 +709,68 @@ def test_a_private_app_is_never_named_timed_or_proposed() -> None:
         + [repr(c) + all_labels(c.facts) for c in d.seen + found]
     )
     assert "ZZCANARY" not in text and "zzcanary" not in text
+
+
+def _settings(*private: str, enabled: bool = True) -> AwarenessSettings:
+    return AwarenessSettings(enabled=enabled, private_apps=frozenset(private))
+
+
+def _memory_text(memory: WorkingMemory) -> str:
+    """Everything the memory holds, except the settings that list private ids."""
+    return repr({k: v for k, v in vars(memory).items() if k != "_private"})
+
+
+def test_an_app_marked_private_in_front_is_scrubbed_at_once() -> None:
+    d = desk(app=CANARY)
+    d.use(33 * MIN)
+    d.memory.set_settings(_settings(CANARY.bundle_id.upper()), d.t)
+    assert d.memory.front_app(d.t) is PRIVATE_APP  # before any update
+    assert "ZZCANARY" not in all_labels(d.snapshot().items)
+    d.use(2 * MIN)  # the fake tracker still names it: screened on the way in
+    d.idle(4 * MIN)
+    assert d.now() == []
+    d.switch(BROWSER)
+    snap = all_labels(d.snapshot().items)
+    assert "ZZCANARY" not in snap and "Before the switch" not in snap
+    assert d.get(Moment.LONG_STRETCH) is None
+    assert "zzcanary" not in _memory_text(d.memory).casefold()
+
+
+def test_an_app_left_and_then_marked_private_is_scrubbed() -> None:
+    d = desk(app=CANARY)
+    d.use(58 * MIN)
+    d.switch(BROWSER)
+    assert d.get(Moment.LONG_STRETCH) is not None  # about the canary
+    d.memory.set_settings(_settings(CANARY.bundle_id), d.t)
+    assert d.now() == []
+    assert "ZZCANARY" not in all_labels(d.snapshot().items)
+    d.use(11 * MIN)
+    d.switch(CANARY)  # a return to it is not a return: it is private now
+    assert d.now() == []
+    assert "zzcanary" not in _memory_text(d.memory).casefold()
+
+
+def test_set_settings_turns_awareness_on_and_off() -> None:
+    d = desk(enabled=False)
+    d.memory.set_settings(_settings(), d.t)
+    assert d.memory.enabled
+    d.use(1)
+    assert d.memory.front_app(d.t) == EDITOR
+    d.memory.set_settings(_settings(enabled=False), d.t)
+    assert not d.memory.enabled and d.memory.front_app(d.t) is None
+    assert "editor" not in _memory_text(d.memory).casefold()
+
+
+def test_apps_are_told_apart_by_bundle_id_in_any_case() -> None:
+    shouting = AppIdentity(EDITOR.bundle_id.upper(), "Editor", AppCategory.CODE)
+    d = desk()
+    d.use(26 * MIN)
+    d.switch(BROWSER)
+    d.use(MIN)
+    d.switch(shouting)
+    d.use(25 * MIN)
+    got = labels(d.snapshot())
+    assert got["app_today"][1] == "In it today: about 51 min (estimated)"  # not 102
 
 
 def test_the_memory_sends_stints_nowhere() -> None:
@@ -928,6 +991,40 @@ def test_observers_hear_only_meaningful_changes() -> None:
     d.memory.remove_observer(w)
     d.use(5 * MIN)
     assert len(heard) == count + 1
+
+
+def test_no_name_is_left_behind_for_observers_after_a_disable() -> None:
+    d = desk(app=CANARY)
+
+    class Watcher:
+        def on_snapshot(self, snapshot: ContextSnapshot) -> None:
+            pass
+
+    w = Watcher()
+    d.memory.add_observer(w)
+    d.use(MIN)
+    d.memory.remove_observer(w)
+    d.memory.disable(d.t)
+    assert "zzcanary" not in _memory_text(d.memory).casefold()
+
+
+def test_an_observer_that_disables_stops_the_old_snapshot_reaching_the_rest() -> None:
+    d = desk(app=CANARY)
+    heard: list[str] = []
+
+    class Disabler:
+        def on_snapshot(self, snapshot: ContextSnapshot) -> None:
+            if snapshot.awareness_enabled:
+                d.memory.disable(snapshot.at)
+
+    class Listener:
+        def on_snapshot(self, snapshot: ContextSnapshot) -> None:
+            heard.append(all_labels(snapshot.items))
+
+    d.memory.add_observer(Disabler())
+    d.memory.add_observer(Listener())
+    d.use(1)
+    assert heard and all("ZZCANARY" not in text for text in heard)
 
 
 def test_a_failing_observer_does_not_stop_the_memory() -> None:
