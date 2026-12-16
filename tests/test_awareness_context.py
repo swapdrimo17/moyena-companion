@@ -277,6 +277,22 @@ def test_back_from_pause_expires_when_not_used() -> None:
     assert d.get(Moment.BACK_FROM_PAUSE) is None
 
 
+def test_unknown_idle_time_is_not_time_without_input() -> None:
+    d = desk()
+    d.use(MIN)
+    d.idle_known = False
+    d.idle(6 * MIN)
+    d.idle_known = True
+    d.use(3)
+    assert d.get(Moment.BACK_FROM_PAUSE) is None
+    assert "returned" not in labels(d.snapshot())
+    # Known idle time still counts.
+    d.idle(6 * MIN)
+    d.use(2)
+    back = d.get(Moment.BACK_FROM_PAUSE)
+    assert back is not None and back.minutes is not None and back.minutes < 6.2
+
+
 @pytest.mark.parametrize("how", ["lock", "gap", "note_wake", "idle_jump"])
 def test_no_back_from_pause_across_lock_or_sleep(how: str) -> None:
     d = desk()
@@ -332,6 +348,23 @@ def test_long_stretch_during_a_pause_uses_up_the_pause() -> None:
     d.use(MIN)
     d.switch(BROWSER)
     assert d.get(Moment.LONG_STRETCH) is None  # once per stint
+
+
+@pytest.mark.parametrize("how", ["sleep", "lock", "note_wake"])
+def test_an_app_change_across_lock_or_sleep_is_not_a_switch(how: str) -> None:
+    d = desk()
+    d.use(51 * MIN)
+    if how == "sleep":
+        d.sleep(8 * 3600)
+    elif how == "lock":
+        d.lock(MIN)
+    else:
+        d.memory.note_wake(d.t)
+    d.switch(MAIL)
+    assert d.get(Moment.LONG_STRETCH) is None
+    assert "left_app" not in labels(d.snapshot())
+    d.use(2)
+    assert d.get(Moment.LONG_STRETCH) is None
 
 
 def test_long_stretch_not_offered_for_a_restart_of_the_same_app() -> None:
@@ -476,6 +509,45 @@ def test_no_return_after_a_short_time_elsewhere_or_a_brief_earlier_visit() -> No
     assert d.get(Moment.RETURN_TO_APP) is None  # mail was only glanced at
 
 
+def test_locked_asleep_and_private_time_is_not_time_in_other_apps() -> None:
+    # Editor 5 min, mail 5 min, an hour locked, back in the editor: only 5 min elsewhere.
+    d = desk()
+    d.use(5 * MIN)
+    d.switch(MAIL)
+    d.use(5 * MIN)
+    d.lock(60 * MIN)
+    d.switch(EDITOR)
+    assert d.get(Moment.RETURN_TO_APP) is None
+    # 25 min in a private app and nothing else: no time in other apps at all.
+    d.use(5 * MIN)
+    d.switch(PRIVATE_APP)
+    d.use(25 * MIN)
+    d.switch(EDITOR)
+    assert d.get(Moment.RETURN_TO_APP) is None
+    assert "other apps" not in all_labels(d.snapshot().items)
+    # Asleep in between: not counted either.
+    d.use(5 * MIN)
+    d.switch(MAIL)
+    d.use(5 * MIN)
+    d.sleep(30 * MIN)
+    d.switch(EDITOR)
+    assert d.get(Moment.RETURN_TO_APP) is None
+
+
+def test_time_in_other_apps_skips_a_private_app_between() -> None:
+    d = desk()
+    d.use(5 * MIN)
+    d.switch(BROWSER)
+    d.use(11 * MIN)
+    d.switch(PRIVATE_APP)
+    d.use(20 * MIN)
+    d.switch(EDITOR)
+    ret = d.get(Moment.RETURN_TO_APP)
+    assert ret is not None and ret.minutes is not None and 11 <= ret.minutes < 11.2
+    facts = {f.key: f.label for f in ret.facts}
+    assert facts["back_in_app"] == "Back in Editor after 11 min in other apps"
+
+
 def test_return_to_app_expires() -> None:
     d = desk()
     d.use(5 * MIN)
@@ -514,6 +586,22 @@ def test_not_settled_in_an_app_used_earlier_or_open_at_start() -> None:
     d.switch(EDITOR)
     d.use(11 * MIN)
     assert d.get(Moment.SETTLED_IN) is None
+
+
+def test_settled_in_after_a_brief_earlier_visit_does_not_claim_it_was_never_seen() -> None:
+    d = desk()
+    d.use(MIN)
+    d.switch(NOTES)
+    d.use(50)  # in front 50 s earlier today
+    d.switch(EDITOR)
+    d.use(MIN)
+    d.switch(NOTES)
+    d.use(10 * MIN + 5)
+    settled = d.get(Moment.SETTLED_IN)
+    assert settled is not None
+    facts = {f.key: f for f in settled.facts}
+    assert "not_seen_today" not in facts
+    assert facts["brief_earlier"].knowledge is Knowledge.ESTIMATED
 
 
 # -- LONG_DAY ------------------------------------------------------------------------
@@ -634,6 +722,8 @@ def _scenario_items() -> list[ContextItem]:
         lambda: _switch_around(d, 8),
         lambda: d.switch(NOTES),
         lambda: d.use(6 * MIN),
+        lambda: d.switch(MAIL),  # seen briefly while switching around
+        lambda: d.use(6 * MIN),
         lambda: d.switch(unnamed),
         lambda: d.idle(30),
         lambda: d.switch(PRIVATE_APP),
@@ -709,6 +799,17 @@ def test_a_private_app_is_never_named_timed_or_proposed() -> None:
         + [repr(c) + all_labels(c.facts) for c in d.seen + found]
     )
     assert "ZZCANARY" not in text and "zzcanary" not in text
+
+
+def test_a_private_app_shows_exactly_like_an_unknown_one() -> None:
+    def panel(app: AppIdentity | None) -> list[tuple[str, Knowledge, str]]:
+        d = desk(app=EDITOR)
+        d.use(MIN)
+        d.switch(app)
+        d.use(MIN)
+        return [(i.key, i.knowledge, i.label) for i in d.snapshot().items]
+
+    assert panel(PRIVATE_APP) == panel(None)
 
 
 def _settings(*private: str, enabled: bool = True) -> AwarenessSettings:
@@ -954,6 +1055,24 @@ def test_unknown_idle_and_lock() -> None:
     assert got["idle"][0] is Knowledge.UNKNOWN
     assert got["screen"][0] is Knowledge.UNKNOWN
     assert d.now() == []
+
+
+def test_a_finished_stint_takes_the_trackers_figures() -> None:
+    # A missed switch: the memory saw 5 min of active time, but the tracker
+    # ends the stint where the app was last confirmed, with 2 s. The tracker wins.
+    d = desk(app=NOTES)
+    d.use(MIN)
+    d.switch(EDITOR)
+    started = d.t
+    d.use(5 * MIN)
+    d.recent.insert(0, AppStint(EDITOR, started, started + 2, 2.0))
+    d.app, d.since, d.active = BROWSER, d.t, 0.0
+    d.switch_times.append(d.t)
+    d.use(2)
+    d.switch(EDITOR)
+    d.use(2)
+    got = labels(d.snapshot())["app_today"][1]
+    assert got == "In it today: about under a minute (estimated)"  # not 5 min
 
 
 def test_missed_stints_count_once() -> None:

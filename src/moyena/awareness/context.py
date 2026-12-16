@@ -117,6 +117,7 @@ LABELS: dict[str, str] = {
     "first_input": "First input since the date changed",
     "back_in_app": "Back in {name} after {duration} in other apps",
     "not_seen_today": "Not seen in front earlier today",
+    "brief_earlier": "Earlier today: under a minute active in it (estimated)",
     "active_app": "Active in it: about {duration} (estimated)",
     "app_today": "In it today: about {duration} (estimated)",
     "active_today": "Active at the computer today: about {duration} (estimated)",
@@ -366,6 +367,7 @@ class WorkingMemory:
         self._recorded: set[tuple[str, float]] = set()
         self._stretch_base: dict[str, float] = {}
         self._left: _Left | None = None
+        self._prev_key: str | None = None  # last known non-private app, for switches
         self._return: _Return | None = None
         self._back: _Back | None = None
         self._last_switch_at: float | None = None
@@ -445,6 +447,8 @@ class WorkingMemory:
             del self._apps[key]
         self._recorded = {r for r in self._recorded if r[0] not in keys}
         self._stretch_base = {k: v for k, v in self._stretch_base.items() if k not in keys}
+        if self._prev_key in keys:
+            self._prev_key = None
         if self._left is not None and _app_key(self._left.app) in keys:
             self._left = None
         if self._return is not None and _app_key(self._return.app) in keys:
@@ -526,6 +530,8 @@ class WorkingMemory:
         if self._enabled:
             self._take_app(at, activity)
             self._switches = activity.switches_last_5_min
+            if locked is True:
+                self._prev_key = None  # the first app after the lock is not a switch
         else:
             self._front, self._stint, self._switches = None, None, None
         self._take_input(at, idle, locked)
@@ -551,6 +557,7 @@ class WorkingMemory:
             for cond in self._candidates_raw(self._last_at):
                 self._spend(cond.spends, cond.app)
         self._gap_interrupted = True
+        self._prev_key = None  # the first app after a lock or sleep is not a switch
         self._left = self._return = self._back = None
         self._returned_at = None
         self._first_input_at = None
@@ -592,51 +599,55 @@ class WorkingMemory:
         if started is None:
             started = old.started if old is not None and _app_key(old.app) == key else at
         if old is None or _app_key(old.app) != key or old.started != started:
-            switch = old is not None and _app_key(old.app) != key
-            if old is not None:
-                self._finish(old, started, recent, switch=switch)
-            if switch:
-                self._switched(started, current)
+            done = self._finish(old, recent) if old is not None else None
+            self._left = self._return = None
+            # A switch as the tracker counts one: from the last known app to
+            # another, with no lock or sleep between, private apps skipped over.
+            prev = self._prev_key
+            if not current.is_private and prev is not None and prev != key:
+                self._last_switch_at = started
+                self._return = self._returning(current, started, recent)
+                if old is not None and done is not None and _app_key(old.app) == prev:
+                    self._left = _Left(old.app, old.started, old.known_active, done.ended or at)
             before = self._since is not None and started < self._since
-            base = activity.current_active_seconds if before else 0.0
+            active = 0.0 if current.is_private else activity.current_active_seconds
+            base = active if before else 0.0
             fresh = (
                 not before
                 and self._day_start is not None
                 and started >= self._day_start
                 and not (old is None and self._last_at is None)
             )
-            active = 0.0 if current.is_private else activity.current_active_seconds
-            base = 0.0 if current.is_private else base
             self._stint = _Stint(current, started, active, base, base, fresh)
         else:
             old.app = current  # the display name may have been refreshed
             old.active = 0.0 if current.is_private else activity.current_active_seconds
+        if not current.is_private:
+            self._prev_key = key
 
-    def _finish(
-        self, stint: _Stint, ended: float, recent: Iterable[AppStint], *, switch: bool
-    ) -> None:
-        """Record a stint that ended (never a private one). ``switch``: another app
-        took its place (an app restart is not a switch)."""
-        self._left = None
+    def _finish(self, stint: _Stint, recent: tuple[AppStint, ...]) -> AppStint | None:
+        """Record a stint that ended (never a private one) with the tracker's own
+        figures for it. A stint the tracker does not list (too short to count,
+        or scrubbed) is not recorded: this memory keeps no timing of its own."""
         if stint.app.is_private:
-            return
+            return None
         bundle = _app_key(stint.app)
-        for done in recent:
-            if _app_key(done.app) == bundle and done.started == stint.started:
-                stint.active = max(stint.active, done.active_seconds)
-                if done.ended is not None:
-                    ended = done.ended
-                break
+        done = next(
+            (d for d in recent if _app_key(d.app) == bundle and d.started == stint.started),
+            None,
+        )
+        if done is None or done.ended is None:
+            return None
+        stint.active = done.active_seconds
         key = (bundle, stint.started)
-        if key in self._recorded:
-            return
-        self._recorded.add(key)
-        record = self._apps.setdefault(bundle, _AppDay(stint.app))
-        record.app = stint.app
-        record.active += stint.today_active
-        record.last_ended = ended
-        if switch:
-            self._left = _Left(stint.app, stint.started, stint.known_active, ended)
+        if key not in self._recorded:
+            self._recorded.add(key)
+            record = self._apps.setdefault(bundle, _AppDay(stint.app))
+            record.app = stint.app
+            record.active += stint.today_active
+            if record.last_ended is None or done.ended > record.last_ended:
+                record.last_ended = done.ended
+        return done
 
     def _import_recent(self, recent: Iterable[AppStint]) -> None:
         """Stints this memory missed (between updates), counted once."""
@@ -660,23 +671,37 @@ class WorkingMemory:
             if record.last_ended is None or done.ended > record.last_ended:
                 record.last_ended = done.ended
 
-    def _switched(self, at: float, to: AppIdentity) -> None:
-        self._last_switch_at = at
-        self._return = None
-        if to.is_private:
-            return
-        record = self._apps.get(_app_key(to))
-        if (
-            record is not None
-            and record.last_ended is not None
-            and record.active >= USED_EARLIER_SECONDS
-            and at - record.last_ended >= self.thresholds.return_after_seconds
-        ):
-            self._return = _Return(to, at, at - record.last_ended)
+    def _returning(
+        self, to: AppIdentity, at: float, recent: tuple[AppStint, ...]
+    ) -> _Return | None:
+        """A return to an app used earlier today, after enough time in other apps.
+
+        Time "in other apps" is only time another known, non-private app was in
+        front, as the tracker timed it: locked, asleep, unknown and private time
+        is not counted, and is never shown as anything.
+        """
+        key = _app_key(to)
+        record = self._apps.get(key)
+        if record is None or record.last_ended is None or record.active < USED_EARLIER_SECONDS:
+            return None
+        left = record.last_ended
+        away = sum(
+            d.ended - d.started
+            for d in recent
+            if d.ended is not None
+            and _app_key(d.app) != key
+            and d.started >= left
+            and d.ended <= at
+        )
+        if away < self.thresholds.return_after_seconds:
+            return None
+        return _Return(to, at, away)
 
     def _take_input(self, at: float, idle: float | None, locked: bool | None) -> None:
         if idle is None:
-            self._run_since = None
+            # Unknown is not "no input": a gap is only ever measured between two
+            # known readings, so nothing is said about the time it was unknown.
+            self._run_since = self._last_input_at = None
             return
         input_at = at - idle
         if self._last_input_at is None:
@@ -899,6 +924,10 @@ class WorkingMemory:
         earlier = self._apps.get(_app_key(stint.app))
         if earlier is not None and earlier.active >= USED_EARLIER_SECONDS:
             return None
+        if earlier is None:
+            seen = _item("not_seen_today", Knowledge.OBSERVED, "not_seen_today")
+        else:  # in front earlier today, but only briefly
+            seen = _item("brief_earlier", Knowledge.ESTIMATED, "brief_earlier")
         return _cond(
             Moment.SETTLED_IN,
             stint.started,
@@ -906,7 +935,7 @@ class WorkingMemory:
             stint.today_active,
             ("front", "active_app", "what_in_app"),
             tags=(("settle", stint.started),),
-            extra=(_item("not_seen_today", Knowledge.OBSERVED, "not_seen_today"),),
+            extra=(seen,),
         )
 
     def _first_activity(self, now: float) -> _Condition | None:
