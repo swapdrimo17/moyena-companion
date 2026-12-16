@@ -191,6 +191,67 @@ def test_every_counter_keeps_a_bounded_number_of_kinds_and_a_right_total() -> No
     assert dict(s.held)["kind_aa"] == 2
 
 
+# -- the counts add up: a miss or an opportunity taken back ------------------------
+
+
+def test_a_miss_can_be_taken_back_by_reason_and_by_kind() -> None:
+    """The opportunity came back after all, or was started."""
+    stats = EngagementStats()
+    stats.opportunity("curiosity", 1.0, 0.0)
+    stats.missed("curiosity", "companion paced, 41 s left")
+    stats.missed("long_stretch", "moment passed")
+    stats.unmiss("curiosity", "companion paced, 7 s left")  # the same kind of reason
+    s = stats.summary()
+    assert s.missed == (("moment passed", 1),)  # no key is left at nought
+    assert s.missed_kinds == (("long_stretch", 1),)
+    assert s.suppressed == 1 and s.detected == 1
+    stats.unmiss("curiosity", "companion paced, 7 s left")  # nothing to take back: no harm
+    stats.unmiss("long_stretch", "moment passed")
+    assert stats.summary().missed == () and stats.summary().missed_kinds == ()
+
+
+def test_a_miss_counted_under_other_is_taken_back_from_other() -> None:
+    stats = EngagementStats()
+    for i in range(KINDS_KEPT):
+        letters = chr(97 + i % 26) + chr(97 + i // 26)  # no digits: they would be taken out
+        stats.missed(f"kind {letters}", f"why {letters}")
+    stats.missed("late", "one more reason")
+    assert dict(stats.summary().missed)[OTHER] == 1
+    assert dict(stats.summary().missed_kinds)[OTHER] == 1
+    stats.unmiss("late", "one more reason")
+    s = stats.summary()
+    assert OTHER not in dict(s.missed) and OTHER not in dict(s.missed_kinds)
+    assert s.suppressed == KINDS_KEPT
+
+
+def test_an_opportunity_can_be_forgotten_as_if_never_detected() -> None:
+    """Its app was made private: it is not counted at all."""
+    stats = EngagementStats()
+    stats.opportunity("settled_in", 5.0, 0.0)
+    stats.opportunity("settled_in", 6.0, 0.0)
+    stats.forget("settled_in", 5.0)
+    assert stats.summary().opportunities == (("settled_in", 1),)
+    stats.forget("settled_in", 5.0)  # once
+    stats.forget("settled_in", 99.0)  # never detected: nothing to forget
+    assert stats.summary().opportunities == (("settled_in", 1),)
+    stats.forget("settled_in", 6.0)
+    assert stats.summary().opportunities == () and stats.summary().empty
+    assert stats._seen == {}
+
+
+def test_an_opportunity_whose_bubble_was_taken_down_counts_again() -> None:
+    stats = EngagementStats()
+    episode = ("session", 100.0)
+    stats.opportunity("break", episode, 0.0)
+    stats.started("break_session", 0.0)
+    stats.again("break", episode)  # taken down by a camera hold: it may be shown again
+    stats.opportunity("break", episode, 30.0)
+    stats.opportunity("break", episode, 31.0)
+    stats.started("break_session", 40.0)
+    s = stats.summary()
+    assert (s.detected, s.initiated) == (2, 2)
+
+
 # -- the log line ------------------------------------------------------------------
 
 

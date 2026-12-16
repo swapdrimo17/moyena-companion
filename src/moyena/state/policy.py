@@ -150,21 +150,31 @@ holds: the mode's gap and cap and every silence rule apply unchanged on top.
 * The curiosity moment (``Moment.CURIOSITY``) is a context moment with a
   pacing of its own (``curiosity_wait``). It is considered only once
   ``CURIOSITY_AFTER[mode]`` has passed since the last bubble Moyena started
-  herself (any kind; one the user asked for too) and since the start
-  (``startup_hold``); Quiet has none. Recent replies move that time and
-  nothing else: x0.8 after the latest companion bubble got an engaged reply
-  (accepted or snoozed); x1.5 for each companion bubble in a row that was
-  ignored, closed or declined, at most x3; a click on Moyena or an engaged
-  reply to any bubble ends that row. Never below the mode's minimum gap;
-  "fewer" doubles it like every cooldown. Any other moment comes first.
+  herself (any kind; one the user asked for too), since the start
+  (``startup_hold``) and since a meeting, quiet or private app was last in
+  front (leaving one is not an invitation: the call may well go on); Quiet
+  has none. Recent replies move that time and nothing else: x0.8 after the
+  latest companion bubble got an engaged reply (accepted or snoozed); x1.5
+  for each companion bubble in a row that was ignored, closed or declined,
+  at most x3; a click on Moyena or an engaged reply to any bubble ends that
+  row. Never below the mode's minimum gap, and never faster than the mode's
+  hourly cap can keep up for the whole hour (an hour divided by the cap), so
+  she is not out of bubbles halfway through it; "fewer" doubles it like
+  every cooldown. Any other moment comes first.
 * What it becomes: one of ``COMPANION_TOPICS``, chosen without chance
   (``_companion_topic``). The least recently shown comes first, never the
   same one twice in a row, and a held one is skipped. ``CURIOSITY_APP``
   needs a named app in front that is neither private nor quiet.
   ``COMPANION_NUDGE`` is break-themed: only ``NUDGE_AFTER_SESSION`` into a
-  session and while a break may be mentioned, and it counts as a break
-  mention in the shared break spacing. ``COMPANION_CHEER`` asks nothing, so
-  timing out is reading, never an ignore.
+  session and while a break may be mentioned (never with break reminders
+  off, after a "not now" to breaks, or soon after a break offer). It is not
+  a break offer, though: showing it, leaving it unanswered, closing it or
+  "Not now" to it changes nothing for the break offers, which come exactly
+  when they would without it. It keeps a spacing of its own (``_nudge_until``:
+  ``break_spacing`` after one was shown, twice that after one went
+  unanswered, ``dismiss_snooze`` after a "not now" to one).
+  ``COMPANION_CHEER`` asks nothing, so timing out is reading, never an
+  ignore.
 * Holding companion topics. They take no part in the two-hour hold after two
   ignores: with five topics in turn that would stop the curiosity moment
   altogether, so ignores and closed bubbles stretch its pacing instead. Only
@@ -179,21 +189,28 @@ holds: the mode's gap and cap and every silence rule apply unchanged on top.
   the idle time is unknown or its reading is not from this tick, and Quiet
   keeps to strict break points. The wait counts from the first decision at
   which only the break point was missing, so time under a silence rule or
-  the gate is not waiting.
+  the gate is not waiting; and it starts again after any silence and after
+  any bubble of hers (``_wait_again``), so the end of a silence is never
+  taken for a break point. A conversation the user opened does not restart
+  it.
 * After a conversation the user opened closes, the next proactive bubble
   waits ``after_conversation_gap`` (plus WORDS_LINGER), not ``bubble_gap``.
   A click is never limited or counted and does not move the curiosity
   pacing; nothing proactive starts while a conversation is open or pending.
 * Counters (``self.engagement``): opportunities seen, bubbles started, the
   reasons each decision held one back and the reasons one was lost. Enum
-  values and fixed reason texts only, never an app.
+  values and fixed reason texts only, never an app, and no reason names a
+  moment or a topic. They add up, per kind: every opportunity was started,
+  missed, or is still open (``open_opportunities``). One that is no longer
+  on offer counts as missed for the latest reason it was held back; if it
+  comes back, that miss is taken back.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
@@ -225,7 +242,7 @@ from moyena.dialogue.feedback import (
     OutcomeSink,
     Reply,
 )
-from moyena.state.engagement import EngagementStats
+from moyena.state.engagement import EPISODES_KEPT, EngagementStats
 from moyena.state.pacing import MAX_SHOWN, Pacing
 from moyena.state.schema import (
     COMPANION_TOPICS,
@@ -296,11 +313,13 @@ MOMENT_ORDER: tuple[Moment, ...] = (
 # Milestone 1.1. How long after the last unsolicited bubble the curiosity
 # moment is considered, per mode (None: never). The mode's own gap and
 # rolling-hour cap still apply on top; recent replies stretch or shorten it
-# (never below the mode's gap).
+# (never below the mode's gap, nor below an hour divided by the mode's cap).
+# Companion: ten minutes is the pace six an hour can keep up. At seven she
+# had said all six by minute 36 to 45 and was then silent to the hour's end.
 CURIOSITY_AFTER: dict[InteractionMode, float | None] = {
     InteractionMode.QUIET: None,
     InteractionMode.BALANCED: 20 * 60.0,
-    InteractionMode.COMPANION: 7 * 60.0,
+    InteractionMode.COMPANION: 10 * 60.0,
 }
 CURIOSITY_ENGAGED_FACTOR = 0.8  # after an accepted or snoozed companion bubble
 CURIOSITY_IGNORED_FACTOR = 1.5  # per ignored or dismissed one in a row
@@ -343,6 +362,14 @@ _MOST_IGNORES = 8
 _IDLE_FRESH = 2.0
 _NO_BREAKPOINT = "no moment at a break point"
 _GONE = "moment passed"
+# An opportunity dropped with the app context (hidden, paused, App Awareness
+# changed or cleared): missed, for this fixed reason.
+_CLEARED = "context cleared"
+# Reasons about the curiosity moment. They reach the counters and the log,
+# so they name neither the moment nor a topic.
+_PACED = "companion paced"
+_NO_COMPANION = "no companion talk in this mode"
+_NOT_DUE = "no longer due"
 
 # Moments said during a pause: the long one while the computer is idle, the
 # short one whether or not it has turned idle yet.
@@ -435,6 +462,7 @@ _CANCELLED = InteractionOutcome.CANCELLED
 _AWAY = "user away (camera)"
 _LIMIT = "interaction limit"
 _TALKING = "user started a conversation"
+_CONVERSING = "conversation open"
 
 _NAMES = {
     InteractionKind.GREET: "greet",
@@ -488,7 +516,8 @@ class _Context:
 class _Seen:
     """A moment on offer that has not been said. No app, no words."""
 
-    # Since when only a break point has been missing (None: not yet).
+    # Since when only a break point has been missing (None: not yet, or not
+    # since the last silence or the last bubble of hers).
     ready_since: float | None = None
     why: str = _GONE  # the latest reason it was not said (categorical)
 
@@ -641,15 +670,33 @@ class BehaviourPolicy:
         self._requested_shown: float | None = None  # a follow-up or reminder: starts the gap
         self._last_break_mention: float | None = None  # a break offer or break-themed line shown
         self._break_ignored = False  # the latest break mention timed out unanswered
-        # Milestone 1.1 (see the module docstring). Session-only, all bounded:
-        # ``_seen`` holds only the moments on offer now, the rest a handful.
+        self._reset_engagement()
+        for req in self.interactions.undelivered():
+            self.interactions.record(req.id, InteractionOutcome.CANCELLED, req.created_at, "reset")
+
+    def _reset_engagement(self) -> None:
+        """Milestone 1.1 (see the module docstring). Session-only, all
+        bounded: ``_seen`` holds only the moments on offer now, ``_lost`` and
+        ``_gone`` at most EPISODES_KEPT, the rest a handful."""
         self._seen: dict[tuple[Moment, float], _Seen] = {}
-        self._lost: deque[tuple[Moment, float]] = deque(maxlen=64)  # counted as missed
+        # Moments counted as missed, with the reason: taken back if one returns.
+        self._lost: OrderedDict[tuple[Moment, float], str] = OrderedDict()
         self._companion_shown: list[Topic] = []  # least recently shown first
         self._curiosity_engaged = False  # the latest companion bubble got an engaged reply
         self._curiosity_ignored = 0  # companion bubbles in a row ignored, closed or declined
-        for req in self.interactions.undelivered():
-            self.interactions.record(req.id, InteractionOutcome.CANCELLED, req.created_at, "reset")
+        self._nudge_until: float | None = None  # the gentle nag's own spacing
+        self._front_silent_at: float | None = None  # a meeting, quiet or private app in front
+        # Greetings, check-ins and break offers as opportunities, by
+        # (kind, episode): those neither started nor missed yet with the
+        # latest reason each was held back, those counted as missed for now
+        # (taken back if one returns), those reported on this decision, and
+        # per (kind, episode kind) the latest one that is settled for good
+        # (as with ``_offered_until``, one that is settled is only ever
+        # reported again while it is still the latest of its kind).
+        self._open: dict[tuple[str, tuple[str, float]], str] = {}
+        self._gone: OrderedDict[tuple[str, tuple[str, float]], str] = OrderedDict()
+        self._live: set[tuple[str, tuple[str, float]]] = set()
+        self._done: dict[tuple[str, str], float] = {}
 
     # -- user controls -----------------------------------------------------
 
@@ -732,9 +779,12 @@ class BehaviourPolicy:
         for rid, ctx in list(self._contexts.items()):
             if about(ctx.app) or (ctx.candidate is not None and about(ctx.candidate.app)):
                 self._contexts[rid] = replace(ctx, app=None, candidate=None)
-        # Moments about these apps go uncounted: not seen, not missed.
+        # Moments about these apps go uncounted: not missed, and no longer an
+        # opportunity either (a private app is never counted).
         kept = {(c.moment, c.episode) for c in self._moments}
-        self._seen = {key: seen for key, seen in self._seen.items() if key in kept}
+        for key in [k for k in self._seen if k not in kept]:
+            del self._seen[key]
+            self.engagement.forget(key[0].value, key[1])
         return on_screen
 
     def set_context(
@@ -786,7 +836,11 @@ class BehaviourPolicy:
             r: _Context(follow_ups=c.follow_ups, break_line=c.break_line)
             for r, c in self._contexts.items()
         }
-        self._seen.clear()  # dropped, not counted as missed
+        # What was on offer is gone with the context: missed, for one fixed
+        # reason. (If the same moment is proposed again, the miss is taken back.)
+        for key in list(self._seen):
+            del self._seen[key]
+            self._lose(key, _CLEARED)
         return on_screen
 
     def speech_context(self, request_id: int) -> SpeechContext | None:
@@ -871,15 +925,26 @@ class BehaviourPolicy:
     def curiosity_wait(self, now: float) -> float | None:
         """Seconds before the curiosity moment is considered (0: it is), or
         None: this mode has none. Counted from the last bubble Moyena started
-        (an unsolicited one, or one the user asked for) and from the start;
-        a conversation the user opened does not count. Never shorter than the
-        mode's minimum gap, whatever the replies were."""
+        (an unsolicited one, or one the user asked for), from the start, and
+        from the last decision with a meeting, quiet or private app in front
+        (the full wait runs after leaving one); a conversation the user
+        opened does not count. Never shorter than the mode's minimum gap,
+        nor than the pace its hourly cap can keep up (an hour divided by the
+        cap), whatever the replies were."""
         base = CURIOSITY_AFTER[self.config.mode]
         if base is None:
             return None
         lim = MODE_LIMITS[self.config.mode]
-        after = max(self._scaled(base) * self.curiosity_factor(), lim.min_gap_seconds)
-        since = [self._requested_shown, max(self._shown_times, default=None)]
+        after = max(
+            self._scaled(base) * self.curiosity_factor(),
+            lim.min_gap_seconds,
+            HOUR / lim.max_per_hour,
+        )
+        since = [
+            self._requested_shown,
+            max(self._shown_times, default=None),
+            self._front_silent_at,
+        ]
         if self.config.startup_hold:
             since.append(self._gate_from)
         known = [t for t in since if t is not None]
@@ -912,6 +977,7 @@ class BehaviourPolicy:
                 return (
                     self.break_mention_allowed(now)
                     and self.session_seconds(now) >= NUDGE_AFTER_SESSION
+                    and (self._nudge_until is None or now >= self._nudge_until)
                 )
             return True
 
@@ -930,6 +996,14 @@ class BehaviourPolicy:
             self._companion_shown.remove(topic)
         self._companion_shown.append(topic)
         self._curiosity_engaged = False
+        if topic is Topic.COMPANION_NUDGE and req.displayed_at is not None:
+            self._nudge_wait(req.displayed_at + self.config.break_spacing)
+
+    def _nudge_wait(self, until: float) -> None:
+        """No gentle nag before ``until`` (never sooner than already set).
+        Its own spacing: the break offers' spacing is not touched."""
+        if self._nudge_until is None or until > self._nudge_until:
+            self._nudge_until = until
 
     @staticmethod
     def _requested(req: InteractionRequest) -> bool:
@@ -1133,6 +1207,13 @@ class BehaviourPolicy:
         spent = self._spent.pop(req.id, None)
         if spent is None:
             return
+        if spent.shown_at is not None and req.kind in _OPPORTUNITY and self._unsolicited(req):
+            # It was shown (and counted as started) and may be shown again:
+            # the next time it is warranted it is a new opportunity.
+            kind, episode = self._offer_key(req)
+            if self._done.get((kind, episode[0])) == episode[1]:
+                del self._done[kind, episode[0]]
+                self.engagement.again(kind, episode)
         if spent.offered is not None:
             self._release_offer(spent.offered, req.episode[1])
         if spent.reminder is not None and self._reminder is None:
@@ -1183,7 +1264,7 @@ class BehaviourPolicy:
         if self.do_not_disturb_left(now) > 0:
             return "don't disturb"
         if self.in_conversation(now):
-            return "conversation open"
+            return _CONVERSING
         return self._front_silence()
 
     def _scaled(self, seconds: float) -> float:
@@ -1248,6 +1329,8 @@ class BehaviourPolicy:
             self._last_context = now
             self._moment_shown(req)
             self._companion_displayed(req)
+        if req.kind is not InteractionKind.CONVERSATION:
+            self._wait_again()  # a bubble of hers: no earlier wait counts after it
         mention_before = self._last_break_mention
         breaky = self._breaky(req)
         if breaky:
@@ -1255,6 +1338,8 @@ class BehaviourPolicy:
         if self._unsolicited(req):
             self._shown_times.append(now)  # the gate: never given back
             self.engagement.started(req.topic or req.kind.value, now)
+            if req.kind in _OPPORTUNITY:
+                self._settle(self._offer_key(req), None)  # started
             self._pacing_changed()
         elif self._requested(req):
             self._requested_shown = now  # not counted, but the gap starts
@@ -1287,7 +1372,12 @@ class BehaviourPolicy:
         if ctx is None or ctx.candidate is None:
             return
         c = ctx.candidate
-        self._moments_offered.append((c.moment, c.episode))
+        key = (c.moment, c.episode)
+        self._moments_offered.append(key)
+        self._seen.pop(key, None)  # started: no longer open
+        lost = self._lost.pop(key, None)
+        if lost is not None:  # it had gone and is said after all: not a miss
+            self.engagement.unmiss(key[0].value, lost)
         if self.mark_offered is not None:
             self.mark_offered(c)
 
@@ -1301,6 +1391,13 @@ class BehaviourPolicy:
         # looking): it never counts toward the topic's hold.
         if not (outcome is Outcome.IGNORED and topic in PAUSE_TOPICS):
             self._learn(topic, outcome, now)
+        if topic is Topic.COMPANION_NUDGE:
+            # The nag's own spacing; the break offers' is left alone. Closed:
+            # "not now" to the nag. Left unanswered: the next waits twice as long.
+            if outcome is Outcome.DISMISSED:
+                self._nudge_wait(now + self.config.dismiss_snooze)
+            elif req.displayed_at is not None:
+                self._nudge_wait(req.displayed_at + 2.0 * self.config.break_spacing)
         sink = self.feedback_sink
         if isinstance(sink, OutcomeSink):
             sink.record_outcome(topic, outcome)
@@ -1387,7 +1484,92 @@ class BehaviourPolicy:
             if ctx is not None and ctx.candidate is not None:
                 self._note((ctx.candidate,), why)
         elif not given_back:
-            self.engagement.missed(_OPPORTUNITY[req.kind], why)
+            self._settle(self._offer_key(req), why)  # spoken for: it will not be said
+
+    # -- Milestone 1.1: the counters add up --------------------------------------
+    #
+    # Per kind, opportunities = started + missed + still open, at all times.
+    # A moment is open while it is in ``_seen``; a greeting, check-in or break
+    # offer while it is in ``_open``. One that is no longer reported is
+    # counted as missed for the latest reason it was held back and kept in
+    # ``_lost`` / ``_gone``; if it is reported again the miss is taken back
+    # and it is open again. Started, or missed with its episode spoken for,
+    # it is settled for good.
+
+    @staticmethod
+    def _offer_key(req: InteractionRequest) -> tuple[str, tuple[str, float]]:
+        return (_OPPORTUNITY[req.kind], req.episode)
+
+    def _opportunity(self, kind: str, episode: tuple[str, float], now: float) -> None:
+        """A greeting, check-in or break offer is warranted on this decision
+        (before any rule that may hold it back)."""
+        key = (kind, episode)
+        self._live.add(key)
+        if key in self._open or self._done.get((kind, episode[0])) == episode[1]:
+            return  # known already: open, or settled for good
+        lost = self._gone.pop(key, None)
+        if lost is not None:
+            self.engagement.unmiss(kind, lost)  # back after all
+        else:
+            self.engagement.opportunity(kind, episode, now)
+        self._open[key] = _GONE
+
+    def _held(self, kind: str, episode: tuple[str, float], why: str) -> None:
+        """Keep the latest reason an open opportunity was not started (a
+        note that is not a hold, such as a request on its way, is not one)."""
+        if (kind, episode) in self._open and not any(mark in why for mark in _NOT_A_HOLD):
+            self._open[kind, episode] = why
+
+    def _settle(self, key: tuple[str, tuple[str, float]], missed: str | None) -> None:
+        """The opportunity ``key`` is over for good: started (None), or
+        missed for the reason ``missed``."""
+        kind, episode = key
+        if self._done.get((kind, episode[0])) == episode[1]:
+            return
+        self._open.pop(key, None)
+        lost = self._gone.pop(key, None)
+        if lost is not None:
+            self.engagement.unmiss(kind, lost)
+        if missed is not None:
+            self.engagement.missed(kind, missed)
+        self._done[kind, episode[0]] = episode[1]
+
+    def _lose(self, key: tuple[Moment, float], why: str) -> None:
+        """A moment that was open is no longer on offer: missed, for now."""
+        if key in self._lost:
+            return
+        while len(self._lost) >= EPISODES_KEPT:
+            self._lost.popitem(last=False)
+        self._lost[key] = why
+        self.engagement.missed(key[0].value, why)
+
+    def _sweep(self) -> None:
+        """At the end of a decision: an open greeting, check-in or break
+        offer that was not reported on it, and has no request on its way to
+        the screen, is missed for now."""
+        if not self._open:
+            return
+        pending = {
+            self._offer_key(req)
+            for req in self.interactions.undelivered()
+            if req.kind in _OPPORTUNITY
+        }
+        for key in [k for k in self._open if k not in self._live and k not in pending]:
+            why = self._open.pop(key)
+            while len(self._gone) >= EPISODES_KEPT:
+                self._gone.popitem(last=False)
+            self._gone[key] = why
+            self.engagement.missed(key[0], why)
+
+    def open_opportunities(self) -> dict[str, int]:
+        """How many opportunities of each kind are neither started nor
+        missed yet. With the counters: detected = started + missed + open."""
+        found: dict[str, int] = {}
+        for moment, _episode in self._seen:
+            found[moment.value] = found.get(moment.value, 0) + 1
+        for kind, _key in self._open:
+            found[kind] = found.get(kind, 0) + 1
+        return found
 
     def _note(self, candidates: Iterable[MomentCandidate], why: str) -> None:
         """Keep the latest reason these moments were not said."""
@@ -1399,19 +1581,23 @@ class BehaviourPolicy:
     def _track_moments(self, now: float) -> None:
         """Keep ``_seen`` to the moments on offer now that have not been
         said. A new one is an opportunity; one that is gone without a bubble
-        was missed, for the latest reason it was held back (counted once,
-        even if the same episode comes back and is said after all)."""
+        is missed, for the latest reason it was held back. If the same
+        episode comes back, that miss is taken back: it is open again, and
+        ends started or missed, never both."""
         offered = set(self._moments_offered)
         current = [key for c in self._moments if (key := (c.moment, c.episode)) not in offered]
         for key in [k for k in self._seen if k not in current]:
             seen = self._seen.pop(key)
-            if key not in offered and key not in self._lost:
-                self._lost.append(key)
-                self.engagement.missed(key[0].value, seen.why)
+            if key not in offered:
+                self._lose(key, seen.why)
         for key in current:
             if key not in self._seen:
                 self._seen[key] = _Seen()
-                self.engagement.opportunity(key[0].value, key[1], now)
+                lost = self._lost.pop(key, None)
+                if lost is not None:
+                    self.engagement.unmiss(key[0].value, lost)  # back after all
+                else:
+                    self.engagement.opportunity(key[0].value, key[1], now)
 
     def _maintain_requests(  # noqa: PLR0912 (rule list)
         self, s: HumanState, presence: str, computer: str
@@ -1593,6 +1779,9 @@ class BehaviourPolicy:
         if self._gate_from is None and self.config.startup_hold:
             self._gate_from = now  # nothing unsolicited within the mode's gap of a start
         self._last_state = s
+        self._live.clear()
+        if self._front_silence() is not None:
+            self._front_silent_at = now  # the curiosity pacing counts from here
         self._track_session(s)
         presence = s.presence.state
         if presence == PresenceState.ABSENT.value and self._absent_since is None:
@@ -1606,6 +1795,12 @@ class BehaviourPolicy:
         suppressed: list[str] = []
         cooldowns = self.cooldowns(now)
         blocked = self._blocked(now)
+        if (
+            blocked not in (None, _CONVERSING)
+            or self._front_silence() is not None
+            or computer == ComputerState.LOCKED.value
+        ):
+            self._wait_again()  # a silence: no moment is waiting for a break point
         self._maintain_requests(s, presence, computer)
         self._track_moments(now)
         if self._resumed is not None and now - self._resumed[2] > self.config.resumed_window:
@@ -1621,13 +1816,14 @@ class BehaviourPolicy:
             if not self._camera_away:
                 self._resumed = None  # one hello per return: the greeting covers it
             trigger, gap, episode = greet
-            self.engagement.opportunity("greet", episode, now)
+            self._opportunity("greet", ("greet", episode), now)
             if self._greeted_absence == episode:
                 suppressed.append("greet: already greeted for this return")
             elif (why := self._greet_held(s, presence, blocked, cooldowns)) is not None:
                 suppressed.append(f"greet: {why}")
+                self._held("greet", ("greet", episode), why)
                 if not self._camera_away:
-                    self.engagement.missed("greet", why)  # this return is used up
+                    self._settle(("greet", ("greet", episode)), why)  # this return is used up
             else:
                 older = self._pending(InteractionKind.GREET)
                 if older is not None:
@@ -1686,7 +1882,8 @@ class BehaviourPolicy:
         if rem is not None and rem.episode != episode_key:
             self._reminder = rem = None  # that episode is over: nothing to remind of
         if reason is not None and episode_key is not None:
-            self.engagement.opportunity("break", episode_key, now)
+            self._opportunity("break", episode_key, now)
+            noted = len(suppressed)
             held = self._held_for_others(InteractionKind.SUGGEST_BREAK, s)
             if self._pending(InteractionKind.SUGGEST_BREAK) is not None:
                 retry = self._retry(InteractionKind.SUGGEST_BREAK, now, blocked, suppressed, s)
@@ -1760,6 +1957,8 @@ class BehaviourPolicy:
                 return self._request(
                     DecisionKind.SUGGEST_BREAK, req, now, suppressed, detail=detail
                 )
+            if len(suppressed) > noted:  # why it was not offered on this decision
+                self._held("break", episode_key, suppressed[-1].removeprefix("break: "))
 
         # 4. Phase 5C.1: a check-in after sustained activity, or when input
         #    returns after a long quiet stretch.
@@ -1923,15 +2122,16 @@ class BehaviourPolicy:
         if found is None:
             return None
         topic, episode, reason, detail = found
-        self.engagement.opportunity("check_in", episode, now)
+        self._opportunity("check_in", episode, now)
         resumed = self._resumed if topic is Topic.CHECK_IN_RESUMED else None
         if topic is Topic.CHECK_IN_RESUMED:
             self._resumed = None  # said or not, this return is handled now
         held = self._check_in_held(s, episode, presence, blocked, cooldowns)
         if held is not None:
             suppressed.append(f"{name}: {held}")
+            self._held("check_in", episode, held)
             if topic is Topic.CHECK_IN_RESUMED:
-                self.engagement.missed("check_in", held)  # not said: that return is over
+                self._settle(("check_in", episode), held)  # not said: that return is over
             return None
         before = self._offered_until.get(episode[0])
         self._offered_until[episode[0]] = episode[1]  # spoken for
@@ -2229,9 +2429,14 @@ class BehaviourPolicy:
     # -- Milestone 1: one spacing for everything break-themed -------------------
 
     def _breaky(self, req: InteractionRequest) -> bool:
-        """A break offer, or a context bubble whose words suggest a break."""
+        """A break offer, or a context bubble whose words suggest a break.
+        Never the gentle nag: it is break-themed, but it neither starts nor
+        doubles the break offers' spacing, and a "not now" to it is not a
+        "not now" to them (``_nudge_until`` is its own)."""
         if req.kind is InteractionKind.SUGGEST_BREAK:
             return True
+        if req.topic == Topic.COMPANION_NUDGE.value:
+            return False
         ctx = self._contexts.get(req.id)
         return ctx is not None and ctx.break_line
 
@@ -2257,10 +2462,14 @@ class BehaviourPolicy:
     def note_break_mention(self, request_id: int) -> None:
         """The words chosen for this context request suggest a break: once it
         is shown it starts the shared break spacing, and a "not now" to it
-        holds break offers too. Called before the bubble counts as shown."""
+        holds break offers too. Called before the bubble counts as shown.
+        Nothing for the gentle nag, whose every line does: it has a spacing
+        of its own and leaves the break offers' alone."""
         req = self.interactions.get(request_id)
         ctx = self._contexts.get(request_id)
         if req is None or ctx is None or req.kind is not InteractionKind.CONTEXT:
+            return
+        if req.topic == Topic.COMPANION_NUDGE.value:
             return
         self._contexts[request_id] = replace(ctx, break_line=True)
         if req.status is InteractionOutcome.DISPLAYED and req.displayed_at is not None:
@@ -2285,6 +2494,8 @@ class BehaviourPolicy:
             self._break_ignored = False  # answered: no longer an ignored mention
             if reply in (Reply.NOT_NOW, Reply.KEEP_GOING):
                 self.dismiss(now)  # "not now" to breaks: every break mention waits
+        elif req.topic == Topic.COMPANION_NUDGE.value and reply is Reply.NOT_NOW:
+            self._nudge_wait(now + c.dismiss_snooze)  # "not now" to the nag, and only to it
         if reply is Reply.DONT_DISTURB:
             self._dnd_until = now + c.do_not_disturb
             self._reminder = None
@@ -2432,7 +2643,8 @@ class BehaviourPolicy:
             suppressed.append(f"context: {held}")
             self._note(ready, held)
             return None
-        # Only a break point is missing now: the wait for a softer one starts.
+        # Only a break point is missing now: the wait for a softer one starts
+        # (again, after a silence or a bubble of hers: ``_wait_again``).
         for c in ready:
             seen = self._seen.get((c.moment, c.episode))
             if seen is not None and seen.ready_since is None:
@@ -2458,12 +2670,20 @@ class BehaviourPolicy:
             self.config.context_request_ttl,
             topic=topic.value,
         )
-        # The gentle nag is break-themed whatever its words: once shown it
-        # starts the shared break spacing (``_breaky``).
-        nag = topic is Topic.COMPANION_NUDGE
-        self._keep_context(req, _Context(candidate=c, app=app, break_line=nag))
+        self._keep_context(req, _Context(candidate=c, app=app))
         self._spend(req, _Spent())  # what its display uses up, for a give-back
         return req
+
+    def _wait_again(self) -> None:
+        """The wait for a softer break point starts again for every moment
+        on offer: a silence held (quiet mode, Don't disturb, pause, hide, a
+        locked screen, a meeting, quiet or private app in front, the camera
+        seeing nobody), or a bubble of hers was shown. The end of a silence
+        is not a break point, and what she waited before another bubble was
+        for that bubble's moment, not the next. A conversation the user
+        opened changes nothing: a click does not put her own off."""
+        for seen in self._seen.values():
+            seen.ready_since = None
 
     def _context_held(  # noqa: PLR0911 (rule list)
         self, s: HumanState, presence: str, computer: str, blocked: str | None, *, idle: bool
@@ -2530,9 +2750,9 @@ class BehaviourPolicy:
         if c.moment is Moment.CURIOSITY:
             wait = self.curiosity_wait(now)
             if wait is None:
-                return "no curiosity in this mode"
+                return _NO_COMPANION
             if wait > 0:
-                return f"curiosity paced, {wait:.0f} s left"
+                return f"{_PACED}, {wait:.0f} s left"
             if self._companion_topic(c, now) is None:
                 return "no companion topic free"
         elif self.topic_held(MOMENT_TOPIC[c.moment], now) > 0:
@@ -2612,10 +2832,7 @@ class BehaviourPolicy:
             self.config.context_request_ttl,
             topic=fu.topic.value,
         )
-        nag = fu.topic is Topic.COMPANION_NUDGE  # break-themed whatever its words
-        self._keep_context(
-            req, _Context(app=fu.app if same else None, follow_ups=fu.count, break_line=nag)
-        )
+        self._keep_context(req, _Context(app=fu.app if same else None, follow_ups=fu.count))
         self._spend(req, _Spent(follow_up=fu))
         self._follow_up = None
         return req
@@ -2649,7 +2866,7 @@ class BehaviourPolicy:
         if self.topic_held(topic, now) > 0:
             return "topic on hold"
         if c.moment is Moment.CURIOSITY and self.curiosity_wait(now) != 0:
-            return "curiosity not due"  # the mode changed: it applies at once
+            return _NOT_DUE  # the mode changed: it applies at once
         if topic is Topic.COMPANION_NUDGE and not self.break_mention_allowed(now):
             return "a break was mentioned since"
         front = self._front_app
@@ -2706,6 +2923,7 @@ class BehaviourPolicy:
         for held in suppressed:
             if not any(mark in held for mark in _NOT_A_HOLD):
                 self.engagement.held(held)
+        self._sweep()
         return BehaviourDecision(
             kind,
             reason,

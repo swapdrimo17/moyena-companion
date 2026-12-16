@@ -11,6 +11,13 @@ What the behaviour policy noticed and did in this session, in numbers:
   decisions before it is either started or lost;
 * the time between proactive conversations.
 
+The counts add up, per kind: every opportunity detected was either started,
+missed, or is still open (the policy says which are: ``open_opportunities``).
+So a miss can be taken back (``unmiss``: the opportunity came back after
+all), and so can an opportunity (``forget``: it must not be counted, its app
+was made private; ``again``: its bubble was taken down by a camera hold and
+may be shown a second time).
+
 Session-only, RAM only and bounded: at most ``KINDS_KEPT`` keys of at most
 ``KEY_CHARS`` characters per counter (anything past that is counted under
 ``OTHER``, so the totals stay right), ``EPISODES_KEPT`` episode marks and
@@ -161,15 +168,30 @@ class EngagementStats:
             key = OTHER
         counter[key] += 1
 
+    @staticmethod
+    def _uncount(counter: Counter[str], key: str) -> None:
+        """Take one count back: under ``key``, or under ``OTHER`` when that
+        is where it went. Never below nothing, and no key is left at zero."""
+        if key not in counter:
+            key = OTHER
+        if counter.get(key, 0) > 0:
+            counter[key] -= 1
+        if key in counter and counter[key] <= 0:
+            del counter[key]
+
+    @staticmethod
+    def _episode_key(kind: str, episode: object) -> int:
+        try:
+            return hash((kind, episode))
+        except TypeError:  # an unhashable episode still tells them apart
+            return hash((kind, repr(episode)))
+
     def opportunity(self, kind: str, episode: object, at: float) -> None:
         """An opportunity of ``kind`` is available; counted once per episode,
         however often it is reported (every decision is fine). ``at`` is when
         (monotonic); nothing is kept of it."""
         kind = kind[:KEY_CHARS]
-        try:
-            key = hash((kind, episode))
-        except TypeError:  # an unhashable episode still tells them apart
-            key = hash((kind, repr(episode)))
+        key = self._episode_key(kind, episode)
         seen = self._seen
         if key in seen:
             seen.move_to_end(key)  # one still on offer is never the one dropped
@@ -199,6 +221,26 @@ class EngagementStats:
         """An opportunity of ``kind`` went away without a bubble, for ``reason``."""
         self._count(self._missed, reason_kind(reason))
         self._count(self._missed_kinds, kind[:KEY_CHARS])
+
+    def unmiss(self, kind: str, reason: str) -> None:
+        """An opportunity of ``kind`` counted as missed for ``reason`` is back
+        on offer, or was started after all: it is not a miss."""
+        self._uncount(self._missed, reason_kind(reason))
+        self._uncount(self._missed_kinds, kind[:KEY_CHARS])
+
+    def forget(self, kind: str, episode: object) -> None:
+        """An opportunity that must not be counted after all (its app was
+        made private): as if it had never been detected."""
+        kind = kind[:KEY_CHARS]
+        key = self._episode_key(kind, episode)
+        if key in self._seen:
+            del self._seen[key]
+            self._uncount(self._opportunities, kind)
+
+    def again(self, kind: str, episode: object) -> None:
+        """The bubble started for this opportunity was taken down and may be
+        shown again: when it is next reported it is a new opportunity."""
+        self._seen.pop(self._episode_key(kind[:KEY_CHARS], episode), None)
 
     def reset_gap(self) -> None:
         """Time passed unseen (sleep, a restart of the count): the next
