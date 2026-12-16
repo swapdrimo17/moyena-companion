@@ -353,6 +353,24 @@ def test_turning_off_withdraws_a_bubble_that_may_name_an_app(
     assert [e.request_id for e in withdrawn.events] == [41]  # type: ignore[attr-defined]
 
 
+@pytest.mark.parametrize("how", ["private", "off", "pause", "clear"])
+def test_an_open_panel_drops_the_name_at_once(app: MoyenaApp, sensor: FakeSensor, how: str) -> None:
+    turn_on(app)
+    assert CANARY_NAME in knows_text(app)
+    panel = app.knows_panel
+    assert panel is not None and panel.isVisible()
+    if how == "private":
+        app._refresh_menu()
+        app.menu.mark_private_action.trigger()
+    elif how == "off":
+        app.toggle_awareness()
+    elif how == "pause":
+        app.pause_awareness()
+    else:
+        app.clear_awareness()
+    assert CANARY_NAME not in panel.text()  # before the panel's own refresh
+
+
 def test_quit_stops_reading_and_forgets(app: MoyenaApp, sensor: FakeSensor) -> None:
     turn_on(app)
     app.lifecycle.stop()

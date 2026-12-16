@@ -780,6 +780,7 @@ class MoyenaApp:
                 self.state.policy.seed_preferences(self.feedback_store.positive_counts())
         if not settings.enabled:
             self._end_awareness_pause()
+        self._refresh_knows_panel()  # a name it shows goes now, not at its next tick
         self._save_config_now(what)
         self._refresh_menu()
 
@@ -832,6 +833,7 @@ class MoyenaApp:
         self._awareness_paused_until = time.monotonic() + seconds
         self._awareness_pause_timer.start(max(1, round(seconds * 1000)))
         self.state.suspend_awareness("pause_hour", True)
+        self._refresh_knows_panel()
         log.info("App Awareness paused for %.0f min", seconds / 60)
         self._refresh_menu()
 
@@ -896,6 +898,7 @@ class MoyenaApp:
     def clear_awareness(self) -> None:
         """ "Clear what Moyena knows": every app record goes, before this returns."""
         self.state.clear_awareness()
+        self._refresh_knows_panel()
 
     def delete_reply_counts(self) -> bool:
         """Delete the reply counts file. False if it is still there."""
@@ -918,6 +921,13 @@ class MoyenaApp:
         self.knows_panel.show()
         self.knows_panel.raise_()
         self.knows_panel.activateWindow()
+
+    def _refresh_knows_panel(self) -> None:
+        """An open panel shows what is known now: after App Awareness is
+        turned off, paused or cleared, or an app is made private, no name it
+        showed waits for the panel's next refresh."""
+        if self.knows_panel is not None and self.knows_panel.isVisible():
+            self.knows_panel.refresh()
 
     def _close_knows_panel(self) -> None:
         if self.knows_panel is not None:
