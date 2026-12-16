@@ -59,7 +59,7 @@ from moyena.dialogue.catalogue import (
 )
 from moyena.dialogue.feedback import Reply
 from moyena.dialogue.placement import GAP, Side
-from moyena.state.schema import Topic
+from moyena.state.schema import CHAT_TOPICS, Topic
 from moyena.ui import bubble_art, overlay
 from moyena.ui import bubble_motion as bm
 from moyena.ui.bubble_art import page_shape, plate_path, silhouette
@@ -876,11 +876,14 @@ def test_the_tail_ends_just_short_of_her_click_area_on_every_side(qt: QApplicati
 
 
 def _all_lines() -> list[tuple[Any, tuple[Reply, ...], BubbleTone]]:
+    """Every line with the most answers it can show: three on a proactive
+    bubble, four in a conversation (``BehaviourPolicy.offerable``)."""
     out: list[tuple[Any, tuple[Reply, ...], BubbleTone]] = []
     for topic, lines in CATALOGUE.items():
         greet = topic in (Topic.GREET_RETURN, Topic.GREET_RESUMED)
         showing = Showing.GREETING if greet else Showing.OFFER
-        out += [(x, x.replies, tone_for(showing, topic)) for x in lines]
+        most = 4 if topic in CHAT_TOPICS else 3
+        out += [(x, x.replies[:most], tone_for(showing, topic)) for x in lines]
     out += [(x, (), BubbleTone.ACK) for lines in ACKNOWLEDGEMENTS.values() for x in lines]
     return out
 
@@ -931,7 +934,12 @@ def test_every_catalogue_line_fits_and_stays_in_proportion(qt: QApplication) -> 
             drawn = QRectF()
             for path in silhouette(bubble._plan):
                 drawn = drawn.united(path.boundingRect())
-            assert drawn.height() <= 1.5 * body_h, (text, drawn.height(), body_h)
+            # A conversation's fourth answer adds one answer's height.
+            extra = 0.0
+            if len(bubble.chips) > 3:
+                pitch = bubble.chips[1].rect.top() - bubble.chips[0].rect.top()
+                extra = (len(bubble.chips) - 3) * pitch
+            assert drawn.height() <= 1.5 * body_h + extra, (text, drawn.height(), body_h)
             assert bubble.width() <= 440, text
     # Three lines beside answers only for the longest durations ("3 hours 55
     # minutes").
