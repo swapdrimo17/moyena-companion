@@ -77,6 +77,11 @@ def run(
         at += 1.0
 
 
+def vars_of(t: AppTracker) -> dict[str, object]:
+    """The tracker's app data: everything but the settings (which list private ids)."""
+    return {k: v for k, v in vars(t).items() if k not in {"_settings", "_private"}}
+
+
 def private(*ids: str) -> AwarenessSettings:
     return AwarenessSettings(enabled=True, private_apps=frozenset(ids))
 
@@ -361,7 +366,41 @@ def test_private_to_private_is_not_a_switch() -> None:
     see(t, 2.0, two)
     see(t, 3.0, PRIVATE_APP)
     see(t, 4.0, EDITOR)
-    assert t.activity(5.0).switches_last_5_min == 2  # editor -> private -> editor
+    assert t.activity(5.0).switches_last_5_min == 0  # editor -> private -> editor
+
+
+def test_a_private_app_is_neither_a_switch_source_nor_a_target() -> None:
+    t = tracker()
+    for i in range(40):  # editor and a private app in quick turns
+        see(t, float(i), EDITOR if i % 2 == 0 else PRIVATE_APP)
+    assert t.activity(40.0).switches_last_5_min == 0
+    # Skipped over, not a wall: editor, private, browser is one switch.
+    see(t, 41.0, BROWSER)
+    assert t.activity(41.0).switches_last_5_min == 1
+    see(t, 42.0, PRIVATE_APP)
+    see(t, 43.0, BROWSER)
+    assert t.activity(43.0).switches_last_5_min == 1
+
+
+def test_making_the_current_app_private_makes_it_no_switch_source() -> None:
+    t = tracker()
+    see(t, 0.0, CANARY)
+    t.set_settings(private(CANARY.bundle_id))
+    see(t, 1.0, EDITOR)
+    assert t.activity(1.0).switches_last_5_min == 0
+
+
+def test_making_an_app_private_after_a_failed_read_forgets_it() -> None:
+    t = tracker()
+    see(t, 0.0, CANARY)
+    run(t, 0.0, 10.0)
+    see(t, 10.0, None)  # unknown: the canary is still the app before
+    t.set_settings(private(CANARY.bundle_id))
+    assert "zzcanary" not in str(vars_of(t)).casefold()
+    see(t, 11.0, EDITOR)
+    a = t.activity(11.0)
+    assert a.switches_last_5_min == 0  # the canary is no switch source any more
+    assert a.recent == ()
 
 
 # -- private apps --------------------------------------------------------------------------

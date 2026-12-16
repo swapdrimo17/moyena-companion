@@ -24,9 +24,12 @@ Rules:
   relaunches is the same app. Every private app is the one ``PRIVATE_APP``.
 * Switches between different known apps are counted over the last five
   minutes. A lock, sleep or stall forgets which app came before, so the first
-  app seen after one is not a switch.
+  app seen after one is not a switch. A private app is neither the source nor
+  the target of a switch: it is skipped over, so editor, private app, editor
+  is no switch at all, and private use can never look like hopping around.
 * A private app is never timed, listed in ``recent`` or sent to the sink.
-  Making an app private later scrubs it from ``recent`` and from ``current``.
+  Making an app private later scrubs it from ``recent``, from ``current`` and
+  from the memory of which app came before.
 * Disabling App Awareness, or ``clear()``, drops all app data at once.
 * ``recent`` holds today's finished stints, newest first (by end), at most
   ``RECENT_MAX``: past that the oldest stint is merged into the next oldest
@@ -96,7 +99,7 @@ class AppTracker:
         self._active = 0.0
         self._confirmed: float | None = None
         self._active_at_confirmed = 0.0
-        self._last_known: str | None = None  # key of the app before, for switches
+        self._last_known: str | None = None  # key of the last known non-private app
         self._switches: deque[float] = deque(maxlen=_SWITCHES_MAX)
         self._recent: list[AppStint] = []  # oldest first
         self._recent_view: tuple[AppStint, ...] | None = ()
@@ -129,7 +132,8 @@ class AppTracker:
         if current is not None and not current.is_private and _key(current) in self._private:
             self._current = PRIVATE_APP
             self._active = self._active_at_confirmed = 0.0
-            self._last_known = _PRIVATE_KEY
+        if self._last_known is not None and self._last_known in self._private:
+            self._last_known = None  # e.g. after a failed read: no longer a switch source
 
     def clear(self) -> None:
         """Forget all app data and the last samples. Settings are kept."""
@@ -164,9 +168,10 @@ class AppTracker:
                 self._end(at, self._active)
         if app is None:
             return  # unknown until the next reading; the app before is remembered
-        key = _key(app)
-        if self._last_known is not None and self._last_known != key:
-            self._switches.append(at)
+        if not app.is_private:
+            key = _key(app)
+            if self._last_known is not None and self._last_known != key:
+                self._switches.append(at)
         self._start(app, at)
 
     def sample(
@@ -256,7 +261,8 @@ class AppTracker:
         self._current = app
         self._since = self._confirmed = at
         self._active = self._active_at_confirmed = 0.0
-        self._last_known = _key(app)
+        if not app.is_private:
+            self._last_known = _key(app)
 
     def _end(self, ended: float, active: float) -> None:
         app, since = self._current, self._since
