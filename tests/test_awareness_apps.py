@@ -18,6 +18,7 @@ from moyena.awareness.apps import (
 )
 from moyena.awareness.categories import category_for
 from moyena.awareness.model import (
+    BLANK_FILLERS,
     DISPLAY_NAME_MAX,
     PRIVATE_APP,
     AppCategory,
@@ -351,6 +352,16 @@ HOSTILE_NAMES: list[str | None] = [
     "`tick`",
     "C1\x85\x9bcontrol",
     "Wide\u3000space",
+    "Tab\tbed",
+    "Vertical\x0bTab\x0cFeed",
+    "Next\x85Line",
+    "\u3164",
+    "\u115f\u1160",
+    "\uffa0\uffa0",
+    "\u2800\u2800\u2800",
+    "\u17b4\u17b5",
+    "\u034f\u180b",
+    "\u3164Hidden\u2800Filler\uffa0",
 ]
 
 
@@ -363,6 +374,7 @@ def _assert_plain_line(text: str) -> None:
         cat = unicodedata.category(ch)
         assert cat not in {"Cc", "Cf", "Co", "Cs", "Zl", "Zp"}, repr(ch)
         assert ch not in '{}<>\\`"\n\r\t'
+        assert ch not in BLANK_FILLERS, repr(ch)
     run = 0
     for ch in text:
         run = run + 1 if unicodedata.category(ch).startswith("M") else 0
@@ -386,7 +398,17 @@ def test_hostile_names_become_one_bounded_plain_line(name: str | None) -> None:
         (None, ""),
         ("   ", ""),
         ("\u200b", ""),
-        ("Line\nBreak", "LineBreak"),
+        ("Line\nBreak", "Line Break"),
+        ("Carriage\r\nReturn", "Carriage Return"),
+        ("Tab\tbed", "Tab bed"),
+        ("Next\x85Line", "Next Line"),
+        ("Para\u2029Separator", "Para Separator"),
+        ("Nul\x00Byte", "NulByte"),
+        ("\u3164", ""),
+        ("\u115f\u1160\uffa0\u2800", ""),
+        ("\u3164 \u2800 \u17b4", ""),
+        ("Hangul\u3164Filler", "Hangul Filler"),
+        ("\u2800Braille\u2800", "Braille"),
         ("Line\u2028Separator", "Line Separator"),
         ("\u202eSafari", "Safari"),
         ("\u2066Unclosed", "Unclosed"),
@@ -410,6 +432,23 @@ def test_hostile_names_become_one_bounded_plain_line(name: str | None) -> None:
 )
 def test_sanitize_examples(raw: str | None, expected: str) -> None:
     assert sanitize_display_name(raw) == expected
+
+
+@pytest.mark.parametrize("name", HOSTILE_NAMES)
+def test_sanitizing_twice_changes_nothing(name: str | None) -> None:
+    once = sanitize_display_name(name)
+    assert sanitize_display_name(once) == once
+
+
+@pytest.mark.parametrize(
+    "blank", ["\u3164", "\u115f", "\u1160", "\uffa0", "\u2800", "\u3164 \u2800"]
+)
+def test_a_name_that_draws_blank_is_no_name(blank: str) -> None:
+    assert sanitize_display_name(blank) == ""
+    sensor, _ = make(FakeRuntime(name=blank))
+    sensor.set_settings(ON)
+    found = read_app(sensor)
+    assert found is not None and found.display_name == ""  # generic wording, not a blank
 
 
 def test_settings_repr_hides_the_app_lists() -> None:

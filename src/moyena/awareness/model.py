@@ -58,12 +58,20 @@ class Knowledge(Enum):
 # -- App identity ---------------------------------------------------------------
 
 DISPLAY_NAME_MAX = 32
+RAW_NAME_MAX = 1024  # a raw name is cut to this before any other work
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _SPACES = re.compile(r"\s+")
 # Characters that could change how a bubble line reads or renders: braces would
 # look like a placeholder, angle brackets like markup, and the rest are quote or
 # escape characters. Removed outright rather than escaped.
 _UNSAFE = re.compile(r"[{}<>\\`\"]")
+# Characters that draw nothing but are letters or symbols to Unicode, so a name
+# made of them would look blank: Hangul fillers, the blank Braille pattern,
+# Khmer inherent vowels, the combining grapheme joiner and the Mongolian free
+# variation selectors. They are treated like spaces.
+BLANK_FILLERS = frozenset(
+    "\u115f\u1160\u3164\uffa0\u2800\u17b4\u17b5\u034f\u180b\u180c\u180d\u180f"
+)
 # Combining marks kept in a row after one base character. Real scripts need a
 # few (Vietnamese, Thai, Devanagari); a long run stacks above and below the
 # line and would draw outside the bubble.
@@ -86,27 +94,42 @@ def _limit_combining(text: str) -> str:
     return "".join(out)
 
 
-def sanitize_display_name(name: str | None) -> str:
-    """Make an app's display name safe to show in a bubble.
-
-    NFC-normalised; control and format characters (bidi overrides, zero-width
-    characters) removed; braces, angle brackets, quotes and backslashes
-    removed; at most ``MAX_COMBINING_RUN`` combining marks after a base
-    character (none without one); whitespace collapsed; at most
-    ``DISPLAY_NAME_MAX`` characters, cut at a character boundary with a
-    trailing ellipsis. Returns "" when nothing printable is left, and the
-    caller then uses generic wording.
-    """
-    if not name:
-        return ""
-    text = unicodedata.normalize("NFC", name)
+def _sanitize_once(text: str) -> str:
+    text = unicodedata.normalize("NFC", text)
+    # Line breaks, tabs and other spacing controls (including U+2028 and U+2029)
+    # and blank fillers separate words: they become a space, not nothing.
+    text = "".join(" " if ch.isspace() or ch in BLANK_FILLERS else ch for ch in text)
     text = "".join(ch for ch in text if unicodedata.category(ch) not in {"Cf", "Cc", "Co", "Cs"})
     text = _CONTROL.sub("", text)
     text = _UNSAFE.sub("", text)
     text = _limit_combining(text)
     text = _SPACES.sub(" ", text).strip()
     if len(text) > DISPLAY_NAME_MAX:
-        text = text[: DISPLAY_NAME_MAX - 1].rstrip() + "…"
+        text = text[: DISPLAY_NAME_MAX - 1].rstrip() + "\u2026"
+    return text
+
+
+def sanitize_display_name(name: str | None) -> str:
+    """Make an app's display name safe to show in a bubble.
+
+    Cut to ``RAW_NAME_MAX`` characters first; NFC-normalised; line breaks,
+    tabs, other whitespace and blank fillers (``BLANK_FILLERS``) turned into a
+    space; control and format characters (bidi overrides, zero-width
+    characters) removed; braces, angle brackets, quotes and backslashes
+    removed; at most ``MAX_COMBINING_RUN`` combining marks after a base
+    character (none without one); whitespace collapsed; at most
+    ``DISPLAY_NAME_MAX`` characters, cut at a character boundary with a
+    trailing ellipsis. Returns "" when nothing printable is left, and the
+    caller then uses generic wording. Applying it twice changes nothing.
+    """
+    if not name:
+        return ""
+    text = name[:RAW_NAME_MAX]
+    for _ in range(3):  # one pass is enough for real names; this makes it certain
+        again = _sanitize_once(text)
+        if again == text:
+            break
+        text = again
     return text
 
 
