@@ -176,10 +176,132 @@ def test_curiosity_with_an_unknown_front_app_carries_no_app() -> None:
         ("maybe_curiosity", Knowledge.INFERRED),
     ]
     assert c.facts[0].label == LABELS["front_unknown"]
-    # Time with the front app unknown is in no app's total: it is not counted.
-    unknown = desk(app=None)
-    unknown.use(30 * MIN)
-    assert unknown.seen == []
+
+
+def test_curiosity_when_the_front_app_is_never_known() -> None:
+    # The app sensor reads nothing for the whole session: she is still curious.
+    d = desk(app=None)
+    started = d.t
+    d.use(ACTIVE - 1)
+    assert d.seen == []
+    d.use(1)
+    c = _curiosity(d)
+    assert c.app is None and c.minutes is None
+    assert c.episode == started
+    assert [(f.key, f.knowledge, f.label) for f in c.facts] == [
+        ("front", Knowledge.UNKNOWN, LABELS["front_unknown"]),
+        (
+            "active_today",
+            Knowledge.ESTIMATED,
+            "Active at the computer today: about 4 min (estimated)",
+        ),
+        ("maybe_curiosity", Knowledge.INFERRED, "Maybe a good moment for a chat"),
+    ]
+    # One per window, again and again, like in a known app.
+    d.memory.mark_offered(c)
+    d.use(ACTIVE - 1)
+    assert d.get(Moment.CURIOSITY) is None
+    d.use(1)
+    assert _curiosity(d).episode == c.at
+    # Of the unknown app nothing is kept but the plain seconds.
+    assert d.memory._curiosity_unknown == ACTIVE
+    assert d.memory._apps == {} and d.memory._curiosity_base == {}
+    assert d.memory._stint is None and d.memory._front is None
+
+
+def test_time_in_known_and_unknown_apps_adds_up() -> None:
+    d = desk()
+    d.use(2 * MIN)
+    d.switch(None)  # the second of the change is nobody's: not counted
+    d.use(2 * MIN - 1)
+    assert d.get(Moment.CURIOSITY) is None
+    d.use(1)
+    assert _curiosity(d).app is None
+    d.switch(BROWSER)  # known again: the moment is about the app in front
+    assert _curiosity(d).app == BROWSER
+
+
+def test_only_active_time_counts_while_the_front_app_is_unknown() -> None:
+    d = desk(app=None)
+    d.use(3 * MIN)
+    d.idle(MAX_IDLE - 1)  # the first minute without input still counts, the rest does not
+    assert d.seen == []
+    d.use(1)  # the 240th active second
+    assert d.get(Moment.CURIOSITY) is not None
+
+
+def test_no_unknown_time_is_counted_with_awareness_off() -> None:
+    d = desk(app=None, enabled=False)
+    d.use(30 * MIN)
+    d.idle(30)
+    assert d.seen == [] and d.memory._curiosity_unknown == 0.0
+    on = d.t
+    d.memory.enable(on)  # turned on: the count is from nothing
+    d.use(1)  # the first reading of the new memory: no time has passed in it yet
+    d.use(ACTIVE - 1)
+    assert d.seen == []
+    d.use(1)
+    assert _curiosity(d).episode == on
+
+
+def test_time_in_a_private_app_is_not_counted_as_unknown_time() -> None:
+    d = desk(app=None)
+    d.use(3 * MIN)
+    d.switch(PRIVATE_APP)
+    d.use(30 * MIN)
+    d.idle(20)
+    assert d.now() == [] and d.seen == []
+    assert d.memory._curiosity_unknown == 3 * MIN  # not one second of the private app
+    d.switch(None)  # the second of the change may have been the private app's
+    d.use(MIN - 1)
+    assert d.get(Moment.CURIOSITY) is None  # three counted minutes and 59 s, not thirty-four
+    d.use(1)
+    assert _curiosity(d).app is None
+    # The same for an app on the user's private list: screened on the way in.
+    listed = desk(app=None)
+    listed.memory.set_settings(_private(CANARY.bundle_id), listed.t)
+    listed.use(3 * MIN)
+    listed.switch(CANARY)
+    listed.use(30 * MIN)
+    listed.switch(None)
+    listed.use(MIN - 1)
+    assert listed.seen == []
+    listed.use(1)
+    assert _curiosity(listed).app is None
+    assert "zzcanary" not in _held(listed.memory)
+
+
+@pytest.mark.parametrize("how", ["private", "clear", "disable", "pause", "lock", "midnight"])
+def test_the_unknown_seconds_start_again_with_the_count(how: str) -> None:
+    d = desk(app=None)
+    d.use(3 * MIN)
+    assert d.memory._curiosity_unknown == 3 * MIN
+    if how == "private":
+        # The app made private may have been the one that could not be read.
+        d.memory.set_settings(_private(CANARY.bundle_id), d.t)
+    elif how == "clear":
+        d.memory.clear(d.t)
+        d.use(1)  # the first reading of the emptied memory
+    elif how == "disable":
+        d.memory.disable(d.t)
+        d.use(MIN)  # off: nothing is counted
+        d.memory.enable(d.t)
+        d.use(1)
+    elif how == "pause":
+        d.idle(3 * MIN)
+        d.use(1)
+    elif how == "lock":
+        d.lock(30)
+        d.use(1)
+    else:
+        d.midnight()
+    assert d.memory._curiosity_unknown == 0.0
+    d.seen.clear()
+    d.use(ACTIVE - 1)
+    assert Moment.CURIOSITY not in {c.moment for c in d.seen}
+    d.use(1)
+    assert _curiosity(d).app is None
+    assert "zzcanary" not in _held(d.memory)
 
 
 def test_curiosity_in_an_app_without_a_usable_name() -> None:
@@ -452,14 +574,18 @@ class WatchingRules(CompanionRules):
 
 
 def _companion_session(
-    seed: int, thresholds: MomentThresholds | None, *, curiosity: bool
+    seed: int,
+    thresholds: MomentThresholds | None,
+    *,
+    curiosity: bool,
+    rules_type: type[WatchingRules] = WatchingRules,
 ) -> tuple[Session, WatchingRules]:
     """Three hours of the editor, the browser and chat in turns, with thinking
     pauses, a look at a private app now and then, a locked lunch, a while in
     the notes and a burst of switching, under stand-in rules."""
     rng = random.Random(seed)
     d = Session(WorkingMemory(thresholds, enabled=True))
-    d.rules = rules = WatchingRules(curiosity=curiosity)
+    d.rules = rules = rules_type(curiosity=curiosity)
     d.run_since = d.last_switch = d.t
     d.during_input = []
     d.app, d.since = EDITOR, d.t
@@ -505,6 +631,35 @@ def test_curiosity_on_offer_changes_no_other_moment(seed: int) -> None:
     assert [c for c in with_it.on_offer if c.moment is not Moment.CURIOSITY] == without.on_offer
     assert with_it.shown == without.shown
     assert len({c.moment for c in without.on_offer}) >= 4  # a session with things in it
+
+
+@dataclass
+class FactCheckingRules(WatchingRules):
+    """Rules that also hold every candidate's facts against the whole snapshot."""
+
+    checked: set[Moment] = field(default_factory=set)
+
+    def consider(self, memory: WorkingMemory, now: float) -> None:
+        # ``moments`` runs on every tick and leaves the possibilities out of
+        # the items it builds; the snapshot builds them all. A candidate's
+        # facts must be the snapshot's items all the same.
+        full = {item.key: item for item in memory.snapshot(now).items}
+        conditions = {cond.moment: cond for cond in memory._candidates_raw(now)}
+        for c in memory.moments(now):
+            cond = conditions[c.moment]
+            carried = tuple(full[key] for key in cond.fact_keys if key in full)
+            assert c.facts[:-1] == carried + cond.extra_facts
+            assert c.facts[-1].knowledge is Knowledge.INFERRED
+            assert c.facts[-1] == full[c.facts[-1].key]
+            self.checked.add(c.moment)
+        super().consider(memory, now)
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_a_candidates_facts_are_the_snapshots_items(seed: int) -> None:
+    _, rules = _companion_session(seed, None, curiosity=True, rules_type=FactCheckingRules)
+    assert isinstance(rules, FactCheckingRules)
+    assert Moment.CURIOSITY in rules.checked and len(rules.checked) >= 5
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2, 3])
@@ -573,6 +728,30 @@ def test_the_idle_time_is_none_when_unknown() -> None:
     assert d.kinds_seen == {Moment.SETTLED_IN}  # and no curiosity: nobody is known to be there
     settled = d.get(Moment.SETTLED_IN)
     assert settled is not None and settled.idle_seconds is None
+
+
+BAD_IDLE = [float("nan"), float("inf"), float("-inf"), -5.0]
+
+
+@pytest.mark.parametrize("bad", BAD_IDLE, ids=["nan", "inf", "-inf", "negative"])
+def test_an_idle_time_that_is_no_reading_does_not_raise_with_curiosity_on_offer(
+    bad: float,
+) -> None:
+    # A value that is not a number once raised on the tick, in ``moments``.
+    d = desk()
+    d.use(5 * MIN)
+    window = _curiosity(d).episode
+    d.idle_jitter = bad
+    for _ in range(3):
+        d.tick()
+        found = d.now()  # does not raise
+        assert Moment.CURIOSITY not in {c.moment for c in found}  # unknown is not "around"
+        assert all(c.idle_seconds is None for c in found)
+        assert labels(d.snapshot())["idle"] == (Knowledge.UNKNOWN, LABELS["idle_unknown"])
+    d.idle_jitter = 0.0
+    d.use(1)  # a real reading again: the same window goes on
+    back = _curiosity(d)
+    assert back.episode == window and back.idle_seconds == 0.0
 
 
 # -- Privacy -------------------------------------------------------------------------

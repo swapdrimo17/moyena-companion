@@ -73,12 +73,14 @@ to have happened: it is proposed during ordinary use, once the non-private
 apps have had ``curiosity_active_seconds`` of active time since the count
 last started, while there was input within ``curiosity_max_idle_seconds``
 (longer without input is a pause, which the pause moments own, and nobody may
-be there). The count starts again, with a new episode, whenever the rules
-offer a moment (any ``mark_offered``), when the memory starts or is cleared,
-when the date changes, and when input comes back after a pause or after a
-lock or sleep. So a long session in one app has such a moment again and
-again, one per window, and offering it uses up no other moment. How often it
-becomes a bubble in each mode is the engagement rules' business.
+be there). Active time while the front app is unknown counts too, as plain
+seconds; time in a private app never does. The count starts again, with a
+new episode, whenever the rules offer a moment (any ``mark_offered``), when
+the memory starts or is cleared, when the date changes, and when input comes
+back after a pause or after a lock or sleep. So a long session in one app
+has such a moment again and again, one per window, and offering it uses up no
+other moment. How often it becomes a bubble in each mode is the engagement
+rules' business.
 
 An app is said to be "not seen in front earlier today" only when this memory
 covers the whole day: it was running before the day began and was not
@@ -88,6 +90,7 @@ cleared, disabled or suspended since. Otherwise nothing is said about it.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
@@ -340,6 +343,17 @@ def _cond(
     )
 
 
+def _idle_reading(idle: float | None) -> float | None:
+    """The idle time as a reading: not a number, endless or below zero is unknown.
+
+    Such a value says nothing about the last input, and it must not reach the
+    arithmetic or the labels (a NaN once raised there, on the UI tick).
+    """
+    if idle is None or not math.isfinite(idle) or idle < 0.0:
+        return None
+    return idle
+
+
 def _input_items(idle: float | None, locked: bool | None, camera: bool | None) -> list[ContextItem]:
     obs, unk = Knowledge.OBSERVED, Knowledge.UNKNOWN
     if idle is None:
@@ -432,6 +446,9 @@ class WorkingMemory:
         # (its episode). See ``_restart_curiosity`` for what starts it again.
         self._curiosity_base: dict[str, float] = {}
         self._curiosity_since = at
+        # Active seconds in that window while the front app was unknown: a
+        # plain figure, with nothing about the app that could not be read.
+        self._curiosity_unknown = 0.0
         # Offered episodes, each with the app it was about (``None`` if none).
         self._spent: dict[tuple[str, float], str | None] = {}
         self._spends: dict[tuple[str, float], tuple[frozenset[tuple[str, float]], str | None]] = {}
@@ -498,6 +515,9 @@ class WorkingMemory:
         self._stretch_base = {k: v for k, v in self._stretch_base.items() if k not in keys}
         self._offered_base = {k: v for k, v in self._offered_base.items() if k not in keys}
         self._curiosity_base = {k: v for k, v in self._curiosity_base.items() if k not in keys}
+        # An app made private may have been the one in front while the front
+        # app could not be read: none of that time is kept.
+        self._curiosity_unknown = 0.0
         if self._prev_key in keys:
             self._prev_key = None
         if self._left is not None and _app_key(self._left.app) in keys:
@@ -563,7 +583,7 @@ class WorkingMemory:
         if self._curiosity_since is None:
             self._curiosity_since = at
         dt = None if self._last_at is None else at - self._last_at
-        idle = activity.idle_seconds
+        idle = _idle_reading(activity.idle_seconds)
         locked = activity.locked
         unseen = dt is not None and dt > MAX_TICK_GAP
         if unseen:
@@ -579,6 +599,26 @@ class WorkingMemory:
         if locked is True and self._locked is not True:
             self._interrupt("screen locked")
 
+        active = (
+            not unseen
+            and dt is not None
+            and locked is not True
+            and idle is not None
+            and idle < ACTIVE_IDLE_SECONDS
+        )
+        if (
+            active
+            and dt is not None
+            and self._enabled
+            and self._front is None
+            and self._screen(activity.current) is None
+        ):
+            # The front app was unknown at both ends of this second, so the
+            # second is in no app's total and in no private app. It is counted
+            # for the curiosity moment as plain seconds, before anything below
+            # may start that count again.
+            self._curiosity_unknown += dt
+
         self._roll_day(at, today)
         if self._enabled:
             self._take_app(at, activity)
@@ -590,13 +630,7 @@ class WorkingMemory:
         self._take_input(at, idle, locked)
         if locked is True:
             self._gap_interrupted = True
-        if (
-            not unseen
-            and dt is not None
-            and locked is not True
-            and idle is not None
-            and idle < ACTIVE_IDLE_SECONDS
-        ):
+        if active and dt is not None:
             self._day_active += dt
         self._take_switching(at)
 
@@ -1070,8 +1104,10 @@ class WorkingMemory:
     def _restart_curiosity(self, at: float) -> None:
         """Start the curiosity count again at ``at``: a new window, a new episode.
 
-        The count is the estimated active time (the tracker's: time with input
-        in the last minute) in non-private apps since the latest of:
+        The count is the estimated active time (time with input in the last
+        minute) since the latest of the events below: the tracker's figure for
+        each known, non-private app, and this memory's own seconds while the
+        front app was unknown (``update``). The events:
 
         * the last moment the rules offered, of any kind (``mark_offered``):
           she has just had something to say;
@@ -1085,24 +1121,28 @@ class WorkingMemory:
           on a lock or sleep (``_interrupt``) would never come back.
 
         Time in a private app is in no total, so it is never counted here; an
-        app made private later is taken out of the base with everything else
-        (``_scrub``). An older window can never come back, so its offered and
-        pending episodes are forgotten rather than kept.
+        app made private later is taken out of the base with everything else,
+        and the seconds with the front app unknown go with it (``_scrub``).
+        Of an unknown app nothing but those seconds is kept. An older window
+        can never come back, so its offered and pending episodes are forgotten
+        rather than kept.
         """
         self._curiosity_base = self._totals()
         self._curiosity_since = at
+        self._curiosity_unknown = 0.0
         own = Moment.CURIOSITY.value
         self._spent = {k: a for k, a in self._spent.items() if k[0] != own}
         self._spends = {k: v for k, v in self._spends.items() if k[0] != own}
 
     def _active_since_curiosity(self) -> float:
-        """Estimated active time in non-private apps since the count last started."""
+        """Estimated active time since the count last started, never in a private app."""
         base = self._curiosity_base
         # A finished stint takes the tracker's figure, which may be lower than
         # what was seen while it ran: an app never counts below zero.
-        return sum(
+        known = sum(
             max(active - base.get(bundle, 0.0), 0.0) for bundle, active in self._totals().items()
         )
+        return known + self._curiosity_unknown
 
     def _curiosity(self) -> _Condition | None:
         """A good moment for a chat during ordinary use: nothing needs to have happened.
@@ -1140,7 +1180,7 @@ class WorkingMemory:
         ]
         if not conditions:
             return []
-        items = {item.key: item for item in self._items(now)}
+        items = {item.key: item for item in self._items(now, facts_only=True)}
         breakpoint_now = self._at_breakpoint(now)
         out: list[MomentCandidate] = []
         for cond in conditions:
@@ -1199,7 +1239,14 @@ class WorkingMemory:
         """What Moyena knows at ``now``, each item labelled with how she knows it."""
         return ContextSnapshot(now, self._enabled, tuple(self._items(now)))
 
-    def _items(self, now: float) -> list[ContextItem]:
+    def _items(self, now: float, *, facts_only: bool = False) -> list[ContextItem]:
+        """The items of a snapshot at ``now``.
+
+        ``facts_only`` is for ``moments``, which runs on every tick: the same
+        items without the possibilities. No moment carries those as a fact
+        (each candidate adds its own), and they would mean working out every
+        condition a second time.
+        """
         fresh = self._fresh(now)
         on = "awareness_on" if self._enabled else "awareness_off"
         items = [_item("awareness", Knowledge.OBSERVED, on)]
@@ -1228,15 +1275,16 @@ class WorkingMemory:
                     name=_display(left.app) or "the previous app",
                 )
             )
-        # Possibilities, only while their conditions hold.
-        if idle is not None and idle >= self.thresholds.pause_min_seconds and locked is False:
-            items.append(_item("maybe_quiet", Knowledge.INFERRED, "maybe_quiet"))
-        seen: set[str] = set()
-        for cond in self._candidates_raw(now):
-            key = _INFERRED_KEY[cond.moment]
-            if key not in seen:
-                seen.add(key)
-                items.append(_item(key, Knowledge.INFERRED, key))
+        if not facts_only:
+            # Possibilities, only while their conditions hold.
+            if idle is not None and idle >= self.thresholds.pause_min_seconds and locked is False:
+                items.append(_item("maybe_quiet", Knowledge.INFERRED, "maybe_quiet"))
+            seen: set[str] = set()
+            for cond in self._candidates_raw(now):
+                key = _INFERRED_KEY[cond.moment]
+                if key not in seen:
+                    seen.add(key)
+                    items.append(_item(key, Knowledge.INFERRED, key))
         # What cannot be told from the permitted signals.
         if idle is not None and idle >= BREAK_IDLE_SECONDS:
             items.append(_item("why_pause", Knowledge.UNKNOWN, "why_pause"))
