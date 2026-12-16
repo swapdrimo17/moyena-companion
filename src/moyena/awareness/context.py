@@ -37,8 +37,10 @@ Rules it keeps:
   is scrubbed from every record in the same call, before any later update:
   the current stint, today's totals, the app just left or returned to, and
   the offered episodes that belong to it.
-* With App Awareness off, no app identity is kept, even if one is passed in.
-  ``disable`` and ``clear`` drop everything at once.
+* With App Awareness off, no app identity is kept, even if one is passed in,
+  and no moment is proposed at all: Moyena behaves as she did before desktop
+  awareness for anyone who never turns it on. ``disable`` and ``clear`` drop
+  everything at once.
 * Apps are told apart by bundle id, ignoring case, like the tracker does.
 * App identities are never logged; log lines name reasons only. ``repr``
   hides everything about apps.
@@ -820,8 +822,8 @@ class WorkingMemory:
 
     def _candidates_raw(self, now: float) -> list[_Condition]:
         """Moments whose conditions hold at ``now``, offered or not."""
-        if not self._fresh(now) or self._locked is True:
-            return []
+        if not self._enabled or not self._fresh(now) or self._locked is True:
+            return []  # with App Awareness off, no moment at all
         if self._front is not None and self._front.is_private:
             return []  # nothing while a private app is in front
         found = [
@@ -829,15 +831,12 @@ class WorkingMemory:
             self._back_from_pause(now),
             self._first_activity(now),
             self._long_day(),
+            self._long_stretch(now),
+            self._frequent_switching(now),
+            self._return_to_app(now),
+            self._settled_in(),
+            self._short_pause(),
         ]
-        if self._enabled:
-            found += [
-                self._long_stretch(now),
-                self._frequent_switching(now),
-                self._return_to_app(now),
-                self._settled_in(),
-                self._short_pause(),
-            ]
         return [c for c in found if c is not None]
 
     def _named_stint(self) -> _Stint | None:

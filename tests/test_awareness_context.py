@@ -1059,6 +1059,20 @@ def test_context_item_repr_hides_the_label() -> None:
             assert "zzcanary" not in text.casefold()
 
 
+def test_with_awareness_off_no_moment_is_proposed_at_all() -> None:
+    # Moyena behaves as before desktop awareness for anyone who never turns it on.
+    d = desk(MomentThresholds(long_day_seconds=3600), enabled=False)
+    d.use(61 * MIN)  # a long day
+    d.idle(6 * MIN)
+    d.use(MIN)  # back from a pause
+    d.sleep(9 * 3600, next_day=True)
+    d.use(MIN)  # the first activity of the day
+    d.idle(4 * MIN)
+    assert d.seen == []
+    inferred = {i.key for i in d.snapshot().items if i.knowledge is Knowledge.INFERRED}
+    assert inferred <= {"maybe_quiet"}
+
+
 # -- Clear, disable, day rollover ----------------------------------------------------
 
 
@@ -1122,12 +1136,11 @@ def test_disable_forgets_and_keeps_no_app_identity() -> None:
         Moment.SETTLED_IN,
     }
     assert not (app_moments & {c.moment for c in d.seen if c.at > d.t - 41 * MIN})
-    # Moments about the computer, not apps, carry no app.
+    # Nor any moment about the computer: with awareness off, nothing at all.
     d.use(MIN)
     d.idle(6 * MIN)
     d.use(1)
-    back = d.get(Moment.BACK_FROM_PAUSE)
-    assert back is not None and back.app is None
+    assert d.now() == []
     d.memory.enable(d.t)
     assert d.memory.enabled
     d.use(1)
