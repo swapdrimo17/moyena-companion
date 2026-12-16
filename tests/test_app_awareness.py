@@ -758,6 +758,8 @@ def test_the_switch_timing_log_has_numbers_only(
     assert lines[0].startswith("App switch reads: 5, first ")
     for part in ("median", "max", "ms", "whole handler with arrival jump"):
         assert part in lines[0]
+    held = [r.getMessage() for r in caplog.records if "Held back: " in r.getMessage()]
+    assert len(held) <= 1  # at most once, at quit
     assert CANARY_ID not in caplog.text and CANARY_NAME not in caplog.text
 
 

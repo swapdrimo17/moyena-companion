@@ -145,6 +145,27 @@ def test_the_switch_summary_keeps_the_arrival_jump_apart() -> None:
     )
 
 
+def test_the_held_back_summary_counts_reasons_without_numbers_or_apps() -> None:
+    sc, clock = build([])
+    assert sc.held_back_summary() is None  # App Awareness never ran
+    sc.tick()
+    assert sc.held_back_summary() is None  # off: nothing is counted
+    sc.set_awareness(AwarenessSettings(enabled=True))
+    for _ in range(5):
+        clock.advance(1.0)
+        sc.tick()
+    summary = sc.held_back_summary()
+    assert summary is not None
+    assert summary.startswith("Ticks with App Awareness on: 5. Held back: ")
+    assert "Moments on offer: " in summary
+    sc._note_held(("greet: cooldown 41 s", "greet: cooldown 40 s", "x: request #7 waiting"))
+    summary = sc.held_back_summary()
+    assert summary is not None
+    assert summary.startswith("Ticks with App Awareness on: 6. Held back: ")
+    assert "greet: cooldown N s 2" in summary and "x: request N waiting 1" in summary
+    assert "org.example.editor" not in summary and "Editor" not in summary
+
+
 def test_a_moment_the_policy_has_no_topic_for_is_held_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

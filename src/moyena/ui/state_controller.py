@@ -39,9 +39,10 @@ No app name or bundle id is ever logged here.
 from __future__ import annotations
 
 import logging
+import re
 import statistics
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date
@@ -75,6 +76,14 @@ Clock = Callable[[], float]
 
 APP_POLL_SECONDS = 30.0  # a reconciliation read of the front app while awareness is on
 SWITCH_TIMES_KEPT = 4096  # switch-handler timings kept for the summary at quit
+HELD_REASONS_KEPT = 64  # distinct held-back reasons counted for the summary at quit
+_NUMBER = re.compile(r"#?\d+(?:\.\d+)?")
+
+
+def _reason_kind(reason: str) -> str:
+    """A held-back reason without its numbers ("cooldown 41 s" and
+    "cooldown 40 s" are one kind), so a session has a handful of kinds."""
+    return _NUMBER.sub("N", reason)
 
 
 class StateController(QObject):
@@ -123,6 +132,9 @@ class StateController(QObject):
         self._handler_ms: deque[float] = deque(maxlen=SWITCH_TIMES_KEPT)
         self._handler_first_ms: float | None = None
         self._handler_max_ms = 0.0
+        self._held_ticks: Counter[str] = Counter()  # reason kind: ticks held back
+        self._moment_ticks: Counter[str] = Counter()  # moment: ticks it was proposed
+        self._aware_ticks = 0
         self.engine = HumanStateEngine(
             policy=BehaviourPolicy(
                 policy_config, feedback=feedback, mark_offered=self.memory.mark_offered
@@ -326,6 +338,30 @@ class StateController(QObject):
             )
         return summary
 
+    def _note_held(self, suppressed: tuple[str, ...]) -> None:
+        """Count this tick's held-back reasons, while App Awareness is on."""
+        if not self._applied.enabled:
+            return
+        self._aware_ticks += 1
+        for reason in suppressed:
+            kind = _reason_kind(reason)
+            if kind in self._held_ticks or len(self._held_ticks) < HELD_REASONS_KEPT:
+                self._held_ticks[kind] += 1
+
+    def held_back_summary(self) -> str | None:
+        """Why nothing was started, for the log at quit: for how many ticks
+        each reason held a bubble back and each moment was on offer, while
+        App Awareness was on. Reasons and counts only: never an app. None
+        when App Awareness never ran."""
+        if self._aware_ticks == 0:
+            return None
+        held = "; ".join(f"{k} {n}" for k, n in self._held_ticks.most_common()) or "nothing"
+        moments = "; ".join(f"{k} {n}" for k, n in self._moment_ticks.most_common()) or "none"
+        return (
+            f"Ticks with App Awareness on: {self._aware_ticks}. "
+            f"Held back: {held}. Moments on offer: {moments}"
+        )
+
     def _camera_face(self) -> bool | None:
         try:
             value = self._camera_present()
@@ -352,6 +388,8 @@ class StateController(QObject):
         # for its dialogue rather than stopping the tick.
         moments = [m for m in memory.moments(now) if m.moment in MOMENT_TOPIC]
         self.engine.policy.set_context(now, moments, memory.front_app(now))
+        if self._applied.enabled:
+            self._moment_ticks.update(m.moment.value for m in moments)
 
     # -- events --------------------------------------------------------------
 
@@ -400,6 +438,7 @@ class StateController(QObject):
         out = self.engine.tick(now)
         t3 = pc()
         self.last = out
+        self._note_held(out.decision.suppressed)
         for t in out.transitions:  # categorical: never a measurement
             log.info("State %s", t)
         self.tick_seconds = [*self.tick_seconds[-59:], t3 - started]
