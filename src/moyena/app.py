@@ -724,15 +724,20 @@ class MoyenaApp:
     def _on_switched(self) -> None:
         """The user switched app or desktop: with App Awareness on, the front
         app is read (``StateController.on_app_switched``); the character
-        arrives with them. The handler's time on the UI thread is measured
-        while App Awareness is on and summarised in the log at quit."""
+        arrives with them. While App Awareness is on, the awareness work and
+        the whole handler are timed apart on the UI thread and summarised in
+        the log at quit: the arrival jump predates App Awareness, so it is
+        not charged to its per-switch budget."""
         started = time.perf_counter()
         read = self.state.on_app_switched()
+        read_ms = (time.perf_counter() - started) * 1000.0
         try:
             self._arrive_after_switch()
         finally:
             if read:
-                self.state.note_switch_time((time.perf_counter() - started) * 1000.0)
+                self.state.note_switch_time(
+                    read_ms, handler_ms=(time.perf_counter() - started) * 1000.0
+                )
 
     def _arrive_after_switch(self) -> None:
         now = time.monotonic()

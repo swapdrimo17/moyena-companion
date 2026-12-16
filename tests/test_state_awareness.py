@@ -135,6 +135,16 @@ def test_switch_reads_only_while_on() -> None:
     )
 
 
+def test_the_switch_summary_keeps_the_arrival_jump_apart() -> None:
+    sc, _clock = build([])
+    sc.note_switch_time(0.5, handler_ms=8.0)
+    sc.note_switch_time(0.25, handler_ms=2.0)
+    assert sc.switch_timing_summary() == (
+        "App switch reads: 2, first 0.50 ms, median 0.38 ms, max 0.50 ms; "
+        "whole handler with arrival jump: first 8.00 ms, median 5.00 ms, max 8.00 ms"
+    )
+
+
 def test_a_moment_the_policy_has_no_topic_for_is_held_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

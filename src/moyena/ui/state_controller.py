@@ -120,6 +120,9 @@ class StateController(QObject):
         self._switch_first_ms: float | None = None
         self._switch_count = 0
         self._switch_max_ms = 0.0
+        self._handler_ms: deque[float] = deque(maxlen=SWITCH_TIMES_KEPT)
+        self._handler_first_ms: float | None = None
+        self._handler_max_ms = 0.0
         self.engine = HumanStateEngine(
             policy=BehaviourPolicy(
                 policy_config, feedback=feedback, mark_offered=self.memory.mark_offered
@@ -287,24 +290,41 @@ class StateController(QObject):
             self.tracker.observe(obs)
         return True
 
-    def note_switch_time(self, ms: float) -> None:
-        """The switch handler's time on the UI thread, for the summary at quit."""
+    def note_switch_time(self, ms: float, handler_ms: float | None = None) -> None:
+        """Time on the UI thread for one switch, for the summary at quit:
+        ``ms`` covers the awareness work alone (front-app read, tracker,
+        memory), which is what the per-switch budget is about; ``handler_ms``
+        is the whole switch handler, including the arrival jump that every
+        switch already played before App Awareness existed."""
         if self._switch_first_ms is None:
             self._switch_first_ms = ms
         self._switch_count += 1
         self._switch_max_ms = max(self._switch_max_ms, ms)
         self._switch_ms.append(ms)
+        if handler_ms is not None:
+            if self._handler_first_ms is None:
+                self._handler_first_ms = handler_ms
+            self._handler_max_ms = max(self._handler_max_ms, handler_ms)
+            self._handler_ms.append(handler_ms)
 
     def switch_timing_summary(self) -> str | None:
-        """Count, first, median and maximum time (ms) of the switch handler
-        on the UI thread; numbers only. None before the first switch."""
+        """Count, first, median and maximum time (ms) of the awareness work
+        per switch, then the same for the whole handler when it was timed;
+        numbers only. None before the first switch."""
         if self._switch_first_ms is None:
             return None
-        return (
+        summary = (
             f"App switch reads: {self._switch_count}, first {self._switch_first_ms:.2f} ms, "
             f"median {statistics.median(self._switch_ms):.2f} ms, "
             f"max {self._switch_max_ms:.2f} ms"
         )
+        if self._handler_first_ms is not None:
+            summary += (
+                f"; whole handler with arrival jump: first {self._handler_first_ms:.2f} ms, "
+                f"median {statistics.median(self._handler_ms):.2f} ms, "
+                f"max {self._handler_max_ms:.2f} ms"
+            )
+        return summary
 
     def _camera_face(self) -> bool | None:
         try:
