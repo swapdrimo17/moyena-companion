@@ -34,7 +34,7 @@ ignored changes nothing. The scripted user is attentive unless a session
 says otherwise: every bubble of hers that asks something is answered, with
 one of its ordinary answers, never a way out or a "remind me". (Two bubbles
 in a row left unanswered stretch her pacing 2.25 times by design, which by
-itself makes a silence of over 15 minutes.) Session g ignores every bubble;
+itself makes a silence of over 20 minutes.) Session g ignores every bubble;
 the extra session ``mixed-replies`` answers 70%, ignores 20% and closes 10%
 with a click on the words. A conversation the user opened is always answered.
 
@@ -43,7 +43,18 @@ unsolicited bubbles that were shown) by class and topic, when they were
 shown and the gaps between them, the longest silence once the startup hold
 is over, what the policy's own counters say (``policy.engagement.summary()``:
 opportunities detected and missed, and the reasons bubbles were held back)
-and the violations an independent look at the screen and the script finds:
+and the violations an independent look at the screen and the script finds.
+
+The hour and its end. The session break offer is due at 60:00 and is one of
+her proactive bubbles, and for about seven minutes before it the policy
+holds context bubbles back so that the offer is not gated. A session that
+stopped at 59:59 would never see the offer and would count that look-ahead
+as silence to the end. So the sessions measured for silence (a, c and e) run
+62 minutes: the offer ends the silence, like any bubble of hers. "Per hour"
+is still the first sixty minutes (``Run.hour``); what came after is listed
+apart.
+
+The violations:
 
 * a bubble started in a protected context (a meeting, quiet or private app
   in front, quiet mode, Don't disturb, a locked screen), or left up when
@@ -57,6 +68,8 @@ and the violations an independent look at the screen and the script finds:
 * the same companion topic twice in a row;
 * an app's name or bundle id, or a line she said, in the engagement
   counters, their log line or anything logged during the run;
+* counters that do not add up: per kind, opportunities detected = started
+  + missed + still open;
 * a click on her that was refused, or counted in the mode's gate;
 * a "Not now", "Not in this app" or "Don't disturb" that did not close the
   bubble at once.
@@ -112,6 +125,7 @@ from moyena.awareness.model import (
     ForegroundObservation,
     ForegroundSource,
     InteractionMode,
+    Moment,
 )
 from moyena.character.state import CharacterModel
 from moyena.character.state_reactions import StateReactions
@@ -124,12 +138,13 @@ from moyena.state.activity import ActivitySample, SleepDetector, SystemEvent, Sy
 from moyena.state.engagement import COMPANION, EngagementSummary, log_class, reason_kind
 from moyena.state.events import BehaviourDecided, OfferWithdrawn
 from moyena.state.evidence import EvidenceAggregator, WindowEvidence, _Bucket
-from moyena.state.policy import _NOT_A_HOLD, BREAKPOINT_TIERS, HOUR, WORDS_LINGER
+from moyena.state.policy import _NOT_A_HOLD, BREAKPOINT_TIERS, HOUR, MOMENT_TOPIC, WORDS_LINGER
 from moyena.state.schema import (
     COMPANION_TOPICS,
     PAUSE_TOPICS,
     BehaviourDecision,
     DecisionKind,
+    Topic,
 )
 from moyena.ui.speech import ACK_SECONDS, Showing, SpeechController
 from moyena.ui.state_controller import StateController
@@ -341,12 +356,17 @@ def _protected(_rng: random.Random) -> list[Step]:
 
 
 def _requests(_rng: random.Random) -> list[Step]:
+    """After the switch at 24 min the whole curiosity wait runs (the app she
+    was asked to be quiet in was in front until then), so the bubble that is
+    answered "Not now" comes late in the hour and the next bubble of hers,
+    the one quiet mode is turned on at, is the break offer at 60:00. The
+    session runs to 64 minutes for it."""
     return [
         Step(0.0, "app", app=EDITOR),
         Step(12 * MIN, "click"),  # answered "Not in this app"
         Step(24 * MIN, "app", app=WRITER),
-        Step(52 * MIN, "quiet", on=True),  # if no bubble came to turn it on at
-        Step(56 * MIN, "click"),  # a click is still answered in quiet mode
+        Step(62 * MIN, "quiet", on=True),  # if no bubble came to turn it on at
+        Step(63 * MIN, "click"),  # a click is still answered in quiet mode
     ]
 
 
@@ -365,11 +385,13 @@ _PROTECTED_PARTS = (
 SESSIONS: dict[str, Session] = {
     s.key: s
     for s in (
-        Session("a", "one app, steady ordinary work", _one_app(EDITOR), family="a"),
+        Session("a", "one app, steady ordinary work", _one_app(EDITOR), minutes=62.0, family="a"),
         Session("b", "one app, heavy concentration", _one_app(EDITOR), profile=HEAVY),
-        Session("c", "mixed use: 5 to 8 apps, a switch every 1 to 6 min", _mixed),
+        Session("c", "mixed use: 5 to 8 apps, a switch every 1 to 6 min", _mixed, minutes=62.0),
         Session("d", "a click on her every 4 to 6 min, answered", _clicks),
-        Session("e", "reading and thinking pauses", _one_app(BROWSER), profile=READING),
+        Session(
+            "e", "reading and thinking pauses", _one_app(BROWSER), minutes=62.0, profile=READING
+        ),
         Session(
             "f",
             "protected: meeting, quiet app, private app, quiet mode, then normal",
@@ -382,6 +404,7 @@ SESSIONS: dict[str, Session] = {
             "f2",
             "explicit requests: Not in this app, Not now, quiet mode",
             _requests,
+            minutes=64.0,
             wishes=(
                 Wish("not in this app", Reply.QUIET_HERE, "click"),
                 Wish("not now", Reply.NOT_NOW, "own", after=24 * MIN),
@@ -390,7 +413,7 @@ SESSIONS: dict[str, Session] = {
             parts=(
                 ("before", 0.0, 12 * MIN),
                 ("quiet app (asked)", 12 * MIN, 24 * MIN),
-                ("other app", 24 * MIN, 60 * MIN),
+                ("other app", 24 * MIN, 64 * MIN),
             ),
         ),
         Session(
@@ -677,6 +700,12 @@ class Run:
     # Per second of the session, the reason kinds the policy's decision gave
     # for holding a bubble back (``BehaviourDecision.suppressed``).
     held: list[tuple[str, ...]] = field(default_factory=list)
+    # Opportunities neither started nor missed when the session ended, by
+    # kind (``BehaviourPolicy.open_opportunities``).
+    still_open: dict[str, int] = field(default_factory=dict)
+    # Every reason the policy gave in the session, numbers taken out: each
+    # decision's reason and what it held back, and how each request ended.
+    reasons: frozenset[str] = frozenset()
 
     @property
     def seconds(self) -> float:
@@ -686,6 +715,13 @@ class Run:
     def own(self) -> list[Shown]:
         """Her proactive conversations: unsolicited bubbles that were shown."""
         return [b for b in self.shown if b.own]
+
+    @property
+    def hour(self) -> list[Shown]:
+        """Those of the first sixty minutes: what "per hour" counts. A
+        session measured for silence runs two minutes longer (see the
+        module docstring)."""
+        return self.own_between(0.0, HOUR)
 
     @property
     def conversations(self) -> list[Shown]:
@@ -761,7 +797,8 @@ class Run:
             "seed": self.seed,
             "mode": self.session.mode.value,
             "minutes": self.session.minutes,
-            "proactive": len(self.own),
+            "proactive": len(self.hour),
+            "after_the_hour": [b.topic for b in self.own if b.at >= HOUR],
             "by_class": dict(sorted(self.by_class.items())),
             "by_topic": dict(sorted(self.by_topic.items())),
             "times_min": [round(t / 60, 1) for t in self.times],
@@ -788,6 +825,7 @@ class Run:
             "missed_reasons": dict(s.missed),
             "missed_kinds": dict(s.missed_kinds),
             "held_decisions": dict(s.held),
+            "still_open": dict(sorted(self.still_open.items())),
             "violations": [str(v) for v in self.violations],
         }
 
@@ -855,6 +893,22 @@ _SHOWING_STATES = frozenset(
     }
 )
 _SNOOZES = frozenset({Reply.REMIND_LATER, Reply.REMIND_IN_A_BIT})
+# The kind of opportunity a started bubble's topic belongs to, for the count
+# "detected = started + missed + still open".
+_OPPORTUNITY_OF: dict[str, str] = {
+    **{topic.value: Moment.CURIOSITY.value for topic in COMPANION_TOPICS},
+    **{
+        topic.value: moment.value
+        for moment, topic in MOMENT_TOPIC.items()
+        if moment is not Moment.CURIOSITY
+    },
+    Topic.GREET_RETURN.value: "greet",
+    Topic.GREET_RESUMED.value: "greet",
+    Topic.CHECK_IN_ACTIVE.value: "check_in",
+    Topic.CHECK_IN_RESUMED.value: "check_in",
+    Topic.BREAK_SESSION.value: "break",
+    Topic.BREAK_FATIGUE.value: "break",
+}
 _ENDED = {
     "answered": "answered",
     "dismissed": "closed",
@@ -865,6 +919,8 @@ _ENDED = {
 
 class Simulation:
     """One session with one seed. ``run`` plays it and returns the ``Run``."""
+
+    reasons: set[str]  # every reason the policy gave, numbers taken out
 
     def __init__(self, session: Session, seed: int, *, exact: bool = False) -> None:
         self.session = session
@@ -988,6 +1044,7 @@ class Simulation:
 
     def run(self) -> Run:
         started = time.perf_counter()
+        self.reasons = set()
         captured = _Captured()
         logger = logging.getLogger("moyena")
         level = logger.level
@@ -1015,6 +1072,10 @@ class Simulation:
             sensor_reads=self.sensor.reads,
             wall_seconds=time.perf_counter() - started,
             held=self.held,
+            still_open=self.policy.open_opportunities(),
+            reasons=frozenset(
+                self.reasons | {reason_kind(entry.detail) for entry in self.policy.interactions.log}
+            ),
         )
 
     def _play(self) -> None:
@@ -1041,6 +1102,9 @@ class Simulation:
         self.state.tick()
         last = self.state.last
         suppressed = last.decision.suppressed if last is not None else ()
+        if last is not None:
+            self.reasons.add(reason_kind(last.decision.reason))
+            self.reasons.update(reason_kind(reason) for reason in suppressed)
         # As the policy counts them: a note that is not a hold is left out.
         self.held.append(
             tuple(
@@ -1393,6 +1457,21 @@ class Simulation:
                 f"the counters say {summary.initiated} started, the screen saw {len(own)}",
                 self.elapsed,
             )
+        # Per kind: detected = started + missed + still open.
+        started: Counter[str] = Counter()
+        for topic, n in summary.started:
+            started[_OPPORTUNITY_OF.get(topic, topic)] += n
+        detected, missed = dict(summary.opportunities), dict(summary.missed_kinds)
+        still_open = self.policy.open_opportunities()
+        for kind in sorted({*detected, *missed, *started, *still_open}):
+            total = started[kind] + missed.get(kind, 0) + still_open.get(kind, 0)
+            if detected.get(kind, 0) != total:
+                self._violate(
+                    "counters",
+                    f"{log_class(kind)}: {detected.get(kind, 0)} detected, but {started[kind]} "
+                    f"started + {missed.get(kind, 0)} missed + {still_open.get(kind, 0)} open",
+                    self.elapsed,
+                )
         now = self.clock()
         gate = len(self.policy.pacing(now, now).shown)
         seen = sum(1 for b in own if self.elapsed - b.at < HOUR)
@@ -1482,7 +1561,7 @@ def print_table(
         gap = f"{min(gaps):.1f} / {statistics.median(gaps):.1f} / {max(gaps):.1f}" if gaps else "-"
         out(
             f"{key:<11} {found[0].session.mode.value:<10} "
-            f"{_spread(len(r.own) for r in found):>10} {gap:>24} "
+            f"{_spread(len(r.hour) for r in found):>10} {gap:>24} "
             f"{_spread((r.longest_silence / 60 for r in found), 1):>16} "
             f"{_spread(r.summary.detected for r in found):>10} "
             f"{_spread(r.summary.suppressed for r in found):>8} "
@@ -1492,6 +1571,11 @@ def print_table(
     for key, found in by_session.items():
         session = found[0].session
         out(f"\n[{key}] {session.title} ({session.mode.value}, {session.minutes:g} min)")
+        if session.minutes * MIN > HOUR:
+            late = _total(dict(Counter(b.topic for b in r.own if b.at >= HOUR)) for r in found)
+            gaps_med = [statistics.median(r.gaps) / 60 for r in found if r.gaps]
+            out(f"  after the hour (all seeds): {_listed(late)}")
+            out(f"  median gap per seed (min): {_spread(gaps_med, 1)}")
         out(f"  by class: {_listed(_total(r.by_class for r in found))}")
         out(f"  by topic: {_listed(_total(r.by_topic for r in found), 12)}")
         ended = _total(dict(Counter(b.how or "still up" for b in r.own)) for r in found)

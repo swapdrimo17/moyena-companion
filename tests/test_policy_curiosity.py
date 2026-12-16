@@ -13,6 +13,8 @@ every tick, in a new episode each time a moment was shown.
 
 from __future__ import annotations
 
+import random
+from collections import Counter
 from collections.abc import Iterable
 from itertools import pairwise
 
@@ -25,6 +27,7 @@ from moyena.awareness.model import (
     AppIdentity,
     AwarenessSettings,
     InteractionMode,
+    ModeLimits,
     Moment,
     MomentCandidate,
 )
@@ -39,6 +42,7 @@ from moyena.state.policy import (
     CURIOSITY_ENGAGED_FACTOR,
     CURIOSITY_IGNORED_FACTOR,
     CURIOSITY_MAX_FACTOR,
+    MOMENT_TOPIC,
     NUDGE_AFTER_SESSION,
     WORDS_LINGER,
     BehaviourPolicy,
@@ -269,12 +273,20 @@ def test_the_curiosity_moment_waits_its_time_after_her_last_bubble(
     desk = Desk(pol)
     d = desk.tick(MODE_LIMITS[mode].min_gap_seconds + 1.0)  # the gate is open by now
     assert not d.proactive
-    assert any(x.startswith("context: curiosity paced") for x in d.suppressed), d.suppressed
+    assert any(x.startswith("context: companion paced") for x in d.suppressed), d.suppressed
     assert desk.run(4.0, after + 2.0) == [after]
 
 
-def test_the_shipped_times_are_seven_and_twenty_minutes_and_never_in_quiet() -> None:
-    assert CURIOSITY_AFTER == {Q: None, B: 1200.0, C: 420.0}
+def test_the_shipped_times_are_ten_and_twenty_minutes_and_never_in_quiet() -> None:
+    assert CURIOSITY_AFTER == {Q: None, B: 1200.0, C: 600.0}
+
+
+@pytest.mark.parametrize("mode", [B, C])
+def test_the_shipped_time_is_a_pace_the_hourly_cap_can_keep_up(mode: InteractionMode) -> None:
+    """At seven minutes Companion had said all six of an hour by minute 36
+    to 45 and was then silent for 15 to 24 minutes."""
+    after, lim = CURIOSITY_AFTER[mode], MODE_LIMITS[mode]
+    assert after is not None and after >= HOUR / lim.max_per_hour
 
 
 def test_quiet_mode_has_no_curiosity_moment() -> None:
@@ -283,7 +295,7 @@ def test_quiet_mode_has_no_curiosity_moment() -> None:
     assert desk.run(0.0, 2 * HOUR, step=5.0) == []
     assert pol.curiosity_wait(2 * HOUR) is None
     d = desk.tick(2 * HOUR)
-    assert "context: no curiosity in this mode" in d.suppressed
+    assert "context: no companion talk in this mode" in d.suppressed
     # Any other moment is still said in Quiet, at a strict break point.
     other = one(pol, 2 * HOUR + 1, [moment(2 * HOUR + 1, Moment.LONG_STRETCH)])
     assert other.topic is Topic.MOMENT_LONG_STRETCH
@@ -294,14 +306,14 @@ def test_a_change_to_quiet_takes_a_pending_curiosity_moment_back() -> None:
     d = one(pol, 0.0, [moment(0.0)])
     assert d.request_id is not None and d.topic in COMPANION_TOPICS
     pol.set_mode(Q)
-    assert pol.revalidate(d.request_id, 0.1) == "curiosity not due"
+    assert pol.revalidate(d.request_id, 0.1) == "no longer due"
     assert status(pol, d.request_id) is OC.CANCELLED
 
 
 def test_nothing_curious_before_its_time_after_a_start() -> None:
     pol = BehaviourPolicy(config(C, hold=True))
     desk = Desk(pol)
-    assert desk.run(100.0, 522.0) == [520.0]  # first decision at 100, then 420 s
+    assert desk.run(100.0, 702.0) == [700.0]  # first decision at 100, then 600 s
 
 
 def test_a_check_in_restarts_the_wait_like_any_bubble_she_starts() -> None:
@@ -311,8 +323,8 @@ def test_a_check_in_restarts_the_wait_like_any_bubble_she_starts() -> None:
     assert d.kind is DecisionKind.CHECK_IN
     rid = show(pol, d, 60.0)
     assert pol.acknowledge(rid, OC.COMPLETED, 90.0)
-    assert pol.curiosity_wait(61.0) == 419.0
-    assert Desk(pol).run(91.0, 482.0) == [480.0]
+    assert pol.curiosity_wait(61.0) == 599.0
+    assert Desk(pol).run(91.0, 662.0) == [660.0]
 
 
 def test_a_follow_up_the_user_asked_for_restarts_the_wait_too() -> None:
@@ -322,8 +334,8 @@ def test_a_follow_up_the_user_asked_for_restarts_the_wait_too() -> None:
     follow = one(pol, due, [])
     assert follow.topic is Topic.FOLLOW_UP
     assert pol.acknowledge(show(pol, follow, due), OC.COMPLETED, due + 5.0)
-    assert pol.curiosity_wait(due + 6.0) == 414.0
-    assert Desk(pol).run(due + 6.0, due + 422.0) == [due + 420.0]
+    assert pol.curiosity_wait(due + 6.0) == 594.0
+    assert Desk(pol).run(due + 6.0, due + 602.0) == [due + 600.0]
 
 
 def test_a_click_does_not_move_the_curiosity_pacing() -> None:
@@ -331,15 +343,15 @@ def test_a_click_does_not_move_the_curiosity_pacing() -> None:
     settled(pol, 0.0)
     before = pol.curiosity_wait(200.0)
     closed = chat(pol, 200.0)
-    assert pol.curiosity_wait(200.0) == before == 220.0
-    assert closed + pol.config.after_conversation_gap + WORDS_LINGER < 420.0
-    assert Desk(pol).run(closed + 1.0, 422.0) == [420.0]
+    assert pol.curiosity_wait(200.0) == before == 400.0
+    assert closed + pol.config.after_conversation_gap + WORDS_LINGER < 600.0
+    assert Desk(pol).run(closed + 1.0, 602.0) == [600.0]
 
 
 def test_fewer_doubles_the_wait_like_every_cooldown() -> None:
     pol = BehaviourPolicy(config(C, frequency="fewer"))
     settled(pol, 0.0)
-    assert Desk(pol).run(4.0, 842.0) == [840.0]
+    assert Desk(pol).run(4.0, 1202.0) == [1200.0]
 
 
 def test_the_cooldowns_name_the_pacing_only_while_the_moment_is_on_offer() -> None:
@@ -348,26 +360,47 @@ def test_the_cooldowns_name_the_pacing_only_while_the_moment_is_on_offer() -> No
     pol.set_context(10.0, (), EDITOR)
     assert "curiosity" not in pol.cooldowns(10.0)  # as with App Awareness off
     pol.set_context(10.0, (moment(10.0),), EDITOR)
-    assert pol.cooldowns(10.0)["curiosity"] == 410.0
-    assert "curiosity" not in pol.cooldowns(420.0)
+    assert pol.cooldowns(10.0)["curiosity"] == 590.0
+    assert "curiosity" not in pol.cooldowns(600.0)
 
 
 # -- what recent replies make of the pacing --------------------------------------------
 
 
 @pytest.mark.parametrize("mode", [C, B])
-def test_an_engaged_reply_brings_the_next_one_sooner_never_under_the_gap(
+def test_an_engaged_reply_brings_the_next_one_sooner_where_the_cap_can_keep_up(
     mode: InteractionMode,
 ) -> None:
-    after = CURIOSITY_AFTER[mode]
+    """With "fewer" the time is doubled, so four fifths of it is still a
+    pace the hourly cap can keep up: there the engaged reply shows."""
+    after, lim = CURIOSITY_AFTER[mode], MODE_LIMITS[mode]
     assert after is not None
-    pol = BehaviourPolicy(config(mode))
+    pol = BehaviourPolicy(config(mode, frequency="fewer"))
     desk = Desk(pol)
     desk.say(0.0, Reply.GOING_WELL)
     assert pol.curiosity_factor() == CURIOSITY_ENGAGED_FACTOR == 0.8
-    sooner = after * 0.8
-    assert sooner >= MODE_LIMITS[mode].min_gap_seconds
+    sooner = 2 * after * 0.8
+    assert max(lim.min_gap_seconds, HOUR / lim.max_per_hour) <= sooner < 2 * after
     assert desk.run(6.0, sooner + 2.0) == [pytest.approx(sooner)]
+
+
+@pytest.mark.parametrize("mode", [C, B])
+def test_no_reply_brings_it_faster_than_the_hourly_cap_can_keep_up(
+    mode: InteractionMode,
+) -> None:
+    """Four fifths of the shipped time would use the hour's bubbles up early
+    and leave the rest of it silent: the wait is never under an hour divided
+    by the mode's cap."""
+    after, lim = CURIOSITY_AFTER[mode], MODE_LIMITS[mode]
+    assert after is not None
+    pace = HOUR / lim.max_per_hour
+    assert after * CURIOSITY_ENGAGED_FACTOR < pace
+    pol = BehaviourPolicy(config(mode))
+    desk = Desk(pol)
+    desk.say(0.0, Reply.GOING_WELL)
+    assert pol.curiosity_factor() == 0.8
+    assert pol.curiosity_wait(6.0) == pace - 6.0
+    assert desk.run(6.0, pace + 2.0) == [pace]
 
 
 def test_snoozing_is_an_engaged_reply_as_well() -> None:
@@ -378,6 +411,8 @@ def test_snoozing_is_an_engaged_reply_as_well() -> None:
 
 def test_no_reply_ever_brings_it_under_the_modes_gap(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(policy_module.CURIOSITY_AFTER, C, 320.0)  # x0.8 would be 256 s
+    # A cap so high that its pace (a minute) is not what holds here.
+    monkeypatch.setitem(MODE_LIMITS, C, ModeLimits(300.0, 60))
     pol = BehaviourPolicy(config(C))
     desk = Desk(pol)
     desk.say(0.0, Reply.GOING_WELL)
@@ -396,7 +431,7 @@ def test_each_ignored_one_in_a_row_stretches_the_wait_up_to_three_times() -> Non
     for factor in (1.5, 2.25, 3.0, 3.0, 3.0, 3.0, 3.0):
         said.append(desk.say(t, None))
         assert pol.curiosity_factor() == factor
-        wait = 420.0 * factor
+        wait = 600.0 * factor
         assert pol.curiosity_wait(t + wait - 1.0) == pytest.approx(1.0)
         assert pol.curiosity_wait(t + wait) == 0.0
         t += wait
@@ -406,7 +441,7 @@ def test_each_ignored_one_in_a_row_stretches_the_wait_up_to_three_times() -> Non
 def test_ignored_bubbles_space_her_out_on_the_clock() -> None:
     pol = BehaviourPolicy(config(C))
     desk = Desk(pol, reply=None)
-    assert desk.run(0.0, 4100.0) == [0.0, 630.0, 1575.0, 2835.0, 4095.0]
+    assert desk.run(0.0, 5860.0) == [0.0, 900.0, 2250.0, 4050.0, 5850.0]
 
 
 @pytest.mark.parametrize("how", ["close", Reply.NOT_NOW, Reply.KEEP_GOING])
@@ -415,18 +450,18 @@ def test_closing_or_declining_counts_like_ignoring(how: Reply | str) -> None:
     desk = Desk(pol)
     desk.say(0.0, how)
     assert pol.curiosity_factor() == 1.5
-    assert desk.run(6.0, 632.0) == [630.0]
+    assert desk.run(6.0, 902.0) == [900.0]
 
 
 def test_a_click_ends_the_row_of_ignored_ones() -> None:
     pol = BehaviourPolicy(config(C))
     desk = Desk(pol)
     desk.say(0.0, None)
-    desk.say(630.0, None)
+    desk.say(900.0, None)
     assert pol.curiosity_factor() == 2.25
-    chat(pol, 700.0)
+    chat(pol, 1000.0)
     assert pol.curiosity_factor() == 1.0
-    assert pol.curiosity_wait(700.0) == 630.0 + 420.0 - 700.0  # still from her last bubble
+    assert pol.curiosity_wait(1000.0) == 900.0 + 600.0 - 1000.0  # still from her last bubble
 
 
 def test_an_engaged_reply_to_any_bubble_ends_the_row_too() -> None:
@@ -440,9 +475,9 @@ def test_an_ignored_one_after_an_engaged_one_is_no_longer_sooner() -> None:
     pol = BehaviourPolicy(config(C))
     desk = Desk(pol)
     desk.say(0.0, Reply.GOING_WELL)
-    desk.say(400.0, None)
+    desk.say(600.0, None)
     assert pol.curiosity_factor() == 1.5
-    chat(pol, 500.0)
+    chat(pol, 700.0)
     assert pol.curiosity_factor() == 1.0  # the latest one got no engaged reply
 
 
@@ -458,9 +493,9 @@ def test_the_cheer_asks_nothing_so_running_out_is_reading_not_ignoring() -> None
 
     pol = BehaviourPolicy(config(C), feedback=Sink())
     desk = Desk(pol)
-    said = [desk.say(t, Reply.GOING_WELL) for t in (0.0, 400.0, 800.0)]
+    said = [desk.say(t, Reply.GOING_WELL) for t in (0.0, 600.0, 1200.0)]
     assert said == [APP, CHAT, PLAY] and pol.curiosity_factor() == 0.8
-    assert desk.say(1200.0, None) is CHEER
+    assert desk.say(1800.0, None) is CHEER
     assert pol.curiosity_factor() == 1.0  # not an ignore; and it got no reply
     assert heard == []
     # Closing it with a click is the user's act, and counts.
@@ -625,6 +660,50 @@ def test_time_in_quiet_mode_is_not_waiting_either() -> None:
     assert said == [590.0]
 
 
+@pytest.mark.parametrize("silence", ["quiet mode", "don't disturb", "paused", "hidden"])
+def test_a_silence_that_begins_during_the_wait_starts_it_again(silence: str) -> None:
+    """The moment has waited ten seconds for a break point when the silence
+    begins. When it ends at 500 the wait starts again: 590, not 500."""
+    pol = BehaviourPolicy(config(C))
+    said: list[float] = []
+    for i in range(700):
+        t = float(i)
+        if t == 10.0:
+            if silence == "quiet mode":
+                pol.set_quiet(True, t)
+            elif silence == "don't disturb":
+                chat(pol, t, Reply.DONT_DISTURB)
+            elif silence == "paused":
+                pol.set_paused(True)
+            else:
+                pol.set_hidden(True)
+        if t == 500.0:
+            pol.set_quiet(False)
+            pol.end_do_not_disturb()
+            pol.set_paused(False)
+            pol.set_hidden(False)
+        if one(pol, t, [typing(t, Moment.LONG_STRETCH, 6.0)]).proactive:
+            said.append(t)
+            break
+    assert said == [590.0]
+
+
+def test_the_wait_does_not_outlive_another_bubble() -> None:
+    """The curiosity moment has waited 200 s for a break point when a
+    check-in shows. When its pacing comes round again at 800 the old wait
+    does not count: the gentle one (240 s) starts again."""
+    pol = BehaviourPolicy(config(C, check_in_after=200.0))
+    said: list[tuple[float, Topic | None]] = []
+    t = 0.0
+    while t < 1100.0:
+        d = one(pol, t, [typing(t, Moment.CURIOSITY, 2.5)])
+        if d.proactive:
+            said.append((t, d.topic))
+            assert pol.acknowledge(show(pol, d, t), OC.COMPLETED, t + 30.0)
+        t += 1.0
+    assert said == [(200.0, Topic.CHECK_IN_ACTIVE), (1040.0, APP)]
+
+
 def test_input_before_it_shows_takes_a_soft_one_back_and_it_is_said_later() -> None:
     pol = BehaviourPolicy(config(C))
     which = Moment.LONG_STRETCH
@@ -686,8 +765,9 @@ def test_the_gap_and_the_rolling_hour_cap_hold_with_curiosity(
     assert len(shown) == 3 * lim.max_per_hour
     if not busy:
         assert all(topic in COMPANION_TOPICS for _at, topic in desk.shown)
-        sooner = (CURIOSITY_AFTER[mode] or 0.0) * 0.8
-        assert first_hour[:3] == [pytest.approx(i * sooner) for i in range(3)]
+        # Spread over the hour, not used up early: one every hour over the cap.
+        pace = HOUR / lim.max_per_hour
+        assert shown == [i * pace for i in range(3 * lim.max_per_hour)]
 
 
 def test_an_ordinary_companion_hour_has_four_to_six_and_never_more() -> None:
@@ -703,7 +783,7 @@ def test_an_ordinary_companion_hour_has_four_to_six_and_never_more() -> None:
         t += 1.0
     shown = [at for at, _topic in desk.shown]
     _within_limits(C, shown)
-    assert shown[0] == 420.0
+    assert shown[0] == 600.0
     for hour in range(4):
         said = [x for x in shown if hour * HOUR <= x < (hour + 1) * HOUR]
         assert 4 <= len(said) <= 6, (hour, said)
@@ -781,6 +861,25 @@ def test_nothing_curious_in_a_protected_context(  # noqa: PLR0912 (one branch pe
     kinds = {e.kind for e in pol.interactions.log}
     assert InteractionKind.CONTEXT not in kinds
     assert pol.engagement.summary().started == ()
+
+
+@pytest.mark.parametrize("which", ["meeting app", "quiet app", "private app"])
+def test_leaving_a_protected_app_is_not_an_invitation(which: str) -> None:
+    """Fifteen minutes in a meeting, quiet or private app, with the curiosity
+    moment long due. The switch away is a strict break point, and the call
+    may well be going on: the whole curiosity wait runs from the last moment
+    that app was in front. (It used to come a second after the switch.)"""
+    pol = BehaviourPolicy(config(C))
+    pol.apply_awareness(
+        AwarenessSettings(enabled=True, mode=C, quiet_apps=frozenset({BROWSER.bundle_id}))
+    )
+    desk = Desk(pol)
+    front = {"meeting app": MEETING, "quiet app": BROWSER, "private app": PRIVATE_APP}[which]
+    desk.front, desk.app = front, None if front.is_private else front
+    assert desk.run(0.0, 900.0) == []
+    desk.front = desk.app = EDITOR
+    assert pol.curiosity_wait(900.0) == 599.0
+    assert desk.run(900.0, 1501.0) == [899.0 + 600.0]
 
 
 def test_lifting_the_silence_does_not_let_out_a_burst() -> None:
@@ -900,8 +999,8 @@ def test_clicks_every_two_minutes_for_an_hour_do_not_stop_her_own_conversations(
 
 def topics(desk: Desk, n: int, how: Reply | str | None = Reply.GOING_WELL) -> list[Topic]:
     """``n`` curiosity bubbles in a row, far enough apart for any pacing."""
-    start = desk.shown[-1][0] + 1300.0 if desk.shown else 0.0
-    return [desk.say(start + 1300.0 * i, how) for i in range(n)]
+    start = desk.shown[-1][0] + 1900.0 if desk.shown else 0.0
+    return [desk.say(start + 1900.0 * i, how) for i in range(n)]
 
 
 def test_with_a_named_app_the_topics_take_turns_least_recent_first() -> None:
@@ -973,7 +1072,7 @@ def test_two_explicit_nos_in_a_row_hold_a_topic_and_it_is_skipped() -> None:
     assert "held:companion_chat" in pol.cooldowns(now)
     assert topics(desk, 1) == [CHEER]
     # Only the cheer is free, and it was the last one: nothing is forced.
-    t = desk.shown[-1][0] + 1300.0
+    t = desk.shown[-1][0] + 1900.0
     d = desk.tick(t)
     assert not d.proactive
     assert "context: no companion topic free" in d.suppressed
@@ -1021,20 +1120,25 @@ def test_any_moment_about_something_that_happened_comes_first() -> None:
 
 
 def nudging() -> tuple[BehaviourPolicy, Desk]:
-    """Break reminders on, but no break offer within the day; and the four
-    other topics shown once each in the first twenty minutes, so the nudge is
-    the least recently shown as soon as it fits."""
+    """Break reminders on, but no break offer within the day; no app in
+    front, and the three topics that need none shown once each in the first
+    twenty minutes, so the nudge is the least recently shown as soon as it
+    fits."""
     pol = BehaviourPolicy(config(C, session_reminder=True, session_limit=10 * HOUR))
-    desk = Desk(pol)
-    assert [desk.say(t) for t in (0.0, 400.0, 800.0, 1200.0)] == [APP, CHAT, PLAY, CHEER]
+    desk = Desk(pol, app=None, front=None)
+    assert [desk.say(t) for t in (0.0, 600.0, 1200.0)] == [CHAT, PLAY, CHEER]
     return pol, desk
+
+
+def nudges(desk: Desk, since: float) -> list[float]:
+    return [at for at, topic in desk.shown if topic is NUDGE and at >= since]
 
 
 def test_the_nudge_comes_only_forty_minutes_into_a_session() -> None:
     pol, desk = nudging()
     assert NUDGE_AFTER_SESSION == 2400.0
     assert pol.break_mention_allowed(2399.0)
-    assert desk.say(2399.0) is APP  # a second short of forty minutes
+    assert desk.say(2399.0) is CHAT  # a second short of forty minutes
     assert pol.session_seconds(3700.0) >= NUDGE_AFTER_SESSION
     assert desk.say(3700.0) is NUDGE
 
@@ -1059,33 +1163,95 @@ def test_a_pause_of_five_minutes_starts_the_forty_minutes_again() -> None:
     assert desk.say(1900.0 + NUDGE_AFTER_SESSION) is NUDGE
 
 
-def test_the_nudge_is_a_break_mention_in_the_shared_spacing() -> None:
+def test_the_nudge_leaves_the_break_offers_spacing_alone() -> None:
+    """It is break-themed, but it is not a break offer: showing it starts
+    nothing for them."""
     pol, desk = nudging()
     assert pol.break_mention_allowed(2500.0)
     d = desk.tick(2500.0)
     assert d.topic is NUDGE and d.reason == "a natural moment to talk"
-    assert not pol.break_mention_allowed(2501.0)
-    assert pol.cooldowns(2501.0)["break_spacing"] == pol.config.break_spacing - 1.0
+    assert d.request_id is not None
+    pol.note_break_mention(d.request_id)  # as the speech does: its every line is break-themed
+    assert pol.break_mention_allowed(2501.0)
+    assert "break_spacing" not in pol.cooldowns(2501.0)
     desk.finish(2505.0)
-    # No second nudge within the spacing, though it is the least recent later.
-    later = [desk.say(t) for t in (3800.0, 5100.0)]
-    assert NUDGE not in later
-    after = 2500.0 + pol.config.break_spacing
-    assert pol.break_mention_allowed(after)
+    assert pol.break_mention_allowed(2506.0)
+    assert not {"break_spacing", "dismissed"} & set(pol.cooldowns(2506.0))
 
 
-def test_no_to_the_nudge_is_not_now_to_breaks_and_an_ignore_for_the_pacing() -> None:
+def test_the_nudge_keeps_a_spacing_of_its_own() -> None:
+    """No second nudge within ``break_spacing`` of one, though it is the
+    least recently shown again before that."""
     pol, desk = nudging()
-    assert desk.say(2500.0, Reply.NOT_NOW) is NUDGE
-    assert "dismissed" in pol.cooldowns(2506.0)
+    assert desk.say(2500.0) is NUDGE
+    assert [desk.say(t) for t in (3100.0, 3700.0, 4300.0)] == [CHAT, PLAY, CHEER]
+    spaced = 2500.0 + pol.config.break_spacing
+    assert desk.say(spaced - 300.0) is CHAT  # the nudge's turn, but too soon
+    assert desk.say(spaced + 300.0) is NUDGE
+
+
+@pytest.mark.parametrize("how", [Reply.NOT_NOW, "close"])
+def test_no_to_the_nudge_is_no_to_the_nudge_only_and_an_ignore_for_the_pacing(
+    how: Reply | str,
+) -> None:
+    pol, desk = nudging()
+    assert desk.say(2500.0, how) is NUDGE
+    assert "dismissed" not in pol.cooldowns(2506.0)  # break offers are not turned down
+    assert pol.break_mention_allowed(2506.0)
     assert pol.curiosity_factor() == 1.5
-    assert not pol.break_mention_allowed(2506.0 + pol.config.break_spacing)  # still snoozed
+    # No nudge for ``dismiss_snooze``, whatever else she says meanwhile.
+    desk.reply = Reply.GOING_WELL
+    until = 2505.0 + pol.config.dismiss_snooze
+    desk.run(2506.0, until + 1200.0)
+    again = nudges(desk, 2506.0)
+    assert again and until <= again[0] < until + 601.0
+    assert len(desk.shown) >= 8  # she did go on talking in that hour
 
 
-def test_a_nudge_left_unanswered_doubles_the_break_spacing() -> None:
+def test_a_nudge_left_unanswered_waits_twice_as_long_and_break_offers_do_not() -> None:
     pol, desk = nudging()
     assert desk.say(2500.0, None) is NUDGE
-    assert pol.cooldowns(2506.0)["break_spacing"] == 2 * pol.config.break_spacing - 6.0
+    assert "break_spacing" not in pol.cooldowns(2506.0)
+    assert pol.break_mention_allowed(2506.0)
+    desk.reply = Reply.GOING_WELL
+    until = 2500.0 + 2 * pol.config.break_spacing
+    desk.run(2506.0, until + 1200.0)
+    again = nudges(desk, 2506.0)
+    assert again and until <= again[0] < until + 601.0
+
+
+@pytest.mark.parametrize("how", [Reply.GOOD_IDEA, Reply.NOT_NOW, "close", None])
+def test_the_break_offer_comes_when_it_would_without_the_nudge(how: Reply | str | None) -> None:
+    """An hour in one sitting with the session break offer due at sixty
+    minutes. The nudge appears at forty; answered, turned down, closed or
+    left to run out, the offer still comes at sixty to the second. (The
+    nudge used to start the break spacing, double it when it timed out and
+    snooze break offers for an hour when it was closed or declined: the
+    offer came 32 to 77 minutes late.)"""
+    pol = BehaviourPolicy(config(C, session_reminder=True, session_limit=HOUR))
+    desk = Desk(pol)
+    t = 0.0
+    while t < HOUR + 60.0:
+        nudge_up = desk.open is not None and desk.open[1] is NUDGE
+        desk.reply = how if nudge_up else Reply.GOING_WELL
+        desk.tick(t)
+        t += 1.0
+    assert nudges(desk, 0.0) == [2400.0]
+    offers = [at for at, topic in desk.shown if topic is Topic.BREAK_SESSION]
+    assert offers == [HOUR]
+    assert [x for x in pol.interactions.log if x.kind is InteractionKind.SUGGEST_BREAK]
+
+
+def test_a_break_offer_just_shown_still_keeps_the_nudge_away() -> None:
+    """The other way round nothing changed: no nudge within the break
+    spacing of a real break offer."""
+    pol = BehaviourPolicy(config(C, session_reminder=True, session_limit=2400.0))
+    desk = Desk(pol, app=None, front=None)
+    desk.run(0.0, 2400.0 + pol.config.break_spacing)
+    offered = [at for at, topic in desk.shown if topic is Topic.BREAK_SESSION]
+    assert offered == [2400.0]
+    assert nudges(desk, 0.0) == []
+    assert len(desk.shown) >= 6
 
 
 @pytest.mark.parametrize("why", ["reminders off", "a break turned down", "a break mentioned"])
@@ -1096,31 +1262,32 @@ def test_no_nudge_when_a_break_may_not_be_mentioned(why: str) -> None:
     elif why == "a break turned down":
         pol.dismiss(2000.0)
     else:
-        d = one(pol, 1600.0, [moment(1600.0, Moment.LONG_STRETCH, episode=1600.0)])
+        d = one(pol, 1600.0, [moment(1600.0, Moment.LONG_STRETCH, None, episode=1600.0)], None)
         rid = show(pol, d, 1600.0)
         pol.note_break_mention(rid)  # its words suggested a break
         answer(pol, rid, Reply.SURE, 1605.0)
     assert not pol.break_mention_allowed(2600.0)
     assert pol.session_seconds(2600.0) >= NUDGE_AFTER_SESSION
-    assert desk.say(2600.0) is APP
+    assert desk.say(2600.0) is CHAT
 
 
 def test_a_pending_nudge_is_taken_back_when_a_break_is_turned_down_meanwhile() -> None:
     pol, desk = nudging()
-    d = one(pol, 2500.0, [moment(2500.0, episode=desk.episode)])
+    d = one(pol, 2500.0, [moment(2500.0, app=None, episode=desk.episode)], None)
     assert d.topic is NUDGE and d.request_id is not None
     pol.dismiss(2500.1)
     assert pol.revalidate(d.request_id, 2500.2) == "a break was mentioned since"
 
 
-def test_a_nudge_asked_for_again_is_still_a_break_mention() -> None:
+def test_a_nudge_asked_for_again_leaves_the_break_spacing_alone_too() -> None:
     pol, desk = nudging()
     assert desk.say(2500.0, Reply.REMIND_IN_A_BIT) is NUDGE
     due = 2505.0 + pol.config.remind_later
-    follow = one(pol, due, [])
+    follow = one(pol, due, [], None)
     assert follow.topic is NUDGE
     show(pol, follow, due)
-    assert pol.cooldowns(due)["break_spacing"] == pol.config.break_spacing
+    assert "break_spacing" not in pol.cooldowns(due)
+    assert pol.break_mention_allowed(due + 1.0)
 
 
 # -- what follows from a request's topic -----------------------------------------------
@@ -1166,8 +1333,10 @@ def test_not_in_this_app_on_a_curiosity_bubble_silences_her_there_at_once() -> N
     desk.say(0.0, Reply.QUIET_HERE)
     assert pol.curiosity_factor() == 1.0  # a preference, not an ignore
     assert desk.run(6.0, 1800.0) == []
+    # In another app she may talk again, but not on the switch: the whole
+    # wait runs from the last moment the quiet app was in front.
     desk.front = desk.app = BROWSER
-    assert desk.run(1800.0, 1802.0) == [1800.0]
+    assert desk.run(1800.0, 2401.0) == [1799.0 + 600.0]
 
 
 def test_forgetting_the_app_context_takes_a_curiosity_bubble_down() -> None:
@@ -1186,15 +1355,16 @@ def test_a_moment_is_one_opportunity_and_its_bubble_one_start() -> None:
     pol = BehaviourPolicy(config(C))
     settled(pol, 0.0)
     desk = Desk(pol)
-    desk.run(4.0, 430.0)
+    desk.run(4.0, 610.0)
     s = pol.engagement.summary()
     assert dict(s.opportunities) == {"settled_in": 1, "curiosity": 2}  # the second: a new episode
     assert dict(s.started) == {"moment_settled": 1, "curiosity_app": 1}
-    assert (s.gaps, s.last_gap) == (1, 420.0)
-    # Held back by its pacing on each of the 416 ticks before it showed, and
+    assert (s.gaps, s.last_gap) == (1, 600.0)
+    # Held back by its pacing on each of the 596 ticks before it showed, and
     # the next episode on the nine ticks after.
-    assert s.held == (("context: curiosity paced, N s left", 425),)
+    assert s.held == (("context: companion paced, N s left", 605),)
     assert s.missed == ()
+    assert pol.open_opportunities() == {"curiosity": 1}
 
 
 def test_a_moment_that_goes_unsaid_is_missed_for_the_latest_reason() -> None:
@@ -1212,6 +1382,112 @@ def test_a_moment_that_goes_unsaid_is_missed_for_the_latest_reason() -> None:
     one(pol, 31.0, [typing(31.0, Moment.LONG_STRETCH, 0.5)])
     one(pol, 32.0, [])
     assert pol.engagement.summary().missed == (("no moment at a break point", 1),)
+
+
+def test_a_moment_that_goes_and_comes_back_is_missed_or_started_never_both() -> None:
+    pol = BehaviourPolicy(config(C))
+    for i in range(30):
+        t = float(i)
+        assert not one(pol, t, [typing(t, Moment.LONG_STRETCH, 0.5)]).proactive
+    one(pol, 30.0, [])
+    assert pol.engagement.summary().missed == (("no moment at a break point", 1),)
+    assert pol.open_opportunities() == {}
+    # The same episode is back: open again, so the miss is taken back.
+    one(pol, 31.0, [typing(31.0, Moment.LONG_STRETCH, 0.5)])
+    assert pol.engagement.summary().missed == ()
+    assert pol.open_opportunities() == {"long_stretch": 1}
+    d = one(pol, 32.0, [moment(32.0, Moment.LONG_STRETCH)])
+    show(pol, d, 32.0)
+    s = pol.engagement.summary()
+    assert s.opportunities == (("long_stretch", 1),)
+    assert s.started == (("moment_long_stretch", 1),)
+    assert s.missed == () and s.missed_kinds == ()
+    assert pol.open_opportunities() == {}
+    one(pol, 40.0, [])
+    assert pol.engagement.summary().missed == ()  # said: gone is not missed
+
+
+def test_a_moment_said_while_it_counts_as_missed_is_not_a_miss() -> None:
+    """Gone for a tick while its request is on the way to the screen."""
+    pol = BehaviourPolicy(config(C))
+    d = one(pol, 0.0, [moment(0.0, Moment.LONG_STRETCH)])
+    assert d.request_id is not None
+    assert pol.acknowledge(d.request_id, OC.ACCEPTED, 0.1)
+    pol.set_context(0.5, (), EDITOR)
+    pol._track_moments(0.5)  # the tick's bookkeeping, before the display is reported
+    assert pol.engagement.summary().suppressed == 1
+    assert pol.acknowledge(d.request_id, OC.DISPLAYED, 0.6)
+    s = pol.engagement.summary()
+    assert (s.detected, s.initiated, s.suppressed) == (1, 1, 0)
+    assert pol.open_opportunities() == {}
+
+
+@pytest.mark.parametrize("how", ["cleared", "disabled"])
+def test_a_moment_dropped_with_the_app_context_is_missed(how: str) -> None:
+    """Hidden, paused, App Awareness cleared or turned off: what was on
+    offer goes with the context, for one fixed reason."""
+    pol = BehaviourPolicy(config(C))
+    one(pol, 0.0, [typing(0.0, Moment.LONG_STRETCH, 0.5), typing(0.0, Moment.CURIOSITY, 0.5)])
+    assert pol.open_opportunities() == {"long_stretch": 1, "curiosity": 1}
+    if how == "cleared":
+        pol.forget_app_context(1.0)
+    else:
+        pol.apply_awareness(AwarenessSettings(enabled=False, mode=C), 1.0)
+    s = pol.engagement.summary()
+    assert s.missed == (("context cleared", 2),)
+    assert dict(s.missed_kinds) == {"long_stretch": 1, "curiosity": 1}
+    assert pol.open_opportunities() == {}
+    pol.decide(human(2.0))
+    assert pol.engagement.summary().missed == (("context cleared", 2),)  # once
+
+
+def test_a_check_in_and_a_break_offer_whose_session_ends_unsaid_are_missed() -> None:
+    """Quiet mode over a whole session: the check-in due at one minute and
+    the break offer due at ten are never said. When the session is over
+    they are missed, for the reason that held them back."""
+    pol = BehaviourPolicy(
+        PolicyConfig(mode=C, startup_hold=False, check_in_after=60.0, session_limit=600.0)
+    )
+    pol.set_quiet(True, 0.0)
+    for i in range(700):
+        assert not pol.decide(human(float(i))).proactive
+    assert pol.open_opportunities() == {"break": 1}
+    s = pol.engagement.summary()
+    # The check-in's time ended when the break offer came due.
+    assert dict(s.opportunities) == {"check_in": 1, "break": 1}
+    assert dict(s.missed_kinds) == {"check_in": 1}
+    for i in range(700, 1100):  # a break of over five minutes: the session is over
+        pol.decide(human(float(i), activity="idle"))
+    pol.decide(human(1100.0))
+    s = pol.engagement.summary()
+    assert dict(s.opportunities) == {"check_in": 1, "break": 1}
+    assert s.started == ()
+    assert dict(s.missed_kinds) == {"check_in": 1, "break": 1}
+    assert s.missed == (("quiet mode", 2),)
+    assert pol.open_opportunities() == {}
+
+
+def test_a_break_offer_held_back_and_then_said_is_started_not_missed() -> None:
+    """Held back while the user looks away for a moment (not reported, so
+    missed for now), then said: one opportunity, one start, no miss."""
+    pol = BehaviourPolicy(
+        PolicyConfig(mode=C, startup_hold=False, check_in_after=10 * HOUR, session_limit=600.0)
+    )
+    pol.set_quiet(True, 0.0)
+    for i in range(620):
+        pol.decide(human(float(i)))
+    for i in range(620, 680):
+        pol.decide(human(float(i), activity="idle"))
+    assert pol.engagement.summary().missed == (("quiet mode", 1),)
+    assert pol.open_opportunities() == {}
+    pol.set_quiet(False)
+    d = pol.decide(human(680.0))
+    assert d.kind is DecisionKind.SUGGEST_BREAK
+    assert pol.engagement.summary().missed == () and pol.open_opportunities() == {"break": 1}
+    show(pol, d, 680.0)
+    s = pol.engagement.summary()
+    assert dict(s.opportunities) == {"break": 1} and dict(s.started) == {"break_session": 1}
+    assert s.missed == () and pol.open_opportunities() == {}
 
 
 def test_a_moment_lost_to_silence_says_so() -> None:
@@ -1309,16 +1585,16 @@ def test_a_conversation_is_neither_an_opportunity_nor_a_start() -> None:
 def test_time_asleep_or_before_a_restart_is_not_a_gap() -> None:
     pol = BehaviourPolicy(config(C))
     desk = Desk(pol)
-    desk.run(0.0, 340.0)
+    desk.run(0.0, 640.0)
     assert pol.engagement.summary().gaps == 1
-    pol.note_sleep(400.0, 2 * HOUR)
-    desk.run(400.0, 700.0)
+    pol.note_sleep(700.0, 2 * HOUR)
+    desk.run(700.0, 1300.0)
     assert len(desk.shown) == 3
     assert pol.engagement.summary().gaps == 1  # the one across the sleep is not measured
-    pol.restore_pacing(Pacing(), 700.0, 700.0)
-    desk.run(700.0, 1100.0)
+    pol.restore_pacing(Pacing(), 1300.0, 1300.0)
+    desk.run(1300.0, 1900.0)
     assert len(desk.shown) == 4 and pol.engagement.summary().gaps == 1
-    desk.run(1100.0, 1500.0)
+    desk.run(1900.0, 2500.0)
     assert len(desk.shown) == 5 and pol.engagement.summary().gaps == 2
 
 
@@ -1328,7 +1604,7 @@ def test_no_app_identity_reaches_a_counter_a_reason_or_a_repr() -> None:
     seen: list[str] = []
     ways: list[Reply | str | None] = [Reply.GOING_WELL, None, "close", Reply.NOT_NOW]
     t = 0.0
-    while t < 2 * HOUR:
+    while t < 3 * HOUR:  # long enough for six of them, mostly left unanswered
         desk.reply = ways[len(desk.shown) % len(ways)]
         desk.extra = (typing(t, Moment.LONG_STRETCH, 0.5),) if int(t) % 900 < 300 else ()
         d = desk.tick(t)
@@ -1348,12 +1624,226 @@ def test_no_app_identity_reaches_a_counter_a_reason_or_a_repr() -> None:
     assert keys and all(not any(ch.isdigit() for ch in k) for k in keys)
 
 
+def test_no_reason_names_the_moment_or_a_topic() -> None:
+    """Reasons reach the counters and the quit log, and a request dropped at
+    the last check is logged with its reason: none of them may say which
+    moment was noticed or what a bubble was about. (They used to say
+    "curiosity paced", "no curiosity in this mode" and "curiosity not due".)"""
+    seen: list[str] = []
+    pol = BehaviourPolicy(config(C))
+    settled(pol, 0.0)
+    desk = Desk(pol)
+    ways: list[Reply | str | None] = [Reply.GOING_WELL, None, "close", Reply.NOT_NOW]
+    t = 4.0
+    while t < 2 * HOUR:
+        desk.reply = ways[len(desk.shown) % len(ways)]
+        desk.extra = (typing(t, Moment.LONG_STRETCH, 0.5),) if int(t) % 900 < 300 else ()
+        d = desk.tick(t)
+        seen += [d.reason, *d.suppressed]
+        t += 7.0
+    assert any(x.startswith("context: companion paced, ") for x in seen)
+    # The mode changes to Quiet with a request on its way: dropped at the last check.
+    desk.finish(t)
+    d = one(pol, t + HOUR, [moment(t + HOUR, episode=desk.episode)])
+    assert d.request_id is not None and d.topic in COMPANION_TOPICS
+    pol.set_mode(Q)
+    seen.append(str(pol.revalidate(d.request_id, t + HOUR + 0.1)))
+    seen += one(pol, t + HOUR + 1.0, [moment(t + HOUR + 1.0, episode=desk.episode)]).suppressed
+    assert "context: no companion talk in this mode" in seen and "no longer due" in seen
+    one(pol, t + HOUR + 2.0, [])
+    s = pol.engagement.summary()
+    seen += [reason for reason, _n in (*s.held, *s.missed)]
+    seen += [e.detail for e in pol.interactions.log]
+    seen.append(pol.engagement.log_line() or "")
+    named = {m.value for m in Moment} | {topic.value for topic in Topic}
+    for reason in seen:
+        assert not [name for name in named if name in reason], reason
+
+
 def test_a_moment_about_an_app_made_private_is_dropped_uncounted() -> None:
     pol = BehaviourPolicy(config(C))
     pol.set_quiet(True, 0.0)  # held, so it stays on offer
     one(pol, 0.0, [moment(0.0, app=CANARY)], CANARY)
+    assert pol.engagement.summary().opportunities == (("curiosity", 1),)
     pol.apply_awareness(
         AwarenessSettings(enabled=True, mode=C, private_apps=frozenset({CANARY.bundle_id})), 1.0
     )
     one(pol, 2.0, [], PRIVATE_APP)
     assert pol.engagement.summary().missed == ()
+    # Nor is it an opportunity any more: a private app is not counted at all.
+    assert pol.engagement.summary().opportunities == ()
+    assert pol.open_opportunities() == {}
+
+
+# -- the counters add up ---------------------------------------------------------------
+
+KIND_OF: dict[str, str] = {
+    **{topic.value: Moment.CURIOSITY.value for topic in COMPANION_TOPICS},
+    **{
+        topic.value: which.value
+        for which, topic in MOMENT_TOPIC.items()
+        if which is not Moment.CURIOSITY
+    },
+    Topic.GREET_RETURN.value: "greet",
+    Topic.GREET_RESUMED.value: "greet",
+    Topic.CHECK_IN_ACTIVE.value: "check_in",
+    Topic.CHECK_IN_RESUMED.value: "check_in",
+    Topic.BREAK_SESSION.value: "break",
+    Topic.BREAK_FATIGUE.value: "break",
+}
+
+
+def adds_up(pol: BehaviourPolicy, where: object = "") -> None:
+    """Per kind: opportunities = started + missed + still open."""
+    s = pol.engagement.summary()
+    detected, missed = dict(s.opportunities), dict(s.missed_kinds)
+    started: Counter[str] = Counter()
+    for topic, n in s.started:
+        started[KIND_OF[topic]] += n
+    still_open = pol.open_opportunities()
+    for kind in {*detected, *missed, *started, *still_open}:
+        total = started[kind] + missed.get(kind, 0) + still_open.get(kind, 0)
+        assert detected.get(kind, 0) == total, (where, kind, s, still_open)
+    assert s.suppressed == sum(missed.values())  # by reason and by kind agree
+
+
+OTHER_MOMENTS = [
+    Moment.LONG_STRETCH,
+    Moment.SETTLED_IN,
+    Moment.RETURN_TO_APP,
+    Moment.FREQUENT_SWITCHING,
+    Moment.SHORT_PAUSE,
+    Moment.BACK_FROM_PAUSE,
+]
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_the_counters_add_up_whatever_happens(seed: int) -> None:  # noqa: PLR0912, PLR0915 (one branch per event)
+    """Three random hours: moments that come, go and come back, silences,
+    pauses, locks, sleep, the camera seeing nobody, clicks, the app context
+    cleared, an app made private, requests rejected, taken back, answered,
+    closed and left to run out. After every decision each opportunity is
+    started, missed or still open: none twice, none dropped."""
+    rng = random.Random(seed)
+    pol = BehaviourPolicy(
+        PolicyConfig(
+            mode=rng.choice([C, C, B]),
+            startup_hold=rng.random() < 0.5,
+            check_in_after=rng.choice([300.0, 900.0]),
+            session_limit=rng.choice([1200.0, 2400.0]),
+            break_cooldown=600.0,
+            check_in_cooldown=600.0,
+            greet_cooldown=120.0,
+        )
+    )
+    episode = 0.0
+
+    def offered(_candidate: MomentCandidate) -> None:
+        nonlocal episode
+        episode += 1.0
+
+    pol.mark_offered = offered
+    extra: dict[Moment, tuple[float, float]] = {}  # moment -> (episode, on offer until)
+    curious = True
+    idle_until = locked_until = away_until = quiet_until = paused_until = hidden_until = 0.0
+    front: AppIdentity | None = EDITOR
+    up: tuple[int, float] | None = None
+    private = False
+    t = 0.0
+    while t < 3 * HOUR:
+        t += rng.choice([1.0, 1.0, 1.0, 5.0])
+        roll = rng.random()
+        if roll < 0.001:
+            quiet_until = t + rng.choice([20.0, 300.0])
+            pol.set_quiet(True, t)
+        elif roll < 0.002:
+            paused_until = t + rng.choice([20.0, 300.0])
+        elif roll < 0.003:
+            hidden_until = t + rng.choice([20.0, 300.0])
+        elif roll < 0.005:
+            pol.forget_app_context(t)
+        elif roll < 0.007:
+            idle_until = t + rng.choice([40.0, 200.0, 400.0, 1000.0])
+        elif roll < 0.008:
+            locked_until = t + rng.choice([30.0, 400.0])
+        elif roll < 0.0085:
+            pol.note_sleep(t, rng.choice([60.0, 900.0]))
+        elif roll < 0.010:
+            away_until = t + rng.choice([10.0, 90.0])
+        elif roll < 0.013:
+            talk = pol.start_conversation(t)
+            if talk is not None:
+                reply = rng.choice(
+                    [Reply.JUST_SAYING_HI, Reply.JUST_SAYING_HI, Reply.REMIND_IN_A_BIT]
+                )
+                rid = show(pol, talk, t)
+                if pol.accepts(rid, reply):
+                    answer(pol, rid, reply, t + 0.5)
+                else:
+                    assert pol.acknowledge(rid, OC.COMPLETED, t + 0.5)
+        elif roll < 0.016:
+            front = rng.choice([EDITOR, EDITOR, BROWSER, MEETING, None])
+        elif roll < 0.0165 and not private:
+            private = True
+            pol.apply_awareness(
+                AwarenessSettings(
+                    enabled=True, mode=pol.mode, private_apps=frozenset({BROWSER.bundle_id})
+                ),
+                t,
+            )
+        elif roll < 0.03:
+            which = rng.choice(OTHER_MOMENTS)
+            extra[which] = (t if rng.random() < 0.7 else extra.get(which, (t, 0.0))[0], t + 120.0)
+        elif roll < 0.04:
+            curious = not curious  # the curiosity moment goes, or comes back
+        if pol.quiet and t >= quiet_until:
+            pol.set_quiet(False)
+        pol.set_paused(t < paused_until)
+        pol.set_hidden(t < hidden_until)
+        adds_up(pol, (seed, t, "event"))
+        if up is not None and t >= up[1]:
+            rid, up = up[0], None
+            if status(pol, rid) is OC.DISPLAYED:
+                end = rng.choice(["answer", "close", "run out"])
+                replies = (Reply.GOING_WELL, Reply.SURE, Reply.NOT_NOW, Reply.SKIP)
+                good = [r for r in replies if pol.accepts(rid, r)]
+                if end == "answer" and good:
+                    answer(pol, rid, rng.choice(good), t)
+                else:
+                    assert pol.acknowledge(rid, OC.DISMISSED if end == "close" else OC.COMPLETED, t)
+        pol.set_camera_away(t - 30.0 if t < away_until else None)
+        for rid, _why in pol.withdrawals(t):
+            if up is not None and up[0] == rid:
+                up = None
+        shown_app = PRIVATE_APP if private and front is BROWSER else front
+        idle = rng.choice([0.4, 0.4, 2.5, 6.0, 20.0])
+        strict = idle >= 15.0
+        about = None if shown_app is None or shown_app.is_private else shown_app
+        candidates = [
+            MomentCandidate(which, t, started, about, 12.0, strict, None, (), idle)
+            for which, (started, until) in extra.items()
+            if t < until
+        ]
+        if curious and about is not None:
+            candidates.append(
+                MomentCandidate(Moment.CURIOSITY, t, episode, about, 12.0, strict, None, (), idle)
+            )
+        pol.set_context(t, tuple(candidates), shown_app)
+        kw: dict[str, str] = {}
+        if t < locked_until:
+            kw["computer"] = "locked"
+        if t < idle_until:
+            kw["activity"] = "idle"
+        if t < away_until and rng.random() < 0.5:
+            kw["presence"] = "unknown"
+        d = pol.decide(human(t, **kw))
+        adds_up(pol, (seed, t, "decided"))
+        if d.proactive and d.request_id is not None:
+            fate = rng.random()
+            if fate < 0.1:
+                assert pol.acknowledge(d.request_id, OC.REJECTED, t, "character busy")
+            elif pol.revalidate(d.request_id, t + 0.1) is None:
+                up = (show(pol, d, t + 0.1), t + rng.choice([3.0, 30.0]))
+            adds_up(pol, (seed, t, "shown or not"))
+    s = pol.engagement.summary()
+    assert s.detected >= 3 and s.initiated >= 1 and s.suppressed >= 1  # it was not an idle run
