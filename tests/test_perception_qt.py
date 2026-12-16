@@ -30,6 +30,7 @@ from moyena.perception.schema import CameraState, LandmarkResult, ObservationSta
 from moyena.state.activity import NullActivitySource
 from moyena.state.policy import PolicyConfig
 from moyena.ui.perception_controller import PerceptionController
+from tests.conftest import per_kind_rules
 from tests.synthetic import FakeCamera, FakeExtractor, make_face, result
 
 
@@ -730,12 +731,20 @@ def test_greets_after_a_confirmed_return(rig: Rig) -> None:
     assert decisions == ["greet"]
 
 
-def test_break_offer_is_dismissed_by_a_click(rig: Rig) -> None:
+def test_break_offer_is_dismissed_by_a_click_on_its_words(rig: Rig) -> None:
     rig.app.model.suggest_break()
     assert rig.app.model.state is CharacterState.SUGGESTING_BREAK
-    rig.app._on_click()
+    assert rig.app.dismiss_offer()
     assert rig.app.model.state is CharacterState.IDLE
     assert "dismissed" in rig.app.state.engine.policy.cooldowns(time.monotonic())
+
+
+def test_a_click_on_a_break_offer_opens_the_conversation_without_a_snooze(rig: Rig) -> None:
+    """Milestone 1 (scenario 14): no accidental hour without break offers."""
+    rig.app.model.suggest_break()
+    rig.app._on_click()
+    assert rig.app.model.state is CharacterState.CONVERSING
+    assert "dismissed" not in rig.app.state.engine.policy.cooldowns(time.monotonic())
 
 
 def test_quiet_mode_from_the_menu(rig: Rig) -> None:
@@ -783,3 +792,10 @@ def test_preferences_persist_and_camera_still_starts_off(tmp_path: Path) -> None
         assert not r2.app.perception.enabled and r2.camera_factory_calls == 0
     finally:
         r2.app.lifecycle.stop()
+
+
+@pytest.fixture(autouse=True)
+def _per_kind_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests check the per-kind rules; the Milestone 1 gate has its own
+    tests (``tests.conftest.per_kind_rules``)."""
+    per_kind_rules(monkeypatch)
