@@ -291,6 +291,7 @@ class Moment(Enum):
     RETURN_TO_APP = "return_to_app"  # back to an app used earlier today
     SETTLED_IN = "settled_in"  # a while in a newly opened app
     LONG_DAY = "long_day"  # many active hours today with few pauses
+    SHORT_PAUSE = "short_pause"  # a brief pause inside a long one-app session
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +307,9 @@ class MomentThresholds:
     return_after_seconds: float = 10 * 60  # elsewhere at least this long before a return
     settled_seconds: float = 10 * 60  # active time in an app not used earlier today
     long_day_seconds: float = 4 * 3600  # active time today
+    short_pause_min_seconds: float = 60.0  # a brief pause, shorter than a real one
+    short_pause_max_seconds: float = 180.0
+    short_pause_after_seconds: float = 15 * 60  # active in one app since the last bubble
     breakpoint_quiet_seconds: float = (
         10.0  # continuous input in one app this recent: no break point
     )
