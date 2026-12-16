@@ -237,7 +237,8 @@ def test_skin_config_defaults_round_trips_and_falls_back(
         for bad in ('"sparkly_unicorn"', "3", "true", '""'):
             path.write_text(f"[character]\nskin = {bad}\n")
             assert cfg.load(path).character.skin == "jelly_mochi", bad
-    assert caplog.text.count("skin=") == 4
+    assert caplog.text.count("Config skin is not one of") == 4
+    assert "sparkly_unicorn" not in caplog.text  # the key is named, never the value
 
 
 @pytest.fixture
