@@ -40,8 +40,6 @@ MAIL = AppIdentity("com.example.mail", "Mail", AppCategory.MESSAGING)
 CHAT = AppIdentity("com.example.chat", "Chat", AppCategory.MESSAGING)
 NOTES = AppIdentity("com.example.notes", "Notes", AppCategory.DOCUMENTS)
 CANARY = AppIdentity("com.zzcanary.app", "ZZCANARY App", AppCategory.OTHER)
-# A private app as a careless sensor might pass it: marked private but still named.
-LEAKY_PRIVATE = AppIdentity("com.zzcanary.secret", "ZZCANARY Secret", AppCategory.OTHER, True)
 
 
 @dataclass
@@ -682,8 +680,8 @@ def test_no_label_claims_phone_use_distraction_or_work() -> None:
 # -- Privacy -------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("private", [PRIVATE_APP, LEAKY_PRIVATE])
-def test_a_private_app_is_never_named_timed_or_proposed(private: AppIdentity) -> None:
+def test_a_private_app_is_never_named_timed_or_proposed() -> None:
+    private = PRIVATE_APP
     sink: list[AppStint] = []
 
     class Sink:

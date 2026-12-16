@@ -451,6 +451,52 @@ def test_a_name_that_draws_blank_is_no_name(blank: str) -> None:
     assert found is not None and found.display_name == ""  # generic wording, not a blank
 
 
+# -- the identity contract ----------------------------------------------------------
+
+
+def test_only_private_app_may_be_private() -> None:
+    assert PRIVATE_APP.is_private
+    for bundle_id, name, category in [
+        (CANARY_ID, CANARY_NAME, AppCategory.OTHER),
+        (CANARY_ID, "", AppCategory.OTHER),
+        ("", CANARY_NAME, AppCategory.OTHER),
+        ("", "", AppCategory.CODE),
+    ]:
+        with pytest.raises(ValueError) as caught:
+            AppIdentity(bundle_id, name, category, is_private=True)
+        assert "zzcanary" not in str(caught.value).casefold()
+    assert AppIdentity("", "", AppCategory.OTHER, True) == PRIVATE_APP
+
+
+@pytest.mark.parametrize("raw", ["Line\nBreak", " padded ", "\u202eSafari", "{x}", "x" * 40])
+def test_an_unsanitised_name_is_refused_and_create_sanitises(raw: str) -> None:
+    with pytest.raises(ValueError) as caught:
+        AppIdentity(CANARY_ID, raw, AppCategory.OTHER)
+    assert raw not in str(caught.value)
+    app = AppIdentity.create(CANARY_ID, raw, AppCategory.OTHER)
+    assert app.display_name == sanitize_display_name(raw)
+    assert app.bundle_id == CANARY_ID and not app.is_private
+    assert AppIdentity.create(CANARY_ID, None, AppCategory.CODE).display_name == ""
+
+
+def test_the_sensor_builds_identities_through_create(monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[str | None] = []
+    real = AppIdentity.create.__func__  # type: ignore[attr-defined]
+
+    def spy(
+        cls: type[AppIdentity], bundle_id: str, raw: str | None, cat: AppCategory
+    ) -> AppIdentity:
+        made.append(raw)
+        return real(cls, bundle_id, raw, cat)  # type: ignore[no-any-return]
+
+    monkeypatch.setattr(AppIdentity, "create", classmethod(spy))
+    sensor, _ = make(FakeRuntime(name="Line\nBreak"))
+    sensor.set_settings(ON)
+    found = read_app(sensor)
+    assert made == ["Line\nBreak"]
+    assert found is not None and found.display_name == "Line Break"
+
+
 def test_settings_repr_hides_the_app_lists() -> None:
     settings = AwarenessSettings(
         enabled=True,

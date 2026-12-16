@@ -138,15 +138,32 @@ class AppIdentity:
     """One app, as Moyena may know it. Never logged; ``repr`` hides it.
 
     ``bundle_id`` is the stable key (``com.apple.dt.Xcode``). ``display_name``
-    is already sanitised (``sanitize_display_name``) and may be "" when the
-    app has no usable name. ``category`` is a coarse kind from a built-in
+    is sanitised (``sanitize_display_name``) and may be "" when the app has no
+    usable name: build one from raw text with ``AppIdentity.create``, and an
+    unsanitised name is refused. ``category`` is a coarse kind from a built-in
     table (``AppCategory``), used for generic wording and meeting-app silence.
+
+    The only private identity is ``PRIVATE_APP``: one marked private but still
+    carrying a bundle id or a name is refused, so a private app cannot travel
+    with its identity attached. Errors never include the refused values.
     """
 
     bundle_id: str
     display_name: str
     category: AppCategory
     is_private: bool = False
+
+    def __post_init__(self) -> None:
+        if self.is_private:
+            if self.bundle_id or self.display_name or self.category is not AppCategory.OTHER:
+                raise ValueError("a private app must be PRIVATE_APP, with no identity")
+        elif sanitize_display_name(self.display_name) != self.display_name:
+            raise ValueError("display_name is not sanitised: use AppIdentity.create")
+
+    @classmethod
+    def create(cls, bundle_id: str, raw_name: str | None, category: AppCategory) -> AppIdentity:
+        """An app identity with ``raw_name`` sanitised for display."""
+        return cls(bundle_id, sanitize_display_name(raw_name), category)
 
     def __repr__(self) -> str:
         if self.is_private:
