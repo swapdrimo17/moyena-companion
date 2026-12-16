@@ -573,7 +573,9 @@ def load(path: Path) -> Config:
         return Config()
     try:
         data = tomllib.loads(raw.decode("utf-8"))
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
+        # ValueError covers TOMLDecodeError, UnicodeDecodeError and an integer
+        # past Python's int-string limit; RecursionError a deeply nested value.
         backup = path.with_suffix(path.suffix + ".corrupt")
         # The type only: a parser message may quote the file.
         log.warning("Config %s is invalid (%s); moved to %s", path, type(exc).__name__, backup.name)

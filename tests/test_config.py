@@ -58,6 +58,21 @@ def test_corrupt_file_is_moved_aside(tmp_path: Path) -> None:
     assert (tmp_path / "c.toml.corrupt").read_text() == "this is [not toml"
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x = " + "[" * 5000 + "]" * 5000 + "\n",  # RecursionError in the parser
+        "[window]\nheight = 1" + "0" * 5000 + "\n",  # past the int-string limit
+    ],
+)
+def test_a_file_the_parser_cannot_take_is_corrupt(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text(text)
+    assert cfg.load(path) == cfg.Config()
+    assert not path.exists()
+    assert (tmp_path / "c.toml.corrupt").read_text() == text
+
+
 def test_wrong_table_types_ignored(tmp_path: Path) -> None:
     path = tmp_path / "c.toml"
     path.write_text('window = "big"\nanimation = 3\n')
