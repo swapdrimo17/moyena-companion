@@ -682,15 +682,7 @@ def test_no_label_claims_phone_use_distraction_or_work() -> None:
 
 def test_a_private_app_is_never_named_timed_or_proposed() -> None:
     private = PRIVATE_APP
-    sink: list[AppStint] = []
-
-    class Sink:
-        def record_stint(self, stint: AppStint) -> None:
-            sink.append(stint)
-
-    d = Desk(
-        WorkingMemory(MomentThresholds(settled_seconds=5 * MIN), enabled=True, stint_sink=Sink())
-    )
+    d = Desk(WorkingMemory(MomentThresholds(settled_seconds=5 * MIN), enabled=True))
     d.app, d.since = EDITOR, d.t
     d.push()
     d.use(2 * MIN)
@@ -716,8 +708,18 @@ def test_a_private_app_is_never_named_timed_or_proposed() -> None:
         + [repr(c) + all_labels(c.facts) for c in d.seen + found]
     )
     assert "ZZCANARY" not in text and "zzcanary" not in text
-    assert all(not s.app.is_private for s in sink)
-    assert [s.app for s in sink] == [EDITOR, BROWSER]
+
+
+def test_the_memory_sends_stints_nowhere() -> None:
+    # The tracker owns the stint sink; the memory has none to call or to fail.
+    with pytest.raises(TypeError):
+        WorkingMemory(enabled=True, stint_sink=object())  # type: ignore[call-arg]
+    d = desk()
+    d.use(MIN)
+    d.switch(BROWSER)
+    d.use(MIN)
+    d.switch(EDITOR)
+    assert not any("sink" in name for name in dir(d.memory))
 
 
 def test_app_names_never_reach_logs_or_reprs(caplog: pytest.LogCaptureFixture) -> None:

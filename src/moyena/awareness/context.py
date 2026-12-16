@@ -64,8 +64,6 @@ from moyena.awareness.model import (
     Moment,
     MomentCandidate,
     MomentThresholds,
-    NullStintSink,
-    StintSink,
 )
 
 log = logging.getLogger(__name__)
@@ -303,12 +301,13 @@ class WorkingMemory:
     """Today's desktop context, in RAM only. See the module docstring.
 
     The app calls ``update`` on every tick with the tracker's ``AppActivity``,
-    ``note_wake`` when its sleep detector reports a wake, and ``enable``,
-    ``disable`` or ``clear`` when the user changes App Awareness or clears it.
-    The engagement rules call ``front_app`` and ``moments`` and report each
-    candidate they turn into a bubble with ``mark_offered``. The transparency
-    panel calls ``snapshot``; later milestones listen with ``add_observer`` and
-    receive finished, non-private stints through ``stint_sink``.
+    ``note_wake`` when its sleep detector reports a wake, ``set_settings`` on
+    every change to the App Awareness settings, and ``clear`` when the user
+    clears it. The engagement rules call ``front_app`` and ``moments`` and
+    report each candidate they turn into a bubble with ``mark_offered``. The
+    transparency panel calls ``snapshot``; later milestones listen with
+    ``add_observer``. Finished stints reach later milestones from the app
+    tracker, which owns the ``StintSink``: this memory sends nothing anywhere.
     """
 
     def __init__(
@@ -316,11 +315,9 @@ class WorkingMemory:
         thresholds: MomentThresholds | None = None,
         *,
         enabled: bool = False,
-        stint_sink: StintSink | None = None,
     ) -> None:
         self.thresholds = thresholds or MomentThresholds()
         self._enabled = enabled
-        self._sink: StintSink = stint_sink or NullStintSink()
         self._observers: list[ContextObserver] = []
         self._last_signature: tuple[object, ...] | None = None
         self._reset(None)
@@ -559,7 +556,6 @@ class WorkingMemory:
         record.last_ended = ended
         if switch:
             self._left = _Left(stint.app, stint.started, stint.known_active, ended)
-        self._sink.record_stint(AppStint(stint.app, stint.started, ended, stint.known_active))
 
     def _import_recent(self, recent: Iterable[AppStint]) -> None:
         """Stints this memory missed (between updates), counted once."""
