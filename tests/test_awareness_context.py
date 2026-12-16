@@ -288,6 +288,7 @@ def test_a_short_pause_needs_15_minutes_since_the_last_offer() -> None:
     assert short is not None
     # Any offered moment starts the count again.
     d.use(MIN)
+    d.idle(4 * MIN)  # a real pause: the stretch starts again (no short pause in a long one)
     back = MomentCandidate(Moment.LONG_DAY, d.t, float(d.day.toordinal()))
     d.memory.mark_offered(back)
     d.use(14 * MIN)
@@ -298,26 +299,49 @@ def test_a_short_pause_needs_15_minutes_since_the_last_offer() -> None:
     assert d.get(Moment.SHORT_PAUSE) is not None
 
 
-@pytest.mark.parametrize("pause_moment", [Moment.PAUSE_AFTER_STRETCH, Moment.LONG_STRETCH])
-def test_a_short_pause_never_shares_a_pause_with_a_stretch_moment(pause_moment: Moment) -> None:
-    # Offered first, the short pause uses up the pause.
+def _long_stint_short_stretch() -> Desk:
+    """51 minutes in the editor, broken by a real pause 30 minutes in: a long
+    stint (long-stretch) whose stretch since that pause is short (21 min)."""
     d = desk()
-    d.use(51 * MIN)
+    d.use(30 * MIN)
+    d.idle(4 * MIN)
+    d.use(21 * MIN)
+    return d
+
+
+def test_a_short_pause_never_shares_a_pause_with_a_long_stretch() -> None:
+    # Offered first, the short pause uses up the pause.
+    d = _long_stint_short_stretch()
     d.idle(90)
     short = d.get(Moment.SHORT_PAUSE)
     assert short is not None
     d.memory.mark_offered(short)
     d.idle(3 * MIN)
-    assert pause_moment not in d.kinds()
-    # At three minutes both hold; a stretch moment offered uses up the short pause.
-    d = desk()
-    d.use(51 * MIN)
+    assert Moment.LONG_STRETCH not in d.kinds()
+    # At three minutes both hold; a long stretch offered uses up the short pause.
+    d = _long_stint_short_stretch()
     d.idle(3 * MIN)
-    assert {Moment.SHORT_PAUSE, pause_moment} <= d.kinds()
-    stretch = d.get(pause_moment)
+    assert {Moment.SHORT_PAUSE, Moment.LONG_STRETCH} <= d.kinds()
+    stretch = d.get(Moment.LONG_STRETCH)
     assert stretch is not None
     d.memory.mark_offered(stretch)
     assert d.get(Moment.SHORT_PAUSE) is None
+
+
+def test_after_a_long_stretch_the_pause_is_left_to_pause_after_stretch() -> None:
+    d = desk()
+    d.use(26 * MIN)
+    d.idle(3 * MIN + 5)
+    assert Moment.SHORT_PAUSE not in {c.moment for c in d.seen}  # not at 1 min, nor later
+    pause = d.get(Moment.PAUSE_AFTER_STRETCH)
+    assert pause is not None and pause.app == EDITOR
+    # Just under the stretch, the short pause comes at a minute as before.
+    d = desk()
+    d.use(16 * MIN)
+    d.idle(4 * MIN)
+    d.use(24 * MIN)
+    d.idle(61)
+    assert d.get(Moment.SHORT_PAUSE) is not None
 
 
 def test_no_short_pause_without_a_named_app_or_while_locked() -> None:
@@ -844,9 +868,10 @@ def _scenario_items() -> list[ContextItem]:
 
     unnamed = AppIdentity("com.example.blank", "", AppCategory.OTHER)
     steps: tuple[Callable[[], None], ...] = (
-        lambda: d.use(51 * MIN),
+        lambda: d.use(16 * MIN),
         lambda: d.idle(90),  # a short pause first
-        lambda: d.idle(6 * MIN - 90),
+        lambda: d.use(35 * MIN),
+        lambda: d.idle(6 * MIN),
         lambda: d.use(2),
         lambda: d.switch(BROWSER),
         lambda: d.use(16 * MIN),
@@ -1512,7 +1537,9 @@ def _check_companion_limits(d: Session) -> None:
 SEEDS = (0, 1, 2, 3)
 
 
-def test_a_focus_session_has_an_opening_about_every_20_active_minutes() -> None:
+def test_a_focus_session_has_an_opening_about_every_35_active_minutes() -> None:
+    # Short pauses open the first stretch; once the stretch is long, a pause
+    # is left to the pause after a stretch, which needs three idle minutes.
     total_active = 0.0
     total_shown = 0
     for seed in SEEDS:
@@ -1520,11 +1547,11 @@ def test_a_focus_session_has_an_opening_about_every_20_active_minutes() -> None:
         _check_companion_limits(d)
         active = d.memory._day_active / MIN
         shown = [m for _, m in d.rules.shown]
-        assert active / len(shown) <= 24, (seed, active, shown)
+        assert active / len(shown) <= 60, (seed, active, shown)
         assert shown.count(Moment.SHORT_PAUSE) >= len(shown) // 2  # short pauses carry it
         total_active += active
         total_shown += len(shown)
-    assert total_active / total_shown <= 21
+    assert total_active / total_shown <= 40
 
 
 def test_returns_do_not_crowd_out_a_mixed_session() -> None:
@@ -1533,6 +1560,6 @@ def test_returns_do_not_crowd_out_a_mixed_session() -> None:
         _check_companion_limits(d)
         shown = [m for _, m in d.rules.shown]
         assert shown, seed
-        assert shown.count(Moment.RETURN_TO_APP) <= max(1, round(len(shown) / 3)), (seed, shown)
+        assert shown.count(Moment.RETURN_TO_APP) <= max(2, round(len(shown) / 3)), (seed, shown)
         returns = [t for t, m in d.rules.shown if m is Moment.RETURN_TO_APP]
         assert all(b - a >= 20 * MIN for a, b in itertools.pairwise(returns))

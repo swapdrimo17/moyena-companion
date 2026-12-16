@@ -56,7 +56,10 @@ A short pause (``Moment.SHORT_PAUSE``) is a pause of one to three minutes
 while a named app has had at least ``short_pause_after_seconds`` of active
 time since the last moment the rules offered (any ``mark_offered`` starts the
 count again), so a long session in one app has a natural opening now and
-then. A return to an app (``Moment.RETURN_TO_APP``) is proposed at most once
+then. It is not proposed when the app's stretch is already a long one
+(``stretch_seconds``): that pause is left for the pause after a stretch.
+
+A return to an app (``Moment.RETURN_TO_APP``) is proposed at most once
 every ``RETURN_SPACING`` seconds, and only to an app last used for a real
 stretch (``RETURN_STINT_SECONDS``), not one glanced at now and then; frequent
 switching is proposed at most once every ``SWITCHING_SPACING``. Neither
@@ -852,8 +855,7 @@ class WorkingMemory:
         gap_start = self._last_input_at
         if stint is None or gap_start is None or not self._in_pause():
             return None
-        bundle = _app_key(stint.app)
-        stretch = self._app_today(bundle) - self._stretch_base.get(bundle, 0.0)
+        stretch = self._stretch(stint)
         if stretch < self.thresholds.stretch_seconds:
             return None
         return _cond(
@@ -865,6 +867,11 @@ class WorkingMemory:
             tags=(("pause", gap_start),),
         )
 
+    def _stretch(self, stint: _Stint) -> float:
+        """Active time in the stint's app since its last pause (today)."""
+        bundle = _app_key(stint.app)
+        return self._app_today(bundle) - self._stretch_base.get(bundle, 0.0)
+
     def _short_pause(self) -> _Condition | None:
         """A pause of a minute or so in a long session in one named app."""
         stint = self._named_stint()
@@ -875,6 +882,8 @@ class WorkingMemory:
             return None
         if self._locked is not False or self._gap_interrupted:
             return None
+        if self._stretch(stint) >= t.stretch_seconds:
+            return None  # a long stretch: this pause is the pause after it
         bundle = _app_key(stint.app)
         since = self._app_today(bundle) - self._offered_base.get(bundle, 0.0)
         if since < t.short_pause_after_seconds:
