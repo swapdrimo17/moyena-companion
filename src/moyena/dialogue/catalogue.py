@@ -514,7 +514,7 @@ CATALOGUE: dict[Topic, tuple[Line, ...]] = {
         ),
         Line("Hi. Taking it slow for a bit?", E.HAPPY, _CHAT_PAUSE, tone=C),
         Line(
-            f"{_PSST} a pause? Want a cloud joke to go with it?", E.PLAYFUL, _CHAT_PAUSE, _PSST, P
+            f"{_PSST} a pause? Want a little joke to go with it?", E.PLAYFUL, _CHAT_PAUSE, _PSST, P
         ),
         Line("A little lull? Mulling, or a breather?", E.CURIOUS, _CHAT_PAUSE, tone=C),
         Line("Pause for thought, or just a pause?", E.THINKING, _CHAT_PAUSE, tone=C),
@@ -624,7 +624,7 @@ ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
     # Only on a break suggestion in a moment ("How about a stretch?").
     R.SURE: (
         Line("Lovely. Enjoy it.", E.HAPPY),
-        Line("Yay. Stretch away.", E.EXCITED, lead="Yay."),
+        Line("Yay. Enjoy the little break.", E.EXCITED, lead="Yay."),
         Line("Good idea. I'll keep your spot.", E.HAPPY),
         Line("Nice. Have a lovely little pause.", E.PLAYFUL),
         Line("Off you go. No rush.", E.PLAYFUL),
