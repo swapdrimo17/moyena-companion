@@ -12,15 +12,28 @@ a preference. ``FeedbackSink`` is
 the seam for Phase 6A memory; the default ``NullFeedbackSink`` keeps nothing.
 A record holds ids only (never words shown or typed), so a future sink cannot
 store text it was never given.
+
+Milestone 1 adds the replies of a context moment and of the conversation the
+user starts with a click, and ``Outcome``: how an offer ended, in four
+aggregate classes (accepted, snoozed, dismissed, ignored). Accepted and
+snoozed outcomes may inform which moment Moyena prefers; dismissed and
+ignored ones only ever hold a topic back for a bounded time and are never a
+lasting preference. Two explicit preferences take effect at once: "Not in
+this app" (``QuietAppRequested``, which the app turns into a quiet-app
+setting) and "Quiet time" (Don't disturb). "What do you know?" asks the app to
+open the transparency panel (``TransparencyRequested``).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
+from moyena.awareness.model import AppIdentity
 from moyena.character.interactions import InteractionKind
+from moyena.core.events import Event
+from moyena.state.schema import Topic
 
 
 class Reply(Enum):
@@ -32,6 +45,13 @@ class Reply(Enum):
     TAKE_BREAK = "take_break"
     REMIND_LATER = "remind_later"
     SKIP = "skip"  # "not now": the same snooze as closing the break offer
+    # Milestone 1: context moments and the conversation after a click.
+    SURE = "sure"  # yes to a moment's question
+    NOT_NOW = "not_now"  # no to a moment's question (no snooze beyond the topic's own)
+    REMIND_IN_A_BIT = "remind_in_a_bit"  # ask again after ``remind_later``: requested
+    JUST_SAYING_HI = "just_saying_hi"  # the conversation needs nothing
+    QUIET_HERE = "quiet_here"  # "Not while I'm in this app": a quiet-app setting, at once
+    WHAT_DO_YOU_KNOW = "what_do_you_know"  # open the transparency panel
 
 
 # Which replies make sense for which kind of request. The policy refuses any
@@ -44,6 +64,41 @@ REPLIES_FOR: dict[InteractionKind, frozenset[Reply]] = {
     InteractionKind.SUGGEST_BREAK: frozenset(
         {Reply.TAKE_BREAK, Reply.REMIND_LATER, Reply.SKIP, Reply.DONT_DISTURB}
     ),
+    InteractionKind.CONTEXT: frozenset(
+        {Reply.SURE, Reply.REMIND_IN_A_BIT, Reply.NOT_NOW, Reply.QUIET_HERE, Reply.DONT_DISTURB}
+    ),
+    InteractionKind.CONVERSATION: frozenset(
+        {
+            Reply.JUST_SAYING_HI,
+            Reply.REMIND_IN_A_BIT,
+            Reply.DONT_DISTURB,
+            Reply.QUIET_HERE,
+            Reply.WHAT_DO_YOU_KNOW,
+        }
+    ),
+}
+
+
+class Outcome(Enum):
+    """How an offer ended, in aggregate classes (the feedback store's rows)."""
+
+    ACCEPTED = "accepted"
+    SNOOZED = "snoozed"
+    DISMISSED = "dismissed"
+    IGNORED = "ignored"
+
+
+# The outcome a reply stands for. Replies that state an explicit preference
+# (Don't disturb, Not in this app) or ask for nothing are not outcomes.
+OUTCOME_OF: dict[Reply, Outcome] = {
+    Reply.STILL_WORKING: Outcome.ACCEPTED,
+    Reply.JUST_BROWSING: Outcome.ACCEPTED,
+    Reply.TAKE_BREAK: Outcome.ACCEPTED,
+    Reply.SURE: Outcome.ACCEPTED,
+    Reply.REMIND_LATER: Outcome.SNOOZED,
+    Reply.REMIND_IN_A_BIT: Outcome.SNOOZED,
+    Reply.SKIP: Outcome.DISMISSED,
+    Reply.NOT_NOW: Outcome.DISMISSED,
 }
 
 
@@ -64,8 +119,34 @@ class FeedbackSink(Protocol):
     def record(self, feedback: FeedbackRecord) -> None: ...
 
 
+@runtime_checkable
+class OutcomeSink(Protocol):
+    """M1: a sink that also takes outcomes that are not a click on an option
+    (a bubble closed with a click on its words, or ignored until it timed
+    out). Only the aggregate class and the topic, nothing else."""
+
+    def record_outcome(self, topic: Topic, outcome: Outcome) -> None: ...
+
+
 class NullFeedbackSink:
     """The 5C.1 default: accepts every record and keeps nothing."""
 
     def record(self, feedback: FeedbackRecord) -> None:
         return None
+
+
+# -- Milestone 1: what a reply asks the app to do --------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class QuietAppRequested(Event):
+    """The user answered "Not while I'm in this app". The policy already keeps
+    Moyena quiet in it for this session; the app adds ``app.bundle_id`` to
+    the quiet-app setting. ``repr`` never shows the app (``AppIdentity``)."""
+
+    app: AppIdentity
+
+
+@dataclass(frozen=True, slots=True)
+class TransparencyRequested(Event):
+    """The user asked "What do you know?": open the transparency panel."""
