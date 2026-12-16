@@ -72,7 +72,7 @@ import logging
 import math
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 import numpy as np
@@ -239,11 +239,12 @@ class _Chip:
 @dataclass(frozen=True, slots=True)
 class _Content:
     """One laid-out message: the plan, its lines and answers, and the room
-    its window needs around it."""
+    its window needs around it. ``repr`` leaves the words out (a line may
+    name an app)."""
 
     tone: BubbleTone
     plan: Plan
-    lines: tuple[TextLine, ...]
+    lines: tuple[TextLine, ...] = field(repr=False)
     replies: tuple[tuple[Reply, str], ...]
     tail: int  # beside: room past the art box for the tail
     tail_vertical: int  # above or below
@@ -256,7 +257,7 @@ class _Content:
 class _Pending:
     """The acknowledgement waiting for the press to be seen."""
 
-    content: _Content
+    content: _Content = field(repr=False)
     anchor: Rect
     areas: Sequence[Rect]
     clear: Rect | None
@@ -845,7 +846,19 @@ class SpeechBubble(QWidget):
         self._press = bm.RELEASED
         if self._mask_stale or not self._settled_mask.isEmpty():
             self.setMask(self._settled())
+        self._forget_words()
         super().hideEvent(event)
+
+    def _forget_words(self) -> None:
+        """Hidden: nothing it said stays in memory (a line may name an app).
+        The layout (sizes only) stays, so the next line still places
+        quickly."""
+        self.text = ""
+        self.lead = ""
+        self.display_text = ""
+        self.lines = ()
+        self._content = replace(self._content, lines=())
+        self._hover = None
 
     # -- theme --------------------------------------------------------------------------
 
