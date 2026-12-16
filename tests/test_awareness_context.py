@@ -1460,10 +1460,18 @@ def test_a_failing_observer_does_not_stop_the_memory() -> None:
 
 @dataclass
 class CompanionRules:
-    """A stand-in for the engagement rules: Companion limits, break points only."""
+    """A stand-in for the engagement rules: Companion limits, break points only.
+
+    The sessions below are about the moments that follow from something that
+    happened, so the curiosity moment (Milestone 1.1) stays on offer and is
+    not used unless ``curiosity`` is set: it is there on every tick all the
+    same, and must change nothing about the others. With it used, the
+    sessions are in tests/test_curiosity_moment.py.
+    """
 
     min_gap: float = 5 * MIN
     max_per_hour: int = 6
+    curiosity: bool = False
     shown: list[tuple[float, Moment]] = field(default_factory=list)
 
     def consider(self, memory: WorkingMemory, now: float) -> None:
@@ -1472,6 +1480,8 @@ class CompanionRules:
         if sum(1 for t, _ in self.shown if now - t < 3600) >= self.max_per_hour:
             return
         for c in memory.moments(now):
+            if c.moment is Moment.CURIOSITY and not self.curiosity:
+                continue
             if c.at_breakpoint:
                 memory.mark_offered(c)
                 self.shown.append((now, c.moment))
