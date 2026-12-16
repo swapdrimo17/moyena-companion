@@ -1207,6 +1207,24 @@ def test_two_unreadable_idle_samples_forget_the_last_input() -> None:
     assert d.get(Moment.BACK_FROM_PAUSE) is None
 
 
+@pytest.mark.parametrize("forget", ["disable", "private", "clear"])
+def test_a_candidate_marked_after_the_memory_let_go_of_its_app_is_not_kept(forget: str) -> None:
+    d = desk(app=CANARY)
+    d.use(26 * MIN)
+    d.idle(3 * MIN + 5)
+    pause = d.get(Moment.PAUSE_AFTER_STRETCH)
+    assert pause is not None and pause.app == CANARY
+    d.tick(typing=False)
+    if forget == "disable":
+        d.memory.disable(d.t)
+    elif forget == "private":
+        d.memory.set_settings(_settings(CANARY.bundle_id), d.t)
+    else:
+        d.memory.clear(d.t)
+    d.memory.mark_offered(pause)  # the rules report it after the change
+    assert "zzcanary" not in _memory_text(d.memory).casefold()
+
+
 # -- Clear, disable, day rollover ----------------------------------------------------
 
 

@@ -1073,9 +1073,17 @@ class WorkingMemory:
         return out
 
     def mark_offered(self, candidate: MomentCandidate) -> None:
-        """The rules used ``candidate``: never propose its episode (or what it uses up) again."""
-        own = _own(candidate.moment, candidate.episode)
+        """The rules used ``candidate``: never propose its episode (or what it uses up) again.
+
+        A candidate from before a disable or a clear, or about an app made
+        private since, is ignored: nothing about it may be kept.
+        """
         app = candidate.app
+        if not self._enabled or (self._since is not None and candidate.at < self._since):
+            return
+        if app is not None and not app.is_private and _app_key(app) in self._private:
+            return
+        own = _own(candidate.moment, candidate.episode)
         spends, _ = self._spends.pop(own, (frozenset(), None))
         self._spend(spends | {own}, app)
         if candidate.moment is Moment.FREQUENT_SWITCHING:
