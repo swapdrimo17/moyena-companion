@@ -1,5 +1,6 @@
-"""Diagnostics panel on Qt's offscreen platform: tab refresh rules and the
-Character tab. No camera is opened; the perception controller stays disabled."""
+"""Diagnostics panel on Qt's offscreen platform: tab refresh rules, the
+Character tab and the Engagement tab. No camera is opened; the perception
+controller stays disabled."""
 
 from __future__ import annotations
 
@@ -26,9 +27,10 @@ from moyena.interpretation.presence import Presence
 from moyena.perception.events import CameraStateChanged
 from moyena.perception.schema import CameraState
 from moyena.state.activity import NullActivitySource
+from moyena.state.engagement import EngagementStats
 from moyena.state.events import BehaviourDecided, HumanStateUpdated
 from moyena.state.schema import DecisionKind
-from moyena.ui.diagnostics import DiagnosticsPanel
+from moyena.ui.diagnostics import ENGAGEMENT_ROWS, DiagnosticsPanel, engagement_text
 from moyena.ui.perception_controller import PerceptionController
 from moyena.ui.state_controller import StateController
 from tests.conftest import FakeClock, Recorder, per_kind_rules
@@ -224,6 +226,7 @@ def test_character_tab_without_policy_or_ambient(tmp_path: Path) -> None:
         model = CharacterModel(rig.bus, clock=rig.clock)  # ambient behaviour off
         panel = DiagnosticsPanel(rig.bus, rig.controller, model, lambda: Presence.UNKNOWN)
         assert "Human state" not in panel.pages
+        assert "Engagement" not in panel.pages  # the counters are the policy's
         panel.tabs.setCurrentWidget(panel.pages["Character"])
         panel.show()
         assert panel.labels["ch_mode"].text() == "ambient (10)"
@@ -259,6 +262,84 @@ def test_character_snapshots_only_while_the_tab_is_showing(
     assert not rig.panel.refreshing
     rig.panel.refresh()
     assert len(snaps) == 2 and len(ledger) == 2
+
+
+# -- the Engagement tab -------------------------------------------------------------
+
+
+def fresh_stats(rig: Rig) -> EngagementStats:
+    """Counters that only this test reports to, in the policy's place."""
+    stats = EngagementStats()
+    rig.state.policy.engagement = stats
+    assert rig.state.engagement is stats
+    return stats
+
+
+def engagement_rows(rig: Rig) -> dict[str, str]:
+    return {key: rig.text(key) for key, _title in ENGAGEMENT_ROWS}
+
+
+def test_engagement_tab_before_anything_is_counted(rig: Rig) -> None:
+    fresh_stats(rig)
+    rig.show("Engagement")
+    assert engagement_rows(rig) == {
+        "en_opportunities": "0",
+        "en_started": "0",
+        "en_suppressed": "0",
+        "en_reasons": "none",
+        "en_held": "nothing",
+        "en_gaps": "none measured yet",
+    }
+
+
+def test_engagement_tab_shows_the_five_counters(rig: Rig) -> None:
+    stats = fresh_stats(rig)
+    rig.show("Engagement")
+    for episode in (1.0, 2.0, 3.0):
+        stats.opportunity("curiosity", episode, episode)
+        stats.opportunity("curiosity", episode, episode + 1.0)  # still the same one
+    stats.opportunity("check_in_active", 1.0, 1.0)
+    stats.started("companion_chat", 600.0)
+    stats.started("curiosity_app", 600.0 + 372.0)
+    stats.started("companion_chat", 600.0 + 372.0 + 480.0)
+    stats.missed("curiosity", "episode over after 300 s")
+    stats.missed("curiosity", "episode over after 310 s")
+    stats.missed("check_in_active", "topic held")
+    for left in (12, 11, 10):
+        stats.held(f"context: min gap, {left} s left")
+    stats.held("context: no moment at a break point")
+    assert rig.text("en_opportunities") == "0"  # not until the next refresh
+    rig.panel.refresh()
+    assert engagement_rows(rig) == {
+        "en_opportunities": "4\ncuriosity 3\ncheck_in_active 1",
+        "en_started": "3\ncompanion_chat 2\ncuriosity_app 1",
+        "en_suppressed": "3\ncuriosity 2\ncheck_in_active 1",
+        "en_reasons": "episode over after N s 2\ntopic held 1",
+        "en_held": "context: min gap, N s left 3\ncontext: no moment at a break point 1",
+        "en_gaps": "2 measured: min 6.2 min, median 7.1 min, max 8.0 min; last 8.0 min",
+    }
+    assert engagement_rows(rig) == engagement_text(stats.summary())
+
+
+def test_engagement_counters_are_read_only_while_the_tab_is_showing(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads = counting(monkeypatch, fresh_stats(rig), "summary")
+    rig.panel.refresh()  # never shown
+    rig.show("Human state")
+    rig.state.tick()
+    rig.panel.refresh()
+    rig.panel.tabs.setCurrentWidget(rig.panel.pages["Character"])
+    rig.panel.refresh()
+    assert reads == []
+    rig.panel.tabs.setCurrentWidget(rig.panel.pages["Engagement"])  # switching refreshes it
+    assert len(reads) == 1
+    rig.panel.refresh()
+    assert len(reads) == 2
+    rig.panel.hide()
+    rig.panel.refresh()
+    rig.state.tick()
+    assert len(reads) == 2
 
 
 # -- developer preview ------------------------------------------------------------------

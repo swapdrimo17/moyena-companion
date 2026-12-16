@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from datetime import date
 from typing import Any
 
@@ -21,7 +22,7 @@ from moyena.awareness.model import (
     MomentCandidate,
 )
 from moyena.core.event_bus import EventBus
-from moyena.state.activity import ActivitySample
+from moyena.state.activity import ActivitySample, SystemEvent, SystemEventKind
 from moyena.state.policy import MOMENT_TOPIC
 from moyena.ui.state_controller import StateController
 from tests.conftest import FakeClock
@@ -162,25 +163,82 @@ def test_the_switch_summary_keeps_the_arrival_jump_apart() -> None:
     )
 
 
-def test_the_held_back_summary_counts_reasons_without_numbers_or_apps() -> None:
+def test_the_engagement_counters_are_the_policys_and_hold_no_numbers_or_apps() -> None:
     sc, clock = build([])
-    assert sc.held_back_summary() is None  # App Awareness never ran
-    sc.tick()
-    assert sc.held_back_summary() is None  # off: nothing is counted
+    stats = sc.engagement
+    assert stats is sc.policy.engagement  # one set of counters: the policy reports to it
     sc.set_awareness(AwarenessSettings(enabled=True))
     for _ in range(5):
         clock.advance(1.0)
         sc.tick()
-    summary = sc.held_back_summary()
-    assert summary is not None
-    assert summary.startswith("Ticks with App Awareness on: 5. Held back: ")
-    assert "Moments on offer: " in summary
-    sc._note_held(("greet: cooldown 41 s", "greet: cooldown 40 s", "x: request #7 waiting"))
-    summary = sc.held_back_summary()
-    assert summary is not None
-    assert summary.startswith("Ticks with App Awareness on: 6. Held back: ")
-    assert "greet: cooldown N s 2" in summary and "x: request N waiting 1" in summary
-    assert "org.example.editor" not in summary and "Editor" not in summary
+        assert sc.last is not None
+        for reason in sc.last.decision.suppressed:  # as the policy reports them
+            stats.held(reason)
+    assert sc.memory.front_app(clock()) == APP
+    for reason in ("test: cooldown 41 s", "test: cooldown 40 s", "test: request #7 waiting"):
+        stats.held(reason)
+    line = stats.log_line()
+    assert line is not None
+    assert line.startswith("Engagement: opportunities ")
+    assert line.count("Held back: ") == 1
+    assert "test: cooldown N s 2" in line and "test: request N waiting 1" in line
+    for text in (line, repr(stats.summary()), repr(vars(stats))):
+        assert "org.example.editor" not in text and "Editor" not in text
+
+
+def test_the_controller_counts_nothing_itself() -> None:
+    """The policy reports to the counters; the controller adds no second
+    count of the decision it gets back."""
+    sc, clock = build([])
+    sc.set_awareness(AwarenessSettings(enabled=True))
+    decide = sc.policy.decide
+    sc.policy.decide = lambda s: replace(  # type: ignore[method-assign]
+        decide(s), suppressed=("test: only the controller saw this",)
+    )
+    for _ in range(3):
+        clock.advance(1.0)
+        sc.tick()
+    assert sc.last is not None
+    assert sc.last.decision.suppressed == ("test: only the controller saw this",)
+    assert "test: only the controller saw this" not in dict(sc.engagement.summary().held)
+    assert "test: only the controller saw this" not in (sc.engagement.log_line() or "")
+
+
+def test_a_wake_starts_a_new_gap_between_conversations() -> None:
+    class Sleep:
+        woke: SystemEvent | None = None
+
+        def poll(self) -> SystemEvent | None:
+            woke, self.woke = self.woke, None
+            return woke
+
+    clock = FakeClock(1000.0)
+    sleep = Sleep()
+    sc = StateController(
+        EventBus(),
+        activity_source=Activity(clock),
+        sleep_detector=sleep,  # type: ignore[arg-type]
+        clock=clock,
+        app_sensor=Sensor([]),
+        today=lambda: date(2026, 12, 16),
+    )
+    stats = sc.engagement
+    before = stats.summary().gaps
+    stats.started("test", clock())
+    clock.advance(300.0)
+    sc.tick()  # no wake: the gap is measured
+    stats.started("test", clock())
+    assert stats.summary().gaps == before + 1
+    clock.advance(1.0)
+    sleep.woke = SystemEvent(SystemEventKind.WOKE, clock(), 7200.0)
+    sc.tick()
+    clock.advance(60.0)
+    stats.started("test", clock())  # the first one after the sleep ends no gap
+    assert stats.summary().gaps == before + 1
+    clock.advance(240.0)
+    stats.started("test", clock())
+    s = stats.summary()
+    assert (s.gaps, s.last_gap) == (before + 2, 240.0)
 
 
 def test_a_moment_the_policy_has_no_topic_for_is_held_back(

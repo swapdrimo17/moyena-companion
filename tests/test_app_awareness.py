@@ -32,6 +32,8 @@ from moyena.awareness.model import (
     ForegroundObservation,
     ForegroundSource,
     InteractionMode,
+    Moment,
+    MomentCandidate,
 )
 from moyena.character.interactions import InteractionKind, InteractionOutcome
 from moyena.core.events import CharacterState
@@ -39,10 +41,13 @@ from moyena.dialogue.catalogue import Line
 from moyena.dialogue.feedback import Outcome, QuietAppRequested, TransparencyRequested
 from moyena.dialogue.feedback_store import FILENAME as FEEDBACK_FILENAME
 from moyena.state.activity import ActivitySample, SystemEvent, SystemEventKind
+from moyena.state.engagement import EngagementStats
 from moyena.state.events import BehaviourDecided, OfferWithdrawn
 from moyena.state.pacing import FILENAME as PACING_FILENAME
 from moyena.state.pacing import Pacing, PacingStore
+from moyena.state.policy import MOMENT_TOPIC
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
+from moyena.ui.diagnostics import ENGAGEMENT_ROWS
 from moyena.ui.knows_panel import COUNTS_OFF, COUNTS_STOPPED
 from moyena.ui.tray import (
     AWARENESS_EXPLANATION,
@@ -761,6 +766,109 @@ def test_the_switch_timing_log_has_numbers_only(
     held = [r.getMessage() for r in caplog.records if "Held back: " in r.getMessage()]
     assert len(held) <= 1  # at most once, at quit
     assert CANARY_ID not in caplog.text and CANARY_NAME not in caplog.text
+
+
+def engagement_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if "Engagement: " in r.getMessage()]
+
+
+def test_the_engagement_log_appears_once_at_quit_and_only_when_something_was_counted(
+    app: MoyenaApp, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    stats = EngagementStats()  # counters only this test reports to, in the policy's place
+    app.state.policy.engagement = stats
+    app._log_switch_timing()
+    assert engagement_lines(caplog) == []  # nothing was counted: nothing to say
+    stats.opportunity(Moment.CURIOSITY.value, 1.0, 1.0)
+    stats.opportunity(Moment.CURIOSITY.value, 2.0, 2.0)
+    stats.started(Topic.COMPANION_CHAT.value, 100.0)
+    stats.started(Topic.CURIOSITY_APP.value, 520.0)
+    stats.missed(Moment.CURIOSITY.value, "episode over after 300 s")
+    stats.held("context: min gap, 12 s left")
+    assert stats.log_line() == (
+        "Engagement: opportunities 2 (curiosity 2). "
+        "Started 2 (companion_chat 1; curiosity_app 1). "
+        "Missed 1 (episode over after N s 1). "
+        "Held back: context: min gap, N s left 1. "
+        "Gaps between her conversations: 1, min 7.0 min, median 7.0 min, max 7.0 min"
+    )
+    assert engagement_lines(caplog) == []  # not while running
+    app.lifecycle.stop()
+    app.lifecycle.stop()
+    lines = engagement_lines(caplog)
+    assert len(lines) == 1
+    assert lines[0].startswith("Engagement: opportunities 2 (curiosity 2). Started 2 (")
+    for record in caplog.records:
+        assert "Ticks with App Awareness on" not in record.getMessage()  # folded into the line
+        assert record.getMessage().count("Held back: ") <= 1
+
+
+def test_the_engagement_counters_never_hold_an_app_or_words(
+    app: MoyenaApp,
+    sensor: FakeSensor,
+    activity: FakeActivity,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session with the canary app in front and every moment on offer for
+    it, the counters fed the way the policy feeds them: the policy's own
+    reason texts, the moments, and an episode that names the app. The panel,
+    the summary, the log line and the counters themselves hold kinds and
+    numbers only."""
+    caplog.set_level(logging.DEBUG)
+    turn_on(app)
+    stats = app.state.engagement
+    assert stats is app.state.policy.engagement
+    spoken = "ZZCANARY line or reply text"
+    at_breakpoint = False
+
+    def on_offer(now: float) -> list[MomentCandidate]:
+        return [
+            MomentCandidate(m, now, 1.0, app=identity(), minutes=12.0, at_breakpoint=at_breakpoint)
+            for m in MOMENT_TOPIC
+        ]
+
+    monkeypatch.setattr(app.state.memory, "moments", on_offer)
+    for n in range(6):
+        at_breakpoint = n >= 2  # held for the break point first, then by the mode's limits
+        activity.locked = n >= 4  # then with the screen locked
+        app._on_switched()
+        app.state.tick()
+        now = time.monotonic()
+        if not activity.locked:
+            assert front(app) == identity()  # the canary is what she sees in front
+        out = app.state.last
+        assert out is not None
+        for reason in out.decision.suppressed:
+            stats.held(reason)
+            stats.missed(Moment.CURIOSITY.value, reason)
+        for moment in on_offer(now):
+            stats.opportunity(moment.moment.value, moment.episode, now)
+        stats.opportunity(Moment.CURIOSITY.value, (identity(), spoken, n), now)
+        stats.opportunity(Moment.CURIOSITY.value, [CANARY_ID, CANARY_NAME, spoken, n], now)
+        stats.started(Topic.CURIOSITY_APP.value, now)
+    summary = stats.summary()
+    assert summary.detected >= 12 + len(MOMENT_TOPIC)
+    assert summary.initiated >= 6 and summary.gaps >= 5
+    assert summary.suppressed >= 1 and summary.held  # the policy's own reason texts
+    app.show_diagnostics()
+    panel = app.diagnostics
+    assert panel is not None
+    panel.tabs.setCurrentWidget(panel.pages["Engagement"])
+    panel.refresh()
+    rows = [panel.labels[key].text() for key, _title in ENGAGEMENT_ROWS]
+    assert "curiosity_app" in rows[1] and "n/a" not in rows
+    line = stats.log_line()
+    assert line is not None
+    texts = [*rows, line, repr(summary), repr(stats), repr(vars(stats))]
+    texts += [label.text() for label in panel.labels.values()]
+    app.lifecycle.stop()
+    assert len(engagement_lines(caplog)) == 1
+    texts.append(caplog.text)
+    for text in texts:
+        for canary in (CANARY_ID, CANARY_NAME, spoken, "ZZCANARY"):
+            assert canary.casefold() not in text.casefold()
 
 
 def test_a_session_leaves_the_canary_only_in_the_config_lists(
