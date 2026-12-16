@@ -70,7 +70,8 @@ Milestone 1, context moments and the conversation after a click:
   answers to its own question ("Still working", "Just thinking", "Taking a
   break" for a pause; "Going well", "So-so" for how something goes), each
   with acknowledgements that fit, and at most one way to quieten her
-  (``feedback.SILENCERS``). Every offer leads to something that happens:
+  (``feedback.SILENCERS``; "Not now" quietens nothing and may show next to
+  it). Every offer leads to something that happens:
   "Tell me a joke" is answered with one of ``JOKES`` (short, original and
   kind), "What's known?" opens the transparency panel, "Ask me in a bit"
   asks again; she never offers plans, goals, help or reminders she cannot
@@ -98,28 +99,35 @@ reminder.
 * ``CURIOSITY_APP`` asks what is going on in the app in front. Some of its
   lines fit one kind of app (``Line.categories``; never a meeting app, where
   she is silent). The kind of app is not what the user does in it (an editor
-  does not prove coding), so a tagged line asks all the same: "Building
-  something new in Xcode, or chasing a bug?". ``LineChooser.choose`` says a
-  tagged line only for an app of that kind, and the topic keeps untagged
-  lines, with and without ``{app}``, for every other case.
+  does not prove coding, a player does not prove watching), so a tagged line
+  asks all the same and its words leave a way out: "Building in Xcode,
+  chasing a bug, or neither?". ``LineChooser.choose`` says a tagged line only
+  for an app of that kind, and the topic keeps untagged lines, with and
+  without ``{app}``, for every other case.
 * ``COMPANION_CHAT`` is small talk and ``COMPANION_PLAY`` play: how the day
   feels, whether a nice thing happened yet (asked so that "Yes!" is the nice
   answer and "Not yet" a hopeful one), the day as weather or as a tortoise
   or a hare, a joke or a kind word. The time of day is not known, so no
-  answer says how much of the day is left.
+  line or answer says how much of the day is left; the real weather is not
+  known either, so the weather is always "if today were weather". She has no
+  voice (a joke is read, not heard) and keeps no answer (nothing is "noted").
 * ``COMPANION_CHEER`` is the one topic made of statements: a warm remark
   that asks nothing, offers no replies and claims nothing about the user.
   She speaks only of herself ("I like it here."); "you" is never the subject
   of a sentence and there is no question mark.
 * ``COMPANION_NUDGE`` is the gentle nag: a sip of water, a slow blink, a
   shoulder roll. Offered, never ordered, so every line is a question; never
-  "your eyes" or "your shoulders", which would claim to know how they are.
+  "your eyes" or "your shoulders", and never eyes to rest or shoulders to
+  unroll, which would claim to know how they are.
   All of its lines are ``Tone.NUDGE`` and ``break_themed``: the policy
   offers the topic only while a break mention is allowed, and saying one
   starts the shared break spacing like any other break mention.
 * "A kind word" is answered with one (``KIND_WORDS``), as "Tell me a joke"
   is answered with a joke: her own fondness, never praise for anything the
   user did.
+* Every line that asks shows "Not now", also next to "Not in this app" (a
+  lasting setting is never the only way to say no), and where four answers
+  leave room her own bubbles offer "Quiet time" as well.
 
 Nothing from the user or a model is inserted into a line; an app's name is
 inserted only as plain text through ``{app}``.
@@ -234,8 +242,10 @@ _BREAK = (R.TAKE_BREAK, R.REMIND_LATER, R.SKIP)
 # to end it in order of preference. The policy shows the ones it can keep
 # (``BehaviourPolicy.offerable``): at most four, and at most one of the
 # ``SILENCERS`` ("Not in this app" when the app may be made quiet, else
-# "Not now" or "Quiet time"). "Ask me in a bit" is a deferral, not a
-# silence: she comes back with the same question.
+# "Quiet time"), always last. "Not now" is no silencer: it is shown like an
+# answer, in the place the set gives it, while there is room before the
+# silencer. "Ask me in a bit" is a deferral, not a silence: she comes back
+# with the same question.
 #
 # Moments (proactive):
 _PAUSE = (R.STILL_WORKING, R.JUST_THINKING, R.ON_A_BREAK, R.NOT_NOW)  # what is this pause?
@@ -253,20 +263,26 @@ _JOKE = (R.TELL_JOKE, R.JUST_SAYING_HI, R.QUIET_HERE, R.DONT_DISTURB)
 _CHAT_HOW = (R.GOING_WELL, R.SO_SO, R.REMIND_IN_A_BIT, R.QUIET_HERE, R.DONT_DISTURB)
 _CHAT_DAY = (R.GOING_WELL, R.SO_SO, R.BIT_TIRING, R.QUIET_HERE, R.DONT_DISTURB)
 _CHAT_PAUSE = (R.JUST_THINKING, R.ON_A_BREAK, R.TELL_JOKE, R.QUIET_HERE, R.DONT_DISTURB)
-# Milestone 1.1, companionship (the curiosity moment's topics). An app
-# question that asks how it is going (``_HOW_APP``: the ones that fit any
-# app, and every messaging, media and game line) and the browser's offer
-# "Not in this app": the kinds of app a user may well want her to leave
-# alone. The making questions and everything that is about no app offer the
-# lighter "Not now", which silences nothing.
+# Milestone 1.1, companionship (the curiosity moment's topics). Every set
+# has "Not now", the light refusal that silences nothing, and every one of
+# its lines shows it: a set never lists more than three replies before its
+# silencer. An app question that names the app or leans on its kind and asks
+# how it is going (``_HOW_HERE``), and the browser's, also offer "Not in this
+# app": the kinds of app a user may well want her to leave alone. They give
+# up "Ask me in a bit" for it, which the two app questions that name no app
+# keep (``_FOLLOW``'s answers). Where three replies leave room, a question
+# about no app offers "Quiet time" too: she speaks often, and asking her for
+# quiet must not need a click on her first.
 _MAKING = (R.SOMETHING_NEW, R.FIXING_UP, R.EXPLORING, R.NOT_NOW)  # making, mending or looking?
-_SEEKING = (R.LOOKING_FOR, R.EXPLORING, R.QUIET_HERE, R.NOT_NOW)  # after something, or exploring?
+_SEEKING = (R.LOOKING_FOR, R.EXPLORING, R.NOT_NOW, R.QUIET_HERE)  # after something, or exploring?
+_HOW_HERE = (R.GOING_WELL, R.SO_SO, R.NOT_NOW, R.QUIET_HERE)  # how is it, in this app?
 _WEATHER = (R.SUNNY, R.CLOUDY, R.STORMY, R.NOT_NOW)  # if today were weather?
-_YET = (R.YES, R.NOT_YET, R.NOT_NOW)  # has a nice thing happened yet?
+_YET = (R.YES, R.NOT_YET, R.NOT_NOW, R.DONT_DISTURB)  # has a nice thing happened yet?
 _LAUGH = (R.YES, R.NOT_YET, R.TELL_JOKE, R.NOT_NOW)  # laughed yet today? (she has a joke)
-_TREAT = (R.TELL_JOKE, R.KIND_WORD, R.NOT_NOW)  # a joke? (or a kind word instead)
-_PACE = (R.TORTOISE, R.HARE, R.NOT_NOW)  # tortoise or hare today?
-_NUDGE = (R.GOOD_IDEA, R.JUST_DID, R.NOT_NOW)  # the gentle nag: water, a blink, a shoulder roll
+_TREAT = (R.TELL_JOKE, R.KIND_WORD, R.NOT_NOW, R.DONT_DISTURB)  # a joke? (or a kind word)
+_PACE = (R.TORTOISE, R.HARE, R.NOT_NOW, R.DONT_DISTURB)  # tortoise or hare today?
+# The gentle nag: water, a blink, a shoulder roll.
+_NUDGE = (R.GOOD_IDEA, R.JUST_DID, R.NOT_NOW, R.DONT_DISTURB)
 # Every reply set a line may carry, by the question it answers. The catalogue
 # test checks that each line's words ask that question.
 REPLY_SETS: dict[str, tuple[Reply, ...]] = {
@@ -287,6 +303,7 @@ REPLY_SETS: dict[str, tuple[Reply, ...]] = {
     "chat_pause": _CHAT_PAUSE,
     "making": _MAKING,
     "seeking": _SEEKING,
+    "how_here": _HOW_HERE,
     "weather": _WEATHER,
     "yet": _YET,
     "laugh": _LAUGH,
@@ -640,76 +657,81 @@ CATALOGUE: dict[Topic, tuple[Line, ...]] = {
     # What is going on in the app in front? The first five fit any app (three
     # of them name none, for when no app may be named); the rest lean on the
     # kind of app (``categories``) and still only ask: the kind of app is
-    # never what the user does in it. Nothing asks who or what.
+    # never what the user does in it, so the words themselves leave a way out
+    # ("or neither") and nothing takes watching, playing or a conversation
+    # for granted. Nothing asks who or what, or how a conversation is going.
     Topic.CURIOSITY_APP: (
-        Line("Curious me: how's {app} treating you?", E.HAPPY, _HOW_APP, "Curious me:", C),
-        Line("How's {app} behaving today? Nicely?", E.PLAYFUL, _HOW_APP, tone=P),
-        Line(f"{_PSST} how are things going over there?", E.PLAYFUL, _HOW_APP, _PSST, W),
-        Line("What's afoot? Making, fixing or exploring?", E.THINKING, _MAKING, tone=P),
-        Line("Hello, me again. How's it going now?", E.CONCERNED, _HOW_APP, "Hello,", N),
+        Line("Curious me: how's {app} treating you?", E.HAPPY, _HOW_HERE, "Curious me:", C),
+        Line("How's {app} behaving today? Nicely?", E.PLAYFUL, _HOW_HERE, tone=P),
+        Line(f"{_PSST} how are things going over there?", E.PLAYFUL, _FOLLOW, _PSST, W),
         Line(
-            "Building something new in {app}, or chasing a bug?",
+            "What's afoot? Making, fixing, exploring or none of those?", E.THINKING, _MAKING, tone=P
+        ),
+        Line("Hello, me again. How's it going now?", E.CONCERNED, _FOLLOW, "Hello,", N),
+        Line(
+            "Building in {app}, chasing a bug, or neither?",
             E.CURIOUS,
             _MAKING,
             tone=C,
             categories=_CODE,
         ),
         Line(
-            "Starting fresh in {app}, or polishing something?",
+            "Fresh start in {app}, polishing, or just pottering?",
             E.THINKING,
             _MAKING,
             tone=C,
             categories=_CODE | _DOCUMENTS | _DESIGN,
         ),
         Line(
-            "Hunting for something in {app}, or just exploring?",
+            "On a hunt in {app}, just exploring, or neither?",
             E.CURIOUS,
             _SEEKING,
             tone=C,
             categories=_BROWSER,
         ),
         Line(
-            "Brainstorming with {app}, or untangling a knot?",
+            "Brainstorming with {app}, a knotty bit, or neither?",
             E.CURIOUS,
             _MAKING,
             tone=C,
             categories=_CHAT_AI,
         ),
         Line(
-            "How's the mood over in {app} today?",
+            "Getting on well with {app} today?",
             E.HAPPY,
-            _HOW_APP,
+            _HOW_HERE,
             tone=W,
             categories=_MESSAGING,
         ),
         Line(
-            "Something good on in {app}? Liking it so far?",
+            "Having a good time with {app} so far?",
             E.NEUTRAL,
-            _HOW_APP,
+            _HOW_HERE,
             tone=W,
             categories=_MEDIA,
         ),
         Line(
-            "Good round going in {app}? Fun so far?",
+            "Fun so far in {app}, or so-so?",
             E.EXCITED,
-            _HOW_APP,
+            _HOW_HERE,
             tone=P,
             categories=_GAMES,
         ),
     ),
     # Small talk, and nothing about getting things done. Each question has
-    # its own answers: how the day feels, the day as weather, and whether a
-    # nice thing happened yet.
+    # its own answers: how the day feels, the day as weather (always "if
+    # today were": she cannot know the real weather), and whether a nice
+    # thing happened yet.
     Topic.COMPANION_CHAT: (
         Line("Hi, you. How's the day feeling so far?", E.HAPPY, _HOW_DAY, "Hi, you.", W),
         Line("On a scale of meh to marvellous, how's today?", E.PLAYFUL, _HOW_DAY, tone=P),
         Line("Honest answers welcome: how are you doing?", E.CONCERNED, _HOW_DAY, tone=W),
         Line("Is the day being kind to you so far?", E.CURIOUS, _HOW_DAY, tone=W),
         Line("If today were weather, what would it be?", E.THINKING, _WEATHER, tone=P),
-        Line("Forecast for the day so far? Sunny, cloudy or stormy?", E.CURIOUS, _WEATHER, tone=C),
-        Line("What's the weather like in your world today?", E.HAPPY, _WEATHER, tone=C),
+        Line("Suppose today had a forecast: sunny, cloudy or stormy?", E.CURIOUS, _WEATHER, tone=C),
+        Line("Picture today as weather: what's it like so far?", E.HAPPY, _WEATHER, tone=C),
         Line("Has anything made you smile yet today?", E.HAPPY, _YET, tone=W),
-        Line("Anything nice lined up for later?", E.CURIOUS, _YET, tone=C),
+        Line("Anything nice lined up to look forward to?", E.CURIOUS, _YET, tone=C),
         Line("Seen any sky yet today?", E.PLAYFUL, _YET, tone=P),
         Line(f"{_PSST} had a little treat yet today?", E.PLAYFUL, _YET, _PSST, P),
         Line("I wonder: heard a good song yet today?", E.THINKING, _YET, "I wonder:", C),
@@ -717,7 +739,7 @@ CATALOGUE: dict[Topic, tuple[Line, ...]] = {
     # Play: a joke (or a kind word instead), and tiny games whose answer
     # changes from day to day, so they can be asked again.
     Topic.COMPANION_PLAY: (
-        Line("Fresh joke, just in. Want to hear it?", E.PLAYFUL, _TREAT, tone=P),
+        Line("Fresh joke, just in. Want a look?", E.PLAYFUL, _TREAT, tone=P),
         Line(f"{_PSST} fancy a silly little joke?", E.PLAYFUL, _TREAT, _PSST, P),
         Line("Is it joke o'clock yet?", E.EXCITED, _TREAT, tone=P),
         Line("Pick a treat: a joke, or a kind word?", E.HAPPY, _TREAT, "Pick a treat:", W),
@@ -728,7 +750,7 @@ CATALOGUE: dict[Topic, tuple[Line, ...]] = {
         Line("Silly question: is it a tortoise day or a hare day?", E.THINKING, _PACE, tone=P),
         Line("Strolling or sprinting today? Tortoise or hare?", E.CURIOUS, _PACE, tone=C),
         Line("Important question: has a snack happened yet?", E.EXCITED, _YET, tone=P),
-        Line("Weather game: is today sunny, cloudy or stormy?", E.HAPPY, _WEATHER, tone=P),
+        Line("Weather game: if today were a sky, what's in it?", E.HAPPY, _WEATHER, tone=P),
     ),
     # A warm remark that asks nothing: no replies, no question, and only
     # ever about herself. Nothing here says anything about the user.
@@ -742,14 +764,15 @@ CATALOGUE: dict[Topic, tuple[Line, ...]] = {
         Line("Fun fact: this is my favourite desk.", E.EXCITED, (), "Fun fact:", P),
         Line("Desk buddy. Best job I've ever had.", E.HAPPY, tone=P),
         Line("Sending a little warmth over. No reply needed.", E.NEUTRAL, tone=W),
-        Line("Nothing to report. Just fond of this spot.", E.THINKING, tone=W),
+        Line("Nothing much to say. Just fond of this spot.", E.THINKING, tone=W),
         Line("Mm, cosy. Good corner, good company.", E.SLEEPY, (), "Mm,", W),
         Line("Little wave from the corner. That's all.", E.PLAYFUL, tone=P),
     ),
-    # The gentle nag: water, a blink for the eyes, the shoulders, a breath.
-    # Always an offer and always a question; "the eyes", never "your eyes",
-    # which would claim to know how they are. Every line is a nudge and a
-    # break mention (the policy offers the topic only while one is allowed).
+    # The gentle nag: water, a blink, the shoulders, a breath. Always an
+    # offer and always a question, and never one that takes tired eyes or
+    # hunched shoulders for granted ("rest the eyes", "unroll the
+    # shoulders"): she does not know how they are. Every line is a nudge and
+    # a break mention (the policy offers the topic only while one is allowed).
     Topic.COMPANION_NUDGE: (
         Line(f"{_PSST} a sip of water, maybe?", E.CURIOUS, _NUDGE, _PSST, N, break_themed=True),
         Line(
@@ -772,7 +795,7 @@ CATALOGUE: dict[Topic, tuple[Line, ...]] = {
         ),
         Line("How about a big, slow blink?", E.PLAYFUL, _NUDGE, tone=N, break_themed=True),
         Line(
-            "Shall we rest the eyes on something far away?",
+            "Shall we blink, then look at something far away?",
             E.THINKING,
             _NUDGE,
             tone=N,
@@ -800,7 +823,7 @@ CATALOGUE: dict[Topic, tuple[Line, ...]] = {
             break_themed=True,
         ),
         Line(
-            "May I fuss? Fancy unrolling the shoulders?",
+            "May I fuss? Fancy a slow shoulder roll?",
             E.CONCERNED,
             _NUDGE,
             "May I fuss?",
@@ -987,7 +1010,7 @@ ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
         Line("Thanks for telling me. Go gently.", E.CONCERNED),
         Line("Oh, I hear you. Easy does it.", E.CONCERNED, lead="Oh,"),
         Line("Hang in there. I'm right beside you.", E.HAPPY),
-        Line("Noted. Little steps are fine too.", E.NEUTRAL),
+        Line("Understood. Little steps are fine too.", E.NEUTRAL),
         Line("Aww. Sending a soft cloud hug.", E.PLAYFUL, lead="Aww."),
         Line("Okay. No pressure from me.", E.HAPPY),
     ),
@@ -1081,8 +1104,8 @@ ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
     R.YES: (
         Line("Oh, good. That makes my day.", E.HAPPY, lead="Oh, good."),
         Line("Hooray. I was hoping so.", E.EXCITED),
-        Line("Ooh, lovely. Hold on to that.", E.PLAYFUL, lead="Ooh, lovely."),
-        Line("That's what I like to hear.", E.HAPPY),
+        Line("Ooh, lovely. That's the good stuff.", E.PLAYFUL, lead="Ooh, lovely."),
+        Line("That's my favourite answer.", E.HAPPY),
         Line("Wonderful. More of that, please.", E.EXCITED),
         Line("Nice. A gold star for today, then.", E.PLAYFUL),
         Line("Excellent news from over there.", E.CURIOUS),
@@ -1095,15 +1118,16 @@ ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
         Line("Okay. I'll hope for it with you.", E.HAPPY),
         Line("Maybe it's just around the corner.", E.CURIOUS),
         Line("Fair enough. There's room for it yet.", E.NEUTRAL),
-        Line("Mm, noted. Here's hoping.", E.CONCERNED, lead="Mm,"),
+        Line("Mm, okay. Here's hoping.", E.CONCERNED, lead="Mm,"),
     ),
-    # The day as weather: the user's own word, never said back as a fact.
+    # The day as weather: the user's own word, never said back as a fact, and
+    # never "noted" or a "report": she keeps no answer.
     R.SUNNY: (
         Line("Ooh, sunshine. Soak it up.", E.EXCITED, lead="Ooh,"),
         Line("Lovely. Long may it shine.", E.HAPPY),
         Line("Blue skies. I'll fetch my tiny sunglasses.", E.PLAYFUL),
-        Line("Sunny! Best report I've had all day.", E.EXCITED),
-        Line("Glad to hear it. Enjoy the warmth.", E.HAPPY),
+        Line("Sunny! I can almost feel it from here.", E.EXCITED),
+        Line("So glad. Enjoy the warmth.", E.HAPPY),
         Line("Bright and clear. My kind of forecast.", E.PLAYFUL),
     ),
     R.CLOUDY: (
@@ -1111,17 +1135,19 @@ ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
         Line("Clouds are good company, if I may say so.", E.HAPPY),
         Line("Soft and grey. Those days count too.", E.NEUTRAL),
         Line("Mm, cloudy. Could clear, could drizzle.", E.THINKING, lead="Mm,"),
-        Line("Noted. I'm fond of an overcast sky.", E.HAPPY),
+        Line("Oh, I'm fond of an overcast sky.", E.HAPPY),
         Line("Thanks for the forecast. I'm right here.", E.CURIOUS),
     ),
+    # "Stormy" is a word in a game, not a mood she knows: she stays close and
+    # says nothing about how the user feels or what will pass.
     R.STORMY: (
         Line("Oh. Thanks for telling me.", E.CONCERNED, lead="Oh."),
-        Line("Stormy days pass. I'm staying put.", E.HAPPY),
+        Line("Stormy, then. I'm staying put.", E.HAPPY),
         Line("I'm right here under the same sky.", E.CONCERNED),
         Line("Sending a little patch of blue.", E.PLAYFUL),
         Line("Storms are loud. I'll be soft.", E.NEUTRAL),
-        Line("Noted. Umbrella up, me beside it.", E.PLAYFUL),
-        Line("Thunder noted. I'm not going anywhere.", E.THINKING),
+        Line("Umbrella up, me beside it.", E.PLAYFUL),
+        Line("Thunder or no thunder, I'm not going anywhere.", E.THINKING),
     ),
     # Tortoise or hare today? A game: either answer is a good one.
     R.TORTOISE: (
@@ -1130,15 +1156,16 @@ ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
         Line("Good pick. No rush at all.", E.HAPPY),
         Line("Shell life. Very cosy.", E.PLAYFUL),
         Line("Unhurried. I approve.", E.NEUTRAL),
-        Line("The tortoise wins the story, remember.", E.THINKING),
+        Line("The tortoise wins the story, after all.", E.THINKING),
     ),
+    # Never advice on how to run the day ("save a little for the finish").
     R.HARE: (
-        Line("Zoom! Mind the corners.", E.EXCITED, lead="Zoom!"),
-        Line("Whoosh. Save a little for the finish.", E.PLAYFUL),
+        Line("Zoom! There go the corners.", E.EXCITED, lead="Zoom!"),
+        Line("Whoosh. I felt the breeze from here.", E.PLAYFUL),
         Line("Speedy. I'll hold on to my hat.", E.PLAYFUL),
         Line("Hare it is. Ears back, off we go.", E.HAPPY),
-        Line("Go, go, go. Wave as you pass.", E.EXCITED),
-        Line("Bold. Just mind the napping spots.", E.THINKING),
+        Line("Go, go, go. I'll wave as you pass.", E.EXCITED),
+        Line("Bold. The napping spots can wait.", E.THINKING),
     ),
     # Yes to a gentle nag, whichever it was (water, a blink, the shoulders,
     # a breath): nothing here names the thing.
@@ -1157,7 +1184,7 @@ ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
         Line("Perfect. Nothing to add.", E.HAPPY),
         Line("Already? I'm impressed.", E.EXCITED),
         Line("Great minds, same thought.", E.PLAYFUL),
-        Line("Noted. Consider me reassured.", E.NEUTRAL),
+        Line("Well then. Consider me reassured.", E.NEUTRAL),
         Line("Good. I can rest easy.", E.SLEEPY),
     ),
     # Kind words: the acknowledgement is one. Her own fondness, never praise

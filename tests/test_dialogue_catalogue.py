@@ -54,6 +54,7 @@ from moyena.dialogue.feedback import (
     OUTCOME_OF,
     REPLIES_FOR,
     SILENCERS,
+    WAYS_OUT,
     FeedbackRecord,
     NullFeedbackSink,
     Outcome,
@@ -760,6 +761,7 @@ QUESTION_OF: dict[str, str] = {
     # Milestone 1.1: the companionship questions.
     "making": r"\b(?:new|fresh|mak\w*|build\w*|fix\w*|polish\w*|brainstorm\w*)\b",
     "seeking": r"\b(?:hunt\w*|look\w*|search\w*)\b.*\bexplor\w*",
+    "how_here": r"\b(?:how\w*|treating|so far|fun|getting on)\b",
     "weather": r"\b(?:weather|forecast)\b",
     "yet": r"\b(?:yet|lined up)\b",
     "laugh": r"\b(?:laugh|giggles?)\b.*\b(?:yet|so far)\b",
@@ -799,8 +801,11 @@ def test_every_line_offers_one_of_the_reply_sets_and_asks_its_question() -> None
 
 
 def test_every_reply_set_offers_answers_and_at_most_one_way_to_silence_her() -> None:
+    # "Not now" silences nothing (Milestone 1.1), and it is no answer either.
+    assert SILENCERS | {Reply.NOT_NOW} == WAYS_OUT and Reply.NOT_NOW not in SILENCERS
+    assert frozenset({Reply.SKIP, Reply.DONT_DISTURB, Reply.QUIET_HERE}) == SILENCERS
     for name, replies in REPLY_SETS.items():
-        answers = [r for r in replies if r not in SILENCERS]
+        answers = [r for r in replies if r not in WAYS_OUT]
         assert len(answers) >= 1, name
         # The approved check-in and break offers keep their own options.
         if name in ("check", "break"):
@@ -842,6 +847,49 @@ def test_moment_and_conversation_bubbles_show_answers_and_one_way_out() -> None:
                 assert len(ways_out) <= 1, (line.text, shown)
                 if ways_out:
                     assert shown[-1] is ways_out[0]
+                # "Not now" comes after every answer: last, or just before
+                # the one silencer.
+                if Reply.NOT_NOW in shown:
+                    assert shown.index(Reply.NOT_NOW) == len(shown) - 1 - len(ways_out)
+                if topic not in COMPANION_TOPICS:
+                    _same_as_in_milestone_1(pol, rid, line, shown)
+
+
+def _same_as_in_milestone_1(
+    pol: BehaviourPolicy, rid: int, line: Line, shown: tuple[Reply, ...]
+) -> None:
+    """Milestone 1's own lines show what they always did
+    (``_as_in_milestone_1``), with one addition: where "Ask me in a bit"
+    cannot be kept, its place goes to "Not now" next to "Not in this app"
+    instead of staying empty."""
+    before = _as_in_milestone_1(pol, rid, line.replies)
+    if Reply.NOT_NOW in before or Reply.NOT_NOW not in shown:
+        assert shown == before, (line.text, shown)
+    else:
+        assert line.replies == REPLY_SETS["how_app"], line.text
+        assert before == (Reply.GOING_WELL, Reply.SO_SO, Reply.QUIET_HERE)
+        assert shown == (Reply.GOING_WELL, Reply.SO_SO, Reply.NOT_NOW, Reply.QUIET_HERE)
+
+
+def _as_in_milestone_1(
+    pol: BehaviourPolicy, rid: int, replies: tuple[Reply, ...]
+) -> tuple[Reply, ...]:
+    """What a moment or conversation bubble showed in Milestone 1, when "Not
+    now" still counted as a silencer: the answers that can be kept, then the
+    first way out that can, four in all."""
+    req = pol.interactions.get(rid)
+    assert req is not None
+    assert req.kind in (InteractionKind.CONTEXT, InteractionKind.CONVERSATION)
+    silenced = pol.quiet or pol.do_not_disturb_left(2.0) > 0
+    cannot = {
+        Reply.REMIND_IN_A_BIT: silenced or pol.follow_ups_left(rid) < 1,
+        Reply.DONT_DISTURB: silenced,
+        Reply.QUIET_HERE: pol.quiet_app_for(rid) is None,
+    }
+    kept = [r for r in replies if r in REPLIES_FOR[req.kind] and not cannot.get(r, False)]
+    answers = [r for r in kept if r not in WAYS_OUT]
+    way_out = next((r for r in kept if r in WAYS_OUT), None)
+    return tuple(answers[:4]) if way_out is None else (*answers[:3], way_out)
 
 
 def test_every_offer_leads_to_something_that_happens() -> None:
@@ -1038,6 +1086,24 @@ ORDER = (
     r"|remember|don't|do|keep|carry|stay|try|enjoy|smile|stop|close)\b"
 )
 PRESSURE = r"\b(?:must|have to|need to|ought|time to|don't forget|make sure|you'd better)\b"
+# A nag that takes for granted how the eyes or the shoulders are.
+PRESUMES_A_BODY = r"\b(?:rest\w*|unroll\w*|unclench\w*|loosen\w*|relax\w*|sooth\w*|relie\w*)\b"
+# Words of the kind of app that take for granted what goes on in it: something
+# being watched or played, or how a conversation is going.
+PRESUMES_A_USE = (
+    r"\b(?:mood|round|match|level|episode|show|tune|track|on in|liking it|convers\w*"
+    r"|catching up|chat\w*)\b"
+)
+# The way out a question about what is going on leaves in its own words.
+OR_NEITHER = r"\bor (?:neither|none of those|just pottering)\?$"
+# The day as weather is only ever pretend: she cannot know the real weather.
+PRETEND = r"\b(?:if today were|suppose today had|picture today as)\b"
+# She keeps no answer and watches nothing ...
+KEEPS_OR_WATCHES = r"\b(?:noted?|report\w*|record\w*|observ\w*|monitor\w*|log(?:ged|ging)?)\b"
+# ... has no voice and cannot hear ...
+VOICE = r"\b(?:hear|listen\w*|aloud|out loud|voice|say it|sing\w*)\b"
+# ... and gives no advice: an answer is never met with what to do next.
+ADVICE = r"^(?:save|mind|just mind|remember|hold|wave|slow|pace|careful|watch|keep)\b"
 
 
 def test_every_companion_topic_and_answer_has_enough_variety() -> None:
@@ -1077,19 +1143,33 @@ def test_every_new_answer_is_offered_answers_a_question_and_changes_nothing() ->
         # The user took the question up, whatever the answer says: "Stormy"
         # and "Not yet" are answers, not a no. None quietens her.
         assert OUTCOME_OF[reply] is Outcome.ACCEPTED
-        assert reply not in SILENCERS
-    # A joke may be offered unasked now; turning anything down is "Not now"
-    # (or "Not in this app"), and no companionship line holds everything
-    # back with "Quiet time" or puts off a game with "Ask me in a bit".
+        assert reply not in WAYS_OUT
+    # A joke may be offered unasked now. Turning anything down is "Not now",
+    # on every line that asks: the light refusal that silences nothing. A
+    # line may list one silencer after it ("Not in this app" for a question
+    # about the app, "Quiet time" for one about no app), never before it and
+    # never in its place, and then lists four replies in all, so that the
+    # four a bubble shows always include "Not now". Nothing puts off a game
+    # with "Ask me in a bit".
     assert Reply.TELL_JOKE in REPLIES_FOR[InteractionKind.CONTEXT]
+    assert Reply.DONT_DISTURB in REPLIES_FOR[InteractionKind.CONTEXT]
     for topic, line in COMPANION_LINES:
         if topic in ASKS_NOTHING:
             continue
         assert Reply.NOT_NOW in line.replies, line.text
-        assert Reply.DONT_DISTURB not in line.replies, line.text
-        assert line.replies[0] not in SILENCERS and line.replies[1] not in SILENCERS
-        if topic is not Topic.CURIOSITY_APP:
+        assert line.replies[0] not in WAYS_OUT and line.replies[1] not in WAYS_OUT
+        assert len(line.replies) <= 4, line.text
+        silencers = [r for r in line.replies if r in SILENCERS]
+        assert line.replies[len(line.replies) - 1 - len(silencers)] is Reply.NOT_NOW, line.text
+        if topic is Topic.CURIOSITY_APP:
+            assert silencers in ([], [Reply.QUIET_HERE]), line.text
+            # "Ask me in a bit" only where no lasting refusal needs its place.
+            assert not (silencers and Reply.REMIND_IN_A_BIT in line.replies), line.text
+        else:
+            assert silencers in ([], [Reply.DONT_DISTURB]), line.text
             assert not {Reply.REMIND_IN_A_BIT, Reply.QUIET_HERE} & set(line.replies), line.text
+            # "Quiet time" wherever three replies leave room for it.
+            assert bool(silencers) == (len(set(line.replies) - WAYS_OUT) <= 2), line.text
     assert [REPLY_LABELS[r] for r in NEW_REPLIES] == [
         "Something new",
         "Fixing it up",
@@ -1159,7 +1239,12 @@ def test_a_cheer_asks_nothing_and_is_only_about_herself() -> None:
 
 def test_the_gentle_nag_offers_and_never_orders() -> None:
     lines = CATALOGUE[Topic.COMPANION_NUDGE]
-    assert REPLY_SETS["nudge"] == (Reply.GOOD_IDEA, Reply.JUST_DID, Reply.NOT_NOW)
+    assert REPLY_SETS["nudge"] == (
+        Reply.GOOD_IDEA,
+        Reply.JUST_DID,
+        Reply.NOT_NOW,
+        Reply.DONT_DISTURB,  # the nag is the bubble a user may most want quiet from
+    )
     for line in lines:
         text = render(line, Durations()).lower()
         # A nudge, a break mention (it shares the break spacing), a question.
@@ -1170,8 +1255,11 @@ def test_the_gentle_nag_offers_and_never_orders() -> None:
         for sentence in _sentences(text):
             assert not re.search(ORDER, sentence), sentence
         assert not re.search(PRESSURE, text), text
-        # "The eyes", never "your eyes": she does not know how they are.
+        # "The eyes", never "your eyes": she does not know how they are. So
+        # nothing takes tired eyes or hunched shoulders for granted either:
+        # no eyes to rest, no shoulders to unroll.
         assert not re.search(r"\byours?\b", text), text
+        assert not re.search(PRESUMES_A_BODY, text), text
     # Water, a blink for the eyes, the shoulders: each in more than one way.
     for theme in (r"\b(?:water|sip)\b", r"\b(?:blink|eyes)\b", r"\bshoulders?\b"):
         assert len([x for x in lines if re.search(theme, x.text.lower())]) >= 3, theme
@@ -1295,7 +1383,12 @@ def test_yes_is_always_the_nice_answer() -> None:
 
 def test_the_day_as_weather_or_pace_is_the_users_word_never_hers() -> None:
     assert REPLY_SETS["weather"] == (Reply.SUNNY, Reply.CLOUDY, Reply.STORMY, Reply.NOT_NOW)
-    assert REPLY_SETS["pace"] == (Reply.TORTOISE, Reply.HARE, Reply.NOT_NOW)
+    assert REPLY_SETS["pace"] == (
+        Reply.TORTOISE,
+        Reply.HARE,
+        Reply.NOT_NOW,
+        Reply.DONT_DISTURB,
+    )
     for reply in (Reply.SUNNY, Reply.CLOUDY, Reply.STORMY, Reply.TORTOISE, Reply.HARE):
         for ack in ACKNOWLEDGEMENTS[reply]:
             text = ack.text.lower()
@@ -1303,12 +1396,13 @@ def test_the_day_as_weather_or_pace_is_the_users_word_never_hers() -> None:
             assert not re.search(
                 r"\byour (?:day|week|mood)\b|\bsounds? (?:like|rough|hard)\b", text
             )
-    # A stormy day is heard, not fixed, judged or brushed aside.
+    # A stormy day is heard, not fixed, judged or brushed aside, and not
+    # taken for a bad mood: nothing says it will pass or get better.
     for ack in ACKNOWLEDGEMENTS[Reply.STORMY]:
         text = ack.text.lower()
         assert not re.search(
             r"\b(?:cheer up|calm down|worry|it's fine|could be worse|at least|relax|sorry"
-            r"|poor|bad|awful|terrible|rough)\b",
+            r"|poor|bad|awful|terrible|rough|pass\w*|better|brighter|blow over|clear up)\b",
             text,
         ), text
         assert "!" not in text and ack.expression not in (Expression.EXCITED,)
@@ -1340,10 +1434,10 @@ def test_companion_example_lines_read_well() -> None:
     building = line(Topic.CURIOSITY_APP, "Building")
     assert building.categories == {AppCategory.CODE}
     assert render(building, Durations(), app_label(xcode)) == (
-        "Building something new in Xcode, or chasing a bug?"
+        "Building in Xcode, chasing a bug, or neither?"
     )
     assert render(building, Durations(), app_label(xcode, generic=True)) == (
-        "Building something new in your editor, or chasing a bug?"
+        "Building in your editor, chasing a bug, or neither?"
     )
     assert [REPLY_LABELS[r] for r in building.replies] == [
         "Something new",
@@ -1352,18 +1446,85 @@ def test_companion_example_lines_read_well() -> None:
         "Not now",
     ]
     mail = AppIdentity("com.apple.mail", "Mail", AppCategory.MESSAGING)
-    mood = line(Topic.CURIOSITY_APP, "How's the mood")
-    assert render(mood, Durations(), app_label(mail)) == "How's the mood over in Mail today?"
+    mood = line(Topic.CURIOSITY_APP, "Getting on")
+    assert mood.categories == {AppCategory.MESSAGING}
+    assert render(mood, Durations(), app_label(mail)) == "Getting on well with Mail today?"
     assert render(mood, Durations(), app_label(mail, generic=True)) == (
-        "How's the mood over in your messages today?"
+        "Getting on well with your messages today?"
     )
-    assert Reply.QUIET_HERE in mood.replies  # an app she can be told to leave alone
+    # An app she can be told to leave alone, and "Not now" is there as well.
+    assert [REPLY_LABELS[r] for r in mood.replies] == [
+        "Going well",
+        "So-so",
+        "Not now",
+        "Not in this app",
+    ]
     weather = line(Topic.COMPANION_CHAT, "If today")
     assert render(weather, Durations()) == "If today were weather, what would it be?"
     assert [REPLY_LABELS[r] for r in weather.replies] == ["Sunny", "Cloudy", "Stormy", "Not now"]
     nag = line(Topic.COMPANION_NUDGE, "Tiny nag")
     assert render(nag, Durations()) == "Tiny nag, kindly meant: a sip of water?"
     assert lead_in(nag, render(nag, Durations())) == "Tiny nag,"
-    assert [REPLY_LABELS[r] for r in nag.replies] == ["Good idea", "Just did", "Not now"]
+    assert [REPLY_LABELS[r] for r in nag.replies] == [
+        "Good idea",
+        "Just did",
+        "Not now",
+        "Quiet time",
+    ]
     cheer = line(Topic.COMPANION_CHEER, "Still here")
     assert render(cheer, Durations()) == "Still here, still on Team You."
+
+
+# -- Milestone 1.1 review: she asks, and claims nothing she cannot know -----------------
+
+
+def test_a_kind_of_app_is_never_taken_for_what_goes_on_in_it() -> None:
+    """A player does not prove watching, a game playing, a messaging app a
+    conversation: no line for a kind of app takes any of it for granted, and
+    a question that offers things to be doing leaves a way out in its words."""
+    lines = CATALOGUE[Topic.CURIOSITY_APP]
+    for line in lines:
+        for app in ("Thing", *sorted(set(GENERIC_APP.values()))):
+            text = render(line, Durations(), app).lower()
+            assert not re.search(PRESUMES_A_USE, text.replace(app.lower(), "")), text
+        if line.replies in (REPLY_SETS["making"], REPLY_SETS["seeking"]):
+            assert re.search(OR_NEITHER, line.text), line.text
+    offering = [x for x in lines if re.search(OR_NEITHER, x.text)]
+    assert len(offering) >= 5 and len({x.text.rsplit(" or ", 1)[1] for x in offering}) >= 3
+
+
+def test_the_weather_is_only_ever_pretend() -> None:
+    """She cannot know the real weather, so no line can be read as asking
+    about it: every weather question says "if today were"."""
+    asked = [x for _t, x in COMPANION_LINES if x.replies == REPLY_SETS["weather"]]
+    assert len(asked) >= 4
+    for line in asked:
+        assert re.search(PRETEND, line.text.lower()), line.text
+    for _topic, line in COMPANION_LINES:
+        text = line.text.lower()
+        if re.search(r"\b(?:weather|forecast|sunny|cloudy|stormy|rain\w*)\b", text):
+            assert line.replies == REPLY_SETS["weather"], line.text
+
+
+def test_companion_words_keep_nothing_have_no_voice_and_give_no_advice() -> None:
+    # Every answer a companionship line offers, old or new. Three of them do
+    # start something that is kept for a while (a timer, a quiet app, quiet
+    # time), and say so.
+    offered = {r for _t, x in COMPANION_LINES for r in x.replies}
+    kept = {Reply.REMIND_IN_A_BIT, Reply.QUIET_HERE, Reply.DONT_DISTURB}
+    acks = [
+        (r, x) for r in sorted(offered - kept, key=lambda r: r.value) for x in ACKNOWLEDGEMENTS[r]
+    ]
+    assert {Reply.STORMY, Reply.BIT_TIRING, Reply.NOT_NOW} <= {r for r, _x in acks}
+    for _key, line in [*COMPANION_LINES, *acks]:
+        text = render(line, Durations()).lower()
+        assert not re.search(KEEPS_OR_WATCHES, text), text
+    for key, line in [*COMPANION_LINES, *COMPANION_ACKS]:
+        text = render(line, Durations()).lower()
+        assert not re.search(VOICE, text), text
+        # No time of day, so nothing is "for later" either.
+        assert not re.search(r"\b(?:later|after this|tonight|tomorrow)\b", text), text
+        if isinstance(key, Reply) and key is not Reply.KIND_WORD:
+            for sentence in _sentences(text):
+                assert not re.search(ADVICE, sentence), text
+            assert not re.search(r", remember\b", text), text

@@ -31,7 +31,9 @@ counts. At most one of the ``SILENCERS`` shows on a bubble: one way to
 quieten Moyena, never most of the options. Two explicit preferences take effect at once: "Not in
 this app" (``QuietAppRequested``, which the app turns into a quiet-app
 setting) and "Quiet time" (Don't disturb). "What do you know?" asks the app to
-open the transparency panel (``TransparencyRequested``).
+open the transparency panel (``TransparencyRequested``). "Not now" quietens
+nothing: it turns the one question down, so it may show next to a silencer
+(``WAYS_OUT`` is both kinds together).
 
 Milestone 1.1 adds the answers to her companionship questions (the curiosity
 moment's topics, ``schema.COMPANION_TOPICS``): what is going on in the app in
@@ -41,8 +43,11 @@ front ("Something new", "Fixing it up", "Just exploring"), small talk ("Yes!",
 idea", "Just did") and "A kind word", which she answers with one, as "Tell me
 a joke" is answered with a joke. Every one of them is the user's own answer
 to a question, so each is an accepted offer; none of them changes a setting
-or starts anything beyond its acknowledgement. Turning one down is still
-"Not now" (or "Not in this app" where the line names an app).
+or starts anything beyond its acknowledgement. Turning one down is "Not
+now", on every line that asks; a line that also offers the lasting "Not in
+this app" or "Quiet time" shows it after "Not now", never instead of it. She
+speaks often now, so her own bubbles offer "Quiet time" too, where four
+answers leave room: the same Don't disturb as on a check-in.
 """
 
 from __future__ import annotations
@@ -164,12 +169,19 @@ REPLIES_FOR: dict[InteractionKind, frozenset[Reply]] = {
     ),
 }
 
-# The ways to quieten Moyena or turn an offer down. A bubble offers at most
-# one of them (``BehaviourPolicy.offerable``): the first the line lists that
-# the policy can keep.
-SILENCERS: frozenset[Reply] = frozenset(
-    {Reply.NOT_NOW, Reply.SKIP, Reply.DONT_DISTURB, Reply.QUIET_HERE}
-)
+# The ways to quieten Moyena. A bubble offers at most one of them
+# (``BehaviourPolicy.offerable``): the first the line lists that the policy
+# can keep, always last. "Skip" holds break offers for a while; "Quiet time"
+# and "Not in this app" hold everything, for a time or in an app.
+#
+# "Not now" is not one of them (Milestone 1.1): it turns one question down and
+# holds nothing beyond that topic's own wait, so a line may show it next to a
+# silencer. Then the light refusal is always there, and the lasting one is
+# never the only way to say no.
+SILENCERS: frozenset[Reply] = frozenset({Reply.SKIP, Reply.DONT_DISTURB, Reply.QUIET_HERE})
+# Every reply that is not an answer to the line's question: the silencers and
+# "Not now".
+WAYS_OUT: frozenset[Reply] = SILENCERS | {Reply.NOT_NOW}
 
 
 class Outcome(Enum):
