@@ -97,8 +97,8 @@ __all__ = [
 
 class ReactionKind(Enum):
     WIND_UP = "wind_up"  # before a proactive bubble
-    HAPPY_HOP = "happy_hop"  # "Take a break", "Just saying hi"
-    NOD = "nod"  # "Still working", "Just browsing", "Sure", "What do you know?"
+    HAPPY_HOP = "happy_hop"  # "Take a break", "Just saying hi", "Going well", a joke
+    NOD = "nod"  # "Still working", "Just browsing", "Sure", "What do you know?", "Just thinking"
     SETTLE = "settle"  # "Quiet time", "Skip", "Remind me later", "Not now", "Not in this app"
 
 
@@ -122,6 +122,18 @@ _REPLY_REACTIONS: dict[Reply, ReactionKind] = {
     Reply.JUST_SAYING_HI: ReactionKind.HAPPY_HOP,
     Reply.QUIET_HERE: ReactionKind.SETTLE,
     Reply.WHAT_DO_YOU_KNOW: ReactionKind.NOD,
+    # Answers to a line's own question.
+    Reply.JUST_THINKING: ReactionKind.NOD,
+    Reply.ON_A_BREAK: ReactionKind.SETTLE,
+    Reply.GOING_WELL: ReactionKind.HAPPY_HOP,
+    Reply.SO_SO: ReactionKind.NOD,
+    Reply.BIT_TIRING: ReactionKind.SETTLE,
+    Reply.TELL_JOKE: ReactionKind.HAPPY_HOP,
+    Reply.EASING_IN: ReactionKind.NOD,
+    Reply.DIVING_IN: ReactionKind.HAPPY_HOP,
+    Reply.LOOKING_FOR: ReactionKind.NOD,
+    Reply.TIDYING_UP: ReactionKind.NOD,
+    Reply.KEEP_GOING: ReactionKind.SETTLE,
 }
 # Reactions to an answer: they replace the click hop of the REACTING that follows.
 _ANSWERS = frozenset({ReactionKind.HAPPY_HOP, ReactionKind.NOD, ReactionKind.SETTLE})
