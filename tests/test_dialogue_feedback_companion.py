@@ -454,9 +454,11 @@ def test_a_cheer_shows_no_answers_and_only_needs_reading_time(app: MoyenaApp) ->
         speech.hide()
 
 
-def test_a_gentle_nag_counts_as_a_break_mention(app: MoyenaApp) -> None:
-    """Every nag line is break-themed, so showing one starts the spacing it
-    shares with the break offers."""
+def test_nag_words_on_another_moment_count_as_a_break_mention(app: MoyenaApp) -> None:
+    """Every nag line is break-themed. Shown for a request that is not the
+    gentle nag itself (here a settled-in moment), its words count as a break
+    mention like any other break-themed line. The nag's own spacing, which
+    leaves the break offers alone, is tested with the policy."""
     kept = Kept()
     pol = BehaviourPolicy(PolicyConfig(startup_hold=False, session_reminder=True), feedback=kept)
     pol.apply_awareness(AwarenessSettings(enabled=True))
