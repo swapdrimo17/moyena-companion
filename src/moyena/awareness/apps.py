@@ -20,6 +20,10 @@ Privacy rules kept here (see ``moyena.awareness.model``):
   come to the front around a lock, sometimes a moment before the lock itself
   is seen. ``read`` returns ``None`` for them, like for Moyena, so nothing is
   named and no stint begins or ends.
+* A bundle id the config file could not store (``config.valid_bundle_id``:
+  ASCII letters, digits, dots, hyphens and underscores, 1 to 255 characters)
+  is unknown (``app`` is ``None``): any app Moyena can name can be made
+  private.
 * A private app becomes ``PRIVATE_APP`` before its name is even asked for.
 * Names are sanitised: every identity is built by ``AppIdentity.create``,
   which runs ``sanitize_display_name``. Names and bundle ids are never
@@ -46,13 +50,13 @@ from moyena.awareness.model import (
     ForegroundObservation,
     ForegroundSource,
 )
+from moyena.config import valid_bundle_id
 
 log = logging.getLogger(__name__)
 
 OWN_BUNDLE_ID: Final = "io.github.swapdrimo17.moyena-companion"
 """Moyena's bundle id. It and every id below it (the perception helper) are skipped."""
 
-BUNDLE_ID_MAX = 255  # longer is not a real bundle id: treated as unreadable
 IS_MACOS: bool = sys.platform == "darwin"
 
 _NOT_APPS: Final = frozenset({"com.apple.loginwindow", "com.apple.screensaver"})
@@ -172,8 +176,8 @@ class MacAppSensor:
         if rt.send_int(front, _SEL_PID) == self._own_pid:
             return _SELF
         bundle_id = (rt.string(rt.send_object(front, _SEL_IDENTIFIER)) or "").strip()
-        if not bundle_id or len(bundle_id) > BUNDLE_ID_MAX or not bundle_id.isprintable():
-            return None
+        if not valid_bundle_id(bundle_id):
+            return None  # it could not be made private, so it is never named
         if self._is_own(bundle_id) or _is_lock_screen(bundle_id):
             return _SELF
         if bundle_id.casefold() in self._private:
