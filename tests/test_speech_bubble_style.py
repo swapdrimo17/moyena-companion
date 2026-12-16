@@ -57,9 +57,9 @@ from moyena.dialogue.catalogue import (
     lead_in,
     render,
 )
-from moyena.dialogue.feedback import Reply
+from moyena.dialogue.feedback import SILENCERS, Reply
 from moyena.dialogue.placement import GAP, Side
-from moyena.state.schema import Topic
+from moyena.state.schema import CHAT_TOPICS, MOMENT_TOPICS, Topic
 from moyena.ui import bubble_art, overlay
 from moyena.ui import bubble_motion as bm
 from moyena.ui.bubble_art import page_shape, plate_path, silhouette
@@ -756,6 +756,21 @@ def test_without_animation_it_hides_at_once(qt: QApplication) -> None:
     bubble.close()
 
 
+def test_a_hidden_bubble_keeps_no_page_images(qt: QApplication) -> None:
+    """The page images (about 2 MB on a Retina screen) go when the bubble
+    hides; the next line would almost always paint them again anyway."""
+    bubble = SpeechBubble(animate=False)
+    bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA])
+    render_bubble(bubble, 2.0)
+    assert bubble._body_img is not None and bubble._backdrop is not None
+    bubble.dismiss()
+    assert bubble._body_img is None and bubble._backdrop is None
+    bubble.present(LINE, CHECK_IN, anchor=ANCHOR, areas=[AREA])
+    render_bubble(bubble, 2.0)
+    assert bubble._backdrop is not None
+    bubble.close()
+
+
 # -- the window's mask ----------------------------------------------------------------------
 
 
@@ -875,12 +890,26 @@ def test_the_tail_ends_just_short_of_her_click_area_on_every_side(qt: QApplicati
 # -- fitting, proportions, answers -------------------------------------------------------------
 
 
+def _shown(replies: tuple[Reply, ...], most: int) -> tuple[Reply, ...]:
+    """The answers a bubble shows at most (``BehaviourPolicy.offerable``): the
+    line's answers, then its first way to silence her, last."""
+    answers = [r for r in replies if r not in SILENCERS]
+    way_out = next((r for r in replies if r in SILENCERS), None)
+    if way_out is None:
+        return tuple(answers[:most])
+    return (*answers[: most - 1], way_out)
+
+
 def _all_lines() -> list[tuple[Any, tuple[Reply, ...], BubbleTone]]:
+    """Every line with the most answers it can show: three on a check-in or
+    break offer, four on a context moment or in a conversation
+    (``BehaviourPolicy.offerable``)."""
     out: list[tuple[Any, tuple[Reply, ...], BubbleTone]] = []
     for topic, lines in CATALOGUE.items():
         greet = topic in (Topic.GREET_RETURN, Topic.GREET_RESUMED)
         showing = Showing.GREETING if greet else Showing.OFFER
-        out += [(x, x.replies, tone_for(showing, topic)) for x in lines]
+        most = 4 if topic in CHAT_TOPICS | MOMENT_TOPICS | {Topic.FOLLOW_UP} else 3
+        out += [(x, _shown(x.replies, most), tone_for(showing, topic)) for x in lines]
     out += [(x, (), BubbleTone.ACK) for lines in ACKNOWLEDGEMENTS.values() for x in lines]
     return out
 
@@ -910,7 +939,7 @@ def test_every_catalogue_line_fits_and_stays_in_proportion(qt: QApplication) -> 
                 lead=lead_in(line, text),
             )
             assert len(bubble.lines) <= 3, text
-            if replies and len(bubble.lines) == 3:
+            if 0 < len(replies) < 4 and len(bubble.lines) == 3:
                 long_lines.append(text)
             assert bubble.display_text.replace("\n", " ") == curly(bubble.text)
             page = page_shape(bubble._plan).page.translated(bubble._origin())
@@ -931,10 +960,16 @@ def test_every_catalogue_line_fits_and_stays_in_proportion(qt: QApplication) -> 
             drawn = QRectF()
             for path in silhouette(bubble._plan):
                 drawn = drawn.united(path.boundingRect())
-            assert drawn.height() <= 1.5 * body_h, (text, drawn.height(), body_h)
+            # A conversation's fourth answer adds one answer's height.
+            extra = 0.0
+            if len(bubble.chips) > 3:
+                pitch = bubble.chips[1].rect.top() - bubble.chips[0].rect.top()
+                extra = (len(bubble.chips) - 3) * pitch
+            assert drawn.height() <= 1.5 * body_h + extra, (text, drawn.height(), body_h)
             assert bubble.width() <= 440, text
-    # Three lines beside answers only for the longest durations ("3 hours 55
-    # minutes").
+    # Three lines beside two or three answers only for the longest durations
+    # ("3 hours 55 minutes"). Beside four (a moment or a conversation) the
+    # answers' column is the taller one, so three lines of text add nothing.
     assert all("hour" in x for x in long_lines), long_lines
     bubble.close()
 

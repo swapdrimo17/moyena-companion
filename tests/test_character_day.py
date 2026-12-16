@@ -12,16 +12,28 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import simulate_character_day as day
 
+from moyena.awareness.model import InteractionMode
 from moyena.character.ambient import FLOURISH_GAP
 from moyena.state.policy import PolicyConfig
 from moyena.state.simulation import Kind, Phase
+from tests.conftest import per_kind_rules
 
-# Short limits so an hour holds several break offers and a greeting.
-CONFIG = PolicyConfig(session_limit=600, break_cooldown=300, min_session_gap=90, greet_cooldown=120)
+# Short limits so an hour holds several break offers and a greeting. Built at
+# import, so the per-kind settings are given here (``per_kind_rules``).
+CONFIG = PolicyConfig(
+    session_limit=600,
+    break_cooldown=300,
+    min_session_gap=90,
+    greet_cooldown=120,
+    mode=InteractionMode.COMPANION,
+    startup_hold=False,
+)
 PHASES = [
     Phase(Kind.WORK, 900, camera=False),
     Phase(Kind.LOCKED, 150, camera=False),
@@ -95,3 +107,10 @@ def test_a_busy_character_gets_retries_and_quiet_mode_withdraws() -> None:
     ]
     assert rep.totals["retries"] >= 2
     assert "dismissed" not in sim.policy.cooldowns(first.at + 60)
+
+
+@pytest.fixture(autouse=True)
+def _per_kind_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests check the per-kind rules; the Milestone 1 gate has its own
+    tests (``tests.conftest.per_kind_rules``)."""
+    per_kind_rules(monkeypatch)

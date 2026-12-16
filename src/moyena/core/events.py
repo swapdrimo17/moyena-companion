@@ -23,6 +23,7 @@ class CharacterState(Enum):
     GREETING = "greeting"  # brief acknowledgement that the user arrived
     SUGGESTING_BREAK = "suggesting_break"  # optional, dismissible break offer
     CHECKING_IN = "checking_in"  # Phase 5C.1: a short check-in bubble with options
+    CONVERSING = "conversing"  # M1: the user clicked her; a bubble with replies
 
 
 class Awareness(Enum):

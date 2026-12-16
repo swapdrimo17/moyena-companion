@@ -1,15 +1,22 @@
-"""Shared control menu and the system tray (macOS menu bar) icon."""
+"""Shared control menu and the system tray (macOS menu bar) icon.
+
+Milestone 1 adds the App Awareness submenu and the Interaction Mode submenu.
+App names reach a menu item only through ``menu_text``, which escapes the
+``&`` Qt would take for a keyboard mnemonic; nothing here logs a name.
+"""
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass, field
 
 from PySide6.QtCore import QObject, QPoint, Qt
 from PySide6.QtGui import QAction, QActionGroup, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 from moyena.appearance.skins import SKINS
+from moyena.awareness.model import MODE_LIMITS, InteractionMode
 from moyena.character.behaviours import EXPLORE_FREQUENCIES, HOP_FREQUENCIES
 from moyena.core.events import CharacterState
 from moyena.ui.renderer import CharacterRenderer
@@ -20,7 +27,65 @@ log = logging.getLogger(__name__)
 MOVEMENT_LABELS = {"stationary": "Stay Put", "explore": "Explore a Little"}
 FREQUENCY_LABELS = {"fewer": "Now and Then", "normal": "Sometimes", "more": "Often"}
 # Phase 5C.1: the Check-ins submenu's wording.
-CHECK_IN_LABELS = {"off": "Off", "fewer": "Fewer", "normal": "Normal"}
+# "Off" also silences App Awareness moments (the policy treats them as check-ins).
+CHECK_IN_LABELS = {"off": "Off (also no app moments)", "fewer": "Fewer", "normal": "Normal"}
+
+
+def _mode_label(mode: InteractionMode) -> str:
+    lim = MODE_LIMITS[mode]
+    return (
+        f"{mode.value.capitalize()}: at most {lim.max_per_hour} an hour, "
+        f"{round(lim.min_gap_seconds / 60)} min apart"
+    )
+
+
+# Milestone 1: Interaction Mode, with each mode's limits in its label.
+MODE_LABELS = {mode: _mode_label(mode) for mode in InteractionMode}
+
+AWARENESS_EXPLANATION = (
+    "With App Awareness on, Moyena reads which app is in front: its name and "
+    "identifier, how long it has been in front, when you switch apps, and how "
+    "long since the last keyboard or mouse input.\n\n"
+    "She never reads window titles, web addresses, documents, keystrokes, the "
+    "clipboard or what is on the screen.\n\n"
+    "What she notices stays in memory on this Mac and is forgotten when you turn "
+    "App Awareness off or quit. Apps you mark private are never named or timed. "
+    "Meeting apps only make her quiet; she cannot tell whether you are sharing "
+    "your screen."
+)
+"""Shown once, the first time App Awareness is turned on (plain text)."""
+
+PRIVATE_LIST_DAMAGED = (
+    "App Awareness stays off: the private apps list in Moyena's config.toml has "
+    "an entry she cannot read, so she could not keep that app private.\n\n"
+    "Quit Moyena, fix or remove that entry in private_apps, then turn App "
+    "Awareness on again. Moyena keeps the entry as it is until then."
+)
+"""Shown when App Awareness is turned on with a damaged private-app list."""
+
+PRIVATE_LIST_DAMAGED_STATUS = "App Awareness: off (fix the private apps list in config.toml)"
+
+
+def list_full_message(kind: str, limit: int) -> str:
+    """Why an app was not added to the private or quiet list (plain text)."""
+    title = "Private Apps" if kind == "private" else "Quiet Apps"
+    return (
+        f"{title} already holds {limit} apps, the most Moyena keeps. "
+        f"Remove one from {title} first; nothing was added."
+    )
+
+
+MAX_MENU_NAME = 40
+
+
+def menu_text(name: str) -> str:
+    """An app name or bundle id made safe for a menu item: one line, at most
+    ``MAX_MENU_NAME`` characters, ``&`` doubled (not a mnemonic) and no tab
+    (Qt reads text after a tab as a shortcut)."""
+    text = " ".join(name.replace("\t", " ").split())
+    if len(text) > MAX_MENU_NAME:
+        text = text[: MAX_MENU_NAME - 1].rstrip() + "…"
+    return text.replace("&", "&&")
 
 
 def character_icon(renderer: CharacterRenderer, size: int = 22) -> QIcon:
@@ -36,6 +101,44 @@ def character_icon(renderer: CharacterRenderer, size: int = 22) -> QIcon:
             painter.end()
         icon.addPixmap(pm)
     return icon
+
+
+@dataclass(frozen=True, slots=True)
+class AwarenessActions:
+    """What the App Awareness and Interaction Mode items call."""
+
+    on_toggle: Callable[[], None]
+    on_mode: Callable[[InteractionMode], None]
+    on_pause: Callable[[], None]  # pause for an hour, or resume
+    on_toggle_generic_names: Callable[[], None]
+    on_mark_current: Callable[[str], None]  # "private" or "quiet"
+    on_remove_app: Callable[[str, str], None]  # ("private" | "quiet", bundle id)
+    on_toggle_feedback_store: Callable[[], None]
+    on_show_knows: Callable[[], None]
+
+
+@dataclass(frozen=True, slots=True)
+class AwarenessMenuState:
+    """What the App Awareness items show. ``current_app`` is the front app's
+    display name (never a private app's); ``repr`` hides names and ids."""
+
+    enabled: bool
+    status: str
+    mode: InteractionMode
+    generic_names: bool
+    feedback_store: bool
+    pause_left_minutes: int | None = None
+    current_app: str | None = None
+    can_mark: bool = False
+    current_is_quiet: bool = False
+    private_apps: list[str] = field(default_factory=list)
+    quiet_apps: list[str] = field(default_factory=list)
+
+    def __repr__(self) -> str:
+        return (
+            f"AwarenessMenuState(enabled={self.enabled}, mode={self.mode.value}, "
+            f"private={len(self.private_apps)}, quiet={len(self.quiet_apps)})"
+        )
 
 
 class ControlMenu(QObject):
@@ -62,6 +165,7 @@ class ControlMenu(QObject):
         on_return_home: Callable[[], None] | None = None,
         on_check_ins: Callable[[str], None] | None = None,
         on_end_do_not_disturb: Callable[[], None] | None = None,
+        awareness: AwarenessActions | None = None,
     ) -> None:
         super().__init__()
         self.menu = QMenu()
@@ -93,6 +197,7 @@ class ControlMenu(QObject):
             self.calm_action = self._checkable("Calm Mode", on_toggle_calm)
             self.calm_action.setToolTip("Only breathing and blinking; no other idle animation")
         self._add_check_in_items(on_check_ins, on_end_do_not_disturb)
+        self._add_awareness_items(awareness)
         self._add_animation_items(on_hop_frequency, on_toggle_arrival, on_toggle_window_mode)
         self.skin_actions = {} if on_skin is None else self._add_skin_items(on_skin)
         self._add_movement_items(on_movement_mode, on_movement_frequency, on_return_home)
@@ -151,7 +256,8 @@ class ControlMenu(QObject):
             menu.addAction(action)
             self.check_in_actions[level] = action
         self.check_in_actions["off"].setToolTip(
-            "No activity check-ins. Greetings and break reminders have their own switches"
+            "No activity check-ins and no App Awareness moments. "
+            "Greetings and break reminders have their own switches"
         )
         self.check_in_actions["fewer"].setToolTip("Twice as long between proactive messages")
         if on_end_do_not_disturb is not None:
@@ -167,6 +273,136 @@ class ControlMenu(QObject):
             self.check_in_status_action.setText(status)
         if self.end_dnd_action is not None:
             self.end_dnd_action.setEnabled(do_not_disturb)
+
+    # -- Milestone 1: App Awareness and Interaction Mode -------------------------
+
+    def _add_awareness_items(self, actions: AwarenessActions | None) -> None:
+        """An Interaction Mode submenu and an App Awareness submenu."""
+        self.mode_actions: dict[InteractionMode, QAction] = {}
+        self.awareness_menu: QMenu | None = None
+        self._awareness = actions
+        if actions is None:
+            return
+        modes = self.menu.addMenu("Interaction Mode")
+        modes.setToolTipsVisible(True)
+        group = QActionGroup(modes)
+        for mode, text in MODE_LABELS.items():
+            action = QAction(text, modes)
+            action.setCheckable(True)
+            action.triggered.connect(lambda _c=False, m=mode: actions.on_mode(m))
+            group.addAction(action)
+            modes.addAction(action)
+            self.mode_actions[mode] = action
+        self.mode_actions[InteractionMode.QUIET].setToolTip(
+            "Moyena rarely starts a conversation. A click on her always works"
+        )
+
+        menu = self.menu.addMenu("App Awareness")
+        menu.setToolTipsVisible(True)
+        self.awareness_menu = menu
+        self.awareness_status_action = QAction("App Awareness: off", menu)
+        self.awareness_status_action.setEnabled(False)  # a label, not a command
+        menu.addAction(self.awareness_status_action)
+        self.awareness_action = self._checkable_in(menu, "App Awareness", actions.on_toggle)
+        self.awareness_action.setToolTip(
+            "Reads which app is in front, for how long, switches and idle time. "
+            "Never window titles, web addresses, documents, keystrokes, the clipboard "
+            "or the screen. Stays on this Mac"
+        )
+        self.awareness_pause_action = QAction("Pause App Awareness for an Hour", menu)
+        self.awareness_pause_action.triggered.connect(actions.on_pause)
+        menu.addAction(self.awareness_pause_action)
+        menu.addSeparator()
+        self.generic_names_action = self._checkable_in(
+            menu, "Use Generic App Names", actions.on_toggle_generic_names
+        )
+        self.generic_names_action.setToolTip('Say "your editor" instead of the app\'s name')
+        self.mark_private_action = QAction("Make the Current App Private", menu)
+        self.mark_private_action.triggered.connect(lambda: actions.on_mark_current("private"))
+        self.mark_private_action.setToolTip("Never named, timed or kept; Moyena stays quiet in it")
+        menu.addAction(self.mark_private_action)
+        self.mark_quiet_action = QAction("Keep Quiet in the Current App", menu)
+        self.mark_quiet_action.triggered.connect(lambda: actions.on_mark_current("quiet"))
+        menu.addAction(self.mark_quiet_action)
+        self.private_menu = menu.addMenu("Private Apps")
+        self.quiet_menu = menu.addMenu("Quiet Apps")
+        self.private_app_actions: dict[str, QAction] = {}
+        self.quiet_app_actions: dict[str, QAction] = {}
+        menu.addSeparator()
+        self.feedback_store_action = self._checkable_in(
+            menu, "Keep Reply Counts", actions.on_toggle_feedback_store
+        )
+        self.feedback_store_action.setToolTip(
+            "Counts of how you answered, by kind of message, in a file on this Mac. "
+            "No app, time or words"
+        )
+        self.knows_action = QAction("What Moyena Knows…", menu)
+        self.knows_action.triggered.connect(actions.on_show_knows)
+        menu.addAction(self.knows_action)
+
+    def refresh_awareness(self, view: AwarenessMenuState) -> None:
+        if self._awareness is None:
+            return
+        if view.mode in self.mode_actions:
+            self.mode_actions[view.mode].setChecked(True)
+        self.awareness_status_action.setText(view.status)
+        self.awareness_action.setChecked(view.enabled)
+        self.awareness_pause_action.setText(
+            f"Resume App Awareness ({view.pause_left_minutes} min left)"
+            if view.pause_left_minutes is not None
+            else "Pause App Awareness for an Hour"
+        )
+        self.awareness_pause_action.setEnabled(view.enabled)
+        self.generic_names_action.setChecked(view.generic_names)
+        if view.current_app is None:
+            self.mark_private_action.setText("Make the Current App Private")
+            self.mark_quiet_action.setText("Keep Quiet in the Current App")
+        else:
+            name = menu_text(view.current_app) or "This App"
+            self.mark_private_action.setText(f"Make “{name}” Private")
+            self.mark_quiet_action.setText(f"Keep Quiet in “{name}”")
+        self.mark_private_action.setEnabled(view.can_mark)
+        self.mark_quiet_action.setEnabled(view.can_mark and not view.current_is_quiet)
+        self.private_app_actions = self._fill_app_list(
+            self.private_menu, "private", view.private_apps
+        )
+        self.quiet_app_actions = self._fill_app_list(self.quiet_menu, "quiet", view.quiet_apps)
+        self.feedback_store_action.setChecked(view.feedback_store)
+
+    def forget_current_app(self) -> None:
+        """Drop the front app's name from the "Make ... Private" and "Keep
+        Quiet in ..." items until the next ``refresh_awareness``."""
+        if self._awareness is None:
+            return
+        self.mark_private_action.setText("Make the Current App Private")
+        self.mark_quiet_action.setText("Keep Quiet in the Current App")
+        self.mark_private_action.setEnabled(False)
+        self.mark_quiet_action.setEnabled(False)
+
+    def _fill_app_list(self, menu: QMenu, kind: str, bundle_ids: list[str]) -> dict[str, QAction]:
+        """One "Remove ..." item per bundle id, or a disabled "None"."""
+        assert self._awareness is not None
+        on_remove = self._awareness.on_remove_app
+        menu.clear()
+        out: dict[str, QAction] = {}
+        if not bundle_ids:
+            empty = QAction("None", menu)
+            empty.setEnabled(False)
+            menu.addAction(empty)
+            return out
+        for bundle_id in bundle_ids:
+            action = QAction(f"Remove {menu_text(bundle_id)}", menu)
+            action.triggered.connect(lambda _c=False, b=bundle_id: on_remove(kind, b))
+            menu.addAction(action)
+            out[bundle_id] = action
+        return out
+
+    def _checkable_in(self, menu: QMenu, text: str, on_toggle: Callable[[], None]) -> QAction:
+        action = QAction(text, menu)
+        action.setCheckable(True)
+        action.triggered.connect(on_toggle)
+        menu.addAction(action)
+        return action
 
     def _add_animation_items(
         self,

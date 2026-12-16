@@ -106,6 +106,7 @@ _ENTER: dict[S, list[str]] = {
     S.DRAGGING: ["begin_drag"],
     S.SLEEPING: ["set_paused_true"],
     S.CHECKING_IN: ["check_in"],
+    S.CONVERSING: ["converse"],
 }
 
 _FIRE = {
@@ -119,6 +120,7 @@ _FIRE = {
     Trigger.RESUME: "set_paused_false",
     Trigger.CHECK_IN: "check_in",
     Trigger.ANSWER: "answer",
+    Trigger.CONVERSE: "converse",
 }
 
 

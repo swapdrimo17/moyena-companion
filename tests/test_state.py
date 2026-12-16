@@ -47,6 +47,7 @@ from moyena.state.schema import (
     SensorStatus,
 )
 from moyena.state.simulation import Generator, Kind, Phase, drive
+from tests.conftest import per_kind_rules
 
 S = ObservationStatus
 DT = 0.05
@@ -667,3 +668,10 @@ def test_sleep_while_locked_as_measured_on_the_mac() -> None:
     assert woke.state.computer.transition_reason.startswith("sleeping -> locked")
     assert not any(o.decision.kind is DecisionKind.GREET for o in out)
     assert not any(o.state.presence.state == "absent" for o in out)
+
+
+@pytest.fixture(autouse=True)
+def _per_kind_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests check the per-kind rules; the Milestone 1 gate has its own
+    tests (``tests.conftest.per_kind_rules``)."""
+    per_kind_rules(monkeypatch)

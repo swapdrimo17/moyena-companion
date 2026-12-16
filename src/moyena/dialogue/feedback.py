@@ -12,15 +12,38 @@ a preference. ``FeedbackSink`` is
 the seam for Phase 6A memory; the default ``NullFeedbackSink`` keeps nothing.
 A record holds ids only (never words shown or typed), so a future sink cannot
 store text it was never given.
+
+Milestone 1 adds the replies of a context moment and of the conversation the
+user starts with a click, and ``Outcome``: how an offer ended, in five
+aggregate classes (accepted, snoozed, declined, dismissed, ignored).
+"Declined" is an explicit no ("Not now", "Skip", "Keep going"); "dismissed"
+is a bubble closed without an answer. Accepted and snoozed outcomes may
+inform which moment Moyena prefers; declined, dismissed and ignored ones
+only ever hold a topic back for a bounded time and are never a lasting
+preference.
+
+Each line offers answers to its own question (``catalogue``): "Still
+working", "Just thinking" and "Taking a break" for a pause, "Going well" and
+"So-so" for how something is going, and so on. Those answers are the user's
+own statements, so they go to the ``FeedbackSink`` as ``Reply`` ids (never
+words) for Milestone 2; the opt-in store keeps only aggregate outcome
+counts. At most one of the ``SILENCERS`` shows on a bubble: one way to
+quieten Moyena, never most of the options. Two explicit preferences take effect at once: "Not in
+this app" (``QuietAppRequested``, which the app turns into a quiet-app
+setting) and "Quiet time" (Don't disturb). "What do you know?" asks the app to
+open the transparency panel (``TransparencyRequested``).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
+from moyena.awareness.model import AppIdentity
 from moyena.character.interactions import InteractionKind
+from moyena.core.events import Event
+from moyena.state.schema import Topic
 
 
 class Reply(Enum):
@@ -32,6 +55,25 @@ class Reply(Enum):
     TAKE_BREAK = "take_break"
     REMIND_LATER = "remind_later"
     SKIP = "skip"  # "not now": the same snooze as closing the break offer
+    # Milestone 1: context moments and the conversation after a click.
+    SURE = "sure"  # yes to a break suggestion in a moment ("How about a stretch?")
+    NOT_NOW = "not_now"  # no to a moment's question (no snooze beyond the topic's own)
+    REMIND_IN_A_BIT = "remind_in_a_bit"  # ask again after ``remind_later``: requested
+    JUST_SAYING_HI = "just_saying_hi"  # the conversation needs nothing
+    QUIET_HERE = "quiet_here"  # "Not while I'm in this app": a quiet-app setting, at once
+    WHAT_DO_YOU_KNOW = "what_do_you_know"  # open the transparency panel
+    # Milestone 1: answers to a line's own question (``catalogue``).
+    JUST_THINKING = "just_thinking"  # what is this pause?
+    ON_A_BREAK = "on_a_break"  # what is this pause? ("Taking a break")
+    GOING_WELL = "going_well"  # how is it going?
+    SO_SO = "so_so"  # how is it going?
+    BIT_TIRING = "bit_tiring"  # how is the day going? (the user's word, never Moyena's)
+    TELL_JOKE = "tell_joke"  # a joke: the acknowledgement is one (``catalogue.JOKES``)
+    EASING_IN = "easing_in"  # a gentle start, or straight in?
+    DIVING_IN = "diving_in"  # a gentle start, or straight in?
+    LOOKING_FOR = "looking_for"  # lots of switching: looking for something?
+    TIDYING_UP = "tidying_up"  # lots of switching: tidying up?
+    KEEP_GOING = "keep_going"  # no to a break suggestion: a decline
 
 
 # Which replies make sense for which kind of request. The policy refuses any
@@ -44,6 +86,84 @@ REPLIES_FOR: dict[InteractionKind, frozenset[Reply]] = {
     InteractionKind.SUGGEST_BREAK: frozenset(
         {Reply.TAKE_BREAK, Reply.REMIND_LATER, Reply.SKIP, Reply.DONT_DISTURB}
     ),
+    InteractionKind.CONTEXT: frozenset(
+        {
+            Reply.SURE,
+            Reply.KEEP_GOING,
+            Reply.REMIND_IN_A_BIT,
+            Reply.NOT_NOW,
+            Reply.QUIET_HERE,
+            Reply.DONT_DISTURB,
+            Reply.STILL_WORKING,
+            Reply.JUST_THINKING,
+            Reply.ON_A_BREAK,
+            Reply.GOING_WELL,
+            Reply.SO_SO,
+            Reply.BIT_TIRING,
+            Reply.EASING_IN,
+            Reply.DIVING_IN,
+            Reply.LOOKING_FOR,
+            Reply.TIDYING_UP,
+        }
+    ),
+    InteractionKind.CONVERSATION: frozenset(
+        {
+            Reply.JUST_SAYING_HI,
+            Reply.TELL_JOKE,
+            Reply.WHAT_DO_YOU_KNOW,
+            Reply.GOING_WELL,
+            Reply.SO_SO,
+            Reply.BIT_TIRING,
+            Reply.JUST_THINKING,
+            Reply.ON_A_BREAK,
+            Reply.REMIND_IN_A_BIT,
+            Reply.DONT_DISTURB,
+            Reply.QUIET_HERE,
+        }
+    ),
+}
+
+# The ways to quieten Moyena or turn an offer down. A bubble offers at most
+# one of them (``BehaviourPolicy.offerable``): the first the line lists that
+# the policy can keep.
+SILENCERS: frozenset[Reply] = frozenset(
+    {Reply.NOT_NOW, Reply.SKIP, Reply.DONT_DISTURB, Reply.QUIET_HERE}
+)
+
+
+class Outcome(Enum):
+    """How an offer ended, in aggregate classes (the feedback store's rows)."""
+
+    ACCEPTED = "accepted"
+    SNOOZED = "snoozed"
+    DECLINED = "declined"  # an explicit no: "Not now", "Skip", "Keep going"
+    DISMISSED = "dismissed"  # closed without an answer (a click on its words)
+    IGNORED = "ignored"  # timed out unanswered
+
+
+# The outcome a reply stands for. Replies that state an explicit preference
+# (Don't disturb, Not in this app) or ask for nothing are not outcomes. An
+# answer to a line's question is an accepted offer: the user took it up.
+OUTCOME_OF: dict[Reply, Outcome] = {
+    Reply.STILL_WORKING: Outcome.ACCEPTED,
+    Reply.JUST_BROWSING: Outcome.ACCEPTED,
+    Reply.TAKE_BREAK: Outcome.ACCEPTED,
+    Reply.SURE: Outcome.ACCEPTED,
+    Reply.JUST_THINKING: Outcome.ACCEPTED,
+    Reply.ON_A_BREAK: Outcome.ACCEPTED,
+    Reply.GOING_WELL: Outcome.ACCEPTED,
+    Reply.SO_SO: Outcome.ACCEPTED,
+    Reply.BIT_TIRING: Outcome.ACCEPTED,
+    Reply.TELL_JOKE: Outcome.ACCEPTED,
+    Reply.EASING_IN: Outcome.ACCEPTED,
+    Reply.DIVING_IN: Outcome.ACCEPTED,
+    Reply.LOOKING_FOR: Outcome.ACCEPTED,
+    Reply.TIDYING_UP: Outcome.ACCEPTED,
+    Reply.REMIND_LATER: Outcome.SNOOZED,
+    Reply.REMIND_IN_A_BIT: Outcome.SNOOZED,
+    Reply.SKIP: Outcome.DECLINED,
+    Reply.NOT_NOW: Outcome.DECLINED,
+    Reply.KEEP_GOING: Outcome.DECLINED,
 }
 
 
@@ -64,8 +184,34 @@ class FeedbackSink(Protocol):
     def record(self, feedback: FeedbackRecord) -> None: ...
 
 
+@runtime_checkable
+class OutcomeSink(Protocol):
+    """M1: a sink that also takes outcomes that are not a click on an option
+    (a bubble closed with a click on its words, or ignored until it timed
+    out). Only the aggregate class and the topic, nothing else."""
+
+    def record_outcome(self, topic: Topic, outcome: Outcome) -> None: ...
+
+
 class NullFeedbackSink:
     """The 5C.1 default: accepts every record and keeps nothing."""
 
     def record(self, feedback: FeedbackRecord) -> None:
         return None
+
+
+# -- Milestone 1: what a reply asks the app to do --------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class QuietAppRequested(Event):
+    """The user answered "Not while I'm in this app". The policy already keeps
+    Moyena quiet in it for this session; the app adds ``app.bundle_id`` to
+    the quiet-app setting. ``repr`` never shows the app (``AppIdentity``)."""
+
+    app: AppIdentity
+
+
+@dataclass(frozen=True, slots=True)
+class TransparencyRequested(Event):
+    """The user asked "What do you know?": open the transparency panel."""

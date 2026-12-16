@@ -1,9 +1,11 @@
 """App: turning quiet mode on withdraws a break offer on screen.
 
 Withdrawal is not the user saying "not now": the request ends CANCELLED and
-the dismissal snooze is not applied. A click on the offer still dismisses it,
-and "Skip" is the same "not now": both hold break offers for the same hour,
-for this session only, and neither touches a setting or the config file.
+the dismissal snooze is not applied. Closing the offer's words still
+dismisses it, and "Skip" is the same "not now": both hold break offers for the
+same hour, for this session only, and neither touches a setting or the config
+file. Milestone 1: a click on the character during an offer turns it into the
+conversation instead, with no snooze (plan scenario 14).
 """
 
 from __future__ import annotations
@@ -69,12 +71,35 @@ def test_quiet_on_withdraws_the_offer_without_a_dismiss_snooze(app: MoyenaApp) -
     assert "dismissed" not in app.state.engine.policy.cooldowns(time.monotonic())
 
 
-def test_click_on_the_offer_is_still_a_dismissal(app: MoyenaApp) -> None:
+def test_closing_the_offers_words_is_still_a_dismissal(app: MoyenaApp) -> None:
     rid = show_offer(app)
-    app._on_click()
+    assert app.dismiss_offer()
     assert app.model.state is CharacterState.IDLE
     assert status(app, rid) is InteractionOutcome.DISMISSED
     assert "dismissed" in app.state.engine.policy.cooldowns(time.monotonic())
+
+
+def test_a_click_on_the_offer_becomes_the_conversation_without_a_snooze(app: MoyenaApp) -> None:
+    """Scenario 14: one conversation, the offer INTERRUPTED, no 1 h snooze."""
+    policy = app.state.engine.policy
+    rid = show_offer(app)
+    app._on_click()
+    assert app.model.state is CharacterState.CONVERSING
+    assert status(app, rid) is InteractionOutcome.INTERRUPTED
+    assert "dismissed" not in policy.cooldowns(time.monotonic())
+    talks = [r for r in policy.interactions.displayed() if r.kind is InteractionKind.CONVERSATION]
+    assert len(talks) == 1
+    spoken = app.speech.spoken
+    assert spoken is not None and spoken.request_id == talks[0].id
+    assert 2 <= len(spoken.replies) <= 4
+    app._on_click()  # a second click: still the one conversation
+    app._on_click()
+    issued = {
+        e.request_id
+        for e in policy.interactions.log
+        if e.kind is InteractionKind.CONVERSATION and e.outcome is InteractionOutcome.REQUESTED
+    }
+    assert len(issued) == 1 and app.model.state is CharacterState.CONVERSING
 
 
 def test_quiet_mode_keeps_direct_interaction_and_drops_the_arrival(app: MoyenaApp) -> None:
@@ -83,15 +108,17 @@ def test_quiet_mode_keeps_direct_interaction_and_drops_the_arrival(app: MoyenaAp
     app.toggle_quiet()
     assert app.state.quiet
     assert app.model.arrive() == "quiet mode"
-    app._on_click()
-    assert app.model.state is CharacterState.REACTING
+    app._on_click()  # M1: the conversation opens in quiet mode, which stays on
+    assert app.model.state is CharacterState.CONVERSING
+    assert app.state.quiet
+    assert app.dismiss_offer()
     app.model.begin_drag()
     assert app.model.state is CharacterState.DRAGGING
     app.model.end_drag()
     assert app.model.state is CharacterState.IDLE
 
 
-@pytest.mark.parametrize("how", ["skip", "click"])
+@pytest.mark.parametrize("how", ["skip", "close"])
 def test_skip_and_a_click_are_the_same_not_now_and_change_no_preference(
     app: MoyenaApp, how: str
 ) -> None:
@@ -105,7 +132,7 @@ def test_skip_and_a_click_are_the_same_not_now_and_change_no_preference(
         app.speech._on_reply(Reply.SKIP)
         assert status(app, rid) is InteractionOutcome.ANSWERED
     else:
-        app._on_click()
+        app.dismiss_offer()  # a click on the offer's words
         assert status(app, rid) is InteractionOutcome.DISMISSED
     left = policy.cooldowns(time.monotonic())["dismissed"]
     assert PolicyConfig().dismiss_snooze - 5 < left <= PolicyConfig().dismiss_snooze

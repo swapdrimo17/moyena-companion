@@ -28,6 +28,7 @@ same text, kind and side always give the same page.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import lru_cache
@@ -730,56 +731,230 @@ def paint_plate(
 # -- the answers' hand-inked icons --------------------------------------------------------------
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=32)
 def icon_path(reply: Reply) -> QPainterPath:
-    """A small ink drawing for an answer, centred on (0, 0), about 13 px."""
+    """A small ink drawing for an answer, centred on (0, 0), about 13 px.
+    Every answer has its own, except where two say the same thing ("Take a
+    break" and "Taking a break", a teacup; "Just browsing" and "Looking for
+    it", a looking glass)."""
     path = QPainterPath()
-    if reply is Reply.STILL_WORKING:  # a pencil, writing
-        pts = [(-5.6, 3.0), (2.6, -5.2), (5.2, -2.6), (-3.0, 5.6)]
-        path.moveTo(*pts[0])
-        for q in pts[1:]:
-            path.lineTo(*q)
-        path.closeSubpath()
-        path.moveTo(-5.6, 3.0)
-        path.lineTo(-6.6, 6.6)
-        path.lineTo(-3.0, 5.6)
-        path.moveTo(0.9, -3.5)
-        path.lineTo(3.5, -0.9)
-    elif reply is Reply.JUST_BROWSING:  # a looking glass
-        path.addEllipse(QPointF(-1.2, -1.2), 4.0, 4.0)
-        path.moveTo(1.8, 1.8)
-        path.lineTo(5.6, 5.6)
-    elif reply is Reply.DONT_DISTURB:  # a sleepy crescent
-        path.moveTo(1.0, -6.0)
-        path.cubicTo(-5.5, -5.0, -6.5, 4.5, 0.5, 6.0)
-        path.cubicTo(3.5, 6.6, 5.6, 4.6, 6.0, 3.0)
-        path.cubicTo(1.0, 4.4, -2.8, -1.4, 1.0, -6.0)
-        path.closeSubpath()
-    elif reply is Reply.TAKE_BREAK:  # a teacup
-        path.moveTo(-6.0, -1.0)
-        path.lineTo(4.0, -1.0)
-        path.cubicTo(4.0, 4.0, 1.5, 5.6, -1.0, 5.6)
-        path.cubicTo(-3.5, 5.6, -6.0, 4.0, -6.0, -1.0)
-        path.moveTo(4.0, 0.6)
-        path.cubicTo(7.4, 0.2, 7.0, 4.2, 3.2, 3.6)
-        path.moveTo(-1.6, -3.4)
-        path.cubicTo(-3.4, -4.8, 0.2, -5.6, -1.4, -7.0)
-    elif reply is Reply.REMIND_LATER:  # a little bell
-        path.moveTo(-5.0, 3.6)
-        path.cubicTo(-3.6, 2.4, -4.4, -5.2, 0.0, -5.2)
-        path.cubicTo(4.4, -5.2, 3.6, 2.4, 5.0, 3.6)
-        path.closeSubpath()
-        path.moveTo(0.0, -5.2)
-        path.lineTo(0.0, -6.6)
-        path.moveTo(-1.6, 5.4)
-        path.quadTo(0.0, 7.0, 1.6, 5.4)
-    else:  # skip: a page turning onwards
-        path.moveTo(-6.0, 3.0)
-        path.cubicTo(-4.0, -3.4, 2.0, -3.8, 5.4, -0.4)
-        path.moveTo(5.6, -4.4)
-        path.lineTo(5.6, -0.2)
-        path.lineTo(1.6, -0.2)
+    draw = _ICONS.get(reply, _ink_page_turning)
+    draw(path)
     return path
+
+
+def _ink_pencil(path: QPainterPath) -> None:  # still working: a pencil, writing
+    pts = [(-5.6, 3.0), (2.6, -5.2), (5.2, -2.6), (-3.0, 5.6)]
+    path.moveTo(*pts[0])
+    for q in pts[1:]:
+        path.lineTo(*q)
+    path.closeSubpath()
+    path.moveTo(-5.6, 3.0)
+    path.lineTo(-6.6, 6.6)
+    path.lineTo(-3.0, 5.6)
+    path.moveTo(0.9, -3.5)
+    path.lineTo(3.5, -0.9)
+
+
+def _ink_looking_glass(path: QPainterPath) -> None:  # just browsing, looking for it
+    path.addEllipse(QPointF(-1.2, -1.2), 4.0, 4.0)
+    path.moveTo(1.8, 1.8)
+    path.lineTo(5.6, 5.6)
+
+
+def _ink_crescent(path: QPainterPath) -> None:  # quiet time: a sleepy crescent
+    path.moveTo(1.0, -6.0)
+    path.cubicTo(-5.5, -5.0, -6.5, 4.5, 0.5, 6.0)
+    path.cubicTo(3.5, 6.6, 5.6, 4.6, 6.0, 3.0)
+    path.cubicTo(1.0, 4.4, -2.8, -1.4, 1.0, -6.0)
+    path.closeSubpath()
+
+
+def _ink_teacup(path: QPainterPath) -> None:  # take a break, taking a break
+    path.moveTo(-6.0, -1.0)
+    path.lineTo(4.0, -1.0)
+    path.cubicTo(4.0, 4.0, 1.5, 5.6, -1.0, 5.6)
+    path.cubicTo(-3.5, 5.6, -6.0, 4.0, -6.0, -1.0)
+    path.moveTo(4.0, 0.6)
+    path.cubicTo(7.4, 0.2, 7.0, 4.2, 3.2, 3.6)
+    path.moveTo(-1.6, -3.4)
+    path.cubicTo(-3.4, -4.8, 0.2, -5.6, -1.4, -7.0)
+
+
+def _ink_bell(path: QPainterPath) -> None:  # remind me later: a little bell
+    path.moveTo(-5.0, 3.6)
+    path.cubicTo(-3.6, 2.4, -4.4, -5.2, 0.0, -5.2)
+    path.cubicTo(4.4, -5.2, 3.6, 2.4, 5.0, 3.6)
+    path.closeSubpath()
+    path.moveTo(0.0, -5.2)
+    path.lineTo(0.0, -6.6)
+    path.moveTo(-1.6, 5.4)
+    path.quadTo(0.0, 7.0, 1.6, 5.4)
+
+
+def _ink_page_turning(path: QPainterPath) -> None:  # skip: a page turning onwards
+    path.moveTo(-6.0, 3.0)
+    path.cubicTo(-4.0, -3.4, 2.0, -3.8, 5.4, -0.4)
+    path.moveTo(5.6, -4.4)
+    path.lineTo(5.6, -0.2)
+    path.lineTo(1.6, -0.2)
+
+
+def _ink_tick(path: QPainterPath) -> None:  # sure: an inked tick
+    path.moveTo(-5.8, 0.4)
+    path.cubicTo(-4.2, 1.4, -2.8, 3.0, -1.8, 5.2)
+    path.cubicTo(0.0, 0.2, 2.6, -3.6, 6.2, -5.6)
+
+
+def _ink_open_hand(path: QPainterPath) -> None:  # not now: a gentle wave of a hand
+    path.moveTo(-4.0, 6.4)
+    path.cubicTo(-5.6, 3.6, -6.0, 0.6, -4.2, -0.6)
+    path.lineTo(-4.2, -4.6)
+    path.moveTo(-4.2, -0.6)
+    path.lineTo(-1.6, -0.6)
+    path.lineTo(-1.6, -6.2)
+    path.moveTo(-1.6, -0.6)
+    path.lineTo(1.0, -0.6)
+    path.lineTo(1.0, -5.6)
+    path.moveTo(1.0, -0.6)
+    path.lineTo(3.4, -0.4)
+    path.lineTo(3.4, -4.4)
+    path.moveTo(3.4, -0.4)
+    path.cubicTo(5.6, 0.0, 5.8, 3.8, 3.0, 6.4)
+
+
+def _ink_clock(path: QPainterPath) -> None:  # ask me in a bit: a small clock
+    path.addEllipse(QPointF(0.0, 0.0), 5.8, 5.8)
+    path.moveTo(0.0, -3.4)
+    path.lineTo(0.0, 0.0)
+    path.lineTo(2.6, 1.6)
+
+
+def _ink_heart(path: QPainterPath) -> None:  # just saying hi: a little heart
+    path.moveTo(0.0, 5.6)
+    path.cubicTo(-3.0, 3.2, -6.4, 0.6, -6.0, -2.4)
+    path.cubicTo(-5.6, -5.6, -1.6, -6.0, 0.0, -2.8)
+    path.cubicTo(1.6, -6.0, 5.6, -5.6, 6.0, -2.4)
+    path.cubicTo(6.4, 0.6, 3.0, 3.2, 0.0, 5.6)
+    path.closeSubpath()
+
+
+def _ink_hushed_bubble(path: QPainterPath) -> None:  # not in this app: a hushed bubble
+    path.addRoundedRect(QRectF(-6.0, -5.4, 12.0, 8.6), 3.0, 3.0)
+    path.moveTo(-2.6, 3.2)
+    path.lineTo(-4.2, 6.4)
+    path.lineTo(0.0, 3.2)
+    path.moveTo(-2.8, -1.0)
+    path.lineTo(2.8, -1.0)
+
+
+def _ink_book(path: QPainterPath) -> None:  # what's known: an open book
+    path.moveTo(0.0, -3.6)
+    path.cubicTo(-2.0, -5.2, -4.6, -5.2, -6.2, -4.2)
+    path.lineTo(-6.2, 4.8)
+    path.cubicTo(-4.6, 3.8, -2.0, 3.8, 0.0, 5.4)
+    path.cubicTo(2.0, 3.8, 4.6, 3.8, 6.2, 4.8)
+    path.lineTo(6.2, -4.2)
+    path.cubicTo(4.6, -5.2, 2.0, -5.2, 0.0, -3.6)
+    path.lineTo(0.0, 5.4)
+
+
+def _ink_thought(path: QPainterPath) -> None:  # just thinking: a thought cloud rising
+    path.addEllipse(QPointF(-4.8, 5.0), 1.2, 1.2)
+    path.addEllipse(QPointF(-2.2, 1.6), 1.8, 1.8)
+    path.addEllipse(QPointF(2.4, -2.6), 4.0, 3.4)
+
+
+def _ink_sun(path: QPainterPath) -> None:  # going well: a little sun
+    path.addEllipse(QPointF(0.0, 0.0), 2.8, 2.8)
+    for i in range(8):
+        a = i * math.pi / 4.0
+        path.moveTo(4.4 * math.cos(a), 4.4 * math.sin(a))
+        path.lineTo(6.4 * math.cos(a), 6.4 * math.sin(a))
+
+
+def _ink_wave(path: QPainterPath) -> None:  # so-so: a wobbly line
+    path.moveTo(-6.4, 0.6)
+    path.cubicTo(-4.4, -3.4, -2.2, -3.4, 0.0, 0.0)
+    path.cubicTo(2.2, 3.4, 4.4, 3.4, 6.4, -0.6)
+
+
+def _ink_cloud(path: QPainterPath) -> None:  # a bit tiring: a soft cloud
+    path.moveTo(-5.0, 3.8)
+    path.cubicTo(-7.4, 3.8, -7.4, -0.4, -4.6, -0.6)
+    path.cubicTo(-4.4, -4.4, 1.0, -5.4, 2.2, -2.0)
+    path.cubicTo(5.6, -2.8, 7.6, 1.0, 5.4, 3.8)
+    path.closeSubpath()
+
+
+def _ink_sparkle(path: QPainterPath) -> None:  # tell me a joke: a twinkle
+    path.addPath(_star(QPointF(-1.0, 0.6), 5.4))
+    path.addEllipse(QPointF(5.0, -5.0), 0.9, 0.9)
+
+
+def _ink_leaf(path: QPainterPath) -> None:  # easing in: a drifting leaf
+    path.moveTo(-5.6, 5.6)
+    path.cubicTo(-6.0, -2.0, -1.0, -6.0, 6.0, -6.0)
+    path.cubicTo(6.0, 1.0, 2.0, 6.0, -5.6, 5.6)
+    path.closeSubpath()
+    path.moveTo(-5.6, 5.6)
+    path.lineTo(2.0, -2.0)
+
+
+def _ink_chevrons(path: QPainterPath) -> None:  # diving right in: full speed ahead
+    for x in (-4.8, 0.6):
+        path.moveTo(x, -5.0)
+        path.lineTo(x + 4.6, 0.0)
+        path.lineTo(x, 5.0)
+
+
+def _ink_broom(path: QPainterPath) -> None:  # tidying up: a little broom
+    path.moveTo(5.8, -6.4)
+    path.lineTo(-0.6, 0.0)
+    path.moveTo(-0.6, 0.0)
+    path.lineTo(1.6, 2.2)
+    path.lineTo(-2.6, 6.6)
+    path.lineTo(-6.6, 2.6)
+    path.lineTo(-2.2, -1.6)
+    path.closeSubpath()
+    path.moveTo(-4.6, 4.6)
+    path.lineTo(-2.4, 2.4)
+
+
+def _ink_onwards(path: QPainterPath) -> None:  # keep going: an arrow onwards
+    path.moveTo(-6.2, 0.0)
+    path.lineTo(5.6, 0.0)
+    path.moveTo(1.6, -4.0)
+    path.lineTo(5.8, 0.0)
+    path.lineTo(1.6, 4.0)
+
+
+_ICONS: dict[Reply, Callable[[QPainterPath], None]] = {
+    Reply.STILL_WORKING: _ink_pencil,
+    Reply.JUST_BROWSING: _ink_looking_glass,
+    Reply.DONT_DISTURB: _ink_crescent,
+    Reply.TAKE_BREAK: _ink_teacup,
+    Reply.REMIND_LATER: _ink_bell,
+    Reply.SKIP: _ink_page_turning,
+    Reply.SURE: _ink_tick,
+    Reply.NOT_NOW: _ink_open_hand,
+    Reply.REMIND_IN_A_BIT: _ink_clock,
+    Reply.JUST_SAYING_HI: _ink_heart,
+    Reply.QUIET_HERE: _ink_hushed_bubble,
+    Reply.WHAT_DO_YOU_KNOW: _ink_book,
+    Reply.JUST_THINKING: _ink_thought,
+    Reply.ON_A_BREAK: _ink_teacup,
+    Reply.GOING_WELL: _ink_sun,
+    Reply.SO_SO: _ink_wave,
+    Reply.BIT_TIRING: _ink_cloud,
+    Reply.TELL_JOKE: _ink_sparkle,
+    Reply.EASING_IN: _ink_leaf,
+    Reply.DIVING_IN: _ink_chevrons,
+    Reply.LOOKING_FOR: _ink_looking_glass,
+    Reply.TIDYING_UP: _ink_broom,
+    Reply.KEEP_GOING: _ink_onwards,
+}
+"""Each answer's drawing. Kept to one ink line like the chapter-head pictures."""
 
 
 def paint_icon(p: QPainter, reply: Reply, centre: QPointF, colour: QColor) -> None:

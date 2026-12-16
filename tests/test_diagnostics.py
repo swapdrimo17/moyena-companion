@@ -31,7 +31,7 @@ from moyena.state.schema import DecisionKind
 from moyena.ui.diagnostics import DiagnosticsPanel
 from moyena.ui.perception_controller import PerceptionController
 from moyena.ui.state_controller import StateController
-from tests.conftest import FakeClock, Recorder
+from tests.conftest import FakeClock, Recorder, per_kind_rules
 from tests.synthetic import FakeCamera, FakeExtractor
 from tests.test_interactions import T0, fatigue
 
@@ -350,3 +350,10 @@ def test_app_retimes_the_overlay_after_a_preview(
         assert syncs == [()]
     finally:
         app.lifecycle.stop()
+
+
+@pytest.fixture(autouse=True)
+def _per_kind_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests check the per-kind rules; the Milestone 1 gate has its own
+    tests (``tests.conftest.per_kind_rules``)."""
+    per_kind_rules(monkeypatch)

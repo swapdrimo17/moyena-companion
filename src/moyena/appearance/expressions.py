@@ -242,6 +242,7 @@ STATE_EXPRESSIONS: dict[CharacterState, Expression] = {
     CharacterState.GREETING: E.HAPPY,
     CharacterState.SUGGESTING_BREAK: E.CONCERNED,  # gentle concern
     CharacterState.CHECKING_IN: E.CURIOUS,  # Phase 5C.1; each line may choose its own
+    CharacterState.CONVERSING: E.HAPPY,  # M1: the user clicked; each line may choose its own
 }
 
 CLICK_SURPRISE = 0.25  # first quarter of a click reaction: a little "oh!"

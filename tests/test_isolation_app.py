@@ -278,7 +278,9 @@ def test_the_companion_keeps_working_without_camera_perception(tmp_path: Path) -
         # Break offers, clicks and menus still work.
         app.model.suggest_break()
         assert app.model.state is CharacterState.SUGGESTING_BREAK
-        app._on_click()
+        app._on_click()  # M1: the click opens the conversation in its place
+        assert app.model.state is CharacterState.CONVERSING
+        assert app.dismiss_offer()  # a click on its words closes it
         assert app.model.state is CharacterState.IDLE
         assert app.menu.quiet_action is not None
         app.menu.quiet_action.trigger()

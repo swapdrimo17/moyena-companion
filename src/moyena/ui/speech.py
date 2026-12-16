@@ -10,7 +10,8 @@ What ends a bubble:
 
 * An option clicked: the character answers (ANSWERED, a short
   acknowledgement reaction), the policy applies the feedback, and the bubble
-  shows a short acknowledgement line for ``ACK_SECONDS``.
+  shows a short acknowledgement line for ``ACK_SECONDS`` (a joke, the answer
+  to "Tell me a joke", for ``JOKE_SECONDS``).
 * A click on the bubble's text: the same as a click on the character during
   an offer (the app's dismissal: "not now" for a break offer, a plain close
   for a check-in). A greeting or acknowledgement simply closes.
@@ -22,6 +23,21 @@ Greetings have no options; their bubble stays a little longer than the
 greeting bounce (``linger``) so the words can be read. A check-in that asks
 nothing (the hello after a quiet stretch) shows for the same reading time
 and then ends COMPLETED.
+
+Milestone 1: a context moment (CHECKING_IN) and a conversation the user
+started with a click (CONVERSING) are offers too. Their line may name the
+front app through ``{app}``, filled here from the policy's ``speech_context``
+(``app_label``: the sanitised name, generic wording, or no app line at all
+for a private or unknown app). Which replies show is the policy's call
+(``offerable``). "Not in this app" publishes ``QuietAppRequested`` and "What
+do you know?" ``TransparencyRequested`` for the app to act on; neither names
+the app in a log line. A line that suggests a break is chosen only while the
+policy allows a break mention, and is reported to it (``note_break_mention``)
+so break offers and such lines share one spacing.
+
+Logging: a bubble shown or hidden is logged at DEBUG only, with no words, no
+reply and no reason it ended, so the log file never holds a history of the
+user's interactions. ``Spoken``'s ``repr`` hides its words.
 
 The bubble follows the character when its window moves (a roll, a reclamp,
 a return to its resting place). Nothing here takes focus, polls or runs a
@@ -50,15 +66,16 @@ from moyena.core.events import (
     VisibilityChanged,
 )
 from moyena.dialogue.catalogue import (
-    ELAPSED_FIELDS,
     REPLY_LABELS,
     Durations,
     LineChooser,
+    app_label,
     elapsed_minutes,
     lead_in,
+    leave_out_for,
     render,
 )
-from moyena.dialogue.feedback import Reply
+from moyena.dialogue.feedback import QuietAppRequested, Reply, TransparencyRequested
 from moyena.state.policy import BehaviourPolicy
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
 from moyena.ui import overlay as overlay_module
@@ -69,26 +86,33 @@ from moyena.ui.speech_bubble import BubbleTone, SpeechBubble
 log = logging.getLogger(__name__)
 
 ACK_SECONDS = 2.6  # the acknowledgement line after a click
+JOKE_SECONDS = 6.0  # a joke (the answer to "Tell me a joke") needs reading time
 LINGER_MIN, LINGER_MAX, LINGER_PER_CHAR = 3.0, 6.0, 0.06  # greetings
 
-OFFER_STATES = frozenset({CharacterState.CHECKING_IN, CharacterState.SUGGESTING_BREAK})
+OFFER_STATES = frozenset(
+    {CharacterState.CHECKING_IN, CharacterState.SUGGESTING_BREAK, CharacterState.CONVERSING}
+)
 _HIDE_IN = {CharacterState.DRAGGING: "picked up", CharacterState.SLEEPING: "asleep"}
 _DEFAULT_TOPIC = {
     DecisionKind.GREET: Topic.GREET_RESUMED,
     DecisionKind.CHECK_IN: Topic.CHECK_IN_ACTIVE,
     DecisionKind.SUGGEST_BREAK: Topic.BREAK_SESSION,
+    DecisionKind.CONTEXT: Topic.MOMENT_SETTLED,
+    DecisionKind.CONVERSATION: Topic.CHAT_PLAIN,
 }
+_SNOOZES = frozenset({Reply.REMIND_LATER, Reply.REMIND_IN_A_BIT})
 
 
 class Showing(Enum):
-    OFFER = "offer"  # a check-in or break offer, with options
+    OFFER = "offer"  # a check-in, moment, break offer or conversation, with options
     GREETING = "greeting"
     ACK = "ack"  # the acknowledgement after a click
 
 
 @dataclass(frozen=True, slots=True)
 class Spoken:
-    """What the bubble shows now (for the app, tests and the demo)."""
+    """What the bubble shows now (for the app, tests and the demo). ``repr``
+    hides the words: a line may name an app."""
 
     request_id: int | None
     showing: Showing
@@ -97,6 +121,15 @@ class Spoken:
     expression: Expression
     replies: tuple[Reply, ...]
     lead: str = ""  # the line's lead-in, from the catalogue (``Line.lead``)
+
+    def __repr__(self) -> str:
+        topic = self.topic.value if self.topic is not None else None
+        return (
+            f"Spoken(request_id={self.request_id}, showing={self.showing.value}, "
+            f"topic={topic}, text=<hidden>, replies={len(self.replies)})"
+        )
+
+    __str__ = __repr__
 
 
 def _never() -> bool:
@@ -221,14 +254,22 @@ class SpeechController(QObject):
         if topic is None:
             return
         elapsed = self.elapsed(topic)
-        # Unsure how long it has been: a line that names no time.
-        line = self.chooser.choose(topic, ELAPSED_FIELDS if elapsed is None else frozenset())
-        text = render(line, self.durations(elapsed))
-        lead = lead_in(line, text)
         rid = decision.request_id
-        replies = line.replies
-        if Reply.REMIND_LATER in replies and (rid is None or self._policy.reminders_left(rid) < 1):
-            replies = tuple(r for r in replies if r is not Reply.REMIND_LATER)
+        app = self.app_words(rid)
+        # Unsure how long it has been: a line that names no time. No app that
+        # may be named: a line that names none. A break mentioned recently
+        # (or turned down): a line that suggests none.
+        breaks = self._policy.break_mention_allowed(self._clock())
+        line = self.chooser.choose(
+            topic,
+            leave_out_for(topic, elapsed_known=elapsed is not None, app=app),
+            break_mentions=breaks,
+        )
+        if line.break_themed and rid is not None:
+            self._policy.note_break_mention(rid)
+        text = render(line, self.durations(elapsed), app)
+        lead = lead_in(line, text)
+        replies = () if rid is None else self._policy.offerable(rid, line.replies)
         if decision.kind is DecisionKind.GREET:
             self._show(
                 Spoken(rid, Showing.GREETING, topic, text, line.expression, (), lead),
@@ -241,13 +282,18 @@ class SpeechController(QObject):
             self._show(
                 Spoken(rid, Showing.OFFER, topic, text, line.expression, replies, lead), timeout
             )
-        log.info(
-            "Bubble #%s: %s (%s, %d option(s))",
-            rid,
-            topic.value,
-            line.expression.value,
-            len(replies),
-        )
+        # DEBUG only, and never how it ends: the log file must not become a
+        # history of the user's interactions.
+        log.debug("Bubble #%s shown: %s", rid, topic.value)
+
+    def app_words(self, request_id: int | None) -> str:
+        """How this request's line names the app ("" when it must not)."""
+        if request_id is None:
+            return ""
+        context = self._policy.speech_context(request_id)
+        if context is None:
+            return ""
+        return app_label(context.app, generic=context.generic_names)
 
     def _show(self, spoken: Spoken, timeout: float | None) -> None:
         self.spoken = spoken
@@ -275,7 +321,7 @@ class SpeechController(QObject):
         if self.spoken is None and not self.bubble.isVisible():
             return
         if self.spoken is not None and why:
-            log.info("Bubble #%s hidden: %s", self.spoken.request_id, why)
+            log.debug("Bubble #%s hidden", self.spoken.request_id)
         self.spoken = None
         self.bubble.dismiss()
         self._renderer.speech_expression = None
@@ -316,19 +362,23 @@ class SpeechController(QObject):
         # Check with the policy first, so the ledger never ends ANSWERED (and
         # no acknowledgement shows) for a click the policy would refuse.
         valid = reply in spoken.replies and self._policy.accepts(spoken.request_id, reply)
+        # Looked up before the feedback, which may make the app quiet.
+        quiet_app = (
+            self._policy.quiet_app_for(spoken.request_id) if reply is Reply.QUIET_HERE else None
+        )
         if not valid or not self._model.answer():
             self.hide("option no longer valid")
             return
         self._renderer.reactions.answered(reply)  # her hop, nod or settle
         accepted = self._policy.feedback(spoken.request_id, reply, self._clock())
-        # Which reply was chosen is the user's own answer about themselves
-        # ("just browsing", "still working"), so the log records only that
-        # one was given. The file outlives the session; the answer must not.
-        log.info(
-            "Bubble #%d answered%s",
-            spoken.request_id,
-            "" if accepted else " (not applied)",
-        )
+        # Which reply was chosen, or even that one was, is the user's own
+        # answer: nothing about it is logged. The file outlives the session.
+        if accepted and spoken.topic is not None and reply in _SNOOZES:
+            self.chooser.note_snoozed(spoken.topic)  # its next offer today may nudge
+        if accepted and quiet_app is not None:
+            self._bus.publish(QuietAppRequested(app=quiet_app))
+        if accepted and reply is Reply.WHAT_DO_YOU_KNOW:
+            self._bus.publish(TransparencyRequested())
         ack = self.chooser.acknowledgement(reply)
         text = render(ack, self.durations())
         self._show(
@@ -341,7 +391,7 @@ class SpeechController(QObject):
                 (),
                 lead_in(ack, text),
             ),
-            ACK_SECONDS,
+            JOKE_SECONDS if reply is Reply.TELL_JOKE else ACK_SECONDS,
         )
         self._overlay.sync()  # the acknowledgement reaction
 
