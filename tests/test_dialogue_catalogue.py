@@ -621,8 +621,10 @@ def test_the_app_is_named_generically_or_not_at_all_when_it_must_be() -> None:
         assert words in render(line, Durations(), words)
     assert app_label(AppIdentity("x.y", "", AppCategory.BROWSER)) == "the browser"
     assert app_label(PRIVATE_APP) == "" and app_label(None) == ""
-    secret = AppIdentity("com.zzcanary.app", "ZZCANARY App", AppCategory.OTHER, is_private=True)
-    assert app_label(secret) == ""
+    # Only PRIVATE_APP can be private: an identity that is private and named
+    # is refused where it is made, so it never reaches a line.
+    with pytest.raises(ValueError):
+        AppIdentity("com.zzcanary.app", "ZZCANARY App", AppCategory.OTHER, is_private=True)
     # With no name allowed, no line with the slot is chosen, and a stray one
     # says "this app" rather than raise.
     chooser = LineChooser(seed=4)

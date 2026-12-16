@@ -48,7 +48,7 @@ OTHER_ID = "org.example.editor"
 
 
 def identity(bundle_id: str = CANARY_ID, name: str = CANARY_NAME) -> AppIdentity:
-    return AppIdentity(bundle_id=bundle_id, display_name=name, category=AppCategory.OTHER)
+    return AppIdentity.create(bundle_id, name, AppCategory.OTHER)
 
 
 class FakeSensor:
@@ -450,7 +450,9 @@ def test_the_panel_is_plain_text_and_groups_by_knowledge(
     assert panel is not None
     for title in ("Seen", "Estimated", "Possible", "Unknown", "Replies"):
         assert title in text
-    assert "In front: <b>Bold</b> &amp;" in panel.labels["observed"].text()
+    # Markup characters are stripped from names, and what is left is shown
+    # as plain text: "&amp;" stays literally "&amp;".
+    assert "In front: bBold/b &amp;" in panel.labels["observed"].text()
     for label in (*panel.labels.values(), *panel.titles.values(), panel.status, panel.footnote):
         assert label.textFormat() is Qt.TextFormat.PlainText
     assert panel.refreshing

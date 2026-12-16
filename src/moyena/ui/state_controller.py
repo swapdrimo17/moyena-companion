@@ -239,18 +239,13 @@ class StateController(QObject):
         self.sensor.set_settings(new)
         self.tracker.set_settings(new)
         self.memory.set_settings(new, now)
-        self.engine.policy.apply_awareness(new)
-        added_private = {b.casefold() for b in new.private_apps} - {
-            b.casefold() for b in old.private_apps
-        }
-        withdrawn: list[int] = []
-        if old.enabled and not new.enabled:
-            withdrawn = self._forget(now, "app awareness off")
-        elif added_private:
-            # The working memory keeps no private list of its own: an app made
-            # private may still be named in today's records, so they go too.
-            self.memory.clear(now)
-            withdrawn = self._forget(now, "app made private")
+        # The policy drops its own app context, pending requests and any open
+        # bubble naming an app that is now private or no longer read (it calls
+        # forget_app_context itself), and returns the requests to take down.
+        # The tracker and the working memory scrubbed theirs just above.
+        withdrawn = self._take_down(
+            self.engine.policy.apply_awareness(new, now), "app awareness changed"
+        )
         if new.enabled and not old.enabled:
             self._next_poll = None
             self.poll_app(now)  # the warm-up read, and the first reading
@@ -261,7 +256,9 @@ class StateController(QObject):
         return withdrawn
 
     def _forget(self, now: float, reason: str) -> list[int]:
-        ids = self.engine.policy.forget_app_context(now)
+        return self._take_down(self.engine.policy.forget_app_context(now), reason)
+
+    def _take_down(self, ids: list[int], reason: str) -> list[int]:
         for request_id in ids:
             log.info("Offer #%d withdrawn: %s", request_id, reason)  # categorical
             self._bus.publish(OfferWithdrawn(request_id, reason))

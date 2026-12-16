@@ -94,7 +94,10 @@ def test_settings_reach_the_parts_in_order_and_off_forgets() -> None:
     sc.set_awareness(AwarenessSettings(enabled=True))
     calls.clear()
     sc.set_awareness(AwarenessSettings(enabled=True, private_apps=frozenset({"x.y"})))
-    assert calls[-1] == "forget"
+    # Making an app private: the policy drops what it knew about that app
+    # itself (inside apply_awareness), after the tracker and the memory.
+    assert calls[-1] == "policy"
+    assert calls.index("memory") < calls.index("policy")
 
 
 def test_context_is_set_before_the_policy_decides() -> None:

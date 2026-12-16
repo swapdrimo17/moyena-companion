@@ -55,6 +55,8 @@ from moyena.perception.isolation.errors import WORKER_LOST_HELP
 from moyena.perception.schema import CameraState
 from moyena.state.activity import ActivitySource
 from moyena.state.events import BehaviourDecided, HumanStateUpdated, OfferWithdrawn
+from moyena.state.pacing import FILENAME as PACING_FILENAME
+from moyena.state.pacing import PacingStore
 from moyena.state.policy import PolicyConfig
 from moyena.state.schema import ActivityState, ComputerState
 from moyena.ui.diagnostics import DiagnosticsPanel
@@ -265,6 +267,17 @@ class MoyenaApp:
         """App Awareness as the config has it (off unless the user turned it
         on), and the reply counts kept so far seeding the policy."""
         self.state.policy.seed_preferences(self.feedback_store.positive_counts())
+        # Don't disturb and the mode's pacing hold across a restart.
+        # Beside a non-default config (tests, a second copy), like the reply
+        # counts, so one copy never inherits another's pacing.
+        pacing_path = None
+        if self.config_path != config_mod.default_config_path():
+            pacing_path = self.config_path.with_name(PACING_FILENAME)
+        self.pacing_store = PacingStore(pacing_path)
+        policy = self.state.policy
+        policy.restore_pacing(self.pacing_store.load(), time.monotonic(), time.time())
+        policy.on_pacing_change = self._save_pacing
+        self.lifecycle.add_shutdown_hook("save pacing", self._save_pacing)
         self.confirm_awareness: Callable[[str], bool] = self._ask_to_turn_on_awareness
         self.knows_panel: KnowsPanel | None = None
         self._awareness_pause_timer = QTimer(self.qt)
@@ -275,6 +288,9 @@ class MoyenaApp:
         self.state.set_awareness(self.config.awareness)
         self.bus.subscribe(QuietAppRequested, self._on_quiet_app_requested)
         self.bus.subscribe(TransparencyRequested, lambda _e: self.show_knows_panel())
+
+    def _save_pacing(self) -> None:
+        self.pacing_store.save(self.state.policy.pacing(time.monotonic(), time.time()))
 
     def _create_model(self) -> CharacterModel:
         model = CharacterModel(
@@ -883,11 +899,7 @@ class MoyenaApp:
 
     def delete_reply_counts(self) -> bool:
         """Delete the reply counts file. False if it is still there."""
-        self.feedback_store.clear()
-        try:
-            gone = not self.feedback_store.path.exists()
-        except OSError:
-            gone = False
+        gone = self.feedback_store.clear()
         log.info("Reply counts %s", "deleted" if gone else "could not be deleted")
         return gone
 
