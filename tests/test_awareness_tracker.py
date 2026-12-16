@@ -325,6 +325,54 @@ def test_a_wake_seen_as_a_stall_then_as_an_event_keeps_the_app_read_between() ->
     assert a.recent == (AppStint(EDITOR, 0.0, 10.0, 10.0),)
 
 
+def test_an_unlock_then_a_sleep_then_a_wake_in_another_app_is_no_switch() -> None:
+    # The unlock seen in the samples (the app sends no UNLOCKED event) must not
+    # be taken for the wake that follows it within MAX_SAMPLE_GAP: macOS stops
+    # the monotonic clock while asleep.
+    t = tracker()
+    see(t, 0.0, EDITOR)
+    run(t, 0.0, 10.0)
+    run(t, 11.0, 50.0, locked=True)
+    t.sample(51.0, 0.0, False)  # the samples see the unlock
+    see(t, 51.0, EDITOR, POLL)
+    run(t, 52.0, 55.0)
+    # Asleep within ten seconds of the unlock; the wake brings another app.
+    t.system_event(WOKE, 56.0, seconds=3600.0)
+    run(t, 56.0, 57.0)
+    see(t, 57.0, BROWSER, POLL)
+    run(t, 58.0, 60.0)
+    a = t.activity(60.0)
+    assert a.current == BROWSER
+    assert a.switches_last_5_min == 0
+    assert a.recent[0] == AppStint(EDITOR, 51.0, 55.0, 4.0)
+
+
+def test_a_switch_notified_before_the_first_tick_after_a_wake_is_no_switch() -> None:
+    t = tracker()
+    see(t, 0.0, EDITOR)
+    run(t, 0.0, 30.0)
+    # Asleep: the monotonic clock stopped, and the switch notification comes
+    # before the tick that reports the wake.
+    see(t, 30.5, BROWSER)
+    t.system_event(WOKE, 31.0, seconds=3600.0)
+    run(t, 31.0, 32.0)
+    see(t, 32.0, BROWSER, POLL)
+    a = t.activity(32.0)
+    assert a.switches_last_5_min == 0
+    assert a.current == BROWSER
+    assert a.recent == (AppStint(EDITOR, 0.0, 30.5, 30.0),)  # ended when the switch came
+
+
+def test_a_switch_before_a_sleep_still_counts() -> None:
+    t = tracker()
+    see(t, 0.0, EDITOR)
+    run(t, 0.0, 10.0)
+    see(t, 10.5, BROWSER)
+    run(t, 11.0, 20.0)
+    t.system_event(WOKE, 21.0, seconds=3600.0)
+    assert t.activity(21.0).switches_last_5_min == 1
+
+
 def test_moyena_in_front_neither_ends_nor_inflates_the_stint() -> None:
     # The sensor reports nothing while Moyena is in front, so the tracker is
     # told nothing: the editor's stint goes on, and only the samples count.
