@@ -40,6 +40,8 @@ from moyena.dialogue.feedback import Outcome, QuietAppRequested, TransparencyReq
 from moyena.dialogue.feedback_store import FILENAME as FEEDBACK_FILENAME
 from moyena.state.activity import ActivitySample, SystemEvent, SystemEventKind
 from moyena.state.events import BehaviourDecided, OfferWithdrawn
+from moyena.state.pacing import FILENAME as PACING_FILENAME
+from moyena.state.pacing import Pacing, PacingStore
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
 from moyena.ui.tray import (
     AWARENESS_EXPLANATION,
@@ -455,6 +457,19 @@ def test_quit_stops_reading_and_forgets(app: MoyenaApp, sensor: FakeSensor) -> N
     app.lifecycle.stop()
     assert not sensor.settings.enabled
     no_app_data(app)
+
+
+def test_quiet_time_survives_a_restart_at_the_users_own_length(
+    tmp_path: Path, make_app: type[MoyenaApp]
+) -> None:
+    path = tmp_path / "config.toml"
+    cfg.save(cfg.Config().with_companion(do_not_disturb_minutes=120), path)
+    left = 7140.0
+    PacingStore(path.with_name(PACING_FILENAME)).save(Pacing(quiet_until=time.time() + left))
+    app = make_app()  # type: ignore[call-arg]
+    policy = app.state.policy
+    assert policy.config.do_not_disturb == 7200.0
+    assert policy.do_not_disturb_left(time.monotonic()) > left - 60  # not the default hour
 
 
 # -- private and quiet apps -----------------------------------------------------------------
