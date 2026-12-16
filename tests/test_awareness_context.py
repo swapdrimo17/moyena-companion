@@ -758,7 +758,9 @@ def test_context_item_repr_hides_the_label() -> None:
     snap = ContextSnapshot(1.0, True, (item,))
     assert "ZZCANARY" not in repr(snap)
     cand = MomentCandidate(Moment.SETTLED_IN, 1.0, 1.0, app=CANARY, facts=(item,))
-    assert "ZZCANARY" not in repr(cand) and "zzcanary" not in repr(cand)
+    for thing in (snap, cand, (cand,), [snap]):
+        for text in (repr(thing), str(thing), f"{thing}"):
+            assert "zzcanary" not in text.casefold()
 
 
 # -- Clear, disable, day rollover ----------------------------------------------------

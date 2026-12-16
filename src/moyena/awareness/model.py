@@ -195,6 +195,17 @@ class AwarenessSettings:
     mode: InteractionMode = InteractionMode.BALANCED
     feedback_store: bool = False  # opt-in: keep aggregate reply counts on disk
 
+    def __repr__(self) -> str:
+        # The app lists are bundle ids: shown as counts, never as ids.
+        return (
+            f"AwarenessSettings(enabled={self.enabled}, generic_names={self.generic_names}, "
+            f"private_apps=<{len(self.private_apps)} hidden>, "
+            f"quiet_apps=<{len(self.quiet_apps)} hidden>, mode={self.mode.value}, "
+            f"feedback_store={self.feedback_store})"
+        )
+
+    __str__ = __repr__
+
 
 # -- Sensor -> tracker ----------------------------------------------------------
 

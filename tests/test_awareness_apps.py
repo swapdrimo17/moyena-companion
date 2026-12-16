@@ -412,6 +412,18 @@ def test_sanitize_examples(raw: str | None, expected: str) -> None:
     assert sanitize_display_name(raw) == expected
 
 
+def test_settings_repr_hides_the_app_lists() -> None:
+    settings = AwarenessSettings(
+        enabled=True,
+        private_apps=frozenset({CANARY_ID}),
+        quiet_apps=frozenset({"com.zzcanary.quiet", "com.zzcanary.other"}),
+    )
+    for text in (repr(settings), str(settings), f"{settings!r}"):
+        assert "zzcanary" not in text.casefold()
+        assert "private_apps=<1 hidden>" in text and "quiet_apps=<2 hidden>" in text
+        assert "enabled=True" in text
+
+
 def test_names_with_marks_and_emoji_are_cut_at_the_limit() -> None:
     assert len(sanitize_display_name("\U0001f600" * 300)) == DISPLAY_NAME_MAX
     zalgo = sanitize_display_name(("a" + "\u0301" * 5) * 50)
