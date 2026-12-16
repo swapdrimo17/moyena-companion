@@ -132,7 +132,7 @@ from moyena.character.state_reactions import StateReactions
 from moyena.core.event_bus import EventBus
 from moyena.core.events import CharacterState, CharacterStateChanged
 from moyena.dialogue.catalogue import LineChooser
-from moyena.dialogue.feedback import SILENCERS, QuietAppRequested, Reply
+from moyena.dialogue.feedback import WAYS_OUT, QuietAppRequested, Reply
 from moyena.perception.events import PerceptionObservation
 from moyena.state.activity import ActivitySample, SleepDetector, SystemEvent, SystemEventKind
 from moyena.state.engagement import COMPANION, EngagementSummary, log_class, reason_kind
@@ -1303,7 +1303,7 @@ class Simulation:
                 self._wishes.remove(wish)
                 self._answer_in(self._choices.uniform(2.0, 6.0), bubble, wish.reply, wish)
                 return
-        ordinary = [r for r in replies if r not in SILENCERS and r not in _SNOOZES]
+        ordinary = [r for r in replies if r not in WAYS_OUT and r not in _SNOOZES]
         if not ordinary:
             return  # nothing to answer: it is read and goes by itself
         if not own:
@@ -1394,7 +1394,7 @@ class Simulation:
                 over = next((x for x in self.shown if x.request_id == b.covered), None)
                 if over is not None and over.ended is None:
                     self._violate("overlap", "a conversation over an open bubble", b.at)
-        ways_out = {r.value for r in SILENCERS}
+        ways_out = {r.value for r in WAYS_OUT}
         for b in self.shown:
             if b.reply not in ways_out:
                 continue

@@ -689,19 +689,99 @@ def test_a_silence_that_begins_during_the_wait_starts_it_again(silence: str) -> 
 
 
 def test_the_wait_does_not_outlive_another_bubble() -> None:
-    """The curiosity moment has waited 200 s for a break point when a
-    check-in shows. When its pacing comes round again at 800 the old wait
-    does not count: the gentle one (240 s) starts again."""
+    """A long stretch has waited 200 s for a break point when a check-in
+    shows. Once her gap after that bubble is over the old wait does not
+    count: the gentle one (240 s) starts again."""
     pol = BehaviourPolicy(config(C, check_in_after=200.0))
     said: list[tuple[float, Topic | None]] = []
     t = 0.0
-    while t < 1100.0:
-        d = one(pol, t, [typing(t, Moment.CURIOSITY, 2.5)])
+    while t < 1100.0 and len(said) < 2:
+        d = one(pol, t, [typing(t, Moment.LONG_STRETCH, 2.5)])
         if d.proactive:
             said.append((t, d.topic))
             assert pol.acknowledge(show(pol, d, t), OC.COMPLETED, t + 30.0)
         t += 1.0
-    assert said == [(200.0, Topic.CHECK_IN_ACTIVE), (1040.0, APP)]
+    free = 230.0 + 310.0  # the check-in ran out at 230; her next waits 300 s and the linger
+    assert said == [(200.0, Topic.CHECK_IN_ACTIVE), (free + 240.0, Topic.MOMENT_LONG_STRETCH)]
+
+
+def _curious_typing(pol: BehaviourPolicy, start: float, end: float, idle: float) -> float | None:
+    """Steady typing with ``idle`` seconds between keys from ``start``; when
+    the curiosity moment was said, if it was before ``end``."""
+    t = start
+    while t < end:
+        if one(pol, t, [typing(t, Moment.CURIOSITY, idle)]).proactive:
+            return t
+        t += 1.0
+    return None
+
+
+def test_the_wait_for_a_pause_runs_with_the_last_of_the_pacing() -> None:
+    """Steady typing with two-second gaps and never a real pause. She has
+    been looking for a pause through the last four minutes of her ten, so
+    when the ten are up she takes the small gap: at 600, not 840."""
+    pol = BehaviourPolicy(config(C))
+    settled(pol, 0.0)
+    tiers = BREAKPOINT_TIERS[C]
+    assert tiers is not None
+    assert _curious_typing(pol, 4.0, 900.0, tiers.gentle_idle) == CURIOSITY_AFTER[C]
+
+
+def test_a_longer_gap_is_taken_as_soon_as_the_pacing_ends_too() -> None:
+    pol = BehaviourPolicy(config(C))
+    settled(pol, 0.0)
+    assert _curious_typing(pol, 4.0, 900.0, 6.0) == CURIOSITY_AFTER[C]
+
+
+def test_the_early_wait_never_brings_her_before_the_pacing_ends() -> None:
+    """Looking out for a pause early changes when the wait starts, not when
+    she may speak: a strict break point one second early is not used."""
+    pol = BehaviourPolicy(config(C))
+    settled(pol, 0.0)
+    for t in range(4, 600):
+        d = one(pol, float(t), [moment(float(t))])
+        assert not d.proactive, t
+    assert one(pol, 600.0, [moment(600.0)]).proactive
+
+
+def test_never_mid_keystroke_at_the_end_of_the_pacing_either() -> None:
+    pol = BehaviourPolicy(config(C))
+    settled(pol, 0.0)
+    tiers = BREAKPOINT_TIERS[C]
+    assert tiers is not None
+    assert _curious_typing(pol, 4.0, 1500.0, tiers.gentle_idle - 0.1) is None
+
+
+def test_a_silence_in_the_last_of_the_pacing_starts_the_early_wait_again() -> None:
+    """Quiet mode from 400 to 450, inside the four minutes she looks out in.
+    The wait starts again when it ends: 450 + 240, not 600."""
+    pol = BehaviourPolicy(config(C))
+    settled(pol, 0.0)
+    said: float | None = None
+    t = 4.0
+    while t < 900.0 and said is None:
+        if t == 400.0:
+            pol.set_quiet(True, t)
+        if t == 450.0:
+            pol.set_quiet(False)
+        if one(pol, t, [typing(t, Moment.CURIOSITY, 2.5)]).proactive:
+            said = t
+        t += 1.0
+    assert said == 450.0 + 240.0
+
+
+def test_balanced_looks_out_only_once_its_gap_is_over() -> None:
+    """Balanced's gentle wait is eight minutes and its gap fifteen: under
+    the gap she could not speak, so that time is not waiting. The wait runs
+    from 900, and she speaks at 1380, three minutes after her twenty."""
+    pol = BehaviourPolicy(config(B))
+    settled(pol, 0.0)
+    tiers = BREAKPOINT_TIERS[B]
+    assert tiers is not None
+    said = _curious_typing(pol, 4.0, 2000.0, tiers.gentle_idle)
+    after = CURIOSITY_AFTER[B]
+    assert said == MODE_LIMITS[B].min_gap_seconds + tiers.gentle_after
+    assert after is not None and said > after
 
 
 def test_input_before_it_shows_takes_a_soft_one_back_and_it_is_said_later() -> None:

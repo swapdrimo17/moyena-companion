@@ -2634,6 +2634,7 @@ class BehaviourPolicy:
             if follow is not None or self._follow_up is not None:
                 return follow
         ready, whys = self._candidates(now, idle=idle)
+        self._look_out(s, presence, computer, blocked, idle=idle)
         if not ready:
             if not idle:
                 suppressed.extend(f"context: {why}" for why in whys)
@@ -2673,6 +2674,36 @@ class BehaviourPolicy:
         self._keep_context(req, _Context(candidate=c, app=app))
         self._spend(req, _Spent())  # what its display uses up, for a give-back
         return req
+
+    def _look_out(
+        self, s: HumanState, presence: str, computer: str, blocked: str | None, *, idle: bool
+    ) -> None:
+        """Start the curiosity moment's wait for a softer break point while
+        its pacing is in its last ``gentle_after`` seconds, so that the two
+        run together: when the pacing ends she has already been waiting for
+        a pause and takes the first small one, where otherwise steady typing
+        would add minutes to every gap and she would speak less often than
+        the mode's pace. Only while nothing else holds a context moment
+        back; a silence or a bubble of hers still starts the wait again
+        (``_wait_again``), and nothing is said before the pacing ends."""
+        tiers = BREAKPOINT_TIERS[self.config.mode]
+        if tiers is None or idle:
+            return
+        now = s.timestamp
+        wait = self.curiosity_wait(now)
+        if wait is None or not 0.0 < wait <= tiers.gentle_after:
+            return
+        waiting = [
+            seen
+            for c in self._moments
+            if c.moment is Moment.CURIOSITY
+            and not (c.app is not None and (c.app.is_private or self._is_quiet_app(c.app)))
+            and (seen := self._seen.get((c.moment, c.episode))) is not None
+            and seen.ready_since is None
+        ]
+        if waiting and self._context_held(s, presence, computer, blocked, idle=idle) is None:
+            for seen in waiting:
+                seen.ready_since = now
 
     def _wait_again(self) -> None:
         """The wait for a softer break point starts again for every moment

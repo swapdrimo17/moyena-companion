@@ -327,10 +327,12 @@ def test_companion_is_never_silent_for_over_eighteen_minutes(key: str, seed: int
 
 
 @pytest.mark.parametrize(("key", "seed"), ORDINARY)
-def test_companion_speaks_up_every_eleven_minutes_or_so(key: str, seed: int) -> None:
-    """The median time between her bubbles is at most eleven minutes."""
+def test_companion_speaks_up_every_ten_minutes_or_so(key: str, seed: int) -> None:
+    """The median time between her bubbles is at most twelve minutes. Ten
+    is the pace six an hour allows (``CURIOSITY_AFTER``), so it cannot be
+    under ten for long; the two on top are for finding a gap in the typing."""
     found = run(key, seed)
-    assert statistics.median(found.gaps) <= 11 * MIN, why_silent(found)
+    assert statistics.median(found.gaps) <= 12 * MIN, why_silent(found)
 
 
 @pytest.mark.parametrize(("key", "seed"), ORDINARY)
