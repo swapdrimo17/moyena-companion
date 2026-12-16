@@ -28,6 +28,7 @@ POSSIBILITY = {
     Moment.SETTLED_IN: "maybe_settled",
     Moment.LONG_DAY: "maybe_long_day",
     Moment.SHORT_PAUSE: "maybe_short_pause",
+    Moment.CURIOSITY: "maybe_curiosity",
 }
 
 

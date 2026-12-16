@@ -180,6 +180,7 @@ from moyena.dialogue.feedback import (
     OutcomeSink,
     Reply,
 )
+from moyena.state.engagement import EngagementStats
 from moyena.state.pacing import MAX_SHOWN, Pacing
 from moyena.state.schema import (
     MOMENT_TOPICS,
@@ -229,6 +230,8 @@ MOMENT_TOPIC: dict[Moment, Topic] = {
     Moment.RETURN_TO_APP: Topic.MOMENT_RETURN,
     Moment.SETTLED_IN: Topic.MOMENT_SETTLED,
     Moment.LONG_DAY: Topic.MOMENT_LONG_DAY,
+    # Milestone 1.1: the fallback; the policy picks one of COMPANION_TOPICS.
+    Moment.CURIOSITY: Topic.COMPANION_CHAT,
 }
 # Which of several simultaneous moments comes first when their preference
 # weights are equal.
@@ -242,7 +245,42 @@ MOMENT_ORDER: tuple[Moment, ...] = (
     Moment.FREQUENT_SWITCHING,
     Moment.FIRST_ACTIVITY_OF_DAY,
     Moment.LONG_DAY,
+    Moment.CURIOSITY,  # last: any moment about something that happened comes first
 )
+# Milestone 1.1. How long after the last unsolicited bubble the curiosity
+# moment is considered, per mode (None: never). The mode's own gap and
+# rolling-hour cap still apply on top; recent replies stretch or shorten it
+# (never below the mode's gap).
+CURIOSITY_AFTER: dict[InteractionMode, float | None] = {
+    InteractionMode.QUIET: None,
+    InteractionMode.BALANCED: 20 * 60.0,
+    InteractionMode.COMPANION: 7 * 60.0,
+}
+CURIOSITY_ENGAGED_FACTOR = 0.8  # after an accepted or snoozed companion bubble
+CURIOSITY_IGNORED_FACTOR = 1.5  # per ignored or dismissed one in a row
+CURIOSITY_MAX_FACTOR = 3.0
+
+
+@dataclass(frozen=True, slots=True)
+class BreakpointTiers:
+    """When a moment that is not a pause may be said without a strict break
+    point: after waiting ``soft_after`` with ``soft_idle`` seconds without
+    input, or after ``gentle_after`` with ``gentle_idle``. None: strict only."""
+
+    soft_after: float
+    soft_idle: float
+    gentle_after: float
+    gentle_idle: float
+
+
+BREAKPOINT_TIERS: dict[InteractionMode, BreakpointTiers | None] = {
+    InteractionMode.QUIET: None,
+    InteractionMode.BALANCED: BreakpointTiers(180.0, 5.0, 480.0, 3.0),
+    InteractionMode.COMPANION: BreakpointTiers(90.0, 5.0, 240.0, 2.0),
+}
+# The gentle nag (``Topic.COMPANION_NUDGE``) only this far into a session.
+NUDGE_AFTER_SESSION = 40 * 60.0
+
 # Moments said during a pause: the long one while the computer is idle, the
 # short one whether or not it has turned idle yet.
 _PAUSE_MOMENTS = frozenset({Moment.PAUSE_AFTER_STRETCH, Moment.SHORT_PAUSE})
@@ -322,6 +360,10 @@ class PolicyConfig:
     # after one was left unanswered. A "not now" on any of them holds them
     # all for ``dismiss_snooze``.
     break_spacing: float = 2700.0
+    # Milestone 1.1: after a conversation the user opened closes, the next
+    # proactive bubble waits only this long (plus WORDS_LINGER), not
+    # ``bubble_gap``: a click must not postpone her own conversations.
+    after_conversation_gap: float = 90.0
 
 
 _CANCELLED = InteractionOutcome.CANCELLED
@@ -483,6 +525,9 @@ class BehaviourPolicy:
         self._check_in_detail = ""
         self._answered: deque[int] = deque(maxlen=32)  # request ids given feedback
         self._last_bubble: _Bubble | None = None  # for the spacing between kinds
+        # Milestone 1.1: privacy-safe counters (opportunities, conversations
+        # started, suppressions and their reasons, gaps).
+        self.engagement = EngagementStats()
         self._camera_away_since: float | None = None  # see set_camera_away()
         self._withdrawn: list[tuple[int, str]] = []  # closed on screen, not yet taken down
         self._spent: dict[int, _Spent] = {}  # by request id, see _release()

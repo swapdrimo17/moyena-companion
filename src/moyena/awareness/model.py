@@ -343,6 +343,9 @@ class Moment(Enum):
     SETTLED_IN = "settled_in"  # a while in a newly opened app
     LONG_DAY = "long_day"  # many active hours today with few pauses
     SHORT_PAUSE = "short_pause"  # a brief pause inside a long one-app session
+    # Milestone 1.1: a good moment for a chat during ordinary use, proposed
+    # once enough active time has passed since a moment was last offered.
+    CURIOSITY = "curiosity"
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,6 +367,9 @@ class MomentThresholds:
     breakpoint_quiet_seconds: float = (
         10.0  # continuous input in one app this recent: no break point
     )
+    # Milestone 1.1, the curiosity moment.
+    curiosity_active_seconds: float = 4 * 60  # active time since a moment was last offered
+    curiosity_max_idle_seconds: float = 2 * 60  # idle longer than this: a pause, not a chat
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +380,8 @@ class MomentCandidate:
     figure the line may use (rounded down by the dialogue). ``at_breakpoint``
     is true right after a switch, during a pause, or right after input returns.
     ``facts`` are the context items behind it, for the diagnostics panel.
+    ``idle_seconds`` is the observed time since the last keyboard or mouse
+    input at ``at`` (None: unknown), for the rules' softer break points.
     """
 
     moment: Moment
@@ -384,6 +392,7 @@ class MomentCandidate:
     at_breakpoint: bool = True
     camera_present: bool | None = None  # face in view (camera on), None if unknown
     facts: tuple[ContextItem, ...] = field(default=())
+    idle_seconds: float | None = None  # Milestone 1.1
 
 
 # -- Interfaces for later milestones --------------------------------------------

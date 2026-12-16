@@ -143,6 +143,10 @@ class Line:
     # shares one spacing with the break offers, so it is chosen only when
     # the policy allows a break mention (``LineChooser.choose``).
     break_themed: bool = False
+    # Milestone 1.1: the kinds of app a ``CURIOSITY_APP`` line fits (empty:
+    # any). A category says what kind of app it is, never what the user does
+    # in it, so such a line still asks.
+    categories: frozenset[AppCategory] = frozenset()
 
 
 REPLY_LABELS: dict[Reply, str] = {
@@ -546,6 +550,28 @@ CATALOGUE: dict[Topic, tuple[Line, ...]] = {
         Line("Fancy a joke, or a peek at what I know?", E.HAPPY, _PEEK, tone=W),
         Line("Just saying hi too, or something more?", E.EXCITED, _HELLO, tone=P),
         Line("How's your day so far?", E.CURIOUS, _CHAT_DAY, tone=C),
+    ),
+    # Milestone 1.1, the curiosity moment's topics. PLACEHOLDERS from the
+    # shared contract: the real lines, replies and rules replace these.
+    Topic.CURIOSITY_APP: (
+        Line("How's it going in {app}?", E.CURIOUS, _HOW_APP, tone=C),
+        Line(f"{_PSST} how are things over there?", E.CURIOUS, _HOW_APP, _PSST, C),
+    ),
+    Topic.COMPANION_CHAT: (
+        Line("How are things going?", E.CURIOUS, _HOW_DAY, tone=C),
+        Line(f"{_PSST} how's the day treating you?", E.HAPPY, _HOW_DAY, _PSST, W),
+    ),
+    Topic.COMPANION_PLAY: (
+        Line("Fancy a silly joke?", E.PLAYFUL, (R.TELL_JOKE, R.NOT_NOW), tone=P),
+        Line(f"{_PSST} want to hear a joke?", E.PLAYFUL, (R.TELL_JOKE, R.NOT_NOW), _PSST, P),
+    ),
+    Topic.COMPANION_CHEER: (
+        Line("Just popping by to say hi.", E.HAPPY, tone=W),
+        Line(f"{_PSST} I'm glad to be here.", E.HAPPY, (), _PSST, W),
+    ),
+    Topic.COMPANION_NUDGE: (
+        Line("Is your water within reach?", E.CURIOUS, (R.SURE, R.NOT_NOW), tone=N),
+        Line(f"{_PSST} had a sip of water lately?", E.CURIOUS, (R.SURE, R.NOT_NOW), _PSST, N),
     ),
 }
 

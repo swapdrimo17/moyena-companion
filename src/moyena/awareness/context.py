@@ -156,6 +156,7 @@ LABELS: dict[str, str] = {
     "maybe_settled": "Maybe settling into something new",
     "maybe_long_day": "Maybe a long day at the computer",
     "maybe_new_day": "Maybe the start of the day at the computer",
+    "maybe_curiosity": "Maybe a good moment for a chat",
     "why_pause": "Why the pause: unknown",
     "at_desk": "Whether you're at the desk: unknown",
     "what_in_app": "What you're doing in the app: unknown",
@@ -171,6 +172,7 @@ _INFERRED_KEY: dict[Moment, str] = {
     Moment.LONG_DAY: "maybe_long_day",
     Moment.FIRST_ACTIVITY_OF_DAY: "maybe_new_day",
     Moment.SHORT_PAUSE: "maybe_short_pause",
+    Moment.CURIOSITY: "maybe_curiosity",
 }
 
 
