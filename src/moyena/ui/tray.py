@@ -55,6 +55,26 @@ AWARENESS_EXPLANATION = (
 )
 """Shown once, the first time App Awareness is turned on (plain text)."""
 
+PRIVATE_LIST_DAMAGED = (
+    "App Awareness stays off: the private apps list in Moyena's config.toml has "
+    "an entry she cannot read, so she could not keep that app private.\n\n"
+    "Quit Moyena, fix or remove that entry in private_apps, then turn App "
+    "Awareness on again. Moyena keeps the entry as it is until then."
+)
+"""Shown when App Awareness is turned on with a damaged private-app list."""
+
+PRIVATE_LIST_DAMAGED_STATUS = "App Awareness: off (fix the private apps list in config.toml)"
+
+
+def list_full_message(kind: str, limit: int) -> str:
+    """Why an app was not added to the private or quiet list (plain text)."""
+    title = "Private Apps" if kind == "private" else "Quiet Apps"
+    return (
+        f"{title} already holds {limit} apps, the most Moyena keeps. "
+        f"Remove one from {title} first; nothing was added."
+    )
+
+
 MAX_MENU_NAME = 40
 
 
@@ -348,6 +368,16 @@ class ControlMenu(QObject):
         )
         self.quiet_app_actions = self._fill_app_list(self.quiet_menu, "quiet", view.quiet_apps)
         self.feedback_store_action.setChecked(view.feedback_store)
+
+    def forget_current_app(self) -> None:
+        """Drop the front app's name from the "Make ... Private" and "Keep
+        Quiet in ..." items until the next ``refresh_awareness``."""
+        if self._awareness is None:
+            return
+        self.mark_private_action.setText("Make the Current App Private")
+        self.mark_quiet_action.setText("Keep Quiet in the Current App")
+        self.mark_private_action.setEnabled(False)
+        self.mark_quiet_action.setEnabled(False)
 
     def _fill_app_list(self, menu: QMenu, kind: str, bundle_ids: list[str]) -> dict[str, QAction]:
         """One "Remove ..." item per bundle id, or a disabled "None"."""

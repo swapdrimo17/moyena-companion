@@ -81,11 +81,14 @@ from moyena.ui.speech import SpeechController
 from moyena.ui.state_controller import StateController
 from moyena.ui.tray import (
     AWARENESS_EXPLANATION,
+    PRIVATE_LIST_DAMAGED,
+    PRIVATE_LIST_DAMAGED_STATUS,
     AwarenessActions,
     AwarenessMenuState,
     ControlMenu,
     Tray,
     character_icon,
+    list_full_message,
 )
 
 log = logging.getLogger(__name__)
@@ -193,6 +196,9 @@ class MoyenaApp:
         self.state.set_quiet(prefs.quiet_mode)
         self._attach_awareness()
         self.state_reactions, self.speech = self._attach_proactive(prefs)
+        # After the user's preferences: Don't disturb comes back capped at
+        # their own setting, not the default.
+        self._restore_pacing()
         self._context_unsubscribe = self._attach_character_context()
         self.diagnostics_enabled = settings.diagnostics if diagnostics is None else diagnostics
         self.diagnostics: DiagnosticsPanel | None = None
@@ -267,18 +273,8 @@ class MoyenaApp:
         """App Awareness as the config has it (off unless the user turned it
         on), and the reply counts kept so far seeding the policy."""
         self.state.policy.seed_preferences(self.feedback_store.positive_counts())
-        # Don't disturb and the mode's pacing hold across a restart.
-        # Beside a non-default config (tests, a second copy), like the reply
-        # counts, so one copy never inherits another's pacing.
-        pacing_path = None
-        if self.config_path != config_mod.default_config_path():
-            pacing_path = self.config_path.with_name(PACING_FILENAME)
-        self.pacing_store = PacingStore(pacing_path)
-        policy = self.state.policy
-        policy.restore_pacing(self.pacing_store.load(), time.monotonic(), time.time())
-        policy.on_pacing_change = self._save_pacing
-        self.lifecycle.add_shutdown_hook("save pacing", self._save_pacing)
         self.confirm_awareness: Callable[[str], bool] = self._ask_to_turn_on_awareness
+        self.tell_user: Callable[[str], None] = self._show_message
         self.knows_panel: KnowsPanel | None = None
         self._awareness_pause_timer = QTimer(self.qt)
         self._awareness_pause_timer.setSingleShot(True)
@@ -288,6 +284,21 @@ class MoyenaApp:
         self.state.set_awareness(self.config.awareness)
         self.bus.subscribe(QuietAppRequested, self._on_quiet_app_requested)
         self.bus.subscribe(TransparencyRequested, lambda _e: self.show_knows_panel())
+
+    def _restore_pacing(self) -> None:
+        """Don't disturb and the mode's pacing hold across a restart. Called
+        once the policy has the user's preferences (``_attach_proactive``):
+        the time left is capped at their Don't disturb setting. Beside a
+        non-default config (tests, a second copy), like the reply counts, so
+        one copy never inherits another's pacing."""
+        pacing_path = None
+        if self.config_path != config_mod.default_config_path():
+            pacing_path = self.config_path.with_name(PACING_FILENAME)
+        self.pacing_store = PacingStore(pacing_path)
+        policy = self.state.policy
+        policy.restore_pacing(self.pacing_store.load(), time.monotonic(), time.time())
+        policy.on_pacing_change = self._save_pacing
+        self.lifecycle.add_shutdown_hook("save pacing", self._save_pacing)
 
     def _save_pacing(self) -> None:
         self.pacing_store.save(self.state.policy.pacing(time.monotonic(), time.time()))
@@ -780,6 +791,8 @@ class MoyenaApp:
                 self.state.policy.seed_preferences(self.feedback_store.positive_counts())
         if not settings.enabled:
             self._end_awareness_pause()
+        if not settings.enabled or "private_apps" in changes:
+            self._forget_menu_app()
         self._refresh_knows_panel()  # a name it shows goes now, not at its next tick
         self._save_config_now(what)
         self._refresh_menu()
@@ -788,6 +801,13 @@ class MoyenaApp:
         """Turn App Awareness on or off. The first time it is turned on, a
         short explanation says what is and is not read; Cancel leaves it off."""
         enabled = not self.config.awareness.enabled
+        if enabled and self.config.private_apps_damaged:
+            # An entry Moyena cannot read may be an app the user made
+            # private: nothing is read until they fix or remove it.
+            self.focus_guard.user_acted()
+            self.tell_user(PRIVATE_LIST_DAMAGED)
+            self._refresh_menu()  # the item unchecks again
+            return
         if enabled and not self.config.awareness_explained:
             self.focus_guard.user_acted()
             if not self.confirm_awareness(AWARENESS_EXPLANATION):
@@ -807,12 +827,36 @@ class MoyenaApp:
         box.exec()
         return box.clickedButton() is turn_on
 
+    def _show_message(self, text: str) -> None:
+        box = QMessageBox()
+        box.setWindowTitle("App Awareness")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(text)
+        box.exec()
+
     def set_interaction_mode(self, mode: InteractionMode) -> None:
         self._set_awareness("interaction mode", mode=mode)
         log.info("Interaction mode %s", mode.value)
 
     def toggle_generic_names(self) -> None:
-        self._set_awareness("generic names", generic_names=not self.config.awareness.generic_names)
+        """An explicit preference applies at once: a bubble on screen that
+        shows the app's name is taken down (CANCELLED, no snooze) when
+        generic names are turned on."""
+        generic = not self.config.awareness.generic_names
+        before = self._bubble_app_words() if generic else ""
+        self._set_awareness("generic names", generic_names=generic)
+        if before and before != self._bubble_app_words() and self.model.withdraw_suggestion():
+            log.info("Bubble withdrawn: generic app names turned on")  # categorical
+            self.overlay.sync()
+
+    def _bubble_app_words(self) -> str:
+        """How the bubble on screen names its app ("" when it names none)."""
+        spoken = self.speech.spoken
+        if spoken is None:
+            return ""
+        words = self.speech.app_words(spoken.request_id)
+        return words if words and words in spoken.text else ""
 
     def toggle_feedback_store(self) -> None:
         enabled = not self.config.awareness.feedback_store
@@ -833,6 +877,7 @@ class MoyenaApp:
         self._awareness_paused_until = time.monotonic() + seconds
         self._awareness_pause_timer.start(max(1, round(seconds * 1000)))
         self.state.suspend_awareness("pause_hour", True)
+        self._forget_menu_app()
         self._refresh_knows_panel()
         log.info("App Awareness paused for %.0f min", seconds / 60)
         self._refresh_menu()
@@ -874,6 +919,12 @@ class MoyenaApp:
         current: frozenset[str] = getattr(self.config.awareness, key)
         if bundle_id.casefold() in {b.casefold() for b in current}:
             return
+        if len(current) >= config_mod.MAX_LISTED_APPS:
+            # Refuse the new one: never drop an app already on the list.
+            log.warning("App not added to the %s list: the list is full", kind)
+            self.focus_guard.user_acted()
+            self.tell_user(list_full_message(kind, config_mod.MAX_LISTED_APPS))
+            return
         self._set_awareness(f"{kind} apps", **{key: current | {bundle_id}})
         log.info("An app was added to the %s list", kind)
 
@@ -898,7 +949,15 @@ class MoyenaApp:
     def clear_awareness(self) -> None:
         """ "Clear what Moyena knows": every app record goes, before this returns."""
         self.state.clear_awareness()
+        self._forget_menu_app()
         self._refresh_knows_panel()
+
+    def _forget_menu_app(self) -> None:
+        """The app the menu offered to mark, and its name in the menu's
+        items, go now (cleared, turned off, paused or made private), not when
+        the menu next opens. The next refresh offers the front app again."""
+        self._menu_app = None
+        self.menu.forget_current_app()
 
     def delete_reply_counts(self) -> bool:
         """Delete the reply counts file. False if it is still there."""
@@ -909,6 +968,13 @@ class MoyenaApp:
     def _reply_counts(self) -> tuple[FeedbackRow, ...] | None:
         return self.feedback_store.summary() if self.feedback_store.enabled else None
 
+    def _reply_counts_saved(self) -> bool:
+        """The reply counts file is still on disk (whether or not counting is on)."""
+        try:
+            return self.feedback_store.path.is_file()
+        except OSError:
+            return True  # unsure: never say there is nothing to delete
+
     def show_knows_panel(self) -> None:
         self.focus_guard.user_acted()  # the user asked for it
         if self.knows_panel is None:
@@ -917,6 +983,7 @@ class MoyenaApp:
                 reply_counts=self._reply_counts,
                 on_clear=self.clear_awareness,
                 on_delete_counts=self.delete_reply_counts,
+                counts_saved=self._reply_counts_saved,
             )
         self.knows_panel.show()
         self.knows_panel.raise_()
@@ -936,6 +1003,8 @@ class MoyenaApp:
     def _awareness_status(self) -> str:
         settings = self.config.awareness
         if not settings.enabled:
+            if self.config.private_apps_damaged:
+                return PRIVATE_LIST_DAMAGED_STATUS
             return "App Awareness: off"
         suspended = self.state.awareness_suspended
         if "pause_hour" in suspended:

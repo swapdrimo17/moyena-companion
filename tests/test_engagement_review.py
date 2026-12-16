@@ -253,6 +253,8 @@ def test_the_pacing_file_is_small_private_atomic_and_holds_times_only(tmp_path: 
         b'{"schema_version": 1, "quiet_until": "soon", "shown": "often"}',
         b'{"schema_version": 1, "quiet_until": true, "shown": [true, null, "x", -5, 1e400]}',
         b"[" * 100_000 + b"]" * 100_000,
+        # An integer too large for a float (OverflowError).
+        b'{"schema_version": 1, "quiet_until": 1%s, "shown": [1%s]}' % (b"0" * 400, b"0" * 400),
     ],
 )
 def test_a_bad_pacing_file_reads_as_nothing_remembered(tmp_path: Path, content: bytes) -> None:

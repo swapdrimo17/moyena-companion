@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+import tomllib
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -39,8 +40,18 @@ from moyena.dialogue.feedback import Outcome, QuietAppRequested, TransparencyReq
 from moyena.dialogue.feedback_store import FILENAME as FEEDBACK_FILENAME
 from moyena.state.activity import ActivitySample, SystemEvent, SystemEventKind
 from moyena.state.events import BehaviourDecided, OfferWithdrawn
+from moyena.state.pacing import FILENAME as PACING_FILENAME
+from moyena.state.pacing import Pacing, PacingStore
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
-from moyena.ui.tray import AWARENESS_EXPLANATION, MODE_LABELS, menu_text
+from moyena.ui.knows_panel import COUNTS_OFF, COUNTS_STOPPED
+from moyena.ui.tray import (
+    AWARENESS_EXPLANATION,
+    MODE_LABELS,
+    PRIVATE_LIST_DAMAGED,
+    PRIVATE_LIST_DAMAGED_STATUS,
+    list_full_message,
+    menu_text,
+)
 from tests.conftest import Recorder
 
 CANARY_ID = "com.zzcanary.app"
@@ -354,8 +365,9 @@ def test_turning_off_withdraws_a_bubble_that_may_name_an_app(
     assert [e.request_id for e in withdrawn.events] == [41]  # type: ignore[attr-defined]
 
 
-def _name_the_app_in_a_conversation(app: MoyenaApp, sensor: FakeSensor) -> None:
-    """Switch to the canary and click her: the conversation names it."""
+def _name_the_app_in_a_conversation(app: MoyenaApp, sensor: FakeSensor, named: bool = True) -> None:
+    """Switch to the canary and click her: the conversation names it (by
+    name unless ``named`` is False)."""
     chooser = app.speech.chooser
     plain = chooser.choose
 
@@ -375,7 +387,7 @@ def _name_the_app_in_a_conversation(app: MoyenaApp, sensor: FakeSensor) -> None:
     app.state.tick()
     app._on_click()
     assert app.model.state is CharacterState.CONVERSING
-    assert CANARY_NAME in app.speech.bubble.text
+    assert (CANARY_NAME in app.speech.bubble.text) is named
 
 
 @pytest.mark.parametrize("how", ["private", "off", "pause", "clear"])
@@ -404,6 +416,32 @@ def test_a_conversation_naming_the_app_goes_at_once(
     assert app.speech.app_words(talk.request_id) == ""
 
 
+def test_generic_names_take_down_a_bubble_showing_the_name(
+    app: MoyenaApp, sensor: FakeSensor
+) -> None:
+    _name_the_app_in_a_conversation(app, sensor)
+    talk = app.speech.spoken
+    assert talk is not None and talk.request_id is not None
+    app.menu.generic_names_action.trigger()
+    assert app.config.awareness.generic_names
+    assert app.model.state is not CharacterState.CONVERSING
+    assert app.speech.spoken is None
+    assert not app.state.policy.in_conversation(time.monotonic())
+    # Turned off again, nothing on screen to take down; a new one may name it.
+    app.menu.generic_names_action.trigger()
+    assert not app.config.awareness.generic_names
+
+
+def test_generic_names_turned_off_leave_the_bubble_alone(
+    app: MoyenaApp, sensor: FakeSensor
+) -> None:
+    app.toggle_generic_names()
+    _name_the_app_in_a_conversation(app, sensor, named=False)
+    assert app.speech.app_words(app.speech.spoken.request_id) in app.speech.bubble.text  # type: ignore[union-attr]
+    app.toggle_generic_names()
+    assert app.model.state is CharacterState.CONVERSING and app.speech.spoken is not None
+
+
 @pytest.mark.parametrize("how", ["private", "off", "pause", "clear"])
 def test_an_open_panel_drops_the_name_at_once(app: MoyenaApp, sensor: FakeSensor, how: str) -> None:
     turn_on(app)
@@ -422,11 +460,44 @@ def test_an_open_panel_drops_the_name_at_once(app: MoyenaApp, sensor: FakeSensor
     assert CANARY_NAME not in panel.text()  # before the panel's own refresh
 
 
+@pytest.mark.parametrize("how", ["private", "off", "pause", "clear"])
+def test_the_menu_lets_go_of_the_app_at_once(app: MoyenaApp, how: str) -> None:
+    turn_on(app)
+    app._refresh_menu()
+    assert app._menu_app is not None
+    assert CANARY_NAME in app.menu.mark_private_action.text()
+    if how == "private":
+        app.menu.mark_private_action.trigger()
+    elif how == "off":
+        app.toggle_awareness()
+    elif how == "pause":
+        app.pause_awareness()
+    else:
+        app.clear_awareness()
+    assert app._menu_app is None  # before the menu next opens
+    for action in (app.menu.mark_private_action, app.menu.mark_quiet_action):
+        assert CANARY_NAME not in action.text()
+        assert not action.isEnabled()
+
+
 def test_quit_stops_reading_and_forgets(app: MoyenaApp, sensor: FakeSensor) -> None:
     turn_on(app)
     app.lifecycle.stop()
     assert not sensor.settings.enabled
     no_app_data(app)
+
+
+def test_quiet_time_survives_a_restart_at_the_users_own_length(
+    tmp_path: Path, make_app: type[MoyenaApp]
+) -> None:
+    path = tmp_path / "config.toml"
+    cfg.save(cfg.Config().with_companion(do_not_disturb_minutes=120), path)
+    left = 7140.0
+    PacingStore(path.with_name(PACING_FILENAME)).save(Pacing(quiet_until=time.time() + left))
+    app = make_app()  # type: ignore[call-arg]
+    policy = app.state.policy
+    assert policy.config.do_not_disturb == 7200.0
+    assert policy.do_not_disturb_left(time.monotonic()) > left - 60  # not the default hour
 
 
 # -- private and quiet apps -----------------------------------------------------------------
@@ -469,6 +540,67 @@ def test_marking_the_current_app_private_hides_it_everywhere(
     assert list(app.menu.private_app_actions) == [CANARY_ID]
     app.menu.private_app_actions[CANARY_ID].trigger()
     assert app.config.awareness.private_apps == frozenset()
+
+
+def test_a_private_entry_with_surrounding_spaces_still_keeps_the_app_private(
+    tmp_path: Path, make_app: type[MoyenaApp], sensor: FakeSensor
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f'[awareness]\nenabled = true\nexplained = true\nprivate_apps = ["{CANARY_ID} "]\n'
+    )
+    app = make_app()  # type: ignore[call-arg]
+    assert app.config.awareness.enabled
+    app._on_switched()
+    app.state.tick()
+    assert front(app) is PRIVATE_APP
+    app.toggle_generic_names()  # any save keeps the entry
+    assert cfg.load(path).awareness.private_apps == frozenset({CANARY_ID})
+    assert CANARY_NAME not in knows_text(app)
+
+
+def test_a_damaged_private_list_keeps_awareness_off_until_fixed(
+    tmp_path: Path, make_app: type[MoyenaApp], sensor: FakeSensor
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text('[awareness]\nenabled = true\nprivate_apps = ["com.zz canary", 7]\n')
+    app = make_app()  # type: ignore[call-arg]
+    told: list[str] = []
+    app.tell_user = told.append
+    sensor.armed = True
+    app._refresh_menu()
+    assert app.menu.awareness_status_action.text() == PRIVATE_LIST_DAMAGED_STATUS
+    app.menu.awareness_action.trigger()
+    assert told == [PRIVATE_LIST_DAMAGED]
+    assert not app.config.awareness.enabled and not app.state.awareness_active
+    assert not app.menu.awareness_action.isChecked()
+    app._on_switched()
+    app.state.tick()
+    assert sensor.reads == []
+    app.toggle_generic_names()  # a save of another setting
+    app._on_moved(app.overlay.pos())
+    raw = tomllib.loads(path.read_text())["awareness"]
+    assert raw["private_apps"] == ["com.zz canary", 7] and raw["enabled"] is False
+    assert app.menu.awareness_status_action.text() == PRIVATE_LIST_DAMAGED_STATUS
+
+
+def test_a_full_private_list_refuses_the_new_app_and_says_so(
+    tmp_path: Path, make_app: type[MoyenaApp], sensor: FakeSensor
+) -> None:
+    full = [f"org.example.app{i}" for i in range(cfg.MAX_LISTED_APPS)]
+    path = tmp_path / "config.toml"
+    cfg.save(cfg.Config(awareness_explained=True).with_awareness(private_apps=full), path)
+    app = make_app()  # type: ignore[call-arg]
+    told: list[str] = []
+    app.tell_user = told.append
+    turn_on(app)
+    app._refresh_menu()
+    app.menu.mark_private_action.trigger()
+    assert told == [list_full_message("private", cfg.MAX_LISTED_APPS)]
+    assert app.config.awareness.private_apps == frozenset(full)
+    assert cfg.load(path).awareness.private_apps == frozenset(full)
+    app.bus.publish(QuietAppRequested(app=identity()))  # the quiet list is not full
+    assert app.config.awareness.quiet_apps == frozenset({CANARY_ID})
 
 
 def test_mark_quiet_and_remove(app: MoyenaApp) -> None:
@@ -547,6 +679,21 @@ def test_reply_counts_in_the_panel_and_deleting_them(app: MoyenaApp) -> None:
     assert panel is not None
     panel.delete_button.click()
     assert not path.exists() and "deleted" in panel.status.text()
+
+
+def test_turning_counting_off_says_the_saved_counts_stay_until_deleted(app: MoyenaApp) -> None:
+    app.toggle_feedback_store()
+    app.feedback_store.record_outcome(Topic.MOMENT_PAUSE, Outcome.DECLINED)
+    path = app.config_path.with_name(FEEDBACK_FILENAME)
+    app.toggle_feedback_store()  # off: nothing more is added, the file stays
+    assert path.exists()
+    text = knows_text(app)
+    assert COUNTS_STOPPED in text and "Not kept" not in text
+    panel = app.knows_panel
+    assert panel is not None and panel.delete_button.isEnabled()
+    panel.delete_button.click()
+    assert not path.exists() and "deleted" in panel.status.text()
+    assert COUNTS_OFF in panel.text()
 
 
 def test_a_failed_delete_shows_an_error(app: MoyenaApp, monkeypatch: pytest.MonkeyPatch) -> None:

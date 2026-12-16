@@ -3,7 +3,8 @@
 It shows the working memory's snapshot (``WorkingMemory.snapshot``), grouped
 by how each item is known: Seen (observed), Estimated, Possible (inferred,
 never stated as fact) and Unknown. When the opt-in reply counts are kept it
-shows them too (``FeedbackStore.summary``). Two buttons: "Clear what Moyena
+shows them too (``FeedbackStore.summary``); when they are no longer kept but
+a file of them is still on disk, it says so. Two buttons: "Clear what Moyena
 knows" (every app record in RAM goes at once) and "Delete reply counts" (the
 file on disk goes; an error is shown if it cannot be deleted).
 
@@ -43,6 +44,10 @@ FOOTNOTE = (
     "off, clear it here, or quit Moyena."
 )
 COUNTS_OFF = "Not kept. Turn on Keep Reply Counts in the App Awareness menu to keep them."
+COUNTS_STOPPED = (
+    "No longer being added: Keep Reply Counts is off. The counts saved before stay "
+    "in feedback.json on this Mac until you delete them with Delete reply counts."
+)
 COUNTS_NONE = "None yet."
 DELETE_FAILED = "Could not delete the reply counts. Try again, or delete feedback.json by hand."
 CLEARED = "Cleared."
@@ -98,7 +103,8 @@ class KnowsPanel(QWidget):
     """See the module docstring. ``snapshot``: the working memory's snapshot
     now. ``reply_counts``: the store's rows, or None when the store is off.
     ``on_clear``: clear what Moyena knows. ``on_delete_counts``: delete the
-    counts; False if the file could not be deleted."""
+    counts; False if the file could not be deleted. ``counts_saved``: with
+    the store off, whether counts saved before are still on disk."""
 
     def __init__(
         self,
@@ -107,9 +113,11 @@ class KnowsPanel(QWidget):
         reply_counts: Callable[[], tuple[FeedbackRow, ...] | None],
         on_clear: Callable[[], None],
         on_delete_counts: Callable[[], bool],
+        counts_saved: Callable[[], bool] = lambda: False,
         interval_ms: int = REFRESH_MS,
     ) -> None:
         super().__init__(None)
+        self._counts_saved = counts_saved
         self._snapshot = snapshot
         self._reply_counts = reply_counts
         self._on_clear = on_clear
@@ -163,7 +171,7 @@ class KnowsPanel(QWidget):
     def _counts_text(self) -> str:
         rows = self._reply_counts()
         if rows is None:
-            return COUNTS_OFF
+            return COUNTS_STOPPED if self._counts_saved() else COUNTS_OFF
         by_topic: dict[Topic, dict[Outcome, int]] = {}
         for row in rows:
             by_topic.setdefault(row.topic, {})[row.outcome] = row.count
