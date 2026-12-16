@@ -88,7 +88,7 @@ def test_counts_only_in_rows_shaped_like_the_future_table(path: Path) -> None:
         FeedbackRow(Topic.BREAK_SESSION, Outcome.ACCEPTED, 1),
         FeedbackRow(Topic.MOMENT_PAUSE, Outcome.ACCEPTED, 1),
         FeedbackRow(Topic.MOMENT_PAUSE, Outcome.SNOOZED, 1),
-        FeedbackRow(Topic.MOMENT_PAUSE, Outcome.DISMISSED, 1),
+        FeedbackRow(Topic.MOMENT_PAUSE, Outcome.DECLINED, 1),  # "Not now": its own outcome
         FeedbackRow(Topic.MOMENT_PAUSE, Outcome.IGNORED, 2),
     )
 
@@ -185,7 +185,6 @@ def test_turning_it_off_forgets_the_counts_in_memory(path: Path) -> None:
         b"[]",
         b"null",
         b'"rows"',
-        b'{"schema_version": 2, "rows": []}',
         b'{"schema_version": 1}',
         b'{"schema_version": 1, "rows": {}}',
         b'{"schema_version": "1", "rows": []}',
@@ -304,3 +303,109 @@ def test_the_file_is_readable_by_hand(path: Path) -> None:
     store.record_outcome(Topic.MOMENT_PAUSE, Outcome.ACCEPTED)
     assert os.path.getsize(path) < 1024
     assert '"topic": "moment_pause"' in path.read_text(encoding="utf-8")
+
+
+# -- Milestone 1 review: corrupt, newer, leftovers, declines, clearing -----------------
+
+
+def test_a_deeply_nested_file_reads_as_corrupt_and_does_not_raise(path: Path) -> None:
+    path.parent.mkdir(parents=True)
+    depth = 100_000  # about 200 KB: past the parser's recursion limit
+    path.write_bytes(b"[" * depth + b"]" * depth)
+    fs_max = fs.MAX_FILE_BYTES
+    assert path.stat().st_size <= fs_max  # read, not skipped for its size
+    store = FeedbackStore(path, enabled=True)
+    assert store.summary() == () and not store.read_only
+    store.record_outcome(Topic.MOMENT_PAUSE, Outcome.ACCEPTED)  # and it recovers
+    assert FeedbackStore(path, enabled=True).summary() == (
+        FeedbackRow(Topic.MOMENT_PAUSE, Outcome.ACCEPTED, 1),
+    )
+
+
+def test_a_file_from_a_newer_version_is_left_untouched(path: Path) -> None:
+    path.parent.mkdir(parents=True)
+    newer = b'{"schema_version": 2, "rows": [{"what": "we do not know"}]}'
+    path.write_bytes(newer)
+    store = FeedbackStore(path, enabled=True)
+    assert store.read_only and store.summary() == ()
+    store.record_outcome(Topic.MOMENT_PAUSE, Outcome.ACCEPTED)
+    store.record(record(Topic.MOMENT_PAUSE, Reply.GOING_WELL))
+    assert path.read_bytes() == newer  # never written over
+    assert store.summary() == ()
+    # The user may still delete it, and then counting starts afresh.
+    assert store.clear() and not path.exists() and not store.read_only
+    store.record_outcome(Topic.MOMENT_PAUSE, Outcome.ACCEPTED)
+    assert store.summary() == (FeedbackRow(Topic.MOMENT_PAUSE, Outcome.ACCEPTED, 1),)
+
+
+def test_clear_removes_leftover_temporary_files_and_reports_success(path: Path) -> None:
+    store = FeedbackStore(path, enabled=True)
+    store.record_outcome(Topic.MOMENT_PAUSE, Outcome.ACCEPTED)
+    # A write killed between its temporary file and the replace leaves one.
+    leftover = path.parent / f"{fs.TMP_PREFIX}abc123{fs.TMP_SUFFIX}"
+    leftover.write_text('{"schema_version": 1, "rows": []}', encoding="utf-8")
+    other = path.parent / "unrelated.txt"
+    other.write_text("keep me", encoding="utf-8")
+    assert store.clear() is True
+    assert sorted(p.name for p in path.parent.iterdir()) == ["unrelated.txt"]
+    assert store.clear() is True  # nothing left to delete is still success
+
+
+def test_clear_reports_a_failure_and_still_forgets_in_memory(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FeedbackStore(path, enabled=True)
+    store.record_outcome(Topic.MOMENT_PAUSE, Outcome.ACCEPTED)
+    heard: list[str] = []
+    store.add_clear_listener(lambda: heard.append("cleared"))
+
+    def refuse(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError("read-only volume")
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    assert store.clear() is False  # the interface can say so
+    monkeypatch.undo()
+    assert store.summary() == () and store.positive_counts() == {}
+    assert heard == ["cleared"]  # seeded preferences go either way
+
+
+def test_clearing_the_store_resets_the_preferences_it_seeded(path: Path) -> None:
+    store = FeedbackStore(path, enabled=True)
+    for _ in range(5):
+        store.record_outcome(Topic.MOMENT_RETURN, Outcome.ACCEPTED)
+    pol = BehaviourPolicy(PolicyConfig(mode=InteractionMode.COMPANION), feedback=store)
+    pol.seed_preferences(store.positive_counts())
+    assert pol.preference_weight(Topic.MOMENT_RETURN) > 1.0
+    assert store.clear()
+    assert pol.preference_weight(Topic.MOMENT_RETURN) == 1.0  # no restart needed
+    # The method the app may also call directly.
+    pol.seed_preferences({Topic.MOMENT_RETURN: 3})
+    pol.forget_preferences()
+    assert pol.preference_weight(Topic.MOMENT_RETURN) == 1.0
+
+
+def test_an_explicit_decline_is_not_a_dismissal(path: Path) -> None:
+    store = FeedbackStore(path, enabled=True)
+    store.record(record(Topic.MOMENT_SWITCHING, Reply.NOT_NOW))
+    store.record(record(Topic.BREAK_SESSION, Reply.SKIP, InteractionKind.SUGGEST_BREAK))
+    store.record(record(Topic.MOMENT_LONG_STRETCH, Reply.KEEP_GOING))
+    store.record_outcome(Topic.MOMENT_SWITCHING, Outcome.DISMISSED)  # closed unanswered
+    assert store.summary() == (
+        FeedbackRow(Topic.BREAK_SESSION, Outcome.DECLINED, 1),
+        FeedbackRow(Topic.MOMENT_LONG_STRETCH, Outcome.DECLINED, 1),
+        FeedbackRow(Topic.MOMENT_SWITCHING, Outcome.DECLINED, 1),
+        FeedbackRow(Topic.MOMENT_SWITCHING, Outcome.DISMISSED, 1),
+    )
+    assert store.positive_counts() == {}  # never a preference
+    text = path.read_text(encoding="utf-8")
+    assert '"declined"' in text and "not_now" not in text and "skip" not in text
+
+
+def test_answers_to_a_lines_question_count_as_accepted_and_keep_no_words(path: Path) -> None:
+    store = FeedbackStore(path, enabled=True)
+    for reply in (Reply.JUST_THINKING, Reply.ON_A_BREAK, Reply.GOING_WELL, Reply.BIT_TIRING):
+        store.record(record(Topic.MOMENT_PAUSE, reply))
+    assert store.summary() == (FeedbackRow(Topic.MOMENT_PAUSE, Outcome.ACCEPTED, 4),)
+    text = path.read_text(encoding="utf-8").lower()
+    for absent in ("thinking", "break", "tiring", "going_well", "bit_tiring"):
+        assert absent not in text, absent
