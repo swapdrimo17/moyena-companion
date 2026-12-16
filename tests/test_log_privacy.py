@@ -36,7 +36,7 @@ from moyena.character.interactions import InteractionKind, InteractionOutcome
 from moyena.character.state_reactions import StateReactions
 from moyena.core.event_bus import EventBus
 from moyena.core.events import CharacterState
-from moyena.dialogue.catalogue import LineChooser
+from moyena.dialogue.catalogue import Line, LineChooser
 from moyena.dialogue.feedback import (
     FeedbackRecord,
     QuietAppRequested,
@@ -159,7 +159,10 @@ def _run_session(bus: EventBus) -> StateController:
         bus,
         activity_source=activity,
         sleep_detector=SleepDetector(monotonic=clock, inclusive=clock),
-        policy_config=PolicyConfig(session_limit=1500.0, break_cooldown=0.0, retry_interval=0.0),
+        # Both break offers in one short session: no spacing between them.
+        policy_config=PolicyConfig(
+            session_limit=1500.0, break_cooldown=0.0, break_spacing=0.0, retry_interval=0.0
+        ),
         clock=clock,
         absence_confirmed=lambda: tracker.absence_confirmed,
     )
@@ -510,13 +513,9 @@ def test_the_speech_bubble_logs_no_measurement_and_none_of_its_words(
     text = _file_text(log_file)
 
     for _make, topic, reason in DIALOGUE_DECISIONS:
-        assert f": {topic.value} (" in text
+        assert topic.value not in text  # the bubble is logged at DEBUG only
         assert f"({reason})" in text
-    assert "answered" in text and "hidden: " in text
-    # The reply itself is the user's answer about themselves: never on disk.
-    answered = [line for line in text.splitlines() if " answered" in line]
-    assert answered
-    assert not [line for line in answered for reply in Reply if reply.value in line]
+    _no_interaction_history(text)
     assert "Character busy (" in text
     assert "Not shown, check_in no longer fits: quiet mode" in text
     assert [line for line in text.splitlines() if MEASUREMENT.search(line)] == []
@@ -558,6 +557,7 @@ def test_conversations_and_app_bubbles_log_no_app_and_none_of_their_words(
         app.speech.chooser = LineChooser(seed=3)
         policy = app.state.engine.policy
         for reply in (Reply.QUIET_HERE, Reply.WHAT_DO_YOU_KNOW):
+            app.speech.chooser = _Offering(reply)
             now = time.monotonic()
             policy.set_context(now - 5, (), other)
             policy.set_context(now, (), canary)  # switched just now
@@ -586,8 +586,37 @@ def test_conversations_and_app_bubbles_log_no_app_and_none_of_their_words(
     assert any("ZZCANARY" in words for words in said), said  # a bubble named it
     assert "zzcanary" not in text.lower()
     assert said and not any(words in text for words in said)
-    answered = [line for line in text.splitlines() if " answered" in line]
-    assert answered and not [ln for ln in answered for r in Reply if r.value in ln]
+    _no_interaction_history(text)
+
+
+def _no_interaction_history(text: str) -> None:
+    """Review item 10: each bubble is logged at DEBUG only (below the log
+    file's level), and never how it ended or what was answered: the log file
+    would otherwise be a history of the user's interactions, store or no
+    store."""
+    speech = [ln for ln in text.splitlines() if "moyena.ui.speech:" in ln]
+    assert not [ln for ln in speech if "Bubble #" in ln], speech
+    for line in text.splitlines():
+        assert " answered" not in line and "hidden: " not in line, line
+        assert not any(f"{r.value}" in line for r in Reply if "_" in r.value), line
+        assert not re.search(r"Bubble #\d+ (?:hidden|closed|ignored|timed out)", line), line
+
+
+class _Offering(LineChooser):
+    """Picks, for a conversation, a line that offers ``reply``."""
+
+    def __init__(self, reply: Reply) -> None:
+        super().__init__(seed=3)
+        self.reply = reply
+
+    def choose(
+        self, topic: Topic, leave_out: frozenset[str] = frozenset(), *, break_mentions: bool = True
+    ) -> Line:
+        for _ in range(60):
+            line = super().choose(topic, leave_out, break_mentions=break_mentions)
+            if self.reply in line.replies:
+                return line
+        return line
 
 
 @pytest.mark.parametrize(

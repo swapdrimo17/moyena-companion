@@ -678,15 +678,16 @@ def test_the_outcome_sink_hears_dismissals_and_ignores() -> None:
 def test_remind_me_in_a_bit_is_exempt_from_the_gate_but_not_from_silence() -> None:
     pol = BehaviourPolicy(config(C))
     drive(pol, 0.0, 1501.0)  # the cap is reached
-    pol.set_context(1505.0, (), None)  # no app to make quiet: the fourth reply is this one
+    pol.set_context(1505.0, (), None)  # no app to make quiet
     talk = pol.start_conversation(1510.0)
     assert talk is not None
     rid = show(pol, talk, 1510.0)
-    assert pol.offerable(rid, CATALOGUE[Topic.CHAT_PLAIN][0].replies) == (
-        Reply.JUST_SAYING_HI,
-        Reply.DONT_DISTURB,
-        Reply.WHAT_DO_YOU_KNOW,
+    how = next(x for x in CATALOGUE[Topic.CHAT_PRESENT] if Reply.REMIND_IN_A_BIT in x.replies)
+    assert pol.offerable(rid, how.replies) == (
+        Reply.GOING_WELL,
+        Reply.SO_SO,
         Reply.REMIND_IN_A_BIT,
+        Reply.DONT_DISTURB,  # the one way to quieten her, last
     )
     answer(pol, rid, Reply.REMIND_IN_A_BIT, 1511.0)
     due = 1511.0 + pol.config.remind_later

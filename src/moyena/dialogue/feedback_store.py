@@ -4,7 +4,7 @@ Off unless the user turns it on (``AwarenessSettings.feedback_store``). Off
 means off: nothing is read from or written to disk.
 
 What it keeps is counts and nothing else: for each dialogue ``Topic`` and
-``Outcome`` (accepted, snoozed, dismissed, ignored), how many times. No app
+``Outcome`` (accepted, snoozed, declined, dismissed, ignored), how many times. No app
 name or bundle id, no per-event rows, no timestamps, no words. The rows are
 shaped like the future SQLite table, so a migration is a copy::
 
@@ -13,15 +13,22 @@ shaped like the future SQLite table, so a migration is a copy::
 The file is JSON in the app's data directory (``config.default_data_dir()``),
 replaced atomically on every change, so a crash leaves the old file or the
 new one, never half of either. It is readable by hand (``summary()`` shows
-the same) and ``clear()`` deletes it: the counts stay deleted.
+the same) and ``clear()`` deletes it, with any temporary file a killed write
+left behind: the counts stay deleted. ``clear()`` says whether that worked,
+so the interface can tell the user when it did not, and tells every clear
+listener (``add_clear_listener``; the behaviour policy registers
+``forget_preferences``), so preferences seeded from the counts go too.
 
-A missing, unreadable, corrupt or wrongly typed file reads as no counts; rows
-that do not fit the schema are skipped. Nothing in the file can name an app,
-because a topic must be a ``Topic`` value and an outcome an ``Outcome`` value.
+A missing, unreadable, corrupt (deeply nested included) or wrongly typed
+file reads as no counts; rows that do not fit the schema are skipped. A file
+written by a newer version is left untouched: it reads as no counts and
+nothing is written over it (``read_only``) until the user clears it. Nothing
+in the file can name an app, because a topic must be a ``Topic`` value and
+an outcome an ``Outcome`` value.
 
 Only accepted and snoozed counts may seed preferences when the app starts
-(``positive_counts``). Dismissed and ignored counts are shown, never used as
-a lasting preference.
+(``positive_counts``). Declined, dismissed and ignored counts are shown,
+never used as a lasting preference.
 """
 
 from __future__ import annotations
@@ -30,6 +37,7 @@ import json
 import logging
 import os
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,6 +49,7 @@ log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 FILENAME = "feedback.json"
+TMP_PREFIX, TMP_SUFFIX = ".feedback-", ".tmp"  # an atomic write's temporary file
 MAX_COUNT = 1_000_000_000  # a count past this is not ours: the row is skipped
 MAX_FILE_BYTES = 256 * 1024  # far more than every topic and outcome need
 
@@ -72,7 +81,9 @@ class FeedbackStore:
     def __init__(self, path: Path | None = None, *, enabled: bool = False) -> None:
         self._path = path
         self._enabled = False
+        self._read_only = False  # the file is from a newer version: never written over
         self._counts: dict[tuple[Topic, Outcome], int] = {}
+        self._clear_listeners: list[Callable[[], None]] = []
         self.set_enabled(enabled)
 
     @property
@@ -83,6 +94,17 @@ class FeedbackStore:
     def enabled(self) -> bool:
         return self._enabled
 
+    @property
+    def read_only(self) -> bool:
+        """The file on disk was written by a newer version of Moyena: it is
+        kept as it is and nothing is counted until the user clears it."""
+        return self._read_only
+
+    def add_clear_listener(self, listener: Callable[[], None]) -> None:
+        """``listener`` is called after every ``clear()``, whether or not the
+        file could be deleted (the user asked to forget either way)."""
+        self._clear_listeners.append(listener)
+
     def set_enabled(self, enabled: bool) -> None:
         """On: load what is on disk and keep counting. Off: stop, and forget
         the counts in memory (the file stays until ``clear``)."""
@@ -90,6 +112,7 @@ class FeedbackStore:
             self._counts = self._load()
         elif not enabled:
             self._counts = {}
+            self._read_only = False
         self._enabled = enabled
 
     # -- sinks ---------------------------------------------------------------
@@ -109,6 +132,8 @@ class FeedbackStore:
     def record_outcome(self, topic: Topic, outcome: Outcome) -> None:
         """An offer ended ``outcome`` (``OutcomeSink``)."""
         if not self._enabled or not isinstance(topic, Topic) or not isinstance(outcome, Outcome):
+            return
+        if self._read_only:
             return
         if not _storable(topic):
             return
@@ -134,25 +159,49 @@ class FeedbackStore:
                 out[topic] = out.get(topic, 0) + n
         return out
 
-    def clear(self) -> None:
-        """Delete the file and every count. Nothing comes back: later counts
-        start from zero."""
+    def clear(self) -> bool:
+        """Delete the file, any temporary file a killed write left beside it,
+        and every count. Nothing comes back: later counts start from zero.
+        Returns False when something could not be deleted (the interface
+        then says so); the counts in memory and every seeded preference
+        (``add_clear_listener``) are gone either way."""
         self._counts = {}
+        self._read_only = False
+        ok = True
+        path = self.path
+        leftovers: list[Path] = []
         try:
-            self.path.unlink(missing_ok=True)
+            if path.parent.is_dir():
+                leftovers = sorted(path.parent.glob(f"{TMP_PREFIX}*{TMP_SUFFIX}"))
         except OSError as exc:
-            log.warning("Could not delete the feedback counts (%s)", type(exc).__name__)
+            log.warning("Could not look for leftover feedback files (%s)", type(exc).__name__)
+            ok = False
+        for target in (path, *leftovers):
+            try:
+                target.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("Could not delete the feedback counts (%s)", type(exc).__name__)
+                ok = False
+        for listener in list(self._clear_listeners):
+            listener()
+        return ok
 
     # -- file ------------------------------------------------------------------
 
     def _load(self) -> dict[tuple[Topic, Outcome], int]:
         path = self.path
+        self._read_only = False
         try:
             if not path.is_file() or path.stat().st_size > MAX_FILE_BYTES:
                 return {}
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
+            # RecursionError: deeply nested JSON. Corrupt like any other.
             log.warning("Feedback counts unreadable; starting from none (%s)", type(exc).__name__)
+            return {}
+        if _newer(data):
+            log.warning("Feedback counts are from a newer version; left untouched")
+            self._read_only = True
             return {}
         return _parse(data)
 
@@ -171,7 +220,7 @@ class FeedbackStore:
         tmp: str | None = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=".feedback-", suffix=".tmp", dir=path.parent)
+            fd, tmp = tempfile.mkstemp(prefix=TMP_PREFIX, suffix=TMP_SUFFIX, dir=path.parent)
             try:
                 data = memoryview(payload.encode("utf-8"))
                 while data:
@@ -186,6 +235,14 @@ class FeedbackStore:
         finally:
             if tmp is not None:
                 Path(tmp).unlink(missing_ok=True)
+
+
+def _newer(data: object) -> bool:
+    """A file another (newer) version of Moyena wrote: kept as it is."""
+    if not isinstance(data, dict):
+        return False
+    version = data.get("schema_version")
+    return type(version) is int and version > SCHEMA_VERSION
 
 
 def _parse(data: object) -> dict[tuple[Topic, Outcome], int]:

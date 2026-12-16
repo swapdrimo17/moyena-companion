@@ -131,7 +131,8 @@ class Topic(Enum):
     # Milestone 1: context moments proposed by the working memory
     # (``moyena.awareness.model.Moment``). Lines ask; they never say what the
     # user is doing, and only the ``APP_TOPICS`` below may name the app.
-    MOMENT_PAUSE = "moment_pause"  # a pause after a long stretch (the only one said while idle)
+    MOMENT_PAUSE = "moment_pause"  # a pause after a long stretch (said while idle)
+    MOMENT_SHORT_PAUSE = "moment_short_pause"  # a brief pause inside a long one-app stretch
     MOMENT_BACK = "moment_back"  # input again after a pause
     MOMENT_LONG_STRETCH = "moment_long_stretch"  # a long time in one app, at a break point
     MOMENT_SWITCHING = "moment_switching"  # many app switches in a few minutes
@@ -151,6 +152,7 @@ class Topic(Enum):
 MOMENT_TOPICS: frozenset[Topic] = frozenset(
     {
         Topic.MOMENT_PAUSE,
+        Topic.MOMENT_SHORT_PAUSE,
         Topic.MOMENT_BACK,
         Topic.MOMENT_LONG_STRETCH,
         Topic.MOMENT_SWITCHING,
@@ -169,10 +171,15 @@ CHAT_TOPICS: frozenset[Topic] = frozenset(
         Topic.CHAT_PLAIN,
     }
 )
+# The pauses: an unanswered bubble then is weak evidence (nobody may be
+# looking), so timing out never counts toward a topic's hold.
+PAUSE_TOPICS: frozenset[Topic] = frozenset({Topic.MOMENT_PAUSE, Topic.MOMENT_SHORT_PAUSE})
 # The only topics whose lines may hold the ``{app}`` slot: their moment or
 # context is about one app, which the line may name (or describe generically).
 APP_TOPICS: frozenset[Topic] = frozenset(
     {
+        Topic.MOMENT_PAUSE,
+        Topic.MOMENT_SHORT_PAUSE,
         Topic.MOMENT_LONG_STRETCH,
         Topic.MOMENT_RETURN,
         Topic.MOMENT_SETTLED,

@@ -146,12 +146,15 @@ Milestone 1, desktop awareness and contextual engagement.
 
 from __future__ import annotations
 
+import logging
+import math
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 from moyena.awareness.model import (
     MODE_LIMITS,
+    PRIVATE_APP,
     AppCategory,
     AppIdentity,
     AwarenessSettings,
@@ -169,6 +172,7 @@ from moyena.character.interactions import (
 from moyena.dialogue.feedback import (
     OUTCOME_OF,
     REPLIES_FOR,
+    SILENCERS,
     FeedbackRecord,
     FeedbackSink,
     NullFeedbackSink,
@@ -176,8 +180,10 @@ from moyena.dialogue.feedback import (
     OutcomeSink,
     Reply,
 )
+from moyena.state.pacing import MAX_SHOWN, Pacing
 from moyena.state.schema import (
     MOMENT_TOPICS,
+    PAUSE_TOPICS,
     ActivityState,
     BehaviourDecision,
     ComputerState,
@@ -189,6 +195,8 @@ from moyena.state.schema import (
     SensorStatus,
     Topic,
 )
+
+log = logging.getLogger(__name__)
 
 # Phase 5C.1: how often Moyena speaks up on its own. "off" stops check-ins;
 # "fewer" scales every cooldown by this factor.
@@ -213,6 +221,7 @@ _MAX_ON_SCREEN = 600.0
 HOUR = 3600.0
 MOMENT_TOPIC: dict[Moment, Topic] = {
     Moment.PAUSE_AFTER_STRETCH: Topic.MOMENT_PAUSE,
+    Moment.SHORT_PAUSE: Topic.MOMENT_SHORT_PAUSE,
     Moment.BACK_FROM_PAUSE: Topic.MOMENT_BACK,
     Moment.LONG_STRETCH: Topic.MOMENT_LONG_STRETCH,
     Moment.FREQUENT_SWITCHING: Topic.MOMENT_SWITCHING,
@@ -225,6 +234,7 @@ MOMENT_TOPIC: dict[Moment, Topic] = {
 # weights are equal.
 MOMENT_ORDER: tuple[Moment, ...] = (
     Moment.PAUSE_AFTER_STRETCH,
+    Moment.SHORT_PAUSE,
     Moment.BACK_FROM_PAUSE,
     Moment.LONG_STRETCH,
     Moment.SETTLED_IN,
@@ -233,6 +243,9 @@ MOMENT_ORDER: tuple[Moment, ...] = (
     Moment.FIRST_ACTIVITY_OF_DAY,
     Moment.LONG_DAY,
 )
+# Moments said during a pause: the long one while the computer is idle, the
+# short one whether or not it has turned idle yet.
+_PAUSE_MOMENTS = frozenset({Moment.PAUSE_AFTER_STRETCH, Moment.SHORT_PAUSE})
 # Preference weight of a moment topic: 1 plus this per accepted or snoozed
 # outcome, up to WEIGHT_COUNTS of them. It only orders candidates.
 WEIGHT_STEP = 0.1
@@ -250,10 +263,12 @@ _UNSOLICITED = frozenset(
 _LEARNED = MOMENT_TOPICS | {Topic.CHECK_IN_ACTIVE}
 # Topics whose bubble asks nothing: timing out is reading, not ignoring.
 _ASKS_NOTHING = frozenset({Topic.GREET_RETURN, Topic.GREET_RESUMED, Topic.CHECK_IN_RESUMED})
-# Answers on one bubble: three keep a proactive bubble in proportion beside
-# her; a conversation the user opened may offer four.
+# Answers on one bubble: three keep a check-in or break offer in proportion
+# beside her; a context moment (two or three answers and one way out) and a
+# conversation the user opened may offer four.
 _MOST_REPLIES = 3
 _MOST_IN_CONVERSATION = 4
+_MOST_IN_CONTEXT = 4
 _FOLLOW_UP = "follow_up"  # episode kind of a requested follow-up
 
 
@@ -302,6 +317,11 @@ class PolicyConfig:
     follow_up_window: float = 1800.0  # a follow-up not shown this long after it is due is dropped
     topic_hold: float = 7200.0  # two dismissals or ignores in a row hold a topic this long
     switched_recently: float = 60.0  # a click this soon after a switch talks about it
+    # One spacing for everything break-themed (break offers and the moment
+    # lines that suggest a break): at most one per this long, twice as long
+    # after one was left unanswered. A "not now" on any of them holds them
+    # all for ``dismiss_snooze``.
+    break_spacing: float = 2700.0
 
 
 _CANCELLED = InteractionOutcome.CANCELLED
@@ -336,6 +356,7 @@ class _Context:
     candidate: MomentCandidate | None = field(default=None, repr=False)
     app: AppIdentity | None = field(default=None, repr=False)
     follow_ups: int = 0  # follow-ups already asked for in this chain
+    break_line: bool = False  # its words suggest a break (``note_break_mention``)
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,6 +411,8 @@ class _Spent:
     shown_at: float | None = None  # when it was displayed (its cooldown started)
     cooldown_before: float | None = None  # the cooldown's start before that
     follow_up: _FollowUp | None = None  # M1: the follow-up it fulfilled
+    mentioned: bool = False  # M1: its display started the shared break spacing
+    mention_before: float | None = None  # the break mention before that
 
 
 class BehaviourPolicy:
@@ -415,6 +438,13 @@ class BehaviourPolicy:
         self.generic_names = False  # AwarenessSettings.generic_names
         self._quiet_apps: frozenset[str] = frozenset()  # AwarenessSettings.quiet_apps
         self._positive: dict[Topic, int] = {}  # accepted or snoozed, per moment topic
+        # Called when what ``pacing`` returns has changed (an unsolicited
+        # bubble shown, Don't disturb set or ended): the app saves it then.
+        self.on_pacing_change: Callable[[], None] | None = None
+        # Clearing the opt-in feedback store clears what it seeded.
+        add_listener = getattr(self.feedback_sink, "add_clear_listener", None)
+        if callable(add_listener):
+            add_listener(self.forget_preferences)
         self.reset()
 
     def reset(self) -> None:
@@ -467,6 +497,9 @@ class BehaviourPolicy:
         self._session_quiet: set[str] = set()  # "Not in this app", until the settings have it
         self._streak: dict[Topic, int] = {}  # dismissals or ignores in a row
         self._topic_hold: dict[Topic, float] = {}  # held until
+        self._requested_shown: float | None = None  # a follow-up or reminder: starts the gap
+        self._last_break_mention: float | None = None  # a break offer or break-themed line shown
+        self._break_ignored = False  # the latest break mention timed out unanswered
         for req in self.interactions.undelivered():
             self.interactions.record(req.id, InteractionOutcome.CANCELLED, req.created_at, "reset")
 
@@ -500,13 +533,57 @@ class BehaviourPolicy:
             raise ValueError("mode must be an InteractionMode")
         self.config = replace(self.config, mode=mode)
 
-    def apply_awareness(self, settings: AwarenessSettings) -> None:
-        """The user's App Awareness settings: mode, generic names, quiet apps.
-        A quiet app the settings now hold is no longer kept separately."""
+    def apply_awareness(self, settings: AwarenessSettings, now: float | None = None) -> list[int]:
+        """The user's App Awareness settings: mode, generic names, quiet and
+        private apps. A quiet app the settings now hold is no longer kept
+        separately.
+
+        Disabled: every app identity the policy holds goes at once, as with
+        ``forget_app_context``. A private app: everything about it goes (the
+        front app, moments about it, a follow-up naming it), pending requests
+        about it are cancelled, and bubbles on screen about it are cancelled.
+        Returns the ids of the bubbles on screen the app must take down now
+        (``OfferWithdrawn``), so no caller can leave a name up. ``now``: the
+        time of the change (the last decision's when None)."""
+        at = now if now is not None else self._now_or_zero()
         self.set_mode(settings.mode)
         self.generic_names = settings.generic_names
         self._quiet_apps = frozenset(settings.quiet_apps)
         self._session_quiet -= self._quiet_apps
+        if not settings.enabled:
+            return self.forget_app_context(at)
+        private = frozenset(settings.private_apps)
+        return self._forget_apps(private, at) if private else []
+
+    def _forget_apps(self, bundle_ids: frozenset[str], now: float) -> list[int]:
+        """Drop everything held about these (now private) apps."""
+
+        def about(app: AppIdentity | None) -> bool:
+            return app is not None and not app.is_private and app.bundle_id in bundle_ids
+
+        if about(self._front_app):
+            self._front_app = PRIVATE_APP  # silent while it stays in front
+        self._moments = tuple(c for c in self._moments if not about(c.app))
+        self._session_quiet -= bundle_ids
+        if self._follow_up is not None and about(self._follow_up.app):
+            self._follow_up = replace(self._follow_up, app=None)
+        for rid, spent in list(self._spent.items()):
+            if spent.follow_up is not None and about(spent.follow_up.app):
+                self._spent[rid] = replace(spent, follow_up=replace(spent.follow_up, app=None))
+        on_screen: list[int] = []
+        for req in [*self.interactions.undelivered(), *self.interactions.displayed()]:
+            ctx = self._contexts.get(req.id)
+            if ctx is None or not (
+                about(ctx.app) or (ctx.candidate is not None and about(ctx.candidate.app))
+            ):
+                continue
+            self._close(req, _CANCELLED, now, "app made private")
+            if req.status is InteractionOutcome.DISPLAYED:
+                on_screen.append(req.id)
+        for rid, ctx in list(self._contexts.items()):
+            if about(ctx.app) or (ctx.candidate is not None and about(ctx.candidate.app)):
+                self._contexts[rid] = replace(ctx, app=None, candidate=None)
+        return on_screen
 
     def set_context(
         self,
@@ -518,10 +595,14 @@ class BehaviourPolicy:
         it proposes now and the front app (``PRIVATE_APP`` for a private one,
         None when unknown or awareness is off)."""
         old = self._front_app
-        if front_app is not None and (old is None or old.bundle_id != front_app.bundle_id):
-            self._switched_at = now
-        elif front_app is None:
+        if front_app is None:
             self._switched_at = None
+        elif old is not None and (
+            old.bundle_id != front_app.bundle_id or old.is_private != front_app.is_private
+        ):
+            # Only from a known app: the first reading after "unknown" (start,
+            # awareness turned on, a failed read) is not a switch.
+            self._switched_at = now
         self._front_app = front_app
         self._moments = tuple(moments)
 
@@ -538,6 +619,9 @@ class BehaviourPolicy:
         self._session_quiet.clear()
         if self._follow_up is not None:
             self._follow_up = replace(self._follow_up, app=None)
+        for rid, spent in list(self._spent.items()):
+            if spent.follow_up is not None and spent.follow_up.app is not None:
+                self._spent[rid] = replace(spent, follow_up=replace(spent.follow_up, app=None))
         on_screen: list[int] = []
         for req in [*self.interactions.undelivered(), *self.interactions.displayed()]:
             ctx = self._contexts.get(req.id)
@@ -546,7 +630,10 @@ class BehaviourPolicy:
             elif req.status is InteractionOutcome.DISPLAYED and ctx is not None and ctx.app:
                 self._close(req, _CANCELLED, now, "app context cleared")
                 on_screen.append(req.id)
-        self._contexts = {r: _Context(follow_ups=c.follow_ups) for r, c in self._contexts.items()}
+        self._contexts = {
+            r: _Context(follow_ups=c.follow_ups, break_line=c.break_line)
+            for r, c in self._contexts.items()
+        }
         return on_screen
 
     def speech_context(self, request_id: int) -> SpeechContext | None:
@@ -565,6 +652,12 @@ class BehaviourPolicy:
         if not _named(app) or app is None or self._is_quiet_app(app):
             return None
         return app
+
+    def forget_preferences(self) -> None:
+        """The opt-in feedback store was cleared: the preference weights it
+        seeded (and those learned since) go too. Holds that only make Moyena
+        quieter for a while stay."""
+        self._positive.clear()
 
     def seed_preferences(self, counts: Mapping[Topic, int]) -> None:
         """Accepted plus snoozed counts per topic from the opt-in feedback store
@@ -590,11 +683,14 @@ class BehaviourPolicy:
 
     def gate_wait(self, now: float) -> float:
         """Seconds before an unsolicited bubble may show under the mode's gap
-        and rolling-hour cap (0: it may)."""
+        and rolling-hour cap (0: it may). A requested bubble (a follow-up, a
+        break reminder) is not counted in the cap, but starts the gap."""
         lim = MODE_LIMITS[self.config.mode]
         waits = [0.0]
         if self.config.startup_hold and self._gate_from is not None:
             waits.append(self._gate_from + lim.min_gap_seconds - now)
+        if self._requested_shown is not None:
+            waits.append(self._requested_shown + lim.min_gap_seconds - now)
         recent = sorted(t for t in self._shown_times if now - t < HOUR)
         if recent:
             waits.append(recent[-1] + lim.min_gap_seconds - now)
@@ -698,6 +794,54 @@ class BehaviourPolicy:
 
     def end_do_not_disturb(self) -> None:
         self._dnd_until = None
+        self._pacing_changed()
+
+    # -- Milestone 1: pacing that survives a restart ------------------------------
+
+    def pacing(self, now: float, wall: float) -> Pacing:
+        """What must outlive a restart, in wall-clock time (``time.time()``):
+        when Don't disturb ends, and when the latest unsolicited bubbles of
+        the last hour were shown. Times only: no topic, kind or words.
+        ``now`` is the monotonic clock and ``wall`` the wall clock, read
+        together."""
+        recent = sorted(t for t in self._shown_times if now - t < HOUR)[-MAX_SHOWN:]
+        dnd = self.do_not_disturb_left(now)
+        return Pacing(
+            quiet_until=wall + dnd if dnd > 0 else None,
+            shown=tuple(wall - (now - t) for t in recent),
+        )
+
+    def restore_pacing(self, pacing: Pacing, now: float, wall: float) -> None:
+        """Seed the policy from ``pacing`` (``PacingStore.load``) after a start.
+        Don't disturb comes back for the time it has left, never more than its
+        own setting; each bubble shown within the last hour counts in the
+        mode's gap and cap again. A time ahead of the wall clock (the clock
+        was set back) counts as just now: quieter, never chattier."""
+        left = (pacing.quiet_until - wall) if pacing.quiet_until is not None else 0.0
+        if math.isfinite(left) and left > 0:
+            until = now + min(left, self.config.do_not_disturb)
+            if self._dnd_until is None or until > self._dnd_until:
+                self._dnd_until = until
+        known = set(self._shown_times)
+        for t in pacing.shown:
+            if not math.isfinite(t):
+                continue
+            age = max(0.0, wall - t)
+            if age < HOUR and (now - age) not in known:
+                self._shown_times.append(now - age)
+                known.add(now - age)
+        ordered = sorted(self._shown_times)
+        self._shown_times.clear()
+        self._shown_times.extend(ordered)
+
+    def _pacing_changed(self) -> None:
+        callback = self.on_pacing_change
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception as exc:  # a failed save must never stop a decision
+            log.warning("Could not save the pacing (%s)", type(exc).__name__)
 
     def set_camera_away(self, since: float | None) -> None:
         """Reliable camera observations have confirmed, without a break, that
@@ -761,16 +905,13 @@ class BehaviourPolicy:
         if spent is None:
             return
         if spent.offered is not None:
-            kind, before = spent.offered
-            if self._offered_until.get(kind) == req.episode[1]:
-                if before is None:
-                    del self._offered_until[kind]
-                else:
-                    self._offered_until[kind] = before
+            self._release_offer(spent.offered, req.episode[1])
         if spent.reminder is not None and self._reminder is None:
             self._reminder = spent.reminder  # already due: offered again on the return
         if spent.follow_up is not None and self._follow_up is None:
             self._follow_up = spent.follow_up
+        if spent.mentioned and self._last_break_mention == spent.shown_at:
+            self._last_break_mention = spent.mention_before  # the spacing it started
         if spent.shown_at is not None:
             if req.kind is InteractionKind.CHECK_IN and self._last_check_in == spent.shown_at:
                 self._last_check_in = spent.cooldown_before
@@ -780,6 +921,15 @@ class BehaviourPolicy:
             self._restore_return(spent.greet, req.episode[1])
         if spent.resumed is not None and self._resumed is None:
             self._resumed = spent.resumed  # still within its window, or dropped
+
+    def _release_offer(self, offered: tuple[str, float | None], episode: float) -> None:
+        """Make an offer that was taken down eligible again for ``episode``."""
+        kind, before = offered
+        if self._offered_until.get(kind) == episode:
+            if before is None:
+                del self._offered_until[kind]
+            else:
+                self._offered_until[kind] = before
 
     def _restore_return(self, r: _Return, episode: float) -> None:
         """A greeting for ``episode`` was given back: that return is still to
@@ -827,16 +977,20 @@ class BehaviourPolicy:
         if outcome is InteractionOutcome.DISPLAYED:
             self._displayed(req, now)
         elif outcome is InteractionOutcome.DISMISSED:
-            # Closing a break offer means "not now". Closing a check-in or a
-            # context bubble is not an answer: the cooldown already runs, and
-            # only the topic's own bounded hold may follow (``_learn``).
-            if req.kind is InteractionKind.SUGGEST_BREAK:
+            # Closing a break offer (or a moment line suggesting a break)
+            # means "not now" to breaks. Closing a check-in or another context
+            # bubble is not an answer: the cooldown already runs, and only the
+            # topic's own bounded hold may follow (``_learn``).
+            if self._breaky(req):
                 self.dismiss(now)
+                self._break_ignored = False
             self._outcome(req, Outcome.DISMISSED, now)
         elif outcome is InteractionOutcome.COMPLETED:
             topic = _topic_of(req)
             if topic is not None and topic not in _ASKS_NOTHING:
                 self._outcome(req, Outcome.IGNORED, now)  # timed out unanswered
+                if self._breaky(req):
+                    self._break_ignored = True  # the next break mention waits longer
         elif outcome is InteractionOutcome.REJECTED and req.kind is InteractionKind.CONVERSATION:
             # A click is answered now or not at all: never retried later.
             self.interactions.record(request_id, _CANCELLED, now, "character busy")
@@ -862,11 +1016,24 @@ class BehaviourPolicy:
         elif req.kind is InteractionKind.CONTEXT:
             self._last_context = now
             self._moment_shown(req)
+        mention_before = self._last_break_mention
+        breaky = self._breaky(req)
+        if breaky:
+            self._last_break_mention = now  # the shared break spacing
         if self._unsolicited(req):
             self._shown_times.append(now)  # the gate: never given back
+            self._pacing_changed()
+        elif self._requested(req):
+            self._requested_shown = now  # not counted, but the gap starts
         spent = self._spent.get(req.id)
         if spent is not None:
-            self._spent[req.id] = replace(spent, shown_at=now, cooldown_before=before)
+            self._spent[req.id] = replace(
+                spent,
+                shown_at=now,
+                cooldown_before=before,
+                mentioned=breaky,
+                mention_before=mention_before,
+            )
 
     def _track_bubble(
         self, req: InteractionRequest, outcome: InteractionOutcome, now: float
@@ -897,15 +1064,19 @@ class BehaviourPolicy:
         topic = _topic_of(req)
         if topic is None or req.kind is InteractionKind.CONVERSATION:
             return
-        self._learn(topic, outcome, now)
+        # During a pause an unanswered bubble is weak evidence (nobody may be
+        # looking): it never counts toward the topic's hold.
+        if not (outcome is Outcome.IGNORED and topic in PAUSE_TOPICS):
+            self._learn(topic, outcome, now)
         sink = self.feedback_sink
         if isinstance(sink, OutcomeSink):
             sink.record_outcome(topic, outcome)
 
     def _learn(self, topic: Topic, outcome: Outcome, now: float) -> None:
         """Accepted or snoozed: a moment topic's weight rises (it only orders
-        candidates). Dismissed or ignored twice in a row: the topic is held for
-        ``topic_hold``, then recovers fully. Nothing changes any gap or cap."""
+        candidates). Declined, dismissed or ignored twice in a row: the topic
+        is held for ``topic_hold``, then recovers fully. Nothing changes any
+        gap or cap."""
         if topic not in _LEARNED:
             return
         if outcome in (Outcome.ACCEPTED, Outcome.SNOOZED):
@@ -1040,6 +1211,7 @@ class BehaviourPolicy:
             self._unavailable_since = now
         self._unavailable_credit += seconds
         self._session_start = None  # a sleep is a break
+        self._follow_up = None  # "ask me in a bit" does not outlive a sleep
 
     def session_seconds(self, now: float) -> float:
         if self._session_start is None:
@@ -1064,6 +1236,9 @@ class BehaviourPolicy:
                 out[name] = round(scaled - (now - last), 1)
         if self._snoozed_until is not None and now < self._snoozed_until:
             out["dismissed"] = round(self._snoozed_until - now, 1)
+        spacing = self._break_spacing_left(now)
+        if spacing > 0:
+            out["break_spacing"] = round(spacing, 1)
         dnd = self.do_not_disturb_left(now)
         if dnd > 0:
             out["do_not_disturb"] = round(dnd, 1)
@@ -1119,6 +1294,8 @@ class BehaviourPolicy:
         if computer == ComputerState.LOCKED.value and self._unavailable_since is None:
             assert s.computer is not None
             self._unavailable_since = s.computer.since
+        if computer == ComputerState.LOCKED.value and self._follow_up is not None:
+            self._follow_up = None  # asked before a lock: long overdue after it
         suppressed: list[str] = []
         cooldowns = self.cooldowns(now)
         blocked = self._blocked(now)
@@ -1252,6 +1429,9 @@ class BehaviourPolicy:
                 suppressed.append(f"break: dismissed, {cooldowns['dismissed']:.0f} s left")
             elif "break" in cooldowns:
                 suppressed.append(f"break: cooldown {cooldowns['break']:.0f} s")
+            elif "break_spacing" in cooldowns:
+                left = cooldowns["break_spacing"]
+                suppressed.append(f"break: spacing after a break mention, {left:.0f} s left")
             elif presence != PresenceState.PRESENT.value:
                 suppressed.append("break: presence not confirmed")
             elif held is not None:
@@ -1547,9 +1727,9 @@ class BehaviourPolicy:
         now = s.timestamp
         horizon = now + within
         snoozed = self._snoozed_until or now
-        cooled = now
+        cooled = now + self._break_spacing_left(now)
         if self._last_break is not None:
-            cooled = self._last_break + self._scaled(c.break_cooldown)
+            cooled = max(cooled, self._last_break + self._scaled(c.break_cooldown))
         rem = self._reminder
         if rem is not None and rem.episode == self._break_reason(s)[1]:
             return max(rem.due, snoozed) <= horizon  # it does not wait for the cooldown
@@ -1676,18 +1856,22 @@ class BehaviourPolicy:
         return max(0, self.config.max_reminders - (ctx.follow_ups if ctx is not None else 0))
 
     def offerable(self, request_id: int, replies: Iterable[Reply]) -> tuple[Reply, ...]:
-        """The replies of a line that this request may offer now, in order, at
-        most three (four in a conversation): each must fit the kind, and a promise must be one the
-        policy can keep (a re-offer left, quiet not already on, an app that
-        can be made quiet). Never more than the line has."""
+        """The replies of a line that this request may offer now, in order:
+        each must fit the kind, and a promise must be one the policy can keep
+        (a re-offer left, quiet not already on, an app that can be made
+        quiet). At most one of the ``SILENCERS``, the first the line lists
+        that can be kept, always last; at most three in all on a check-in or
+        break offer, four on a context moment or in a conversation. Never
+        more than the line has."""
         req = self.interactions.get(request_id)
         if req is None:
             return ()
         allowed = REPLIES_FOR.get(req.kind, frozenset())
         silenced = self.quiet or self.do_not_disturb_left(self._now_or_zero()) > 0
-        out: list[Reply] = []
+        answers: list[Reply] = []
+        way_out: Reply | None = None
         for r in replies:
-            if r not in allowed or r in out:
+            if r not in allowed or r in answers or r is way_out:
                 continue
             if r is Reply.REMIND_LATER and self.reminders_left(request_id) < 1:
                 continue
@@ -1697,9 +1881,62 @@ class BehaviourPolicy:
                 continue
             if r is Reply.QUIET_HERE and self.quiet_app_for(request_id) is None:
                 continue
-            out.append(r)
-        most = _MOST_IN_CONVERSATION if req.kind is InteractionKind.CONVERSATION else _MOST_REPLIES
-        return tuple(out[:most])
+            if r in SILENCERS:
+                way_out = way_out or r
+            else:
+                answers.append(r)
+        most = {
+            InteractionKind.CONVERSATION: _MOST_IN_CONVERSATION,
+            InteractionKind.CONTEXT: _MOST_IN_CONTEXT,
+        }.get(req.kind, _MOST_REPLIES)
+        if way_out is None:
+            return tuple(answers[:most])
+        return (*answers[: most - 1], way_out)
+
+    # -- Milestone 1: one spacing for everything break-themed -------------------
+
+    def _breaky(self, req: InteractionRequest) -> bool:
+        """A break offer, or a context bubble whose words suggest a break."""
+        if req.kind is InteractionKind.SUGGEST_BREAK:
+            return True
+        ctx = self._contexts.get(req.id)
+        return ctx is not None and ctx.break_line
+
+    def _break_spacing_left(self, now: float) -> float:
+        last = self._last_break_mention
+        if last is None:
+            return 0.0
+        spacing = self.config.break_spacing * (2.0 if self._break_ignored else 1.0)
+        return max(0.0, last + spacing - now)
+
+    def break_mention_allowed(self, now: float) -> bool:
+        """Whether a context bubble may suggest a break now (a break-themed
+        line, ``Line.break_themed``). The same spacing as the break offers:
+        break reminders on (``session_reminder``), none in the last
+        ``break_spacing`` (twice that after one went unanswered), and none
+        within ``dismiss_snooze`` of a "not now" to any of them."""
+        if not self.config.session_reminder:
+            return False
+        if self._snoozed_until is not None and now < self._snoozed_until:
+            return False
+        return self._break_spacing_left(now) <= 0
+
+    def note_break_mention(self, request_id: int) -> None:
+        """The words chosen for this context request suggest a break: once it
+        is shown it starts the shared break spacing, and a "not now" to it
+        holds break offers too. Called before the bubble counts as shown."""
+        req = self.interactions.get(request_id)
+        ctx = self._contexts.get(request_id)
+        if req is None or ctx is None or req.kind is not InteractionKind.CONTEXT:
+            return
+        self._contexts[request_id] = replace(ctx, break_line=True)
+        if req.status is InteractionOutcome.DISPLAYED and req.displayed_at is not None:
+            spent = self._spent.get(request_id)
+            if spent is not None and not spent.mentioned:
+                self._spent[request_id] = replace(
+                    spent, mentioned=True, mention_before=self._last_break_mention
+                )
+            self._last_break_mention = req.displayed_at
 
     def feedback(self, request_id: int, reply: Reply, now: float) -> bool:  # noqa: PLR0912 (one branch per reply)
         """The user clicked ``reply`` on a request's bubble. Applies its
@@ -1711,12 +1948,17 @@ class BehaviourPolicy:
         assert req is not None
         self._answered.append(request_id)
         c = self.config
+        if self._breaky(req):
+            self._break_ignored = False  # answered: no longer an ignored mention
+            if reply in (Reply.NOT_NOW, Reply.KEEP_GOING):
+                self.dismiss(now)  # "not now" to breaks: every break mention waits
         if reply is Reply.DONT_DISTURB:
             self._dnd_until = now + c.do_not_disturb
             self._reminder = None
             self._follow_up = None
             for pending in self.interactions.undelivered():
                 self._close(pending, _CANCELLED, now, "don't disturb")
+            self._pacing_changed()
         elif reply is Reply.QUIET_HERE:
             app = self.quiet_app_for(request_id)
             if app is not None:  # at once, for this session; the app saves the setting
@@ -1797,7 +2039,7 @@ class BehaviourPolicy:
         if (
             (s is not None and s.activity.state == ActivityState.IDLE.value)
             or self._resumed is not None
-            or moments & {Moment.PAUSE_AFTER_STRETCH, Moment.BACK_FROM_PAUSE}
+            or moments & {Moment.PAUSE_AFTER_STRETCH, Moment.SHORT_PAUSE, Moment.BACK_FROM_PAUSE}
         ):
             return Topic.CHAT_PAUSE
         if moments & {Moment.LONG_STRETCH, Moment.LONG_DAY} or (
@@ -1886,18 +2128,22 @@ class BehaviourPolicy:
             topic=MOMENT_TOPIC[c.moment].value,
         )
         self._keep_context(req, _Context(candidate=c, app=app))
+        self._spend(req, _Spent())  # what its display uses up, for a give-back
         return req
 
     def _candidates(self, now: float, *, idle: bool) -> list[MomentCandidate]:
         """The moments that may be said now, best first: at a break point, not
         used yet, the topic not held, and the app neither private nor quiet.
-        While idle only a pause after a long stretch; otherwise never that."""
+        While idle only a pause (after a long stretch, or a short one);
+        otherwise never the pause after a long stretch."""
         offered = set(self._moments_offered)
         out = []
         for c in self._moments:
             if (c.moment, c.episode) in offered or not c.at_breakpoint:
                 continue
-            if (c.moment is Moment.PAUSE_AFTER_STRETCH) is not idle:
+            if idle and c.moment not in _PAUSE_MOMENTS:
+                continue
+            if not idle and c.moment is Moment.PAUSE_AFTER_STRETCH:
                 continue
             if self.topic_held(MOMENT_TOPIC[c.moment], now) > 0:
                 continue
@@ -1991,7 +2237,7 @@ class BehaviourPolicy:
         front = self._front_app
         if ctx.app is not None and (front is None or front.bundle_id != ctx.app.bundle_id):
             return "app changed"
-        if c.moment is Moment.PAUSE_AFTER_STRETCH:
+        if c.moment in _PAUSE_MOMENTS:
             if presence == PresenceState.ABSENT.value:
                 return "user away"
         elif (
