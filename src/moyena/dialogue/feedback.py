@@ -32,6 +32,17 @@ quieten Moyena, never most of the options. Two explicit preferences take effect 
 this app" (``QuietAppRequested``, which the app turns into a quiet-app
 setting) and "Quiet time" (Don't disturb). "What do you know?" asks the app to
 open the transparency panel (``TransparencyRequested``).
+
+Milestone 1.1 adds the answers to her companionship questions (the curiosity
+moment's topics, ``schema.COMPANION_TOPICS``): what is going on in the app in
+front ("Something new", "Fixing it up", "Just exploring"), small talk ("Yes!",
+"Not yet"; "Sunny", "Cloudy", "Stormy" for a day described as weather;
+"Tortoise", "Hare" for its pace), the two answers to a gentle nag ("Good
+idea", "Just did") and "A kind word", which she answers with one, as "Tell me
+a joke" is answered with a joke. Every one of them is the user's own answer
+to a question, so each is an accepted offer; none of them changes a setting
+or starts anything beyond its acknowledgement. Turning one down is still
+"Not now" (or "Not in this app" where the line names an app).
 """
 
 from __future__ import annotations
@@ -74,6 +85,20 @@ class Reply(Enum):
     LOOKING_FOR = "looking_for"  # lots of switching: looking for something?
     TIDYING_UP = "tidying_up"  # lots of switching: tidying up?
     KEEP_GOING = "keep_going"  # no to a break suggestion: a decline
+    # Milestone 1.1: answers to her companionship questions (``catalogue``).
+    SOMETHING_NEW = "something_new"  # what is going on in this app? making something new
+    FIXING_UP = "fixing_up"  # what is going on in this app? mending or polishing
+    EXPLORING = "just_exploring"  # what is going on in this app? just looking around
+    YES = "yes"  # has a nice thing happened yet? (asked so that yes is the nice answer)
+    NOT_YET = "not_yet"  # has a nice thing happened yet?
+    SUNNY = "sunny"  # if today were weather (the user's word, never Moyena's)
+    CLOUDY = "cloudy"  # if today were weather
+    STORMY = "stormy"  # if today were weather
+    TORTOISE = "tortoise"  # tortoise or hare today? (the day's pace, as a game)
+    HARE = "hare"  # tortoise or hare today?
+    GOOD_IDEA = "good_idea"  # yes to a gentle nag (a sip of water, a blink, a shoulder roll)
+    JUST_DID = "just_did"  # a gentle nag that was not needed
+    KIND_WORD = "kind_word"  # a kind word: the acknowledgement is one
 
 
 # Which replies make sense for which kind of request. The policy refuses any
@@ -104,6 +129,22 @@ REPLIES_FOR: dict[InteractionKind, frozenset[Reply]] = {
             Reply.DIVING_IN,
             Reply.LOOKING_FOR,
             Reply.TIDYING_UP,
+            # Milestone 1.1: the curiosity moment's topics are context
+            # bubbles too. A joke may now be offered unasked.
+            Reply.TELL_JOKE,
+            Reply.KIND_WORD,
+            Reply.SOMETHING_NEW,
+            Reply.FIXING_UP,
+            Reply.EXPLORING,
+            Reply.YES,
+            Reply.NOT_YET,
+            Reply.SUNNY,
+            Reply.CLOUDY,
+            Reply.STORMY,
+            Reply.TORTOISE,
+            Reply.HARE,
+            Reply.GOOD_IDEA,
+            Reply.JUST_DID,
         }
     ),
     InteractionKind.CONVERSATION: frozenset(
@@ -159,6 +200,21 @@ OUTCOME_OF: dict[Reply, Outcome] = {
     Reply.DIVING_IN: Outcome.ACCEPTED,
     Reply.LOOKING_FOR: Outcome.ACCEPTED,
     Reply.TIDYING_UP: Outcome.ACCEPTED,
+    # Milestone 1.1: every companionship answer took her question up, whatever
+    # it says ("Stormy" and "Not yet" are answers, not a no).
+    Reply.KIND_WORD: Outcome.ACCEPTED,
+    Reply.SOMETHING_NEW: Outcome.ACCEPTED,
+    Reply.FIXING_UP: Outcome.ACCEPTED,
+    Reply.EXPLORING: Outcome.ACCEPTED,
+    Reply.YES: Outcome.ACCEPTED,
+    Reply.NOT_YET: Outcome.ACCEPTED,
+    Reply.SUNNY: Outcome.ACCEPTED,
+    Reply.CLOUDY: Outcome.ACCEPTED,
+    Reply.STORMY: Outcome.ACCEPTED,
+    Reply.TORTOISE: Outcome.ACCEPTED,
+    Reply.HARE: Outcome.ACCEPTED,
+    Reply.GOOD_IDEA: Outcome.ACCEPTED,
+    Reply.JUST_DID: Outcome.ACCEPTED,
     Reply.REMIND_LATER: Outcome.SNOOZED,
     Reply.REMIND_IN_A_BIT: Outcome.SNOOZED,
     Reply.SKIP: Outcome.DECLINED,
