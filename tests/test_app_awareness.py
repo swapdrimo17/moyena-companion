@@ -430,6 +430,26 @@ def test_an_open_panel_drops_the_name_at_once(app: MoyenaApp, sensor: FakeSensor
     assert CANARY_NAME not in panel.text()  # before the panel's own refresh
 
 
+@pytest.mark.parametrize("how", ["private", "off", "pause", "clear"])
+def test_the_menu_lets_go_of_the_app_at_once(app: MoyenaApp, how: str) -> None:
+    turn_on(app)
+    app._refresh_menu()
+    assert app._menu_app is not None
+    assert CANARY_NAME in app.menu.mark_private_action.text()
+    if how == "private":
+        app.menu.mark_private_action.trigger()
+    elif how == "off":
+        app.toggle_awareness()
+    elif how == "pause":
+        app.pause_awareness()
+    else:
+        app.clear_awareness()
+    assert app._menu_app is None  # before the menu next opens
+    for action in (app.menu.mark_private_action, app.menu.mark_quiet_action):
+        assert CANARY_NAME not in action.text()
+        assert not action.isEnabled()
+
+
 def test_quit_stops_reading_and_forgets(app: MoyenaApp, sensor: FakeSensor) -> None:
     turn_on(app)
     app.lifecycle.stop()

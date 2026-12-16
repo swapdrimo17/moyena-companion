@@ -784,6 +784,8 @@ class MoyenaApp:
                 self.state.policy.seed_preferences(self.feedback_store.positive_counts())
         if not settings.enabled:
             self._end_awareness_pause()
+        if not settings.enabled or "private_apps" in changes:
+            self._forget_menu_app()
         self._refresh_knows_panel()  # a name it shows goes now, not at its next tick
         self._save_config_now(what)
         self._refresh_menu()
@@ -852,6 +854,7 @@ class MoyenaApp:
         self._awareness_paused_until = time.monotonic() + seconds
         self._awareness_pause_timer.start(max(1, round(seconds * 1000)))
         self.state.suspend_awareness("pause_hour", True)
+        self._forget_menu_app()
         self._refresh_knows_panel()
         log.info("App Awareness paused for %.0f min", seconds / 60)
         self._refresh_menu()
@@ -923,7 +926,15 @@ class MoyenaApp:
     def clear_awareness(self) -> None:
         """ "Clear what Moyena knows": every app record goes, before this returns."""
         self.state.clear_awareness()
+        self._forget_menu_app()
         self._refresh_knows_panel()
+
+    def _forget_menu_app(self) -> None:
+        """The app the menu offered to mark, and its name in the menu's
+        items, go now (cleared, turned off, paused or made private), not when
+        the menu next opens. The next refresh offers the front app again."""
+        self._menu_app = None
+        self.menu.forget_current_app()
 
     def delete_reply_counts(self) -> bool:
         """Delete the reply counts file. False if it is still there."""

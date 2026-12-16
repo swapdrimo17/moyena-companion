@@ -369,6 +369,16 @@ class ControlMenu(QObject):
         self.quiet_app_actions = self._fill_app_list(self.quiet_menu, "quiet", view.quiet_apps)
         self.feedback_store_action.setChecked(view.feedback_store)
 
+    def forget_current_app(self) -> None:
+        """Drop the front app's name from the "Make ... Private" and "Keep
+        Quiet in ..." items until the next ``refresh_awareness``."""
+        if self._awareness is None:
+            return
+        self.mark_private_action.setText("Make the Current App Private")
+        self.mark_quiet_action.setText("Keep Quiet in the Current App")
+        self.mark_private_action.setEnabled(False)
+        self.mark_quiet_action.setEnabled(False)
+
     def _fill_app_list(self, menu: QMenu, kind: str, bundle_ids: list[str]) -> dict[str, QAction]:
         """One "Remove ..." item per bundle id, or a disabled "None"."""
         assert self._awareness is not None
