@@ -14,8 +14,10 @@ Only aggregate signals are read, and none needs an extra macOS permission:
   jump in the difference.
 
 Everything is polled (about once a second) from the UI thread; each call takes
-microseconds. Keystroke content, screenshots, documents, window titles,
-application names and browser history are never read.
+microseconds. Nothing here reads keystroke content, screenshots, documents,
+window titles, application names or browser history. Which app is in front
+is read in one place only, the App Awareness sensor
+(``moyena.awareness.apps``), and only while the user has App Awareness on.
 """
 
 from __future__ import annotations

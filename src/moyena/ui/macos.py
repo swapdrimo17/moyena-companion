@@ -574,7 +574,11 @@ class SwitchWatcher(_WorkspaceWatcher):
     """macOS: calls ``callback`` on the main thread when the user switches
     desktop Space or brings another app to the front. Moyena itself coming
     to the front is ignored. It only listens to notifications the system
-    already sends (no polling, no permission) and reads nothing about the apps.
+    already sends (no polling, no permission) and reads nothing about the
+    apps itself: only whether the new front process is Moyena's own. With
+    App Awareness on, the callback asks the App Awareness sensor
+    (``moyena.awareness.apps``) which app is in front; with it off, nothing
+    about the app is read at all.
 
     ``start()`` returns False (and logs) off macOS or if the runtime refuses.
     """
