@@ -409,3 +409,9 @@ def test_answers_to_a_lines_question_count_as_accepted_and_keep_no_words(path: P
     text = path.read_text(encoding="utf-8").lower()
     for absent in ("thinking", "break", "tiring", "going_well", "bit_tiring"):
         assert absent not in text, absent
+
+
+def test_the_readme_names_every_outcome_the_file_counts() -> None:
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    line = next(ln for ln in readme.splitlines() if "`feedback.json`" in ln)
+    assert [o.value for o in Outcome if o.value not in line] == []
