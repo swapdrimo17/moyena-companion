@@ -113,7 +113,8 @@ def test_configs_saved_before_away_fps_keep_their_settings(tmp_path: Path) -> No
 
 def test_camera_is_never_enabled_from_config() -> None:
     assert not hasattr(cfg.PerceptionSettings(), "enabled")
-    assert "enabled" not in cfg.to_toml(cfg.Config())
+    perception = cfg.to_toml(cfg.Config()).split("[perception]")[1].split("\n[")[0]
+    assert "enabled" not in perception
 
 
 def test_model_path_default_and_override() -> None:
@@ -164,7 +165,7 @@ def test_preferences_store_nothing_about_the_user(tmp_path: Path) -> None:
     path = tmp_path / "c.toml"
     cfg.save(cfg.Config().with_companion(quiet_mode=True), path)
     text = path.read_text()
-    section = text.split("[companion]")[1]
+    section = text.split("[companion]")[1].split("\n[")[0]
     keys = {ln.split("=")[0].strip() for ln in section.splitlines() if "=" in ln}
     assert keys == {
         "quiet_mode",

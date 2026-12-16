@@ -1,0 +1,581 @@
+"""Milestone 1: App Awareness wired into the running app.
+
+A fake sensor stands in for macOS. It raises if it is read while App
+Awareness is off, so every test here also checks that "off" means unread.
+The canaries "ZZCANARY App" and com.zzcanary.app must never reach a log, and
+reach a file only as config.toml's private and quiet lists.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6.QtWidgets")
+
+from PySide6.QtCore import Qt
+
+from moyena import config as cfg
+from moyena.app import MoyenaApp, create_qt_app
+from moyena.awareness.model import (
+    PRIVATE_APP,
+    AppCategory,
+    AppIdentity,
+    AwarenessSettings,
+    ForegroundObservation,
+    ForegroundSource,
+    InteractionMode,
+)
+from moyena.character.interactions import InteractionKind, InteractionOutcome
+from moyena.core.events import CharacterState
+from moyena.dialogue.feedback import Outcome, QuietAppRequested, TransparencyRequested
+from moyena.dialogue.feedback_store import FILENAME as FEEDBACK_FILENAME
+from moyena.state.activity import ActivitySample, SystemEvent, SystemEventKind
+from moyena.state.events import BehaviourDecided, OfferWithdrawn
+from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
+from moyena.ui.tray import AWARENESS_EXPLANATION, MODE_LABELS, menu_text
+from tests.conftest import Recorder
+
+CANARY_ID = "com.zzcanary.app"
+CANARY_NAME = "ZZCANARY App"
+OTHER_ID = "org.example.editor"
+
+
+def identity(bundle_id: str = CANARY_ID, name: str = CANARY_NAME) -> AppIdentity:
+    return AppIdentity(bundle_id=bundle_id, display_name=name, category=AppCategory.OTHER)
+
+
+class FakeSensor:
+    """Reports ``app``; raises if read while awareness is off (or if armed)."""
+
+    def __init__(self) -> None:
+        self.settings = AwarenessSettings()
+        self.app: AppIdentity | None = identity()
+        self.reads: list[ForegroundSource] = []
+        self.armed = False  # raise on any read
+
+    def set_settings(self, settings: AwarenessSettings) -> None:
+        self.settings = settings
+
+    def read(self, at: float, source: ForegroundSource) -> ForegroundObservation | None:
+        if self.armed or not self.settings.enabled:
+            raise AssertionError("the sensor was read while App Awareness was off")
+        self.reads.append(source)
+        app = self.app
+        if app is not None and app.bundle_id.casefold() in {
+            b.casefold() for b in self.settings.private_apps
+        }:
+            app = PRIVATE_APP
+        return ForegroundObservation(at, app, source)
+
+
+class FakeActivity:
+    idle_available = True
+    lock_available = True
+
+    def __init__(self) -> None:
+        self.idle = 0.0
+        self.locked = False
+
+    def sample(self) -> ActivitySample:
+        return ActivitySample(time.monotonic(), self.idle, self.locked)
+
+
+@pytest.fixture
+def sensor() -> FakeSensor:
+    return FakeSensor()
+
+
+@pytest.fixture
+def activity() -> FakeActivity:
+    return FakeActivity()
+
+
+@pytest.fixture
+def make_app(
+    tmp_path: Path, sensor: FakeSensor, activity: FakeActivity
+) -> Iterator[type[MoyenaApp]]:
+    apps: list[MoyenaApp] = []
+
+    def build() -> MoyenaApp:
+        a = MoyenaApp(
+            create_qt_app([]),
+            tmp_path / "config.toml",
+            app_sensor=sensor,
+            activity_source=activity,
+        )
+        a.confirm_awareness = lambda _text: True
+        a.start()
+        apps.append(a)
+        return a
+
+    yield build  # type: ignore[misc]
+    for a in apps:
+        a.lifecycle.stop()
+
+
+@pytest.fixture
+def app(make_app: type[MoyenaApp]) -> MoyenaApp:
+    return make_app()  # type: ignore[call-arg]
+
+
+def turn_on(app: MoyenaApp) -> None:
+    assert not app.config.awareness.enabled
+    app.toggle_awareness()
+    assert app.config.awareness.enabled
+    app.state.tick()
+
+
+def front(app: MoyenaApp) -> AppIdentity | None:
+    return app.state.memory.front_app(time.monotonic())
+
+
+def knows_text(app: MoyenaApp) -> str:
+    app.show_knows_panel()
+    panel = app.knows_panel
+    assert panel is not None
+    panel.refresh()
+    return panel.text()
+
+
+def no_app_data(app: MoyenaApp) -> None:
+    now = time.monotonic()
+    act = app.state.tracker.activity(now)
+    assert act.current is None and act.recent == ()
+    assert app.state.memory.front_app(now) is None
+    labels = " ".join(i.label for i in app.state.memory.snapshot(now).items)
+    assert CANARY_NAME not in labels
+    assert app.state.policy._front_app is None
+    assert app.state.policy._moments == ()
+
+
+# -- off by default, and off means unread ------------------------------------------
+
+
+def test_awareness_starts_off_and_reads_nothing(app: MoyenaApp, sensor: FakeSensor) -> None:
+    assert not app.config.awareness.enabled
+    assert not app.state.awareness_active
+    sensor.armed = True
+    for _ in range(100):
+        app._on_switched()
+    for _ in range(5):
+        app.state.tick()
+    app._refresh_menu()
+    assert CANARY_NAME not in knows_text(app)
+    assert sensor.reads == []
+    assert app.menu.awareness_status_action.text() == "App Awareness: off"
+    assert not app.menu.awareness_action.isChecked()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [None, "[awareness\nenabled = true\n", '[awareness]\nenabled = "true"\n', "awareness = 1\n"],
+)
+def test_missing_corrupt_or_wrong_typed_config_starts_off(
+    tmp_path: Path, sensor: FakeSensor, body: str | None
+) -> None:
+    path = tmp_path / "config.toml"
+    if body is not None:
+        path.write_text(body)
+    sensor.armed = True
+    a = MoyenaApp(create_qt_app([]), path, app_sensor=sensor)
+    try:
+        a.start()
+        a.state.tick()
+        a._on_switched()
+        assert not a.state.awareness_active
+    finally:
+        a.lifecycle.stop()
+
+
+def test_on_then_off_never_reads_again(app: MoyenaApp, sensor: FakeSensor) -> None:
+    turn_on(app)
+    assert sensor.reads
+    app.toggle_awareness()
+    sensor.armed = True
+    for _ in range(100):
+        app._on_switched()
+    for _ in range(3):
+        app.state.tick()
+    app.state.poll_app()
+    no_app_data(app)
+
+
+def test_turning_on_needs_the_explanation_once(app: MoyenaApp, sensor: FakeSensor) -> None:
+    shown: list[str] = []
+
+    def decline(text: str) -> bool:
+        shown.append(text)
+        return False
+
+    app.confirm_awareness = decline
+    app.toggle_awareness()
+    assert shown == [AWARENESS_EXPLANATION]
+    assert not app.config.awareness.enabled and sensor.reads == []
+
+    def accept(text: str) -> bool:
+        shown.append(text)
+        return True
+
+    app.confirm_awareness = accept
+    app.toggle_awareness()
+    assert app.config.awareness.enabled and app.config.awareness_explained
+    app.toggle_awareness()
+    app.toggle_awareness()  # the second time: no explanation
+    assert len(shown) == 2 and app.config.awareness.enabled
+    assert cfg.load(app.config_path).awareness_explained
+
+
+def test_the_explanation_says_what_is_and_is_not_read() -> None:
+    text = AWARENESS_EXPLANATION
+    for words in ("name and identifier", "switch", "keyboard or mouse", "this Mac"):
+        assert words in text
+    for never in ("window titles", "web addresses", "documents", "keystrokes", "clipboard"):
+        assert never in text
+    assert "cannot tell whether you are sharing" in text
+
+
+# -- reading when it is on ----------------------------------------------------------------
+
+
+def test_the_warm_up_read_happens_only_when_turned_on(app: MoyenaApp, sensor: FakeSensor) -> None:
+    app.state.tick()
+    assert sensor.reads == []
+    app.toggle_awareness()
+    assert sensor.reads == [ForegroundSource.POLL]  # at once, before any switch
+    app.state.tick()
+    assert front(app) == identity()
+
+
+def test_switches_read_the_sensor_and_reach_the_tracker(app: MoyenaApp, sensor: FakeSensor) -> None:
+    turn_on(app)
+    sensor.reads.clear()
+    sensor.app = identity(OTHER_ID, "Editor")
+    app._on_switched()
+    assert sensor.reads == [ForegroundSource.SWITCH]
+    app.state.tick()
+    found = front(app)
+    assert found is not None and found.bundle_id == OTHER_ID
+    assert app.state.tracker.activity(time.monotonic()).switches_last_5_min == 1
+
+
+def test_polls_every_thirty_seconds_and_after_unlock_and_wake(
+    app: MoyenaApp, sensor: FakeSensor, activity: FakeActivity, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    turn_on(app)
+    sensor.reads.clear()
+    app.state.tick()
+    assert sensor.reads == []  # not yet 30 s
+    app.state._next_poll = 0.0
+    app.state.tick()
+    assert sensor.reads == [ForegroundSource.POLL]
+    activity.locked = True
+    app.state._next_poll = 0.0
+    app.state.tick()
+    app._on_switched()
+    assert sensor.reads == [ForegroundSource.POLL]  # never while locked
+    activity.locked = False
+    app.state.tick()
+    assert sensor.reads == [ForegroundSource.POLL] * 2  # right after the unlock
+    monkeypatch.setattr(
+        app.state._sleep, "poll", lambda: SystemEvent(SystemEventKind.WOKE, time.monotonic(), 60.0)
+    )
+    app.state.tick()
+    assert sensor.reads == [ForegroundSource.POLL] * 3
+
+
+def test_paused_or_hidden_reads_nothing(app: MoyenaApp, sensor: FakeSensor) -> None:
+    turn_on(app)
+    app.lifecycle.set_paused(True)
+    sensor.reads.clear()
+    for _ in range(20):
+        app._on_switched()
+    app.state.tick()
+    assert sensor.reads == [] and not app.state.awareness_active
+    no_app_data(app)
+    app.lifecycle.set_paused(False)
+    assert sensor.reads == [ForegroundSource.POLL]
+
+
+def test_pause_for_an_hour(app: MoyenaApp, sensor: FakeSensor) -> None:
+    turn_on(app)
+    app.pause_awareness()
+    no_app_data(app)
+    sensor.reads.clear()
+    app._on_switched()
+    app.state.tick()
+    assert sensor.reads == []
+    app._refresh_menu()
+    assert app.menu.awareness_pause_action.text().startswith("Resume App Awareness (60 min")
+    assert app.config.awareness.enabled  # the setting itself stays on
+    app.toggle_awareness_pause()
+    assert sensor.reads == [ForegroundSource.POLL]
+
+
+# -- turning off and clearing ----------------------------------------------------------------
+
+
+def test_disable_erases_app_data_at_once(app: MoyenaApp, sensor: FakeSensor) -> None:
+    turn_on(app)
+    sensor.app = identity(OTHER_ID, "Editor")
+    app._on_switched()
+    app.state.tick()
+    assert front(app) is not None
+    app.toggle_awareness()  # no event loop runs before the checks
+    no_app_data(app)
+    assert CANARY_NAME not in knows_text(app) and "Editor" not in knows_text(app)
+
+
+def test_clear_erases_app_data_and_keeps_it_on(app: MoyenaApp, sensor: FakeSensor) -> None:
+    turn_on(app)
+    assert CANARY_NAME in knows_text(app)
+    panel = app.knows_panel
+    assert panel is not None
+    panel.clear_button.click()
+    no_app_data(app)
+    assert CANARY_NAME not in panel.text()
+    assert app.config.awareness.enabled
+
+
+def test_turning_off_withdraws_a_bubble_that_may_name_an_app(
+    app: MoyenaApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    turn_on(app)
+    withdrawn = Recorder(app.bus, OfferWithdrawn)
+    monkeypatch.setattr(app.state.policy, "forget_app_context", lambda now: [41])
+    app.toggle_awareness()
+    assert [e.request_id for e in withdrawn.events] == [41]  # type: ignore[attr-defined]
+
+
+def test_quit_stops_reading_and_forgets(app: MoyenaApp, sensor: FakeSensor) -> None:
+    turn_on(app)
+    app.lifecycle.stop()
+    assert not sensor.settings.enabled
+    no_app_data(app)
+
+
+# -- private and quiet apps -----------------------------------------------------------------
+
+
+def test_quiet_app_request_is_saved_at_once(app: MoyenaApp) -> None:
+    turn_on(app)
+    app.bus.publish(QuietAppRequested(app=identity()))
+    assert app.config.awareness.quiet_apps == frozenset({CANARY_ID})
+    assert cfg.load(app.config_path).awareness.quiet_apps == frozenset({CANARY_ID})
+    assert app.state.policy._is_quiet_app(identity())
+    app.bus.publish(QuietAppRequested(app=identity(CANARY_ID.upper(), "x")))
+    assert app.config.awareness.quiet_apps == frozenset({CANARY_ID})  # no duplicate
+
+
+def test_a_quiet_app_request_with_an_unstorable_id_is_not_saved(app: MoyenaApp) -> None:
+    turn_on(app)
+    app.bus.publish(QuietAppRequested(app=identity("bad id\n", "x")))
+    app.bus.publish(QuietAppRequested(app=PRIVATE_APP))
+    assert app.config.awareness.quiet_apps == frozenset()
+
+
+def test_marking_the_current_app_private_hides_it_everywhere(
+    app: MoyenaApp, sensor: FakeSensor
+) -> None:
+    turn_on(app)
+    app._refresh_menu()
+    assert app.menu.mark_private_action.text() == f"Make “{CANARY_NAME}” Private"
+    app.menu.mark_private_action.trigger()
+    assert app.config.awareness.private_apps == frozenset({CANARY_ID})
+    assert cfg.load(app.config_path).awareness.private_apps == frozenset({CANARY_ID})
+    app._on_switched()
+    app.state.tick()
+    assert front(app) is PRIVATE_APP
+    text = knows_text(app)
+    assert CANARY_NAME not in text and CANARY_ID not in text
+    app._refresh_menu()
+    assert CANARY_NAME not in app.menu.mark_private_action.text()
+    assert not app.menu.mark_private_action.isEnabled()
+    assert list(app.menu.private_app_actions) == [CANARY_ID]
+    app.menu.private_app_actions[CANARY_ID].trigger()
+    assert app.config.awareness.private_apps == frozenset()
+
+
+def test_mark_quiet_and_remove(app: MoyenaApp) -> None:
+    turn_on(app)
+    app._refresh_menu()
+    app.menu.mark_quiet_action.trigger()
+    assert app.config.awareness.quiet_apps == frozenset({CANARY_ID})
+    app._refresh_menu()
+    assert not app.menu.mark_quiet_action.isEnabled()
+    app.menu.quiet_app_actions[CANARY_ID].trigger()
+    assert app.config.awareness.quiet_apps == frozenset()
+
+
+def test_menu_escapes_app_names(app: MoyenaApp, sensor: FakeSensor) -> None:
+    sensor.app = identity(OTHER_ID, "Q&A Tool")
+    turn_on(app)
+    app._refresh_menu()
+    assert app.menu.mark_private_action.text() == "Make “Q&&A Tool” Private"
+    assert app.menu.mark_quiet_action.text() == "Keep Quiet in “Q&&A Tool”"
+    assert menu_text("&Quit") == "&&Quit"
+    assert menu_text("tab\there\nline") == "tab here line"
+    assert len(menu_text("x" * 500)) == 40
+
+
+def test_menu_items(app: MoyenaApp) -> None:
+    assert [a.text() for a in app.menu.mode_actions.values()] == list(MODE_LABELS.values())
+    assert "at most 3 an hour, 15 min apart" in MODE_LABELS[InteractionMode.BALANCED]
+    assert app.menu.mode_actions[InteractionMode.BALANCED].isChecked()
+    app.menu.mode_actions[InteractionMode.QUIET].trigger()
+    assert app.state.policy.mode is InteractionMode.QUIET
+    assert cfg.load(app.config_path).awareness.mode is InteractionMode.QUIET
+    app.menu.generic_names_action.trigger()
+    assert app.state.policy.generic_names
+    assert app.menu.check_in_actions["off"].text() == "Off (also no app moments)"
+    assert not app.menu.mark_private_action.isEnabled()  # awareness off: no current app
+
+
+# -- the panel ---------------------------------------------------------------------------------
+
+
+def test_the_panel_is_plain_text_and_groups_by_knowledge(
+    app: MoyenaApp, sensor: FakeSensor
+) -> None:
+    sensor.app = identity(OTHER_ID, "<b>Bold</b> &amp;")
+    turn_on(app)
+    text = knows_text(app)
+    panel = app.knows_panel
+    assert panel is not None
+    for title in ("Seen", "Estimated", "Possible", "Unknown", "Replies"):
+        assert title in text
+    assert "In front: <b>Bold</b> &amp;" in panel.labels["observed"].text()
+    for label in (*panel.labels.values(), *panel.titles.values(), panel.status, panel.footnote):
+        assert label.textFormat() is Qt.TextFormat.PlainText
+    assert panel.refreshing
+    panel.close()
+    assert not panel.refreshing
+    assert "Bold" not in panel.text()  # nothing kept in a closed panel
+
+
+def test_transparency_request_opens_the_panel(app: MoyenaApp) -> None:
+    app.bus.publish(TransparencyRequested())
+    assert app.knows_panel is not None and app.knows_panel.isVisible()
+
+
+def test_reply_counts_in_the_panel_and_deleting_them(app: MoyenaApp) -> None:
+    assert "Not kept" in knows_text(app)
+    app.menu.feedback_store_action.trigger()
+    assert app.feedback_store.enabled
+    app.feedback_store.record_outcome(Topic.MOMENT_PAUSE, Outcome.ACCEPTED)
+    path = app.config_path.with_name(FEEDBACK_FILENAME)
+    assert path.exists()
+    assert "A pause after a long stretch: accepted 1" in knows_text(app)
+    panel = app.knows_panel
+    assert panel is not None
+    panel.delete_button.click()
+    assert not path.exists() and "deleted" in panel.status.text()
+
+
+def test_a_failed_delete_shows_an_error(app: MoyenaApp, monkeypatch: pytest.MonkeyPatch) -> None:
+    app.toggle_feedback_store()
+    app.feedback_store.record_outcome(Topic.MOMENT_PAUSE, Outcome.ACCEPTED)
+    monkeypatch.setattr(app.feedback_store, "clear", lambda: None)  # the file stays
+    knows_text(app)
+    panel = app.knows_panel
+    assert panel is not None
+    panel.delete_button.click()
+    assert panel.status.text().startswith("Could not delete")
+
+
+# -- break reminders ----------------------------------------------------------------------------
+
+
+def test_turning_break_reminders_off_takes_down_the_open_offer(tmp_path: Path) -> None:
+    app = MoyenaApp(create_qt_app([]), tmp_path / "config.toml")
+    try:
+        offer_then_reminders_off(app)
+    finally:
+        app.lifecycle.stop()
+
+
+def offer_then_reminders_off(app: MoyenaApp) -> None:
+    policy = app.state.policy
+    now = time.monotonic()
+    req = policy.interactions.issue(
+        InteractionKind.SUGGEST_BREAK, "test", ("session", now), now, 600.0
+    )
+    app.bus.publish(
+        BehaviourDecided(
+            BehaviourDecision(
+                DecisionKind.SUGGEST_BREAK, "test", now, request_id=req.id, attempt=req.attempts
+            )
+        )
+    )
+    assert app.model.state is CharacterState.SUGGESTING_BREAK
+    app.toggle_break_reminder()
+    assert app.model.state is not CharacterState.SUGGESTING_BREAK
+    shown = policy.interactions.get(req.id)
+    assert shown is not None and shown.status is InteractionOutcome.CANCELLED
+    assert "dismissed" not in policy.cooldowns(time.monotonic())
+
+
+# -- logs and files -------------------------------------------------------------------------------
+
+
+def test_the_switch_timing_log_has_numbers_only(
+    app: MoyenaApp, sensor: FakeSensor, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    app._log_switch_timing()
+    assert "App switch reads" not in caplog.text  # nothing to report yet
+    app._on_switched()  # off: not read, not timed
+    turn_on(app)
+    for _ in range(5):
+        app._on_switched()
+    app.lifecycle.stop()
+    lines = [r.getMessage() for r in caplog.records if "App switch reads" in r.getMessage()]
+    assert len(lines) == 1
+    assert lines[0].startswith("App switch reads: 5, first ")
+    for part in ("median", "max", "ms"):
+        assert part in lines[0]
+    assert CANARY_ID not in caplog.text and CANARY_NAME not in caplog.text
+
+
+def test_a_session_leaves_the_canary_only_in_the_config_lists(
+    tmp_path: Path, sensor: FakeSensor, activity: FakeActivity, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    home = tmp_path / "home"
+    home.mkdir()
+    a = MoyenaApp(
+        create_qt_app([]), home / "config.toml", app_sensor=sensor, activity_source=activity
+    )
+    a.confirm_awareness = lambda _t: True
+    a.start()
+    a.toggle_awareness()
+    a.toggle_feedback_store()
+    for _ in range(3):
+        a._on_switched()
+        a.state.tick()
+    a.bus.publish(QuietAppRequested(app=identity()))
+    a._refresh_menu()
+    a.menu.mark_private_action.trigger()
+    a.show_knows_panel()
+    a.state.tick()
+    a.lifecycle.stop()
+    assert CANARY_ID.casefold() not in caplog.text.casefold()
+    assert CANARY_NAME.casefold() not in caplog.text.casefold()
+    names = sorted(p.name for p in home.rglob("*") if p.is_file())
+    assert all(not n.endswith((".corrupt", ".tmp")) for n in names)
+    for path in home.rglob("*"):
+        if not path.is_file():
+            continue
+        data = path.read_bytes().decode("utf-8", "replace")
+        assert CANARY_NAME not in data
+        found = [ln for ln in data.splitlines() if CANARY_ID in ln]
+        if path.name == "config.toml":
+            assert found == [f'private_apps = ["{CANARY_ID}"]', f'quiet_apps = ["{CANARY_ID}"]']
+        else:
+            assert found == []
