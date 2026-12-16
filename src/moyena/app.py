@@ -968,6 +968,13 @@ class MoyenaApp:
     def _reply_counts(self) -> tuple[FeedbackRow, ...] | None:
         return self.feedback_store.summary() if self.feedback_store.enabled else None
 
+    def _reply_counts_saved(self) -> bool:
+        """The reply counts file is still on disk (whether or not counting is on)."""
+        try:
+            return self.feedback_store.path.is_file()
+        except OSError:
+            return True  # unsure: never say there is nothing to delete
+
     def show_knows_panel(self) -> None:
         self.focus_guard.user_acted()  # the user asked for it
         if self.knows_panel is None:
@@ -976,6 +983,7 @@ class MoyenaApp:
                 reply_counts=self._reply_counts,
                 on_clear=self.clear_awareness,
                 on_delete_counts=self.delete_reply_counts,
+                counts_saved=self._reply_counts_saved,
             )
         self.knows_panel.show()
         self.knows_panel.raise_()

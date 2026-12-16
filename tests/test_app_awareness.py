@@ -43,6 +43,7 @@ from moyena.state.events import BehaviourDecided, OfferWithdrawn
 from moyena.state.pacing import FILENAME as PACING_FILENAME
 from moyena.state.pacing import Pacing, PacingStore
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
+from moyena.ui.knows_panel import COUNTS_OFF, COUNTS_STOPPED
 from moyena.ui.tray import (
     AWARENESS_EXPLANATION,
     MODE_LABELS,
@@ -678,6 +679,21 @@ def test_reply_counts_in_the_panel_and_deleting_them(app: MoyenaApp) -> None:
     assert panel is not None
     panel.delete_button.click()
     assert not path.exists() and "deleted" in panel.status.text()
+
+
+def test_turning_counting_off_says_the_saved_counts_stay_until_deleted(app: MoyenaApp) -> None:
+    app.toggle_feedback_store()
+    app.feedback_store.record_outcome(Topic.MOMENT_PAUSE, Outcome.DECLINED)
+    path = app.config_path.with_name(FEEDBACK_FILENAME)
+    app.toggle_feedback_store()  # off: nothing more is added, the file stays
+    assert path.exists()
+    text = knows_text(app)
+    assert COUNTS_STOPPED in text and "Not kept" not in text
+    panel = app.knows_panel
+    assert panel is not None and panel.delete_button.isEnabled()
+    panel.delete_button.click()
+    assert not path.exists() and "deleted" in panel.status.text()
+    assert COUNTS_OFF in panel.text()
 
 
 def test_a_failed_delete_shows_an_error(app: MoyenaApp, monkeypatch: pytest.MonkeyPatch) -> None:
