@@ -436,7 +436,9 @@ class BehaviourPolicy:
         # M1: told when a context moment's bubble was shown (working memory).
         self.mark_offered = mark_offered
         self.generic_names = False  # AwarenessSettings.generic_names
-        self._quiet_apps: frozenset[str] = frozenset()  # AwarenessSettings.quiet_apps
+        # AwarenessSettings.quiet_apps, casefolded: apps are told apart by
+        # bundle id ignoring case, as the sensor, tracker and memory do.
+        self._quiet_apps: frozenset[str] = frozenset()
         self._positive: dict[Topic, int] = {}  # accepted or snoozed, per moment topic
         # Called when what ``pacing`` returns has changed (an unsolicited
         # bubble shown, Don't disturb set or ended): the app saves it then.
@@ -548,18 +550,19 @@ class BehaviourPolicy:
         at = now if now is not None else self._now_or_zero()
         self.set_mode(settings.mode)
         self.generic_names = settings.generic_names
-        self._quiet_apps = frozenset(settings.quiet_apps)
+        self._quiet_apps = _keys(settings.quiet_apps)
         self._session_quiet -= self._quiet_apps
         if not settings.enabled:
             return self.forget_app_context(at)
-        private = frozenset(settings.private_apps)
+        private = _keys(settings.private_apps)
         return self._forget_apps(private, at) if private else []
 
     def _forget_apps(self, bundle_ids: frozenset[str], now: float) -> list[int]:
-        """Drop everything held about these (now private) apps."""
+        """Drop everything held about these (now private) apps: casefolded
+        bundle ids (``_keys``)."""
 
         def about(app: AppIdentity | None) -> bool:
-            return app is not None and not app.is_private and app.bundle_id in bundle_ids
+            return app is not None and not app.is_private and _key(app) in bundle_ids
 
         if about(self._front_app):
             self._front_app = PRIVATE_APP  # silent while it stays in front
@@ -713,7 +716,8 @@ class BehaviourPolicy:
         return req.kind in _UNSOLICITED and not self._requested(req)
 
     def _is_quiet_app(self, app: AppIdentity) -> bool:
-        return app.bundle_id in self._quiet_apps or app.bundle_id in self._session_quiet
+        key = _key(app)
+        return key in self._quiet_apps or key in self._session_quiet
 
     def _front_silence(self) -> str | None:
         """Why the app in front keeps Moyena from starting anything, or None."""
@@ -1962,7 +1966,7 @@ class BehaviourPolicy:
         elif reply is Reply.QUIET_HERE:
             app = self.quiet_app_for(request_id)
             if app is not None:  # at once, for this session; the app saves the setting
-                self._session_quiet.add(app.bundle_id)
+                self._session_quiet.add(_key(app))
         elif reply is Reply.REMIND_IN_A_BIT:
             ctx = self._contexts.get(request_id)
             count = (ctx.follow_ups if ctx is not None else 0) + 1
@@ -2295,6 +2299,15 @@ class BehaviourPolicy:
             attempt=0 if req is None else req.attempts,
             topic=Topic(req.topic) if req is not None and req.topic else None,
         )
+
+
+def _key(app: AppIdentity) -> str:
+    """How apps are told apart: by bundle id, ignoring case."""
+    return app.bundle_id.strip().casefold()
+
+
+def _keys(bundle_ids: Iterable[str]) -> frozenset[str]:
+    return frozenset(key for b in bundle_ids if (key := b.strip().casefold()))
 
 
 def _named(app: AppIdentity | None) -> bool:

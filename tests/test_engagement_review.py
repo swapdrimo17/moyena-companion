@@ -115,6 +115,22 @@ def test_apply_awareness_leaves_other_apps_alone() -> None:
     assert status(pol, rid) is OC.DISPLAYED
 
 
+def test_quiet_and_private_lists_match_bundle_ids_in_any_case() -> None:
+    """The settings keep the spelling the user wrote (config.toml); the policy
+    tells apps apart ignoring case, like the sensor, tracker and memory."""
+    shouting = CANARY.bundle_id.upper()
+    quiet = BehaviourPolicy(config(C))
+    quiet.apply_awareness(AwarenessSettings(enabled=True, quiet_apps=frozenset({shouting})), 0.0)
+    assert not one(quiet, 0.0, [moment(0.0, app=CANARY)], CANARY).proactive
+    pol = BehaviourPolicy(config(C))
+    pol.apply_awareness(AwarenessSettings(enabled=True), 0.0)
+    rid = show(pol, one(pol, 0.0, [moment(0.0, app=CANARY)], CANARY), 0.0)
+    private = AwarenessSettings(enabled=True, private_apps=frozenset({shouting}))
+    assert pol.apply_awareness(private, 1.0) == [rid]
+    ctx = pol.speech_context(rid)
+    assert ctx is None or ctx.app is None
+
+
 def test_forgetting_scrubs_the_follow_up_kept_for_a_give_back() -> None:
     """Review item 8: the follow-up a shown request fulfilled (kept so a camera
     hold can give it back) loses its app too."""
