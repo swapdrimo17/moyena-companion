@@ -16,6 +16,14 @@ Privacy rules kept here (see ``moyena.awareness.model``):
   stint nor adds to it beyond ordinary active-time counting (input while
   Moyena is in front counts like input anywhere else, as the stint's active
   time, because the stint goes on).
+* The login window and the screen saver are not apps the user is in: they
+  come to the front around a lock, sometimes a moment before the lock itself
+  is seen. ``read`` returns ``None`` for them, like for Moyena, so nothing is
+  named and no stint begins or ends.
+* A bundle id the config file could not store (``config.valid_bundle_id``:
+  ASCII letters, digits, dots, hyphens and underscores, 1 to 255 characters)
+  is unknown (``app`` is ``None``): any app Moyena can name can be made
+  private.
 * A private app becomes ``PRIVATE_APP`` before its name is even asked for.
 * Names are sanitised: every identity is built by ``AppIdentity.create``,
   which runs ``sanitize_display_name``. Names and bundle ids are never
@@ -42,14 +50,18 @@ from moyena.awareness.model import (
     ForegroundObservation,
     ForegroundSource,
 )
+from moyena.config import valid_bundle_id
 
 log = logging.getLogger(__name__)
 
 OWN_BUNDLE_ID: Final = "io.github.swapdrimo17.moyena-companion"
 """Moyena's bundle id. It and every id below it (the perception helper) are skipped."""
 
-BUNDLE_ID_MAX = 255  # longer is not a real bundle id: treated as unreadable
 IS_MACOS: bool = sys.platform == "darwin"
+
+_NOT_APPS: Final = frozenset({"com.apple.loginwindow", "com.apple.screensaver"})
+"""Casefolded bundle ids that are part of locking, not apps; ids below them too
+(``com.apple.ScreenSaver.Engine``, its ``legacyScreenSaver``)."""
 
 _SEL_SHARED: Final = b"sharedWorkspace"
 _SEL_FRONT: Final = b"frontmostApplication"
@@ -80,15 +92,16 @@ class AppSensor(Protocol):
     def read(self, at: float, source: ForegroundSource) -> ForegroundObservation | None:
         """The front app at ``at`` (``time.monotonic()``).
 
-        ``None``: nothing to report (awareness disabled, or Moyena itself is in
-        front); the tracker is not told anything. An observation whose ``app``
+        ``None``: nothing to report (awareness disabled, or Moyena itself, the
+        login window or the screen saver is in front); the tracker is not told
+        anything. An observation whose ``app``
         is ``None``: the front app could not be read (unknown).
         """
         ...
 
 
 class _Self:
-    """Marker: the front app is Moyena itself."""
+    """Marker: nothing to report (Moyena itself, the login window or the screen saver)."""
 
 
 _SELF: Final = _Self()
@@ -163,9 +176,9 @@ class MacAppSensor:
         if rt.send_int(front, _SEL_PID) == self._own_pid:
             return _SELF
         bundle_id = (rt.string(rt.send_object(front, _SEL_IDENTIFIER)) or "").strip()
-        if not bundle_id or len(bundle_id) > BUNDLE_ID_MAX or not bundle_id.isprintable():
-            return None
-        if self._is_own(bundle_id):
+        if not valid_bundle_id(bundle_id):
+            return None  # it could not be made private, so it is never named
+        if self._is_own(bundle_id) or _is_lock_screen(bundle_id):
             return _SELF
         if bundle_id.casefold() in self._private:
             return PRIVATE_APP  # its name is never asked for
@@ -173,6 +186,11 @@ class MacAppSensor:
         return AppIdentity.create(
             bundle_id, raw[:RAW_NAME_MAX] if raw else None, category_for(bundle_id)
         )
+
+
+def _is_lock_screen(bundle_id: str) -> bool:
+    key = bundle_id.casefold()
+    return any(key == k or key.startswith(k + ".") for k in _NOT_APPS)
 
 
 class NullAppSensor:

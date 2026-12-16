@@ -57,6 +57,7 @@ class Desk:
     last_input: float = 1000.0
     locked: bool | None = False
     idle_known: bool = True
+    idle_jitter: float = 0.0  # sampling noise added to the idle reading
     camera: bool | None = None
     switch_times: list[float] = field(default_factory=list)
     recent: list[AppStint] = field(default_factory=list)
@@ -80,7 +81,7 @@ class Desk:
             current_since=self.since if self.app is not None else None,
             current_active_seconds=self.active if self.app is not None else 0.0,
             switches_last_5_min=len(window),
-            idle_seconds=(self.t - self.last_input) if self.idle_known else None,
+            idle_seconds=(self.t - self.last_input + self.idle_jitter) if self.idle_known else None,
             locked=self.locked,
             recent=tuple(self.recent[:20]),
         )
@@ -120,6 +121,11 @@ class Desk:
         self.t += seconds
         if next_day:
             self.day += timedelta(days=1)
+
+    def midnight(self) -> None:
+        """The date changes between two ordinary updates: the memory saw the day begin."""
+        self.day += timedelta(days=1)
+        self.tick()
 
     def now(self) -> list[MomentCandidate]:
         return self.memory.moments(self.t)
@@ -288,6 +294,7 @@ def test_a_short_pause_needs_15_minutes_since_the_last_offer() -> None:
     assert short is not None
     # Any offered moment starts the count again.
     d.use(MIN)
+    d.idle(4 * MIN)  # a real pause: the stretch starts again (no short pause in a long one)
     back = MomentCandidate(Moment.LONG_DAY, d.t, float(d.day.toordinal()))
     d.memory.mark_offered(back)
     d.use(14 * MIN)
@@ -298,26 +305,49 @@ def test_a_short_pause_needs_15_minutes_since_the_last_offer() -> None:
     assert d.get(Moment.SHORT_PAUSE) is not None
 
 
-@pytest.mark.parametrize("pause_moment", [Moment.PAUSE_AFTER_STRETCH, Moment.LONG_STRETCH])
-def test_a_short_pause_never_shares_a_pause_with_a_stretch_moment(pause_moment: Moment) -> None:
-    # Offered first, the short pause uses up the pause.
+def _long_stint_short_stretch() -> Desk:
+    """51 minutes in the editor, broken by a real pause 30 minutes in: a long
+    stint (long-stretch) whose stretch since that pause is short (21 min)."""
     d = desk()
-    d.use(51 * MIN)
+    d.use(30 * MIN)
+    d.idle(4 * MIN)
+    d.use(21 * MIN)
+    return d
+
+
+def test_a_short_pause_never_shares_a_pause_with_a_long_stretch() -> None:
+    # Offered first, the short pause uses up the pause.
+    d = _long_stint_short_stretch()
     d.idle(90)
     short = d.get(Moment.SHORT_PAUSE)
     assert short is not None
     d.memory.mark_offered(short)
     d.idle(3 * MIN)
-    assert pause_moment not in d.kinds()
-    # At three minutes both hold; a stretch moment offered uses up the short pause.
-    d = desk()
-    d.use(51 * MIN)
+    assert Moment.LONG_STRETCH not in d.kinds()
+    # At three minutes both hold; a long stretch offered uses up the short pause.
+    d = _long_stint_short_stretch()
     d.idle(3 * MIN)
-    assert {Moment.SHORT_PAUSE, pause_moment} <= d.kinds()
-    stretch = d.get(pause_moment)
+    assert {Moment.SHORT_PAUSE, Moment.LONG_STRETCH} <= d.kinds()
+    stretch = d.get(Moment.LONG_STRETCH)
     assert stretch is not None
     d.memory.mark_offered(stretch)
     assert d.get(Moment.SHORT_PAUSE) is None
+
+
+def test_after_a_long_stretch_the_pause_is_left_to_pause_after_stretch() -> None:
+    d = desk()
+    d.use(26 * MIN)
+    d.idle(3 * MIN + 5)
+    assert Moment.SHORT_PAUSE not in {c.moment for c in d.seen}  # not at 1 min, nor later
+    pause = d.get(Moment.PAUSE_AFTER_STRETCH)
+    assert pause is not None and pause.app == EDITOR
+    # Just under the stretch, the short pause comes at a minute as before.
+    d = desk()
+    d.use(16 * MIN)
+    d.idle(4 * MIN)
+    d.use(24 * MIN)
+    d.idle(61)
+    assert d.get(Moment.SHORT_PAUSE) is not None
 
 
 def test_no_short_pause_without_a_named_app_or_while_locked() -> None:
@@ -694,6 +724,7 @@ def test_return_to_app_expires() -> None:
 
 def test_settled_in_a_new_app_once() -> None:
     d = desk()
+    d.midnight()  # the memory has seen all of today
     d.use(MIN)
     d.switch(NOTES)
     started = d.since
@@ -733,6 +764,75 @@ def test_settled_in_after_a_brief_earlier_visit_does_not_claim_it_was_never_seen
     facts = {f.key: f for f in settled.facts}
     assert "not_seen_today" not in facts
     assert facts["brief_earlier"].knowledge is Knowledge.ESTIMATED
+
+
+def _settle_in_notes_again(d: Desk, forget: Callable[[], None]) -> MomentCandidate:
+    """An hour in Notes, then the memory forgets (``forget``), then Notes again."""
+    d.switch(NOTES)
+    d.use(60 * MIN)
+    d.switch(EDITOR)
+    d.use(MIN)
+    forget()
+    d.use(MIN)
+    d.switch(NOTES)
+    d.use(10 * MIN + 5)
+    settled = d.get(Moment.SETTLED_IN)
+    assert settled is not None
+    return settled
+
+
+def _off_and_on(d: Desk) -> None:
+    d.memory.disable(d.t)
+    d.memory.enable(d.t)
+
+
+def _suspend(d: Desk) -> None:
+    d.memory.set_settings(_settings(enabled=False), d.t)  # hidden, paused for an hour
+    d.memory.set_settings(_settings(), d.t)
+
+
+@pytest.mark.parametrize("forget", ["clear", "disable", "suspend"])
+def test_not_seen_earlier_today_is_never_said_after_the_memory_forgot(forget: str) -> None:
+    d = desk()
+    d.midnight()
+    actions: dict[str, Callable[[], None]] = {
+        "clear": lambda: d.memory.clear(d.t),
+        "disable": lambda: _off_and_on(d),
+        "suspend": lambda: _suspend(d),
+    }
+    settled = _settle_in_notes_again(d, actions[forget])
+    keys = {f.key for f in settled.facts}
+    assert "not_seen_today" not in keys  # used for an hour: she cannot know otherwise
+    assert "not_seen_today" not in {i.key for i in d.snapshot().items}
+    # Once the memory sees a whole day again, it may be said.
+    d.midnight()
+    d.switch(MAIL)
+    d.use(10 * MIN + 5)
+    again = d.get(Moment.SETTLED_IN)
+    assert again is not None
+    assert "not_seen_today" in {f.key for f in again.facts}
+
+
+def test_not_seen_earlier_today_is_not_said_on_the_day_moyena_started() -> None:
+    d = desk()  # started part way through the day: earlier today is unseen
+    d.use(MIN)
+    d.switch(NOTES)
+    d.use(10 * MIN + 5)
+    settled = d.get(Moment.SETTLED_IN)
+    assert settled is not None
+    keys = {f.key for f in settled.facts}
+    assert "not_seen_today" not in keys and "brief_earlier" not in keys
+
+
+def test_a_date_going_back_does_not_count_as_seeing_the_whole_day() -> None:
+    d = desk()
+    d.day -= timedelta(days=1)  # the clock was set back
+    d.use(MIN)
+    d.switch(NOTES)
+    d.use(10 * MIN + 5)
+    settled = d.get(Moment.SETTLED_IN)
+    assert settled is not None
+    assert "not_seen_today" not in {f.key for f in settled.facts}
 
 
 # -- LONG_DAY ------------------------------------------------------------------------
@@ -844,9 +944,11 @@ def _scenario_items() -> list[ContextItem]:
 
     unnamed = AppIdentity("com.example.blank", "", AppCategory.OTHER)
     steps: tuple[Callable[[], None], ...] = (
-        lambda: d.use(51 * MIN),
+        d.midnight,  # the memory sees the whole day: "not seen earlier today" can be said
+        lambda: d.use(16 * MIN),
         lambda: d.idle(90),  # a short pause first
-        lambda: d.idle(6 * MIN - 90),
+        lambda: d.use(35 * MIN),
+        lambda: d.idle(6 * MIN),
         lambda: d.use(2),
         lambda: d.switch(BROWSER),
         lambda: d.use(16 * MIN),
@@ -1059,6 +1161,70 @@ def test_context_item_repr_hides_the_label() -> None:
             assert "zzcanary" not in text.casefold()
 
 
+def test_with_awareness_off_no_moment_is_proposed_at_all() -> None:
+    # Moyena behaves as before desktop awareness for anyone who never turns it on.
+    d = desk(MomentThresholds(long_day_seconds=3600), enabled=False)
+    d.use(61 * MIN)  # a long day
+    d.idle(6 * MIN)
+    d.use(MIN)  # back from a pause
+    d.sleep(9 * 3600, next_day=True)
+    d.use(MIN)  # the first activity of the day
+    d.idle(4 * MIN)
+    assert d.seen == []
+    inferred = {i.key for i in d.snapshot().items if i.knowledge is Knowledge.INFERRED}
+    assert inferred <= {"maybe_quiet"}
+
+
+def test_one_unreadable_idle_sample_does_not_start_a_second_pause() -> None:
+    d = desk()
+    d.use(26 * MIN)
+    d.idle(3 * MIN + 5)
+    pause = d.get(Moment.PAUSE_AFTER_STRETCH)
+    assert pause is not None
+    d.memory.mark_offered(pause)
+    d.idle_known = False
+    d.tick(typing=False)  # one sample the idle time could not be read
+    d.idle_known = True
+    d.idle_jitter = 0.3  # real idle readings are never exact
+    d.idle(2 * MIN)
+    pause_kinds = {Moment.PAUSE_AFTER_STRETCH, Moment.SHORT_PAUSE, Moment.LONG_STRETCH}
+    assert not pause_kinds & {c.moment for c in d.seen if c.at > pause.at}
+    d.use(2)
+    assert d.get(Moment.BACK_FROM_PAUSE) is None
+
+
+def test_two_unreadable_idle_samples_forget_the_last_input() -> None:
+    d = desk()
+    d.use(26 * MIN)
+    d.idle(MIN)
+    d.idle_known = False
+    d.tick(typing=False)
+    d.tick(typing=False)
+    d.idle_known = True
+    d.idle(3 * MIN)
+    d.use(2)
+    # The gap is not measured across the unknown time: no "back" from it.
+    assert d.get(Moment.BACK_FROM_PAUSE) is None
+
+
+@pytest.mark.parametrize("forget", ["disable", "private", "clear"])
+def test_a_candidate_marked_after_the_memory_let_go_of_its_app_is_not_kept(forget: str) -> None:
+    d = desk(app=CANARY)
+    d.use(26 * MIN)
+    d.idle(3 * MIN + 5)
+    pause = d.get(Moment.PAUSE_AFTER_STRETCH)
+    assert pause is not None and pause.app == CANARY
+    d.tick(typing=False)
+    if forget == "disable":
+        d.memory.disable(d.t)
+    elif forget == "private":
+        d.memory.set_settings(_settings(CANARY.bundle_id), d.t)
+    else:
+        d.memory.clear(d.t)
+    d.memory.mark_offered(pause)  # the rules report it after the change
+    assert "zzcanary" not in _memory_text(d.memory).casefold()
+
+
 # -- Clear, disable, day rollover ----------------------------------------------------
 
 
@@ -1122,12 +1288,11 @@ def test_disable_forgets_and_keeps_no_app_identity() -> None:
         Moment.SETTLED_IN,
     }
     assert not (app_moments & {c.moment for c in d.seen if c.at > d.t - 41 * MIN})
-    # Moments about the computer, not apps, carry no app.
+    # Nor any moment about the computer: with awareness off, nothing at all.
     d.use(MIN)
     d.idle(6 * MIN)
     d.use(1)
-    back = d.get(Moment.BACK_FROM_PAUSE)
-    assert back is not None and back.app is None
+    assert d.now() == []
     d.memory.enable(d.t)
     assert d.memory.enabled
     d.use(1)
@@ -1499,7 +1664,9 @@ def _check_companion_limits(d: Session) -> None:
 SEEDS = (0, 1, 2, 3)
 
 
-def test_a_focus_session_has_an_opening_about_every_20_active_minutes() -> None:
+def test_a_focus_session_has_an_opening_about_every_35_active_minutes() -> None:
+    # Short pauses open the first stretch; once the stretch is long, a pause
+    # is left to the pause after a stretch, which needs three idle minutes.
     total_active = 0.0
     total_shown = 0
     for seed in SEEDS:
@@ -1507,11 +1674,11 @@ def test_a_focus_session_has_an_opening_about_every_20_active_minutes() -> None:
         _check_companion_limits(d)
         active = d.memory._day_active / MIN
         shown = [m for _, m in d.rules.shown]
-        assert active / len(shown) <= 24, (seed, active, shown)
+        assert active / len(shown) <= 60, (seed, active, shown)
         assert shown.count(Moment.SHORT_PAUSE) >= len(shown) // 2  # short pauses carry it
         total_active += active
         total_shown += len(shown)
-    assert total_active / total_shown <= 21
+    assert total_active / total_shown <= 40
 
 
 def test_returns_do_not_crowd_out_a_mixed_session() -> None:
@@ -1520,6 +1687,6 @@ def test_returns_do_not_crowd_out_a_mixed_session() -> None:
         _check_companion_limits(d)
         shown = [m for _, m in d.rules.shown]
         assert shown, seed
-        assert shown.count(Moment.RETURN_TO_APP) <= max(1, round(len(shown) / 3)), (seed, shown)
+        assert shown.count(Moment.RETURN_TO_APP) <= max(2, round(len(shown) / 3)), (seed, shown)
         returns = [t for t, m in d.rules.shown if m is Moment.RETURN_TO_APP]
         assert all(b - a >= 20 * MIN for a, b in itertools.pairwise(returns))

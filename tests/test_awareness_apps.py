@@ -9,6 +9,7 @@ from collections.abc import Callable
 
 import pytest
 
+from moyena import config
 from moyena.awareness import apps
 from moyena.awareness.apps import (
     OWN_BUNDLE_ID,
@@ -190,6 +191,72 @@ def test_a_lookalike_bundle_id_is_not_moyena() -> None:
     sensor, _ = make(FakeRuntime(bundle_id=OWN_BUNDLE_ID + "-fake"))
     sensor.set_settings(ON)
     assert read_app(sensor) is not None
+
+
+@pytest.mark.parametrize(
+    "bundle_id",
+    [
+        "com.apple.loginwindow",
+        "COM.APPLE.LOGINWINDOW",
+        "com.apple.ScreenSaver.Engine",
+        "com.apple.ScreenSaver.Engine.legacyScreenSaver",
+        "com.apple.screensaver",
+    ],
+)
+def test_the_login_window_and_screen_saver_are_not_apps(bundle_id: str) -> None:
+    # They come to the front around a lock, sometimes a tick before the lock is
+    # seen: reported like Moyena itself, so no stint starts, ends or is named.
+    sensor, rt = make(FakeRuntime(bundle_id=bundle_id, name="loginwindow"))
+    sensor.set_settings(ON)
+    assert sensor.read(1.0, SWITCH) is None
+    assert sensor.read(2.0, POLL) is None
+    assert b"localizedName" not in rt.calls
+
+
+@pytest.mark.parametrize("bundle_id", ["com.apple.loginwindowhelper", "com.example.screensaver"])
+def test_lookalikes_of_the_login_window_are_apps(bundle_id: str) -> None:
+    sensor, _ = make(FakeRuntime(bundle_id=bundle_id))
+    sensor.set_settings(ON)
+    assert read_app(sensor) is not None
+
+
+@pytest.mark.parametrize(
+    "bundle_id",
+    ["com.zz canary.app", "com.zzcanary.app\tx", "com.café.app", "com/zzcanary/app", "a" * 256],
+)
+def test_an_identifier_the_config_cannot_store_is_unknown(bundle_id: str) -> None:
+    # Every app Moyena can name must be one the user can make private.
+    sensor, rt = make(FakeRuntime(bundle_id=bundle_id))
+    sensor.set_settings(ON)
+    assert sensor.read(3.0, SWITCH) == ForegroundObservation(3.0, None, SWITCH)
+    assert b"localizedName" not in rt.calls
+
+
+@pytest.mark.parametrize(
+    "bundle_id",
+    [
+        CANARY_ID,
+        " com.zzcanary.app ",
+        "com.zz canary.app",
+        "com.café.app",
+        "com.x_y-z.App2",
+        "a" * 255,
+        "a" * 256,
+        "com.x;rm",
+        "com.x\u200b",
+        "-",
+    ],
+)
+def test_any_app_the_sensor_names_can_be_made_private(bundle_id: str) -> None:
+    sensor, _ = make(FakeRuntime(bundle_id=bundle_id))
+    sensor.set_settings(ON)
+    found = read_app(sensor)
+    assert (found is not None) == config.valid_bundle_id(bundle_id.strip())
+    if found is not None:
+        listed = config.bundle_ids([found.bundle_id])
+        assert listed == (frozenset({found.bundle_id}), 0)
+        sensor.set_settings(AwarenessSettings(enabled=True, private_apps=listed[0]))
+        assert read_app(sensor) is PRIVATE_APP
 
 
 @pytest.mark.parametrize("listed", [CANARY_ID, CANARY_ID.upper(), " Com.ZZCanary.App "])

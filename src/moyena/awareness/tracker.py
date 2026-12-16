@@ -17,12 +17,16 @@ Rules:
   of more than ``MAX_SAMPLE_GAP`` since the last sample (seen by ``sample`` or
   ``observe``) is treated like a wake, and the gap never counts.
 * An unlock or a wake is often seen twice: in the samples (``locked`` turning
-  false, or a stall) and as a ``system_event``. Whichever comes first closes
-  the stint; the other, arriving within ``MAX_SAMPLE_GAP``, is the same event
-  and does not close the app read in between. The integration polls the
-  sensor after it handles an UNLOCKED or WOKE event; a WOKE event that the
-  samples could not see (macOS stops the monotonic clock in sleep) still
-  closes whatever was read before it.
+  false for an unlock, a stall for a wake) and as a ``system_event``.
+  Whichever comes first closes the stint; the other, arriving within
+  ``MAX_SAMPLE_GAP``, is the same event and does not close the app read in
+  between. An unlock seen in the samples is never taken for a wake, nor a
+  stall for an unlock. The integration polls the sensor after it handles an
+  UNLOCKED or WOKE event; a WOKE event that the samples could not see (macOS
+  stops the monotonic clock in sleep) still closes whatever was read before
+  it, and a switch read after the last sample before that sleep (a switch
+  notification that came before the first tick after the wake) is not
+  counted.
 * While Moyena itself is in front the sensor reports nothing, so the app
   before it keeps its stint: clicking Moyena neither ends the stint nor adds
   to it beyond ordinary active-time counting.
@@ -111,6 +115,7 @@ class AppTracker:
         self._active_at_confirmed = 0.0
         self._last_known: str | None = None  # key of the last known non-private app
         self._reopened_at: float | None = None  # unlock or wake seen in the samples
+        self._reopened_by: SystemEventKind | None = None  # which of the two it was
         self._switches: deque[float] = deque(maxlen=_SWITCHES_MAX)
         self._recent: list[AppStint] = []  # oldest first
         self._recent_view: tuple[AppStint, ...] | None = ()
@@ -158,7 +163,8 @@ class AppTracker:
         at = obs.at
         if self._last_sample is not None and at - self._last_sample > MAX_SAMPLE_GAP:
             self._close(self._last_sample)  # a stall: like a wake
-            self._last_sample = self._reopened_at = at
+            self._last_sample = at
+            self._reopened(at, SystemEventKind.WOKE)
         if self._since is not None:
             at = max(at, self._since)
         app = self._screen(obs.app)
@@ -206,12 +212,12 @@ class AppTracker:
         stalled = prev is not None and at - prev > MAX_SAMPLE_GAP
         if stalled and prev is not None:
             self._close(prev)  # a stall: like a wake, ending at the last sample
-            self._reopened_at = at
+            self._reopened(at, SystemEventKind.WOKE)
         if locked is True and not self._lock_gate:
             self._lock(at)
         elif locked is False and self._lock_gate:
             self._unlock(at)
-            self._reopened_at = at
+            self._reopened(at, SystemEventKind.UNLOCKED)
         if stalled or prev is None or self._lock_gate:
             return
         current, since = self._current, self._since
@@ -228,13 +234,18 @@ class AppTracker:
             if not self._lock_gate:
                 self._lock(at)
         elif kind is SystemEventKind.UNLOCKED:
-            if self._lock_gate or not self._seen_in_samples(at):
+            if self._lock_gate or not self._seen_in_samples(kind, at):
                 self._unlock(at)
         elif kind is SystemEventKind.WOKE:
-            if self._seen_in_samples(at):
+            if self._seen_in_samples(kind, at):
                 return  # the stall in the samples was this wake: keep what was read since
-            # The stint ends at the last sample before the sleep.
-            self._close(at if self._last_sample is None else self._last_sample)
+            # The stint ends at the last sample before the sleep, and a switch
+            # read since then came after the sleep: no app before it is known.
+            last = self._last_sample
+            if last is not None:
+                while self._switches and self._switches[-1] > last:
+                    self._switches.pop()
+            self._close(at if last is None else last)
             self._last_sample = at
 
     # -- output ----------------------------------------------------------------
@@ -320,19 +331,23 @@ class AppTracker:
 
     def _lock(self, at: float) -> None:
         self._lock_gate = True
-        self._reopened_at = None
+        self._reopened_at = self._reopened_by = None
         self._close(at)
 
     def _unlock(self, at: float) -> None:
         self._lock_gate = False
         self._close(at)  # unknown until the next observation
 
-    def _seen_in_samples(self, at: float) -> bool:
-        """Whether the samples already showed this unlock or wake (and used it up)."""
+    def _reopened(self, at: float, kind: SystemEventKind) -> None:
+        self._reopened_at, self._reopened_by = at, kind
+
+    def _seen_in_samples(self, kind: SystemEventKind, at: float) -> bool:
+        """Whether the samples already showed this unlock or wake (and used it up).
+        Only the same kind matches: an unlock is not a wake."""
         seen = self._reopened_at
-        if seen is None or abs(at - seen) > MAX_SAMPLE_GAP:
+        if seen is None or self._reopened_by is not kind or abs(at - seen) > MAX_SAMPLE_GAP:
             return False
-        self._reopened_at = None
+        self._reopened_at = self._reopened_by = None
         return True
 
     def _drop_app_data(self) -> None:

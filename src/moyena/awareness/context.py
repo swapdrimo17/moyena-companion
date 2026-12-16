@@ -37,8 +37,10 @@ Rules it keeps:
   is scrubbed from every record in the same call, before any later update:
   the current stint, today's totals, the app just left or returned to, and
   the offered episodes that belong to it.
-* With App Awareness off, no app identity is kept, even if one is passed in.
-  ``disable`` and ``clear`` drop everything at once.
+* With App Awareness off, no app identity is kept, even if one is passed in,
+  and no moment is proposed at all: Moyena behaves as she did before desktop
+  awareness for anyone who never turns it on. ``disable`` and ``clear`` drop
+  everything at once.
 * Apps are told apart by bundle id, ignoring case, like the tracker does.
 * App identities are never logged; log lines name reasons only. ``repr``
   hides everything about apps.
@@ -54,11 +56,21 @@ A short pause (``Moment.SHORT_PAUSE``) is a pause of one to three minutes
 while a named app has had at least ``short_pause_after_seconds`` of active
 time since the last moment the rules offered (any ``mark_offered`` starts the
 count again), so a long session in one app has a natural opening now and
-then. A return to an app (``Moment.RETURN_TO_APP``) is proposed at most once
+then. It is not proposed when the app's stretch is already a long one
+(``stretch_seconds``): that pause is left for the pause after a stretch.
+
+A return to an app (``Moment.RETURN_TO_APP``) is proposed at most once
 every ``RETURN_SPACING`` seconds, and only to an app last used for a real
 stretch (``RETURN_STINT_SECONDS``), not one glanced at now and then; frequent
 switching is proposed at most once every ``SWITCHING_SPACING``. Neither
 crowds out the rest.
+
+A pause is one episode from its last input on: one unreadable idle sample in
+the middle of it does not start a new one.
+
+An app is said to be "not seen in front earlier today" only when this memory
+covers the whole day: it was running before the day began and was not
+cleared, disabled or suspended since. Otherwise nothing is said about it.
 """
 
 from __future__ import annotations
@@ -391,6 +403,8 @@ class WorkingMemory:
         self._gap_interrupted = False
         self._day: date | None = None
         self._day_start: float | None = None
+        self._day_covered = False  # this memory saw the whole of today
+        self._unknown_idle = 0  # unreadable idle samples in a row
         self._day_active = 0.0
         self._new_day = False
         self._rolled_at: float | None = None  # when the date last moved forward
@@ -590,6 +604,8 @@ class WorkingMemory:
         if previous is None:
             return
         self._new_day = today > previous
+        # Only a forward rollover seen by this memory means it saw the day begin.
+        self._day_covered = self._new_day
         self._rolled_at = at if self._new_day else None
         self._first_input_at = None
         self._day_active = 0.0
@@ -724,10 +740,15 @@ class WorkingMemory:
 
     def _take_input(self, at: float, idle: float | None, locked: bool | None) -> None:
         if idle is None:
-            # Unknown is not "no input": a gap is only ever measured between two
-            # known readings, so nothing is said about the time it was unknown.
-            self._run_since = self._last_input_at = None
+            # Unknown is not "no input". One unreadable sample is a blip: the
+            # last input stays known (the next reading's idle time covers the
+            # second it was unknown), so a pause stays the same episode. Two
+            # in a row forget it, and nothing is said about the unknown time.
+            self._unknown_idle += 1
+            if self._unknown_idle > 1:
+                self._run_since = self._last_input_at = None
             return
+        self._unknown_idle = 0
         input_at = at - idle
         if self._last_input_at is None:
             self._last_input_at = input_at
@@ -820,8 +841,8 @@ class WorkingMemory:
 
     def _candidates_raw(self, now: float) -> list[_Condition]:
         """Moments whose conditions hold at ``now``, offered or not."""
-        if not self._fresh(now) or self._locked is True:
-            return []
+        if not self._enabled or not self._fresh(now) or self._locked is True:
+            return []  # with App Awareness off, no moment at all
         if self._front is not None and self._front.is_private:
             return []  # nothing while a private app is in front
         found = [
@@ -829,15 +850,12 @@ class WorkingMemory:
             self._back_from_pause(now),
             self._first_activity(now),
             self._long_day(),
+            self._long_stretch(now),
+            self._frequent_switching(now),
+            self._return_to_app(now),
+            self._settled_in(),
+            self._short_pause(),
         ]
-        if self._enabled:
-            found += [
-                self._long_stretch(now),
-                self._frequent_switching(now),
-                self._return_to_app(now),
-                self._settled_in(),
-                self._short_pause(),
-            ]
         return [c for c in found if c is not None]
 
     def _named_stint(self) -> _Stint | None:
@@ -853,8 +871,7 @@ class WorkingMemory:
         gap_start = self._last_input_at
         if stint is None or gap_start is None or not self._in_pause():
             return None
-        bundle = _app_key(stint.app)
-        stretch = self._app_today(bundle) - self._stretch_base.get(bundle, 0.0)
+        stretch = self._stretch(stint)
         if stretch < self.thresholds.stretch_seconds:
             return None
         return _cond(
@@ -866,6 +883,11 @@ class WorkingMemory:
             tags=(("pause", gap_start),),
         )
 
+    def _stretch(self, stint: _Stint) -> float:
+        """Active time in the stint's app since its last pause (today)."""
+        bundle = _app_key(stint.app)
+        return self._app_today(bundle) - self._stretch_base.get(bundle, 0.0)
+
     def _short_pause(self) -> _Condition | None:
         """A pause of a minute or so in a long session in one named app."""
         stint = self._named_stint()
@@ -876,6 +898,8 @@ class WorkingMemory:
             return None
         if self._locked is not False or self._gap_interrupted:
             return None
+        if self._stretch(stint) >= t.stretch_seconds:
+            return None  # a long stretch: this pause is the pause after it
         bundle = _app_key(stint.app)
         since = self._app_today(bundle) - self._offered_base.get(bundle, 0.0)
         if since < t.short_pause_after_seconds:
@@ -976,10 +1000,14 @@ class WorkingMemory:
         earlier = self._apps.get(_app_key(stint.app))
         if earlier is not None and earlier.active >= USED_EARLIER_SECONDS:
             return None
-        if earlier is None:
-            seen = _item("not_seen_today", Knowledge.OBSERVED, "not_seen_today")
-        else:  # in front earlier today, but only briefly
-            seen = _item("brief_earlier", Knowledge.ESTIMATED, "brief_earlier")
+        if earlier is not None:  # in front earlier today, but only briefly
+            extra: tuple[ContextItem, ...] = (
+                _item("brief_earlier", Knowledge.ESTIMATED, "brief_earlier"),
+            )
+        elif self._day_covered:
+            extra = (_item("not_seen_today", Knowledge.OBSERVED, "not_seen_today"),)
+        else:
+            extra = ()  # part of today is unseen: whether it was used is unknown
         return _cond(
             Moment.SETTLED_IN,
             stint.started,
@@ -987,7 +1015,7 @@ class WorkingMemory:
             stint.today_active,
             ("front", "active_app", "what_in_app"),
             tags=(("settle", stint.started),),
-            extra=(seen,),
+            extra=extra,
         )
 
     def _first_activity(self, now: float) -> _Condition | None:
@@ -1045,9 +1073,17 @@ class WorkingMemory:
         return out
 
     def mark_offered(self, candidate: MomentCandidate) -> None:
-        """The rules used ``candidate``: never propose its episode (or what it uses up) again."""
-        own = _own(candidate.moment, candidate.episode)
+        """The rules used ``candidate``: never propose its episode (or what it uses up) again.
+
+        A candidate from before a disable or a clear, or about an app made
+        private since, is ignored: nothing about it may be kept.
+        """
         app = candidate.app
+        if not self._enabled or (self._since is not None and candidate.at < self._since):
+            return
+        if app is not None and not app.is_private and _app_key(app) in self._private:
+            return
+        own = _own(candidate.moment, candidate.episode)
         spends, _ = self._spends.pop(own, (frozenset(), None))
         self._spend(spends | {own}, app)
         if candidate.moment is Moment.FREQUENT_SWITCHING:
