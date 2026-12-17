@@ -12,9 +12,11 @@ is stored under the plain topic of its kind.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from types import MappingProxyType
 
 from moyena.awareness.model import AppCategory, Moment
-from moyena.dialogue.feedback import Reply
+from moyena.dialogue.feedback import OUTCOME_OF, Outcome, Reply
 from moyena.state.schema import DecisionKind, Topic
 
 IDENT_MAX = 40
@@ -64,3 +66,40 @@ PREFERENCE_VALUES: dict[str, frozenset[str]] = {
 # What an answer means for a suggestion, derived when read and never stored,
 # so that a change of mind here needs no change to old rows.
 OUTCOME_MAP_VERSION = 1
+
+# The outcomes an answer can stand for. "Dismissed" and "ignored" are not
+# answers: no row exists for them, so no mapping may ever produce them.
+_ANSWER_OUTCOMES: frozenset[Outcome] = frozenset(
+    {Outcome.ACCEPTED, Outcome.DECLINED, Outcome.SNOOZED}
+)
+
+
+def _answer_outcome(reply: Reply) -> str | None:
+    outcome = OUTCOME_OF.get(reply)
+    if outcome is None or outcome not in _ANSWER_OUTCOMES:
+        return None
+    return outcome.value
+
+
+# Reply -> 'accepted' | 'declined' | 'snoozed', or None for an answer that is
+# not an outcome ("Don't disturb", "Not in this app", "Just saying hi", "What
+# do you know?"). Built from ``feedback.OUTCOME_OF``, so the policy and memory
+# cannot disagree. A change there is a new ``OUTCOME_MAP_VERSION``.
+OUTCOME_OF_REPLY: Mapping[str, str | None] = MappingProxyType(
+    {r.value: _answer_outcome(r) for r in Reply}
+)
+_OUTCOME_MAPS: Mapping[int, Mapping[str, str | None]] = MappingProxyType(
+    {OUTCOME_MAP_VERSION: OUTCOME_OF_REPLY}
+)
+
+
+def outcome_of(reply: str, version: int = OUTCOME_MAP_VERSION) -> str | None:
+    """What a stored answer means for a suggestion, under map ``version``:
+    'accepted', 'declined', 'snoozed', or None (no outcome, or an answer
+    this version does not know). ``ValueError`` for a version that never
+    existed: guessing a meaning would be worse than saying so."""
+    try:
+        outcomes = _OUTCOME_MAPS[version]
+    except KeyError:
+        raise ValueError("unknown outcome map version") from None
+    return outcomes.get(reply)
