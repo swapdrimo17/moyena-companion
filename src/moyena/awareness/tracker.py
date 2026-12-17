@@ -45,6 +45,19 @@ Rules:
   Making an app private later scrubs it from ``recent``, from ``current`` and
   from the memory of which app came before.
 * Disabling App Awareness, or ``clear()``, drops all app data at once.
+* Why reading stops decides what becomes of the stint in progress
+  (Milestone 2). Lock and sleep end it and it goes to the sink. So does
+  ``suspend(at)``, for Moyena quitting, being hidden or being paused: it was
+  observed with consent, and only the app data in RAM is dropped, as before.
+  The user's own withdrawal drops it and tells the sink to forget what is
+  unfinished (``ForgetUnfinished``): ``set_settings`` turning App Awareness
+  off (which is also how "pause for an hour" arrives) and ``clear()``.
+* The sink is told of every app newly on the private list
+  (``ForgetStintsOfApp``, the bundle id in lower case), in the
+  ``set_settings`` call that scrubs it here, and whether or not anything is
+  being read: an app can be marked private while App Awareness is off or
+  Moyena is hidden. The first ``set_settings`` names the whole list, since
+  the tracker cannot know what a sink already holds.
 * ``recent`` holds today's finished stints, newest first (by end), at most
   ``RECENT_MAX``: past that the oldest stint is merged into the next oldest
   stint of the same app (or dropped if there is none). It is emptied when
@@ -69,7 +82,10 @@ from moyena.awareness.model import (
     AwarenessSettings,
     ForegroundObservation,
     ForegroundSource,
+    ForgetStintsOfApp,
+    ForgetUnfinished,
     NullStintSink,
+    StintForget,
     StintSink,
 )
 from moyena.state.activity import SystemEventKind
@@ -101,6 +117,7 @@ class AppTracker:
         self._sink: StintSink = sink if sink is not None else NullStintSink()
         self._settings = AwarenessSettings()
         self._private: frozenset[str] = frozenset()
+        self._suspended = False  # ``suspend``: on, but nothing is read for now
         self._today: date | None = None
         # Activity samples.
         self._last_sample: float | None = None
@@ -124,7 +141,7 @@ class AppTracker:
 
     def __repr__(self) -> str:
         return (
-            f"AppTracker(enabled={self._settings.enabled}, "
+            f"AppTracker(enabled={self.enabled}, "
             f"known={self._current is not None}, recent={len(self._recent)})"
         )
 
@@ -132,33 +149,61 @@ class AppTracker:
 
     @property
     def enabled(self) -> bool:
-        return self._settings.enabled
+        """On and not suspended: readings are taken."""
+        return self._settings.enabled and not self._suspended
 
     def set_settings(self, settings: AwarenessSettings) -> None:
+        """The user's settings. Turning App Awareness off here is the user's
+        withdrawal: all app data is dropped, the stint in progress with it,
+        and the sink is told to forget what is unfinished. Reading that stops
+        for another reason goes through ``suspend``."""
+        was_on = self._settings.enabled
+        known = self._private
         self._settings = settings
         self._private = frozenset(b.strip().casefold() for b in settings.private_apps)
+        # An app made private now is scrubbed from what is already known, and
+        # the sink is told to forget it. This runs with App Awareness off or
+        # suspended too: the sink may hold stints from before.
+        self._scrub_private()
+        for bundle_id in sorted(self._private - known):
+            if bundle_id:
+                self._forget(ForgetStintsOfApp(bundle_id))
         if not settings.enabled:
             self._drop_app_data()
+            if was_on:
+                self._forget(ForgetUnfinished())
+
+    def suspend(self, at: float) -> None:
+        """Reading stops at ``at`` and not because the user withdrew: Moyena
+        quits, is hidden or is paused. The stint in progress is ended and
+        goes to the sink like any other (at the last sample, if that is more
+        than ``MAX_SAMPLE_GAP`` ago). Then all app data in RAM is dropped, as
+        when App Awareness is off, and readings are ignored until ``resume``.
+        The sink is not told to forget anything."""
+        if self._suspended:
             return
-        # An app made private now is scrubbed from what is already known.
-        if any(_key(s.app) in self._private for s in self._recent):
-            self._recent = [s for s in self._recent if _key(s.app) not in self._private]
-            self._recent_view = None
-        current = self._current
-        if current is not None and not current.is_private and _key(current) in self._private:
-            self._current = PRIVATE_APP
-            self._active = self._active_at_confirmed = 0.0
-        if self._last_known is not None and self._last_known in self._private:
-            self._last_known = None  # e.g. after a failed read: no longer a switch source
+        self._suspended = True
+        if not self._settings.enabled:
+            return
+        last = self._last_sample
+        self._close(last if last is not None and at - last > MAX_SAMPLE_GAP else at)
+        self._drop_app_data()
+
+    def resume(self) -> None:
+        """End a ``suspend``. The tracker starts from nothing."""
+        self._suspended = False
 
     def clear(self) -> None:
-        """Forget all app data and the last samples. Settings are kept."""
+        """The user's "Clear what Moyena knows": forget all app data and the
+        last samples, and tell the sink to forget what is unfinished.
+        Settings are kept."""
         self._drop_app_data()
         self._idle = None
         self._locked = None
+        self._forget(ForgetUnfinished())
 
     def observe(self, obs: ForegroundObservation) -> None:
-        if not self._settings.enabled or self._lock_gate:
+        if not self.enabled or self._lock_gate:
             return
         at = obs.at
         if self._last_sample is not None and at - self._last_sample > MAX_SAMPLE_GAP:
@@ -284,6 +329,18 @@ class AppTracker:
             return PRIVATE_APP
         return app
 
+    def _scrub_private(self) -> None:
+        """Take every app on the private list out of what is already known."""
+        if any(_key(s.app) in self._private for s in self._recent):
+            self._recent = [s for s in self._recent if _key(s.app) not in self._private]
+            self._recent_view = None
+        current = self._current
+        if current is not None and not current.is_private and _key(current) in self._private:
+            self._current = PRIVATE_APP
+            self._active = self._active_at_confirmed = 0.0
+        if self._last_known is not None and self._last_known in self._private:
+            self._last_known = None  # e.g. after a failed read: no longer a switch source
+
     def _start(self, app: AppIdentity, at: float) -> None:
         self._current = app
         self._since = self._confirmed = at
@@ -303,6 +360,14 @@ class AppTracker:
             self._sink.record_stint(stint)
         except Exception as exc:
             log.warning("The stint sink failed (%s)", type(exc).__name__)
+
+    def _forget(self, scope: StintForget) -> None:
+        """Tell the sink what to forget. Like ``record_stint``, a sink that
+        raises breaks nothing, and only the kind of error is logged."""
+        try:
+            self._sink.forget(scope)
+        except Exception as exc:
+            log.warning("The stint sink failed to forget (%s)", type(exc).__name__)
 
     def _remember(self, stint: AppStint) -> None:
         self._recent.append(stint)
