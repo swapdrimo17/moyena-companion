@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import logging
 import os
+import subprocess
+import sys
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import replace
@@ -1204,6 +1206,19 @@ def test_nothing_the_window_shows_reaches_a_log(rig: Rig, caplog: pytest.LogCapt
     assert caplog.records == []
     source = Path(memory_window.__file__).read_text(encoding="utf-8")
     assert "import logging" not in source and "print(" not in source
+
+
+def test_the_memory_ui_brings_in_the_contract_only_never_the_service_or_sqlite() -> None:
+    code = (
+        "import sys; "
+        "import moyena.ui.memory_window, moyena.ui.memory_consent, moyena.ui.memory_bridge; "
+        "print(sorted(m for m in sys.modules if m.split('.')[0] in ('sqlite3', '_sqlite3') "
+        "or m.startswith('moyena.memory')))"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == str(
+        ["moyena.memory", "moyena.memory.clock", "moyena.memory.contract"]
+    )
 
 
 def test_the_knows_panel_wording_follows_what_memory_keeps() -> None:
