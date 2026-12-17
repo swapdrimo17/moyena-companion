@@ -147,6 +147,13 @@ class Topic(Enum):
     CHAT_PAUSE = "chat_pause"  # in (or just after) a pause
     CHAT_PRESENT = "chat_present"  # the camera is on and the user is present
     CHAT_PLAIN = "chat_plain"  # nothing notable
+    # Milestone 1.1: what the curiosity moment (``Moment.CURIOSITY``) may
+    # become. Companionship, not a productivity check or a break reminder.
+    CURIOSITY_APP = "curiosity_app"  # asks what is going on in the app in front
+    COMPANION_CHAT = "companion_chat"  # friendly small talk; needs no app
+    COMPANION_PLAY = "companion_play"  # playful: offers a joke or a tiny game
+    COMPANION_CHEER = "companion_cheer"  # a warm remark that asks nothing
+    COMPANION_NUDGE = "companion_nudge"  # the gentle nag (water, eyes, shoulders)
 
 
 MOMENT_TOPICS: frozenset[Topic] = frozenset(
@@ -171,6 +178,16 @@ CHAT_TOPICS: frozenset[Topic] = frozenset(
         Topic.CHAT_PLAIN,
     }
 )
+# Milestone 1.1: the topics of the curiosity moment (the policy picks one).
+COMPANION_TOPICS: frozenset[Topic] = frozenset(
+    {
+        Topic.CURIOSITY_APP,
+        Topic.COMPANION_CHAT,
+        Topic.COMPANION_PLAY,
+        Topic.COMPANION_CHEER,
+        Topic.COMPANION_NUDGE,
+    }
+)
 # The pauses: an unanswered bubble then is weak evidence (nobody may be
 # looking), so timing out never counts toward a topic's hold.
 PAUSE_TOPICS: frozenset[Topic] = frozenset({Topic.MOMENT_PAUSE, Topic.MOMENT_SHORT_PAUSE})
@@ -185,6 +202,7 @@ APP_TOPICS: frozenset[Topic] = frozenset(
         Topic.MOMENT_SETTLED,
         Topic.CHAT_SWITCHED,
         Topic.CHAT_STRETCH,
+        Topic.CURIOSITY_APP,
     }
 )
 

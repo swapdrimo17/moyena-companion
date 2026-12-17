@@ -59,7 +59,7 @@ from moyena.dialogue.catalogue import (
 )
 from moyena.dialogue.feedback import SILENCERS, Reply
 from moyena.dialogue.placement import GAP, Side
-from moyena.state.schema import CHAT_TOPICS, MOMENT_TOPICS, Topic
+from moyena.state.schema import CHAT_TOPICS, COMPANION_TOPICS, MOMENT_TOPICS, Topic
 from moyena.ui import bubble_art, overlay
 from moyena.ui import bubble_motion as bm
 from moyena.ui.bubble_art import page_shape, plate_path, silhouette
@@ -908,7 +908,8 @@ def _all_lines() -> list[tuple[Any, tuple[Reply, ...], BubbleTone]]:
     for topic, lines in CATALOGUE.items():
         greet = topic in (Topic.GREET_RETURN, Topic.GREET_RESUMED)
         showing = Showing.GREETING if greet else Showing.OFFER
-        most = 4 if topic in CHAT_TOPICS | MOMENT_TOPICS | {Topic.FOLLOW_UP} else 3
+        four = CHAT_TOPICS | MOMENT_TOPICS | COMPANION_TOPICS | {Topic.FOLLOW_UP}
+        most = 4 if topic in four else 3
         out += [(x, _shown(x.replies, most), tone_for(showing, topic)) for x in lines]
     out += [(x, (), BubbleTone.ACK) for lines in ACKNOWLEDGEMENTS.values() for x in lines]
     return out

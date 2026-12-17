@@ -1207,6 +1207,50 @@ def test_two_unreadable_idle_samples_forget_the_last_input() -> None:
     assert d.get(Moment.BACK_FROM_PAUSE) is None
 
 
+@pytest.mark.parametrize("samples", [1, 3])
+@pytest.mark.parametrize(
+    "bad", [float("nan"), float("inf"), float("-inf"), -1e6], ids=["nan", "inf", "-inf", "negative"]
+)
+def test_an_idle_time_that_is_no_reading_is_taken_as_unknown(bad: float, samples: int) -> None:
+    # Not a number, endless or below zero: such a value says nothing about the
+    # last input. It is treated exactly like a sample that could not be read,
+    # in ``update`` (observers are told there) and in ``moments``, and it
+    # leaves nothing behind for later readings.
+    def session(unreadable: Callable[[Desk], None]) -> tuple[list[object], list[object]]:
+        d = desk(MomentThresholds(long_day_seconds=20 * MIN))
+        out: list[object] = []
+        idle_shown: list[object] = []
+
+        class Watcher:
+            def on_snapshot(self, snapshot: ContextSnapshot) -> None:
+                out.append(labels(snapshot))
+
+        d.memory.add_observer(Watcher())
+        d.use(26 * MIN)
+        d.idle(3 * MIN + 5)  # a pause after a stretch and a long day are on offer
+        assert {Moment.PAUSE_AFTER_STRETCH, Moment.LONG_DAY} <= d.kinds()
+        unreadable(d)
+        for _ in range(samples):
+            d.tick(typing=False)
+            out += [d.now(), labels(d.snapshot())]
+            idle_shown.append(labels(d.snapshot())["idle"])
+        d.idle_known, d.idle_jitter = True, 0.0
+        for typing in (False, False, True, True, False):
+            d.tick(typing=typing)
+            out += [d.now(), labels(d.snapshot())]
+        return out, idle_shown
+
+    def not_a_reading(d: Desk) -> None:
+        d.idle_jitter = bad
+
+    def unknown(d: Desk) -> None:
+        d.idle_known = False
+
+    got, idle_shown = session(not_a_reading)
+    assert idle_shown == [(Knowledge.UNKNOWN, LABELS["idle_unknown"])] * samples
+    assert got == session(unknown)[0]
+
+
 @pytest.mark.parametrize("forget", ["disable", "private", "clear"])
 def test_a_candidate_marked_after_the_memory_let_go_of_its_app_is_not_kept(forget: str) -> None:
     d = desk(app=CANARY)
@@ -1460,10 +1504,18 @@ def test_a_failing_observer_does_not_stop_the_memory() -> None:
 
 @dataclass
 class CompanionRules:
-    """A stand-in for the engagement rules: Companion limits, break points only."""
+    """A stand-in for the engagement rules: Companion limits, break points only.
+
+    The sessions below are about the moments that follow from something that
+    happened, so the curiosity moment (Milestone 1.1) stays on offer and is
+    not used unless ``curiosity`` is set: it is there on every tick all the
+    same, and must change nothing about the others. With it used, the
+    sessions are in tests/test_curiosity_moment.py.
+    """
 
     min_gap: float = 5 * MIN
     max_per_hour: int = 6
+    curiosity: bool = False
     shown: list[tuple[float, Moment]] = field(default_factory=list)
 
     def consider(self, memory: WorkingMemory, now: float) -> None:
@@ -1472,6 +1524,8 @@ class CompanionRules:
         if sum(1 for t, _ in self.shown if now - t < 3600) >= self.max_per_hour:
             return
         for c in memory.moments(now):
+            if c.moment is Moment.CURIOSITY and not self.curiosity:
+                continue
             if c.at_breakpoint:
                 memory.mark_offered(c)
                 self.shown.append((now, c.moment))
