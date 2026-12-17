@@ -29,13 +29,18 @@ from moyena.awareness.model import (
     PRIVATE_APP,
     AppCategory,
     AppIdentity,
+    AppStint,
     AwarenessSettings,
     ForegroundObservation,
     ForegroundSource,
+    ForgetStintsOfApp,
+    ForgetUnfinished,
     InteractionMode,
     Moment,
     MomentCandidate,
+    StintForget,
 )
+from moyena.awareness.tracker import AppTracker
 from moyena.character.interactions import InteractionKind, InteractionOutcome
 from moyena.core.events import CharacterState
 from moyena.dialogue.catalogue import Line
@@ -491,6 +496,78 @@ def test_quit_stops_reading_and_forgets(app: MoyenaApp, sensor: FakeSensor) -> N
     app.lifecycle.stop()
     assert not sensor.settings.enabled
     no_app_data(app)
+
+
+# -- Milestone 2: what the stint sink is handed and told ----------------------------------
+
+
+class RecordingSink:
+    """Every stint handed over and every scope to forget, in order."""
+
+    def __init__(self) -> None:
+        self.events: list[AppStint | StintForget] = []
+
+    def record_stint(self, stint: AppStint) -> None:
+        self.events.append(stint)
+
+    def forget(self, scope: StintForget) -> None:
+        self.events.append(scope)
+
+
+def with_sink(app: MoyenaApp) -> RecordingSink:
+    """Give the tracker a sink (the app passes none yet) and start reading:
+    the editor is in front and its stint is in progress."""
+    sink = RecordingSink()
+    app.state.tracker = AppTracker(sink=sink)
+    turn_on(app)
+    time.sleep(0.01)  # a stint needs some length to count as one
+    assert sink.events == []
+    return sink
+
+
+@pytest.mark.parametrize("how", ["quit", "hide", "pause"])
+def test_quit_hide_and_pause_hand_the_stint_in_progress_to_the_sink(
+    app: MoyenaApp, sensor: FakeSensor, how: str
+) -> None:
+    sensor.app = identity(OTHER_ID, "Editor")
+    sink = with_sink(app)
+    if how == "quit":
+        app.lifecycle.stop()
+    elif how == "hide":
+        app.lifecycle.set_visible(False)
+    else:
+        app.lifecycle.set_paused(True)
+    (stint,) = sink.events  # handed over, and nothing told to be forgotten
+    assert isinstance(stint, AppStint) and stint.app.bundle_id == OTHER_ID
+    no_app_data(app)  # in RAM everything still goes
+
+
+@pytest.mark.parametrize("how", ["off", "pause_hour", "clear"])
+def test_off_pause_for_an_hour_and_clear_tell_the_sink_to_forget_the_unfinished(
+    app: MoyenaApp, sensor: FakeSensor, how: str
+) -> None:
+    sensor.app = identity(OTHER_ID, "Editor")
+    sink = with_sink(app)
+    if how == "off":
+        app.toggle_awareness()
+    elif how == "pause_hour":
+        app.pause_awareness()
+    else:
+        app.clear_awareness()
+    assert sink.events == [ForgetUnfinished()]  # the stint itself is dropped
+    app.lifecycle.stop()
+    assert sink.events == [ForgetUnfinished()]  # quit has nothing to hand over or forget
+
+
+def test_marking_the_current_app_private_tells_the_sink_to_forget_it(
+    app: MoyenaApp, sensor: FakeSensor
+) -> None:
+    sink = with_sink(app)
+    app._refresh_menu()
+    app.menu.mark_private_action.trigger()
+    assert sink.events == [ForgetStintsOfApp(CANARY_ID)]
+    app.lifecycle.stop()
+    assert sink.events == [ForgetStintsOfApp(CANARY_ID)]  # its last stretch is never handed over
 
 
 def test_quiet_time_survives_a_restart_at_the_users_own_length(

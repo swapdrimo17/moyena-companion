@@ -16,6 +16,7 @@ from moyena.awareness.model import (
     AwarenessSettings,
     ForegroundObservation,
     ForegroundSource,
+    StintForget,
 )
 from moyena.awareness.tracker import (
     ACTIVE_BELOW,
@@ -41,14 +42,21 @@ DAY = date(2026, 12, 15)
 class ListSink:
     def __init__(self) -> None:
         self.stints: list[AppStint] = []
+        self.forgotten: list[StintForget] = []
 
     def record_stint(self, stint: AppStint) -> None:
         self.stints.append(stint)
+
+    def forget(self, scope: StintForget) -> None:
+        self.forgotten.append(scope)
 
 
 class BrokenSink:
     def record_stint(self, stint: AppStint) -> None:
         raise RuntimeError(f"cannot keep {stint.app.bundle_id} {stint.app.display_name}")
+
+    def forget(self, scope: StintForget) -> None:
+        raise RuntimeError(f"cannot forget {scope!r}")
 
 
 def tracker(**settings: object) -> AppTracker:

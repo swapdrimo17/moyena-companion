@@ -25,6 +25,7 @@ from moyena.awareness.model import (
     Knowledge,
     Moment,
     MomentCandidate,
+    StintForget,
 )
 from moyena.awareness.tracker import AppTracker
 from moyena.state.activity import SystemEventKind
@@ -47,18 +48,25 @@ def private(*ids: str) -> AwarenessSettings:
 class ListSink:
     def __init__(self) -> None:
         self.stints: list[AppStint] = []
+        self.forgotten: list[StintForget] = []
 
     def record_stint(self, stint: AppStint) -> None:
         self.stints.append(stint)
 
+    def forget(self, scope: StintForget) -> None:
+        self.forgotten.append(scope)
+
 
 class BrokenSink:
     def __init__(self) -> None:
-        self.calls = 0
+        self.calls = 0  # stints handed over
 
     def record_stint(self, stint: AppStint) -> None:
         self.calls += 1
         raise RuntimeError(f"cannot keep {stint.app.bundle_id} {stint.app.display_name}")
+
+    def forget(self, scope: StintForget) -> None:
+        raise RuntimeError(f"cannot forget {scope!r}")
 
 
 @dataclass

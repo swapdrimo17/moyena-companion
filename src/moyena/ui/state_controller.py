@@ -35,6 +35,16 @@ tracker, the memory and the policy in one call, and any bubble on screen
 that may name an app is withdrawn (``OfferWithdrawn``) in that same call.
 No app name or bundle id is ever logged here.
 
+Milestone 2, the stint sink. Why reading stops decides what becomes of the
+stint in progress, and the controller tells the tracker which it is. Moyena
+quitting, being hidden or being paused is a suspension (``tracker.suspend``):
+the stint was observed with consent, so it is ended and handed to the sink.
+The user's own withdrawal (App Awareness turned off, "Pause App Awareness
+for an Hour", "Clear what Moyena knows") drops it and tells the sink to
+forget what is unfinished. A change to the private list reaches the tracker
+whether or not anything is being read. With no sink given nothing is kept
+anywhere, as in Milestone 1.
+
 Milestone 1.1. What the policy noticed, started and held back is counted by
 the policy itself (``engagement``: kinds, reason kinds and numbers only),
 shown by the diagnostics panel and logged once at quit; the controller only
@@ -55,7 +65,7 @@ from PySide6.QtCore import QObject, QTimer
 
 from moyena.awareness.apps import AppSensor, create_app_sensor
 from moyena.awareness.context import WorkingMemory
-from moyena.awareness.model import AwarenessSettings, ForegroundSource
+from moyena.awareness.model import AwarenessSettings, ForegroundSource, StintSink
 from moyena.awareness.tracker import AppTracker
 from moyena.core.event_bus import EventBus
 from moyena.core.events import PausedChanged, VisibilityChanged
@@ -81,6 +91,11 @@ Clock = Callable[[], float]
 
 APP_POLL_SECONDS = 30.0  # a reconciliation read of the front app while awareness is on
 SWITCH_TIMES_KEPT = 4096  # switch-handler timings kept for the summary at quit
+# Reasons for ``suspend_awareness`` that are the user's own withdrawal: the
+# stint in progress is dropped and the sink is told to forget what is
+# unfinished. Any other reason ("paused", "hidden", "quit") ends the stint and
+# hands it to the sink.
+WITHDRAWAL_REASONS = frozenset({"pause_hour"})
 
 
 class StateController(QObject):
@@ -98,13 +113,16 @@ class StateController(QObject):
         feedback: FeedbackSink | None = None,
         camera_present: Callable[[], bool | None] = lambda: None,
         today: Callable[[], date] = date.today,
+        stint_sink: StintSink | None = None,
     ) -> None:
         """``absence_confirmed``: the presence logic's verdict that nobody is
         in view (``PresenceTracker.absence_confirmed``). ``app_sensor``: the
         front-app sensor (``create_app_sensor()`` by default; constructing it
         reads nothing). ``feedback``: the policy's feedback sink (the opt-in
         ``FeedbackStore``). ``camera_present``: a face in view (True), none
-        (False), or None when the camera is off or unsure."""
+        (False), or None when the camera is off or unsure. ``stint_sink``:
+        where the tracker hands finished stints and what to forget (Milestone
+        2; nothing is kept anywhere without one)."""
         super().__init__()
         self._bus = bus
         self._clock = clock
@@ -115,7 +133,7 @@ class StateController(QObject):
         self._sleep = sleep_detector or SleepDetector()
         # Milestone 1: App Awareness, off until ``set_awareness`` says otherwise.
         self.sensor: AppSensor = app_sensor if app_sensor is not None else create_app_sensor()
-        self.tracker = AppTracker()
+        self.tracker = AppTracker(sink=stint_sink)
         self.memory = WorkingMemory()
         self._awareness = AwarenessSettings()  # the user's settings
         self._applied = AwarenessSettings()  # what the parts run with (off while suspended)
@@ -168,9 +186,11 @@ class StateController(QObject):
         self._unsubscribe = []
         now = self._clock()
         self.engine.forget_camera_data(now)  # nothing biometric outlives the session
+        # Quit is a suspension, not a request to forget: the stint in progress
+        # is ended and handed to the sink here, and stays handed over. So the
+        # tracker is not cleared after it (``clear`` is the user's "forget").
         self._suspended.add("quit")
         self._apply(now)  # no app is read or kept after quit
-        self.tracker.clear()
         self.memory.clear(now)
         self.last = None
         closer = getattr(self.source, "close", None)
@@ -228,8 +248,12 @@ class StateController(QObject):
         return self._apply(self._clock())
 
     def suspend_awareness(self, reason: str, suspended: bool) -> list[int]:
-        """Hold App Awareness off for ``reason`` ("hidden", "pause_hour", ...)
-        without changing the user's setting; resuming starts from nothing."""
+        """Hold App Awareness off for ``reason`` without changing the user's
+        setting; resuming starts from nothing. The reason says what becomes
+        of the stint in progress: "paused", "hidden" and "quit" end it and
+        hand it to the stint sink; "pause_hour" (``WITHDRAWAL_REASONS``) is
+        the user's withdrawal, so it is dropped and the sink is told to
+        forget what is unfinished."""
         if suspended == (reason in self._suspended):
             return []
         if suspended:
@@ -240,7 +264,8 @@ class StateController(QObject):
 
     def clear_awareness(self) -> list[int]:
         """ "Clear what Moyena knows": every app record in the tracker, the
-        memory and the policy goes now; settings stay."""
+        memory and the policy goes now, and the tracker tells the stint sink
+        to forget what is unfinished; settings stay."""
         now = self._clock()
         self.tracker.clear()
         self.memory.clear(now)
@@ -255,7 +280,17 @@ class StateController(QObject):
         # The order matters: nothing may be read for an app made private
         # before the sensor knows, and the policy last, once the memory is right.
         self.sensor.set_settings(new)
-        self.tracker.set_settings(new)
+        # The tracker is told why nothing is read. Off for it means the user
+        # withdrew (the setting, or "pause for an hour"): the stint in
+        # progress is dropped and the sink forgets what is unfinished. Any
+        # other reason only suspends it: the stint is ended and handed over.
+        # The private list reaches it either way.
+        user_paused = bool(self._suspended & WITHDRAWAL_REASONS)
+        self.tracker.set_settings(replace(user, enabled=user.enabled and not user_paused))
+        if self._suspended - WITHDRAWAL_REASONS:
+            self.tracker.suspend(now)
+        else:
+            self.tracker.resume()
         self.memory.set_settings(new, now)
         # The policy drops its own app context, pending requests and any open
         # bubble naming an app that is now private or no longer read (it calls
