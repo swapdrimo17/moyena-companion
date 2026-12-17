@@ -25,6 +25,10 @@ Privacy rules kept here (see ``moyena.awareness.model``):
   is unknown (``app`` is ``None``): any app Moyena can name can be made
   private.
 * A private app becomes ``PRIVATE_APP`` before its name is even asked for.
+  A private browser covers its web apps (``moyena.awareness.webapps``).
+* A web app is reported as its browser: the browser's bundle id (lower case)
+  and a name from a built-in table. Its own name is usually a site's name,
+  which would be browser history, so it is never asked for.
 * Names are sanitised: every identity is built by ``AppIdentity.create``,
   which runs ``sanitize_display_name``. Names and bundle ids are never
   logged, stored or put in an exception: failures log a fixed message.
@@ -49,6 +53,12 @@ from moyena.awareness.model import (
     AwarenessSettings,
     ForegroundObservation,
     ForegroundSource,
+)
+from moyena.awareness.webapps import (
+    browser_name,
+    canonical_bundle_id,
+    covered_by_private,
+    is_web_app,
 )
 from moyena.config import valid_bundle_id
 
@@ -180,8 +190,17 @@ class MacAppSensor:
             return None  # it could not be made private, so it is never named
         if self._is_own(bundle_id) or _is_lock_screen(bundle_id):
             return _SELF
-        if bundle_id.casefold() in self._private:
+        if covered_by_private(bundle_id, self._private):
             return PRIVATE_APP  # its name is never asked for
+        return self._identity(rt, front, bundle_id)
+
+    @staticmethod
+    def _identity(rt: ObjCRuntime, front: int, bundle_id: str) -> AppIdentity:
+        """The identity of a front app that is neither private nor skipped."""
+        if is_web_app(bundle_id):
+            # Known as its browser only: a web app's own name is a site's name.
+            parent = canonical_bundle_id(bundle_id)
+            return AppIdentity.create(parent, browser_name(parent), category_for(parent))
         raw = rt.string(rt.send_object(front, _SEL_NAME))
         return AppIdentity.create(
             bundle_id, raw[:RAW_NAME_MAX] if raw else None, category_for(bundle_id)
