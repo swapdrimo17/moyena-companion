@@ -328,15 +328,64 @@ def test_a_check_in_restarts_the_wait_like_any_bubble_she_starts() -> None:
     assert Desk(pol).run(91.0, 662.0) == [660.0]
 
 
-def test_a_follow_up_the_user_asked_for_restarts_the_wait_too() -> None:
+def _followed_up(pol: BehaviourPolicy, t: float) -> float:
+    """The user clicks at ``t`` and answers "Ask me in a bit"; when that
+    follow-up is due."""
+    return chat(pol, t, Reply.REMIND_IN_A_BIT) + pol.config.remind_later
+
+
+def test_after_a_follow_up_the_user_asked_for_only_the_modes_gap_runs() -> None:
+    """She came back because she was asked to. That is not her own turn
+    used up: her pacing is not started again, and only the mode's gap keeps
+    the next bubble of hers away from it."""
     pol = BehaviourPolicy(config(C))
-    closed = chat(pol, 0.0, Reply.REMIND_IN_A_BIT)
-    due = closed + pol.config.remind_later
+    due = _followed_up(pol, 0.0)
     follow = one(pol, due, [])
     assert follow.topic is Topic.FOLLOW_UP
     assert pol.acknowledge(show(pol, follow, due), OC.COMPLETED, due + 5.0)
-    assert pol.curiosity_wait(due + 6.0) == 594.0
-    assert Desk(pol).run(due + 6.0, due + 602.0) == [due + 600.0]
+    assert pol.curiosity_wait(due + 6.0) == 0.0
+    gap = MODE_LIMITS[C].min_gap_seconds
+    assert Desk(pol).run(due + 6.0, due + gap + 60.0) == [due + gap]
+
+
+def test_a_follow_up_still_a_while_off_does_not_keep_her_quiet() -> None:
+    """She used to say nothing of her own for the whole ten minutes a
+    follow-up waited. Now a moment of hers may be said until two minutes
+    before it is due."""
+    pol = BehaviourPolicy(config(C))
+    settled(pol, 0.0)
+    due = _followed_up(pol, 350.0)  # asked for at 355: due at 955
+    desk = Desk(pol)
+    assert desk.run(400.0, due - 121.0) == [600.0]  # her pacing, as without a follow-up
+
+
+def test_her_own_moments_stop_two_minutes_before_a_follow_up_is_due() -> None:
+    pol = BehaviourPolicy(config(C))
+    settled(pol, 0.0)
+    due = _followed_up(pol, 100.0)  # due at 705: her pacing ends at 600, 105 s before it
+    assert due == 705.0
+    desk = Desk(pol)
+    said = desk.run(110.0, due + 1.0)
+    assert [topic for _at, topic in desk.shown] == [Topic.FOLLOW_UP]
+    assert said == [due]  # nothing of her own at 600: the follow-up was next
+
+
+def test_a_follow_up_waits_out_the_spacing_after_a_moment_of_hers() -> None:
+    """Her own moment at 600, the follow-up due at 825: never two of hers
+    back to back, so it waits ``bubble_gap`` (and the linger) after hers
+    closed, and is not dropped for it."""
+    pol = BehaviourPolicy(config(C))
+    settled(pol, 0.0)
+    due = _followed_up(pol, 220.0)
+    assert due == 825.0
+    desk = Desk(pol)
+    desk.run(230.0, 1200.0)
+    assert [topic for _at, topic in desk.shown][:2] == [APP, Topic.FOLLOW_UP]
+    hers, follow = desk.shown[0][0], desk.shown[1][0]
+    assert hers == 600.0
+    closed = hers + desk.close_after
+    assert follow == closed + WORDS_LINGER + pol.config.bubble_gap
+    assert follow > due
 
 
 def test_a_click_does_not_move_the_curiosity_pacing() -> None:

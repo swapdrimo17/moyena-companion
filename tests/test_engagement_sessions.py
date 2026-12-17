@@ -13,7 +13,7 @@ held her back.
 Sessions a, c and e, which carry the silence bound, run 62 minutes, so that
 the session break offer at 60:00 (a proactive bubble like any other) is on
 the screen to end the last silence; "per hour" counts their first sixty
-minutes (``Run.hour``).
+minutes (``Run.hour``). The extra session "later" does the same.
 """
 
 from __future__ import annotations
@@ -45,7 +45,14 @@ from moyena.state.schema import COMPANION_TOPICS, DecisionKind, Topic
 MIN = 60.0
 SEEDS = (1, 2, 3, 4, 5)
 REQUIRED = ("a", "b", "c", "d", "e", "f", "f2", "g", "h-balanced", "h-quiet", "i")
-EXTRA = (("mixed-replies", 1), ("mixed-replies", 2), ("lock", 1), ("lock", 2))
+EXTRA = (
+    ("mixed-replies", 1),
+    ("mixed-replies", 2),
+    ("lock", 1),
+    ("lock", 2),
+    ("later", 4),
+    ("later", 9),
+)
 EVERY_RUN = [(key, seed) for key in REQUIRED for seed in SEEDS] + list(EXTRA)
 CHECK_IN_OR_BREAK = frozenset({"check_in", "break"})
 
@@ -458,6 +465,42 @@ def test_an_ignored_companion_says_less_and_spaces_herself_out(seed: int) -> Non
 def test_a_user_who_answers_most_of_them_keeps_her_company(seed: int) -> None:
     found = run("mixed-replies", seed)
     assert len(run("g", seed).own) <= len(found.own) <= 6
+
+
+# -- "Ask me in a bit", and the rest of the hour ------------------------------------------
+
+# The seeds in which the conversation opened at 33 minutes offers "Ask me in
+# a bit" (which line a click gets is the seed's choice).
+LATER = (4, 9, 12, 13, 19)
+REMIND = 10 * MIN  # ``PolicyConfig.remind_later``
+
+
+@pytest.mark.parametrize("seed", LATER)
+def test_ask_me_in_a_bit_is_asked_again_ten_minutes_later(seed: int) -> None:
+    found = run("later", seed)
+    asked = found.wishes["ask me in a bit"]
+    again = [b for b in found.shown if b.requested]
+    assert len(again) == 1
+    assert REMIND <= again[0].at - asked <= REMIND + MIN
+    assert again[0] not in found.own  # asked for: not one of her conversations
+
+
+@pytest.mark.parametrize("seed", LATER)
+def test_ask_me_in_a_bit_does_not_quieten_the_rest_of_the_hour(seed: int) -> None:
+    """What the real desktop test of Milestone 1.1 showed: with a follow-up
+    waiting she said nothing of her own for its ten minutes, and after it
+    the pacing started over and ran into the hold before the break offer.
+    That was three conversations in the hour and seventeen minutes without
+    a bubble. Now one of her own comes while the follow-up waits and one
+    after it, and the hour looks like any other."""
+    found = run("later", seed)
+    asked = found.wishes["ask me in a bit"]
+    again = next(b for b in found.shown if b.requested)
+    assert found.own_between(asked, again.at), why_silent(found)
+    assert found.own_between(again.at, HOUR - MIN), why_silent(found)
+    assert 4 <= len(found.hour) <= 6, why_silent(found)
+    assert found.longest_quiet <= 13 * MIN, why_silent(found)
+    assert found.violations == []
 
 
 # -- (h): the other modes -----------------------------------------------------------------

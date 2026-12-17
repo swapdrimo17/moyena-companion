@@ -37,6 +37,11 @@ in a row left unanswered stretch her pacing 2.25 times by design, which by
 itself makes a silence of over 20 minutes.) Session g ignores every bubble;
 the extra session ``mixed-replies`` answers 70%, ignores 20% and closes 10%
 with a click on the words. A conversation the user opened is always answered.
+The extra session ``later`` is session a with a click at 33 minutes that is
+answered "Ask me in a bit" when the conversation offers it: the follow-up
+comes ten minutes later, is not one of her proactive conversations, and
+must not quieten the rest of the hour (``Run.quiet`` counts it as a bubble
+of hers, which is what the user sees).
 
 For each session and seed the report gives her proactive conversations (the
 unsolicited bubbles that were shown) by class and topic, when they were
@@ -370,6 +375,13 @@ def _requests(_rng: random.Random) -> list[Step]:
     ]
 
 
+def _later(_rng: random.Random) -> list[Step]:
+    """One app, and a click on her at 33 minutes (answered "Ask me in a bit"
+    if the conversation offers it): some minutes after a bubble of hers, so
+    that the next one of her own is due before the follow-up is."""
+    return [Step(0.0, "app", app=EDITOR), Step(33 * MIN, "click")]
+
+
 def _lock(_rng: random.Random) -> list[Step]:
     return [Step(0.0, "app", app=EDITOR), Step(20 * MIN, "lock", seconds=8 * MIN)]
 
@@ -430,6 +442,14 @@ SESSIONS: dict[str, Session] = {
             "extra: session a, bubbles answered 70%, ignored 20%, closed 10%",
             _one_app(EDITOR),
             treatment=MIXED,
+            family="a",
+        ),
+        Session(
+            "later",
+            "extra: session a, and \"Ask me in a bit\" on a click at 33 min",
+            _later,
+            minutes=62.0,
+            wishes=(Wish("ask me in a bit", Reply.REMIND_IN_A_BIT, "click", after=30 * MIN),),
             family="a",
         ),
         Session(
@@ -764,6 +784,21 @@ class Run:
         since, until = self.silence
         return until - since
 
+    @property
+    def quiet(self) -> tuple[float, float]:
+        """The longest stretch in which she opened no bubble at all: like
+        ``silence``, but a follow-up the user asked for ends it too. To the
+        user that is a bubble of hers like any other, although it is not one
+        of her proactive conversations and is not counted as one."""
+        opened = [b.at for b in self.shown if b.own or b.requested]
+        marks = [self.hold_ends, *[t for t in opened if t > self.hold_ends], self.seconds]
+        return max(pairwise(marks), key=lambda pair: pair[1] - pair[0])
+
+    @property
+    def longest_quiet(self) -> float:
+        since, until = self.quiet
+        return until - since
+
     def held_between(self, since: float, until: float) -> Counter[str]:
         """How many decisions each reason kind held a bubble back for."""
         found: Counter[str] = Counter()
@@ -807,6 +842,7 @@ class Run:
             "gap_max": round(max(gaps) / 60, 1) if gaps else None,
             "longest_silence_min": round(self.longest_silence / 60, 1),
             "longest_silence_from_to_min": [round(t / 60, 1) for t in self.silence],
+            "longest_quiet_min": round(self.longest_quiet / 60, 1),
             "longest_silence_held": dict(self.held_between(*self.silence).most_common()),
             "ended": dict(sorted(Counter(b.how or "still up" for b in self.own).items())),
             "clicks": self.clicks,

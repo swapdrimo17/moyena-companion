@@ -364,6 +364,9 @@ _MOST_IGNORES = 8
 # An idle time read longer ago than this is unknown for the softer break
 # points: the user may have typed since. Readings are made on every tick.
 _IDLE_FRESH = 2.0
+# Her own moments stop this long before a follow-up the user asked for is
+# due, so that the follow-up is the next thing she says.
+_FOLLOW_UP_AHEAD = 120.0
 _NO_BREAKPOINT = "no moment at a break point"
 _GONE = "moment passed"
 # An opportunity dropped with the app context (hidden, paused, App Awareness
@@ -929,12 +932,14 @@ class BehaviourPolicy:
     def curiosity_wait(self, now: float) -> float | None:
         """Seconds before the curiosity moment is considered (0: it is), or
         None: this mode has none. Counted from the last bubble Moyena started
-        (an unsolicited one, or one the user asked for), from the start, and
-        from the last decision with a meeting, quiet or private app in front
-        (the full wait runs after leaving one); a conversation the user
-        opened does not count. Never shorter than the mode's minimum gap,
-        nor than the pace its hourly cap can keep up (an hour divided by the
-        cap), whatever the replies were."""
+        unasked, from the start, and from the last decision with a meeting,
+        quiet or private app in front (the full wait runs after leaving
+        one). A conversation the user opened does not count, and neither
+        does a follow-up or reminder the user asked for: after one of those
+        only the mode's gap runs (``gate_wait``), not her whole pacing.
+        Never shorter than the mode's minimum gap, nor than the pace its
+        hourly cap can keep up (an hour divided by the cap), whatever the
+        replies were."""
         base = CURIOSITY_AFTER[self.config.mode]
         if base is None:
             return None
@@ -945,7 +950,6 @@ class BehaviourPolicy:
             HOUR / lim.max_per_hour,
         )
         since = [
-            self._requested_shown,
             max(self._shown_times, default=None),
             self._front_silent_at,
         ]
@@ -2637,7 +2641,13 @@ class BehaviourPolicy:
             return self._retry(InteractionKind.CONTEXT, now, blocked, suppressed, s)
         if not idle:
             follow = self._follow_up_step(s, presence, computer, blocked, suppressed)
-            if follow is not None or self._follow_up is not None:
+            waiting = self._follow_up
+            # A follow-up that is due, or nearly, comes before any moment of
+            # her own. One that is still a while off does not keep her quiet
+            # until then (Milestone 1.1): it used to, for its whole ten minutes.
+            if follow is not None or (
+                waiting is not None and now >= waiting.due - _FOLLOW_UP_AHEAD
+            ):
                 return follow
         ready, whys = self._candidates(now, idle=idle)
         self._look_out(s, presence, computer, blocked, idle=idle)
@@ -2856,6 +2866,12 @@ class BehaviourPolicy:
             why = "another request pending"
         if why is None:
             why = self._held_for_others(InteractionKind.CONTEXT, s)
+        if why is None:
+            # Also after a moment of her own, which may now be said while a
+            # follow-up waits: never two of hers back to back.
+            left = self._gap_left(None, now)
+            if left > 0:
+                why = f"spacing after another bubble, {left:.0f} s left"
         if why is not None:
             suppressed.append(f"follow-up: held, {why}")
             return None
