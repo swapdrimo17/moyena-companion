@@ -1,4 +1,4 @@
-"""The sitting recorder: sittings from activity samples."""
+"""The activity recorders: sittings from samples, memory events from stints."""
 
 from __future__ import annotations
 
@@ -15,12 +15,18 @@ import pytest
 
 from moyena.awareness import tracker as tracker_module
 from moyena.awareness.model import (
+    PRIVATE_APP,
+    AppActivity,
     AppCategory,
     AppIdentity,
     AppStint,
     AwarenessSettings,
     ForegroundObservation,
     ForegroundSource,
+    ForgetAllStints,
+    ForgetStintsOfApp,
+    ForgetUnfinished,
+    StintSink,
 )
 from moyena.awareness.tracker import AppTracker
 from moyena.memory import activity as activity_module
@@ -29,6 +35,8 @@ from moyena.memory.activity import (
     MAX_SAMPLE_GAP,
     PENDING_HOURS_MAX,
     SittingRecorder,
+    StintRecorder,
+    front_app_for_answers,
 )
 from moyena.memory.clock import WallAnchor
 from moyena.memory.contract import (
@@ -47,10 +55,13 @@ from moyena.memory.contract import (
     NullMemory,
     OnDone,
     SittingUpdate,
+    StintFinished,
 )
-from moyena.memory.vocab import END_REASONS, START_KINDS
+from moyena.memory.vocab import APP_CATEGORIES, END_REASONS, START_KINDS
 from moyena.state.activity import SystemEventKind
 
+CANARY_ID = "com.zzcanary.secretapp"
+CANARY = AppIdentity(CANARY_ID, "ZZCANARY App", AppCategory.OTHER)
 EDITOR = AppIdentity("com.microsoft.VSCode", "Code", AppCategory.CODE)
 BROWSER = AppIdentity("com.apple.Safari", "Safari", AppCategory.BROWSER)
 
@@ -923,10 +934,425 @@ def test_a_port_that_raises_does_not_stop_the_recorder(caplog: pytest.LogCapture
     ]
 
 
+def test_the_recorders_say_nothing_about_an_app_in_their_repr() -> None:
+    mac = Mac()
+    mac.front(EDITOR)
+    mac.use(120)
+    mac.front(BROWSER)
+    text = repr(mac.rec) + repr(mac.stints)
+    assert "com." not in text.casefold() and "code" not in text.casefold()
+
+
+# -- the stint recorder ------------------------------------------------------------
+
+WOKE = SystemEventKind.WOKE
+
+
+class Mac(Desk):
+    """The tracker and both recorders, fed in the order the tick will use:
+    the tracker first, so that a stint it hands over finds its sitting still
+    open, then the sitting recorder with what the tracker now shows."""
+
+    def __init__(
+        self,
+        *,
+        wall: float = TEN,
+        offset: int = 0,
+        private: frozenset[str] = frozenset(),
+        port: FakePort | None = None,
+        canonical: Callable[[str], str] = str.casefold,
+    ) -> None:
+        super().__init__(wall=wall, offset=offset, port=port)
+        self.apps_on = True
+        self.stints = StintRecorder(
+            self.port,
+            self.anchor,
+            utc_offset_min=lambda: self.offset,
+            apps_on=lambda: self.apps_on,
+            sitting=self.rec.open_sitting,
+            canonical=canonical,
+            forget_sitting=self.rec.forget,
+            sitting_at=self.rec.sitting_key_at,
+        )
+        sink: StintSink = self.stints
+        self.tracker = AppTracker(AwarenessSettings(enabled=True, private_apps=private), sink)
+        self.app: AppIdentity | None = None
+
+    def front(self, app: AppIdentity | None) -> None:
+        """A switch notification: ``app`` comes to the front now."""
+        self.app = app
+        self.tracker.observe(ForegroundObservation(self.mono, app, ForegroundSource.SWITCH))
+
+    def tick(
+        self,
+        idle: float | None = 0.0,
+        *,
+        locked: bool = False,
+        woke: bool = False,
+        private: bool = False,
+        awareness: bool = True,
+        activity: bool = True,
+        step: float = 1.0,
+    ) -> None:
+        tracker = self.tracker
+        was_locked = tracker.activity(self.mono).locked
+        if woke:
+            tracker.system_event(WOKE, self.mono)
+        tracker.sample(self.mono, idle, locked)
+        if (woke or was_locked) and not locked:  # the controller reads the front app again
+            tracker.observe(ForegroundObservation(self.mono, self.app, ForegroundSource.POLL))
+        current = tracker.activity(self.mono).current
+        super().tick(
+            idle,
+            locked=locked,
+            woke=woke,
+            private=private or current is None or current.is_private,
+            awareness=awareness,
+            activity=activity,
+            step=step,
+        )
+
+    @property
+    def finished(self) -> list[StintFinished]:
+        return [e for e in self.port.events if isinstance(e, StintFinished)]
+
+
+def test_a_finished_stint_becomes_an_event_with_a_lower_case_id_and_its_sitting() -> None:
+    mac = Mac()
+    mac.front(EDITOR)
+    mac.use(90)
+    mac.front(BROWSER)
+    (stint,) = mac.finished
+    assert stint.bundle_id == "com.microsoft.vscode"
+    assert stint.app_category == "code" and stint.app_category in APP_CATEGORIES
+    assert (stint.span.from_at, stint.span.to_at, stint.span.day) == (TEN_AT, TEN_AT + 90, DAY)
+    assert stint.active_s == 89  # whole seconds, by the tracker's count
+    assert stint.sitting_key == 1
+    assert "Code" not in repr(stint)  # an id and a category, never a name
+
+
+def test_a_stint_of_any_length_is_handed_over() -> None:
+    mac = Mac()
+    mac.front(EDITOR)
+    mac.use(3)
+    mac.front(BROWSER)
+    mac.use(2)
+    mac.front(EDITOR)
+    assert [(s.bundle_id, s.active_s) for s in mac.finished] == [
+        ("com.microsoft.vscode", 2),
+        ("com.apple.safari", 1),
+    ]
+
+
+def test_a_stint_that_ended_before_a_sleep_is_dated_before_it() -> None:
+    """The tracker hands the stint over only after the wake, eight hours on."""
+    mac = Mac(wall=clock(17, 22, 30, offset=EASTERN), offset=EASTERN)
+    mac.front(EDITOR)
+    mac.use(30 * 60 + 1)  # the last sample is at 23:00:00
+    assert mac.finished == []
+    mac.sleep(8 * 3600 - 1)
+    mac.tick(0.0, woke=True)  # 07:00:00
+    (stint,) = mac.finished
+    assert stint.span.from_at == round(clock(17, 22, 30, offset=EASTERN))
+    assert stint.span.to_at == round(clock(17, 23, offset=EASTERN))
+    assert (stint.span.day, stint.span.utc_offset_min) == (DAY, EASTERN)
+    assert stint.active_s == 30 * 60
+    assert stint.sitting_key == 1  # the evening's sitting, not the morning's
+    assert [e.key for e in mac.sent if e.end_reason == "sleep"] == [1]
+    assert mac.rec.open_sitting() == (2, 0)
+
+
+def test_a_stint_that_ends_at_a_lock_is_dated_at_the_lock() -> None:
+    mac = Mac()
+    mac.front(EDITOR)
+    mac.use(60)
+    mac.tick(0.0, locked=True)
+    (stint,) = mac.finished
+    assert (stint.span.from_at, stint.span.to_at) == (TEN_AT, TEN_AT + 60)
+    assert stint.sitting_key == 1
+
+
+def test_a_stint_that_ends_after_its_sitting_went_idle_keeps_the_sittings_key() -> None:
+    mac = Mac()
+    mac.front(EDITOR)
+    mac.use(120)
+    mac.away(600)  # the sitting ended as idle; the editor is still in front
+    assert mac.rec.open_sitting() is None
+    mac.front(BROWSER)  # something else comes to the front by itself
+    (stint,) = mac.finished
+    assert (stint.sitting_key, stint.active_s) == (1, 178)
+
+
+def test_without_the_sitting_lookup_the_open_sitting_is_used() -> None:
+    port = FakePort()
+    anchor = WallAnchor()
+    anchor.note(1000.0, TEN)
+    open_now: list[tuple[int, int] | None] = [(4, 12)]
+    recorder = StintRecorder(
+        port, anchor, utc_offset_min=lambda: 0, apps_on=lambda: True, sitting=lambda: open_now[0]
+    )
+    recorder.record_stint(AppStint(EDITOR, 1000.0, 1090.0, 80.5))
+    open_now[0] = None
+    recorder.record_stint(AppStint(EDITOR, 1090.0, 1100.0, 10.0))
+    first, second = (e for e in port.events if isinstance(e, StintFinished))
+    assert (first.sitting_key, first.active_s) == (4, 80)
+    assert (second.sitting_key, second.active_s) == (None, 10)
+
+
+def test_with_the_apps_choice_off_no_stint_is_sent() -> None:
+    mac = Mac()
+    mac.apps_on = False
+    mac.front(EDITOR)
+    mac.use(90)
+    mac.front(BROWSER)
+    mac.use(90)
+    mac.front(EDITOR)
+    assert mac.finished == []
+    assert len(mac.sent) == 1  # the sitting is the Activity choice, and goes on
+    assert (mac.stints.refused, mac.stints.undated, mac.stints.faults) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("state", [MemoryState.OFF, MemoryState.PAUSED])
+def test_with_memory_not_on_no_stint_is_sent(state: MemoryState) -> None:
+    mac = Mac(port=FakePort(state))
+    mac.front(EDITOR)
+    mac.use(90)
+    mac.front(BROWSER)
+    assert mac.port.events == []
+
+
+def test_a_private_identity_is_never_recorded() -> None:
+    port = FakePort()
+    anchor = WallAnchor()
+    anchor.note(1000.0, TEN)
+    recorder = StintRecorder(
+        port, anchor, utc_offset_min=lambda: 0, apps_on=lambda: True, sitting=lambda: (1, 0)
+    )
+    recorder.record_stint(AppStint(PRIVATE_APP, 1000.0, 1090.0, 80.0))
+    recorder.record_stint(AppStint(EDITOR, 1000.0, None, 80.0))  # unfinished: not for memory
+    recorder.record_stint(AppStint(AppIdentity("  ", "", AppCategory.OTHER), 1000.0, 1090.0, 80.0))
+    recorder.record_stint(AppStint(EDITOR, 1000.0, 1090.0, float("nan")))
+    assert port.events == []
+    assert (recorder.refused, recorder.faults) == (4, 0)
+
+
+def test_a_stint_the_anchor_cannot_date_is_dropped_and_counted() -> None:
+    port = FakePort()
+    recorder = StintRecorder(
+        port, WallAnchor(), utc_offset_min=lambda: 0, apps_on=lambda: True, sitting=lambda: None
+    )
+    recorder.record_stint(AppStint(EDITOR, 1000.0, 1090.0, 80.0))
+    assert port.events == []
+    assert (recorder.undated, recorder.refused) == (1, 0)
+
+
+def test_a_stint_that_began_before_the_user_agreed_is_not_recorded() -> None:
+    mac = Mac()
+    mac.apps_on = False
+    mac.front(EDITOR)
+    mac.use(600)
+    mac.apps_on = True  # the Apps choice is ticked now
+    mac.stints.start_after(mac.mono)
+    mac.use(60)
+    mac.front(BROWSER)  # the editor's stint began ten minutes before that
+    mac.use(60)
+    mac.front(EDITOR)
+    assert [s.bundle_id for s in mac.finished] == ["com.apple.safari"]
+    assert mac.stints.refused == 1
+
+
+def test_the_stored_form_of_an_id_is_the_callers_to_decide() -> None:
+    def as_browser(bundle_id: str) -> str:
+        return "com.apple.safari" if "webapp" in bundle_id.casefold() else bundle_id.casefold()
+
+    mac = Mac(canonical=as_browser)
+    mac.front(AppIdentity("com.apple.Safari.WebApp.1234", "A site", AppCategory.BROWSER))
+    mac.use(30)
+    mac.front(EDITOR)
+    mac.stints.forget(ForgetStintsOfApp("com.apple.Safari.WebApp.1234"))
+    assert [s.bundle_id for s in mac.finished] == ["com.apple.safari"]
+    assert mac.port.forgets == [ForgetApp("com.apple.safari")]
+
+
+def test_the_stint_in_progress_being_dropped_drops_the_open_sitting_and_nothing_else() -> None:
+    mac = Mac()
+    mac.front(EDITOR)
+    mac.use(90)
+    before = list(mac.port.events)
+    mac.stints.forget(ForgetUnfinished())
+    assert mac.rec.open_sitting() is None
+    assert mac.port.events == before
+    assert mac.port.forgets == []
+
+
+def test_an_app_marked_private_is_forgotten_by_its_stored_id() -> None:
+    mac = Mac()
+    mac.apps_on = False  # also when the Apps choice is off now: it may have been on
+    mac.stints.forget(ForgetStintsOfApp(" Com.Example.Editor "))
+    mac.stints.forget(ForgetStintsOfApp("  "))
+    assert mac.port.forgets == [ForgetApp("com.example.editor")]
+    assert mac.port.events == []
+
+
+def test_forgetting_all_stints_forgets_the_apps_category() -> None:
+    mac = Mac()
+    mac.front(EDITOR)
+    mac.use(10)
+    mac.stints.forget(ForgetAllStints())
+    assert mac.port.forgets == [ForgetCategory(Category.APPS)]
+    assert mac.rec.open_sitting() == (1, 0)  # the sitting is not app memory
+
+
+def test_the_stint_recorder_never_raises_into_the_tracker(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def broken(bundle_id: str) -> str:
+        raise KeyError(bundle_id)
+
+    with caplog.at_level(logging.DEBUG):
+        mac = Mac(port=BrokenPort())
+        mac.front(EDITOR)
+        mac.use(90)
+        mac.front(BROWSER)
+        mac.stints.forget(ForgetStintsOfApp(CANARY_ID))
+        mac.stints.forget(ForgetAllStints())
+        assert mac.stints.faults == 3
+        other = Mac(canonical=broken)
+        other.front(EDITOR)
+        other.use(90)
+        other.front(BROWSER)
+        other.stints.forget(ForgetStintsOfApp(CANARY_ID))
+        assert other.stints.faults == 2
+        assert other.port.events == other.sent
+    text = caplog.text.casefold()
+    assert "the stint recorder failed (runtimeerror)" in text
+    assert "zzcanary" not in text and "vscode" not in text and "safari" not in text
+
+
+# -- private apps -----------------------------------------------------------------
+
+
+def _a_day_with_a_private_app(mac: Mac) -> None:
+    mac.flush_every = 300
+    mac.front(EDITOR)
+    mac.use(400)
+    mac.front(CANARY)
+    mac.use(700)
+    mac.front(BROWSER)
+    mac.use(200)
+    mac.front(CANARY)
+    mac.away(500)
+    mac.tick(0.0, locked=True)
+    mac.use(20)
+    mac.sleep(3600)
+    mac.tick(0.0, woke=True)  # wakes with the private app still in front
+    mac.use(100)
+    mac.front(EDITOR)
+    mac.use(100)
+    mac.rec.suspend("hidden")
+    mac.use(100, awareness=False)
+    mac.front(CANARY)
+    mac.use(50)
+    mac.front(None)  # a read that failed
+    mac.use(50)
+    mac.front(EDITOR)
+    mac.use(50)
+    mac.stints.forget(ForgetUnfinished())
+    mac.use(50)
+    mac.rec.on_forget(ForgetDay(DAY))
+    mac.use(50)
+    mac.rec.suspend("quit")
+
+
+@pytest.mark.parametrize("canonical", [str.casefold, str.upper])
+def test_a_private_app_appears_in_nothing_that_is_sent_or_logged(
+    canonical: Callable[[str], str], caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.DEBUG):
+        mac = Mac(private=frozenset({CANARY_ID}), canonical=canonical)
+        _a_day_with_a_private_app(mac)
+        broken = Mac(private=frozenset({CANARY_ID}), port=BrokenPort())
+        _a_day_with_a_private_app(broken)
+    assert len(mac.finished) >= 3 and len(mac.sent) >= 8
+    for text in (
+        *(repr(event) for event in mac.port.events),
+        repr(mac.rec),
+        repr(mac.stints),
+        repr(broken.rec),
+        repr(broken.stints),
+        caplog.text,
+    ):
+        assert "zzcanary" not in text.casefold()
+    assert {s.bundle_id.casefold() for s in mac.finished} == {
+        "com.microsoft.vscode",
+        "com.apple.safari",
+    }
+
+
+def test_time_with_a_private_app_in_front_is_in_no_figure() -> None:
+    def day(private_minutes: int) -> list[MemoryEvent]:
+        mac = Mac(private=frozenset({CANARY_ID}))
+        mac.front(EDITOR)
+        mac.use(600)
+        mac.front(CANARY)
+        mac.use(private_minutes * 60)
+        mac.front(EDITOR)
+        mac.use(600)
+        mac.rec.suspend("quit")
+        return mac.port.events
+
+    short, long = day(5), day(50)
+    seconds = [
+        sum(e.active_s for e in events if isinstance(e, SittingUpdate) and e.end_reason != "open")
+        for events in (short, long)
+    ]
+    assert seconds[0] == seconds[1] == 599 + 599
+    observed = [
+        sum(h.observed_s for e in events if isinstance(e, SittingUpdate) for h in e.hours)
+        for events in (short, long)
+    ]
+    assert observed[0] == observed[1] == 599 + 599
+
+
+def test_an_app_that_cannot_be_read_is_treated_as_it_might_be_private() -> None:
+    """The harness passes ``private_in_front`` for an unknown front app, as
+    the wiring should: what cannot be seen might be a private app."""
+    mac = Mac()
+    mac.front(EDITOR)
+    mac.use(60)
+    mac.front(None)
+    mac.use(60)
+    assert mac.shape() == [(1, "app_start", "open"), (1, "app_start", "other")]
+
+
+# -- the helper for answers ---------------------------------------------------------
+
+
+def _activity(current: AppIdentity | None) -> AppActivity:
+    return AppActivity(
+        at=1.0,
+        current=current,
+        current_since=None,
+        current_active_seconds=0.0,
+        switches_last_5_min=0,
+        idle_seconds=0.0,
+        locked=False,
+    )
+
+
+def test_the_app_in_front_for_an_answer_is_an_id_and_a_category_or_nothing() -> None:
+    assert front_app_for_answers(_activity(EDITOR)) == ("com.microsoft.vscode", "code")
+    assert front_app_for_answers(_activity(EDITOR), str.upper) == ("COM.MICROSOFT.VSCODE", "code")
+    assert front_app_for_answers(_activity(PRIVATE_APP)) is None
+    assert front_app_for_answers(_activity(None)) is None
+    assert front_app_for_answers(None) is None
+    assert front_app_for_answers(_activity(AppIdentity(" ", "", AppCategory.OTHER))) is None
+
+
 # -- what the module may import ------------------------------------------------------
 
 
-def test_the_recorder_imports_only_the_contract_and_the_awareness_value_types() -> None:
+def test_the_recorders_import_only_the_contract_and_the_awareness_value_types() -> None:
     source = Path(activity_module.__file__).read_text(encoding="utf-8")
     allowed = {
         "moyena.awareness.model",
@@ -941,7 +1367,7 @@ def test_the_recorder_imports_only_the_contract_and_the_awareness_value_types() 
             assert all(alias.name.split(".")[0] in sys.stdlib_module_names for alias in node.names)
 
 
-def test_importing_the_recorder_brings_in_no_sqlite_no_qt_and_no_tracker() -> None:
+def test_importing_the_recorders_brings_in_no_sqlite_no_qt_and_no_tracker() -> None:
     code = (
         "import sys; import moyena.memory.activity; "
         "heavy = ('sqlite3', '_sqlite3', 'PySide6', 'moyena.awareness.tracker', 'moyena.ui'); "

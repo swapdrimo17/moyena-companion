@@ -1,8 +1,8 @@
-"""The sitting recorder: sittings from activity samples.
+"""The activity recorders: sittings from activity samples, events from stints.
 
 Pure logic for the UI thread. Nothing here reads a clock, a sensor or the
 disk: every input arrives as an argument, and the only output is a frozen
-event handed to a ``MemoryPort``.
+event handed to a ``MemoryPort``. Two recorders live here.
 
 ``SittingRecorder`` is called once for each 1-second activity sample and
 keeps one fact: whether the user is sitting at the Mac, and since when. A
@@ -40,6 +40,10 @@ sitting is continuous use between pauses.
   evening and not to the morning it was noticed in.
 * With memory not on, nothing is built, kept or sent.
 
+``StintRecorder`` is the tracker's ``StintSink``. It turns each finished
+stint of a non-private app into a ``StintFinished`` and passes the tracker's
+forget calls on. It never raises into the tracker.
+
 No app identity is logged, counted by name or put in a ``repr`` here.
 """
 
@@ -49,9 +53,18 @@ import logging
 import math
 from collections.abc import Callable
 
-from moyena.memory.clock import Span, WallAnchor, local_hour, memory_day
+from moyena.awareness.model import (
+    AppActivity,
+    AppStint,
+    ForgetAllStints,
+    ForgetStintsOfApp,
+    ForgetUnfinished,
+    StintForget,
+)
+from moyena.memory.clock import Span, WallAnchor, local_hour, memory_day, span
 from moyena.memory.contract import (
     Category,
+    ForgetApp,
     ForgetCategory,
     ForgetDay,
     ForgetEverything,
@@ -61,6 +74,7 @@ from moyena.memory.contract import (
     MemoryPort,
     MemoryState,
     SittingUpdate,
+    StintFinished,
 )
 
 log = logging.getLogger(__name__)
@@ -72,6 +86,7 @@ ACTIVE_BELOW = 60.0  # input more recent than this counts as active
 MAX_SAMPLE_GAP = 10.0  # a longer gap between samples is never counted
 
 PENDING_HOURS_MAX = 26  # hours of activity that may wait for the next update
+BUNDLE_ID_MAX = 255  # the schema's limit for a bundle identifier
 
 WOKE = "woke"  # ``awake_event`` for a sample that follows a sleep
 
@@ -450,3 +465,140 @@ class SittingRecorder:
             # ISO dates sort as text.
             return self._from_day <= scope.day <= memory_day(now_at, self._offset)
         return scope.from_at <= now_at and scope.to_at >= self._from_at
+
+
+class StintRecorder:
+    """The tracker's sink while memory is on: finished stints become
+    ``StintFinished`` events, and the tracker's forget calls are passed on.
+
+    ``apps_on`` is the user's Apps choice. ``sitting`` is
+    ``SittingRecorder.open_sitting``; ``sitting_at``, when given, is
+    ``SittingRecorder.sitting_key_at`` and is asked instead, so that a stint
+    that ends just after its sitting still belongs to it. ``forget_sitting``
+    is ``SittingRecorder.forget``. ``canonical`` gives the form a bundle
+    identifier is stored in (lower case; a web app as its browser).
+
+    Stints of any length are handed over: the store decides what gets a row.
+    A stint that cannot be recorded is dropped and counted, never logged:
+    ``refused`` (private, unfinished, from before ``start_after``, or without
+    a usable identifier), ``undated`` (the anchor has no sample yet) and
+    ``faults`` (something raised).
+    """
+
+    def __init__(
+        self,
+        port: MemoryPort,
+        anchor: WallAnchor,
+        *,
+        utc_offset_min: Callable[[], int],
+        apps_on: Callable[[], bool],
+        sitting: Callable[[], tuple[int, int] | None],
+        canonical: Callable[[str], str] = str.casefold,
+        forget_sitting: Callable[[], None] | None = None,
+        sitting_at: Callable[[float], int | None] | None = None,
+    ) -> None:
+        self._port = port
+        self._anchor = anchor
+        self._utc_offset_min = utc_offset_min
+        self._apps_on = apps_on
+        self._sitting = sitting
+        self._sitting_at = sitting_at
+        self._canonical = canonical
+        self._forget_sitting = forget_sitting
+        self._not_before: float | None = None
+        self.refused = 0
+        self.undated = 0
+        self.faults = 0
+
+    def __repr__(self) -> str:
+        return (
+            f"StintRecorder(refused={self.refused}, undated={self.undated}, faults={self.faults})"
+        )
+
+    def start_after(self, monotonic: float) -> None:
+        """Record no stint that began before ``monotonic``. Call it when
+        memory or the Apps choice is turned on: the stint in progress began
+        before the user agreed, and none of it may be kept."""
+        if self._not_before is None or monotonic > self._not_before:
+            self._not_before = monotonic
+
+    def record_stint(self, stint: AppStint) -> None:
+        try:
+            event = self._event(stint)
+            if event is not None:
+                self._port.submit(event)
+        except Exception as exc:
+            self._fault(exc)
+
+    def forget(self, scope: StintForget) -> None:
+        try:
+            if isinstance(scope, ForgetUnfinished):
+                # The tracker dropped its unfinished stint; the open sitting
+                # goes with it. Nothing already recorded is touched.
+                if self._forget_sitting is not None:
+                    self._forget_sitting()
+            elif isinstance(scope, ForgetStintsOfApp):
+                bundle_id = self._canonical(scope.bundle_id.strip())
+                if bundle_id:
+                    self._port.forget(ForgetApp(bundle_id))
+            elif isinstance(scope, ForgetAllStints):
+                self._port.forget(ForgetCategory(Category.APPS))
+        except Exception as exc:
+            self._fault(exc)
+
+    def _event(self, stint: AppStint) -> StintFinished | None:
+        if self._port.state is not MemoryState.ON or not self._apps_on():
+            return None  # not asked for: nothing is built
+        app, ended, active = stint.app, stint.ended, stint.active_seconds
+        if app.is_private or ended is None or not math.isfinite(active):
+            self.refused += 1
+            return None
+        if self._not_before is not None and stint.started < self._not_before:
+            self.refused += 1
+            return None
+        bundle_id = self._canonical(app.bundle_id.strip())
+        if not 1 <= len(bundle_id) <= BUNDLE_ID_MAX:
+            self.refused += 1
+            return None
+        # Dated by its end: the tracker hands over a stint that ended before
+        # a sleep only after the wake, and no stint runs across a sleep, so
+        # its start is its end less its length.
+        end_wall = self._anchor.wall(ended)
+        if end_wall is None or not math.isfinite(end_wall):
+            self.undated += 1
+            return None
+        length = max(0.0, ended - stint.started)
+        when = span(end_wall - length, end_wall, self._utc_offset_min())
+        if self._sitting_at is not None:
+            key = self._sitting_at(stint.started)
+        else:
+            open_sitting = self._sitting()
+            key = None if open_sitting is None else open_sitting[0]
+        active_s = min(max(0, int(active)), when.to_at - when.from_at)
+        return StintFinished(when, bundle_id, app.category.value, active_s, key)
+
+    def _fault(self, exc: Exception) -> None:
+        self.faults += 1
+        if self.faults == 1:  # the kind of error only: never what it was about
+            log.warning("The stint recorder failed (%s)", type(exc).__name__)
+
+
+def front_app_for_answers(
+    activity: AppActivity | None, canonical: Callable[[str], str] = str.casefold
+) -> tuple[str, str] | None:
+    """The app in front, for an answer the user just clicked: its stored
+    bundle identifier and its category, or None when no app is known, the
+    app is private or it has no usable identifier.
+
+    The answer recorder fills ``AnswerRecorded.bundle_id`` and
+    ``app_category`` from this, and only while the Apps choice is on.
+    """
+    if activity is None:
+        return None
+    app = activity.current
+    if app is None or app.is_private:
+        return None
+    bundle_id = canonical(app.bundle_id.strip())
+    if not 1 <= len(bundle_id) <= BUNDLE_ID_MAX:
+        return None
+    return bundle_id, app.category.value
