@@ -241,6 +241,13 @@ def default_data_dir() -> Path:
     return base
 
 
+def memory_dir(config_path: Path) -> Path:
+    """Where persistent memory keeps its file: ``memory`` beside the config
+    file, so a config moved with ``MOYENA_CONFIG`` (a test profile) gets a
+    memory of its own. Only the path: nothing is created here."""
+    return config_path.parent / "memory"
+
+
 def default_model_path() -> Path:
     return default_data_dir() / "models" / MODEL_FILENAME
 
