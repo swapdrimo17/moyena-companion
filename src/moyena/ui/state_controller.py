@@ -60,6 +60,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, QTimer
 
@@ -84,6 +85,11 @@ from moyena.state.engagement import EngagementStats
 from moyena.state.engine import CAMERA_OFF, EngineOutput, HumanStateEngine
 from moyena.state.events import BehaviourDecided, HumanStateUpdated, OfferWithdrawn
 from moyena.state.policy import MOMENT_TOPIC, BehaviourPolicy, PolicyConfig
+
+if TYPE_CHECKING:
+    from moyena.memory.activity import SittingRecorder
+    from moyena.memory.contract import MemoryPort
+    from moyena.memory.recall import RecallGate
 
 log = logging.getLogger(__name__)
 
@@ -114,6 +120,9 @@ class StateController(QObject):
         camera_present: Callable[[], bool | None] = lambda: None,
         today: Callable[[], date] = date.today,
         stint_sink: StintSink | None = None,
+        memory_port: MemoryPort | None = None,
+        sitting: SittingRecorder | None = None,
+        recall_gate: RecallGate | None = None,
     ) -> None:
         """``absence_confirmed``: the presence logic's verdict that nobody is
         in view (``PresenceTracker.absence_confirmed``). ``app_sensor``: the
@@ -122,8 +131,15 @@ class StateController(QObject):
         ``FeedbackStore``). ``camera_present``: a face in view (True), none
         (False), or None when the camera is off or unsure. ``stint_sink``:
         where the tracker hands finished stints and what to forget (Milestone
-        2; nothing is kept anywhere without one)."""
+        2; nothing is kept anywhere without one). ``memory_port``: persistent
+        memory, told the time once a tick. ``sitting``: the recorder that
+        turns activity samples into sittings. ``recall_gate``: what the
+        policy asks before she says something of her own. All three are None
+        when memory is off, and then nothing here touches memory."""
         super().__init__()
+        self._memory_port = memory_port
+        self._sitting = sitting
+        self._recall_gate = recall_gate
         self._bus = bus
         self._clock = clock
         self._today = today
