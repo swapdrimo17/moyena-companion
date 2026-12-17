@@ -40,6 +40,7 @@ from moyena.character.locomotion import (
 )
 from moyena.character.movement import Point
 from moyena.character.personality import Personality
+from moyena.memory.contract import RETENTION_MAX_DAYS, RETENTION_MIN_DAYS, MemorySettings
 from moyena.state.policy import FREQUENCIES
 
 log = logging.getLogger(__name__)
@@ -143,6 +144,9 @@ class Config:
     # is here App Awareness stays off (``private_apps_damaged``): the entry
     # may be an app the user made private. Never in the repr or a log.
     damaged_private_apps: tuple[Any, ...] = field(default=(), repr=False)
+    # Milestone 2: persistent memory, off by default. Preferences only: the
+    # user's consent is kept in the memory file, so nothing here can give it.
+    memory: MemorySettings = field(default_factory=MemorySettings)
 
     @property
     def private_apps_damaged(self) -> bool:
@@ -177,6 +181,10 @@ class Config:
             changes["enabled"] = False
         return replace(self, awareness=replace(self.awareness, **changes))
 
+    def with_memory(self, **changes: Any) -> Config:
+        """``ValueError`` for a retention outside 30 to 365 days."""
+        return replace(self, memory=replace(self.memory, **changes))
+
 
 _LIMITS: dict[str, tuple[float, float]] = {
     "height": (48, 400),
@@ -198,6 +206,10 @@ _LIMITS: dict[str, tuple[float, float]] = {
     "sleepiness": (0.0, 1.0),
     "restraint": (0.0, 1.0),
     "range": RANGE_LIMITS,
+    "retain_activity_days": (RETENTION_MIN_DAYS, RETENTION_MAX_DAYS),
+    "retain_answers_days": (RETENTION_MIN_DAYS, RETENTION_MAX_DAYS),
+    "retain_summaries_days": (RETENTION_MIN_DAYS, RETENTION_MAX_DAYS),
+    "retain_history_days": (RETENTION_MIN_DAYS, RETENTION_MAX_DAYS),
 }
 
 MODEL_FILENAME = "face_landmarker.task"
@@ -239,17 +251,20 @@ def model_path(settings: PerceptionSettings) -> Path:
     return default_model_path()
 
 
-def _number(table: dict[str, Any], key: str, default: float, kind: type) -> Any:
+def _number(table: dict[str, Any], key: str, default: float, kind: type, name: str = "") -> Any:
+    """``name``: what a warning calls the key, where the key alone would not
+    say which table it is in."""
+    name = name or key
     value = table.get(key, default)
     lo, hi = _LIMITS[key]
     if isinstance(value, bool) or not isinstance(value, int | float):
-        log.warning("Config %s is not a number; using %s", key, default)
+        log.warning("Config %s is not a number; using %s", name, default)
         return default
     if kind is int and not isinstance(value, int):
-        log.warning("Config %s must be an integer; using %s", key, default)
+        log.warning("Config %s must be an integer; using %s", name, default)
         return default
     if not lo <= value <= hi:
-        log.warning("Config %s is outside [%s, %s]; using %s", key, lo, hi, default)
+        log.warning("Config %s is outside [%s, %s]; using %s", name, lo, hi, default)
         return default
     return kind(value)
 
@@ -290,10 +305,10 @@ def _perception(table: dict[str, Any]) -> PerceptionSettings:
     )
 
 
-def _bool(table: dict[str, Any], key: str, default: bool) -> bool:
+def _bool(table: dict[str, Any], key: str, default: bool, name: str = "") -> bool:
     value = table.get(key, default)
     if not isinstance(value, bool):
-        log.warning("Config %s is not true/false; using %s", key, _toml_bool(default))
+        log.warning("Config %s is not true/false; using %s", name or key, _toml_bool(default))
         return default
     return value
 
@@ -503,6 +518,32 @@ def _awareness(table: dict[str, Any]) -> tuple[AwarenessSettings, bool, tuple[An
     return settings, _bool(table, "explained", False), damaged
 
 
+# -- Milestone 2: persistent memory ------------------------------------------------
+
+
+def _memory(table: dict[str, Any]) -> MemorySettings:
+    """The [memory] table. A value of the wrong type, or a retention outside
+    30 to 365 days, reads as that key's default. Memory is on only if
+    ``enabled`` is exactly ``true``, and app history only if ``apps`` is:
+    whatever else is found there, they are off. Being on here is not yet
+    consent, which is kept in the memory file."""
+    d = MemorySettings()
+
+    def days(key: str, default: int) -> int:
+        return int(_number(table, key, default, int, f"memory.{key}"))
+
+    return MemorySettings(
+        enabled=_bool(table, "enabled", False, "memory.enabled"),
+        answers=_bool(table, "answers", d.answers, "memory.answers"),
+        activity=_bool(table, "activity", d.activity, "memory.activity"),
+        apps=_bool(table, "apps", False, "memory.apps"),
+        retain_activity_days=days("retain_activity_days", d.retain_activity_days),
+        retain_answers_days=days("retain_answers_days", d.retain_answers_days),
+        retain_summaries_days=days("retain_summaries_days", d.retain_summaries_days),
+        retain_history_days=days("retain_history_days", d.retain_history_days),
+    )
+
+
 def from_dict(data: dict[str, Any]) -> Config:
     d = Config()
     window = _table(data, "window")
@@ -522,6 +563,7 @@ def from_dict(data: dict[str, Any]) -> Config:
         awareness=awareness,
         awareness_explained=explained,
         damaged_private_apps=damaged,
+        memory=_memory(_table(data, "memory")),
     )
 
 
@@ -534,6 +576,7 @@ def to_toml(config: Config) -> str:
     c = config.companion
     ch = config.character
     a = config.awareness
+    m = config.memory
     lines = [
         "# Moyena settings. Edit while Moyena is not running.",
         "",
@@ -621,6 +664,22 @@ def to_toml(config: Config) -> str:
         f"quiet_apps = {_toml_list(a.quiet_apps)}",
         "# Keep counts of your replies (no app, no time, no words) in feedback.json.",
         f"feedback_store = {_toml_bool(a.feedback_store)}",
+        "",
+        "[memory]",
+        "# Memory across restarts, off unless you turn it on in Moyena. Turning it on",
+        "# here is not enough: your consent is kept in the memory file, not in this",
+        "# file, and Moyena asks before it keeps anything.",
+        f"enabled = {_toml_bool(m.enabled)}",
+        "# What is kept: your stated preferences and answers; when you were active;",
+        "# which apps were in front (never a private one).",
+        f"answers = {_toml_bool(m.answers)}",
+        f"activity = {_toml_bool(m.activity)}",
+        f"apps = {_toml_bool(m.apps)}",
+        "# How many days each kind is kept (30 to 365).",
+        f"retain_activity_days = {m.retain_activity_days}",
+        f"retain_answers_days = {m.retain_answers_days}",
+        f"retain_summaries_days = {m.retain_summaries_days}",
+        f"retain_history_days = {m.retain_history_days}",
         "",
     ]
     return "\n".join(lines)
