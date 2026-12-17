@@ -53,6 +53,7 @@ class Knowledge(Enum):
     ESTIMATED = "estimated"  # computed from observations: active minutes in an app
     INFERRED = "inferred"  # a possibility, never stated as fact: "a pause after a long stretch"
     UNKNOWN = "unknown"  # cannot be told from the permitted signals
+    STATED = "stated"  # M2: the user said so (an explicit preference); never guessed
 
 
 # -- App identity ---------------------------------------------------------------
@@ -398,10 +399,35 @@ class MomentCandidate:
 # -- Interfaces for later milestones --------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class ForgetUnfinished:
+    """Drop what is in progress and not yet handed over: the unfinished
+    stint and whatever goes with it. Nothing already recorded."""
+
+
+@dataclass(frozen=True, slots=True)
+class ForgetStintsOfApp:
+    """One app, everywhere: it was marked private."""
+
+    bundle_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ForgetAllStints:
+    """Everything a sink holds."""
+
+
+StintForget = ForgetUnfinished | ForgetStintsOfApp | ForgetAllStints
+
+
 class StintSink(Protocol):
-    """Milestone 2 (episodic memory, habits): receives finished, non-private stints."""
+    """Milestone 2 (episodic memory, habits): receives finished, non-private
+    stints, and is told what to forget. A sink that raises must never break
+    tracking, and nothing about the app may be logged for it."""
 
     def record_stint(self, stint: AppStint) -> None: ...
+
+    def forget(self, scope: StintForget) -> None: ...
 
 
 class ContextObserver(Protocol):
@@ -414,4 +440,7 @@ class NullStintSink:
     """Milestone 1: app history stays in RAM only."""
 
     def record_stint(self, stint: AppStint) -> None:
+        return None
+
+    def forget(self, scope: StintForget) -> None:
         return None
