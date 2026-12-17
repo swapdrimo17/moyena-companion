@@ -310,11 +310,11 @@ def test_a_preference_governed_topic_is_never_released_without_the_preferences()
 
 def test_the_caller_says_which_topics_a_preference_governs() -> None:
     port = a_port_still_loading()
-    gate = RecallGate(port, launched_at=0.0, governed={"break_session"}, cap_s=5.0)
+    gate = RecallGate(port, launched_at=0.0, governed={"break"}, cap_s=5.0)
     assert gate.hold_proactive(4.9, Topic.COMPANION_CHAT)
     assert not gate.hold_proactive(5.0, Topic.COMPANION_CHAT)
     assert gate.hold_proactive(900.0, Topic.BREAK_SESSION)
-    assert gate.forbids("break_session")
+    assert gate.forbids("break")
     assert not gate.forbids("companion_chat")
 
 
@@ -354,7 +354,8 @@ def test_the_gate_forbids_what_the_user_said_never_to() -> None:
     assert not gate.forbids(Topic.COMPANION_PLAY)  # less is not never
     assert not gate.forbids(Topic.COMPANION_CHAT)
     assert gate.forbids(Topic.BREAK_FATIGUE)  # asked under the name it is stored under
-    assert not gate.forbids(Topic.BREAK_SESSION)
+    assert gate.forbids(Topic.BREAK_SESSION)  # the two break topics share one stored name
+    assert not gate.forbids(Topic.BREAK_REMINDER)
 
     port.stated_preferences[FREQUENCY_OF_NUDGES] = "normal"
     assert not gate.forbids(Topic.COMPANION_NUDGE)

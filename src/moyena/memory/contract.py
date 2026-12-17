@@ -13,7 +13,7 @@ closed vocabularies, numbers and times. The store checks that again.
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Protocol
@@ -214,7 +214,7 @@ class ForgetCategory:
 
 @dataclass(frozen=True, slots=True)
 class ForgetApp:
-    bundle_id: str
+    bundle_id: str = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)

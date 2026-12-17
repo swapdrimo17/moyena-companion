@@ -199,7 +199,7 @@ def answered(
     reply: str,
     *,
     kind: str = "suggest_break",
-    topic: str = "break_session",
+    topic: str = "break",
     **more: object,
 ) -> Row:
     """An ``interaction`` row: every column of the table."""
@@ -931,7 +931,7 @@ def test_only_clicked_answers_from_the_closed_vocabulary_become_facts() -> None:
         answered(5, NOON_UTC - 63, "Take a break, please"),  # the words of a button
         answered(6, NOON_UTC - 64, "skip", kind="made_up"),
         answered(7, NOON_UTC - 65, "skip", topic="break_fatigue"),  # a camera topic is never stored
-        {"topic": "break_session", "outcome": "declined", "count": 12, "imported_at": NOON_UTC},
+        {"topic": "break", "outcome": "declined", "count": 12, "imported_at": NOON_UTC},
         {**good, "interaction_id": None},
         {**good, "interaction_id": True},
         {**good, "day": "yesterday"},
@@ -952,7 +952,7 @@ def test_habit_evidence_is_clicked_answers_and_estimated_activity_only() -> None
             summary("2026-11-01", 7200, 3, 3000),  # before the window
         ],
         "legacy_reply_count": [
-            {"topic": "break_session", "outcome": "declined", "count": 40, "imported_at": NOON_UTC}
+            {"topic": "break", "outcome": "declined", "count": 40, "imported_at": NOON_UTC}
         ],
     }
     got: list[HabitEvidence] = []

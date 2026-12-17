@@ -68,7 +68,7 @@ def test_a_good_file_gives_its_accepted_declined_and_snoozed_counts(path: Path) 
     plan = legacy_rows(path)
     assert plan.importable and plan.status == legacy.OK
     assert plan.rows == (
-        LegacyRow("break_session", "accepted", 1),
+        LegacyRow("break", "accepted", 1),
         LegacyRow("moment_pause", "accepted", 4),
         LegacyRow("moment_pause", "snoozed", 2),
         LegacyRow("moment_switching", "declined", 3),

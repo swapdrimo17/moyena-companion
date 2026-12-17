@@ -409,7 +409,7 @@ class ForgetUnfinished:
 class ForgetStintsOfApp:
     """One app, everywhere: it was marked private."""
 
-    bundle_id: str
+    bundle_id: str = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)

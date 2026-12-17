@@ -6,7 +6,8 @@ change to the database. The gate refuses anything outside them.
 
 Topics that exist only because of the camera are never stored: a timestamped
 row for one would be a stored camera inference. An answer to such a bubble
-is stored under the plain topic of its kind.
+is stored under the plain topic of its kind, and so is an answer to the
+ordinary topic of that kind, so the two cannot be told apart afterwards.
 """
 
 from __future__ import annotations
@@ -30,11 +31,17 @@ def is_ident(value: str) -> bool:
     return _IDENT.match(value) is not None
 
 
-# Camera-derived topic -> the plain topic it is stored under.
+# Topic -> the plain topic it is stored under. A camera-derived topic and
+# the ordinary topic of its kind share one stored name, so that a stored row
+# cannot tell which of the two it was: a name used only for the camera's
+# topic would itself be a stored camera inference.
 _PLAIN_TOPIC: dict[Topic, str] = {
     Topic.GREET_RETURN: "greet",  # only the camera can confirm a return
+    Topic.GREET_RESUMED: "greet",  # unlocked or woke: no camera involved
     Topic.BREAK_FATIGUE: "break",  # camera fatigue evidence
+    Topic.BREAK_SESSION: "break",  # active for the session limit: no camera
     Topic.CHAT_PRESENT: "chat",  # the camera saw the user present
+    Topic.CHAT_PLAIN: "chat",  # nothing notable: no camera
 }
 PLAIN_TOPICS: frozenset[str] = frozenset(_PLAIN_TOPIC.values())
 
