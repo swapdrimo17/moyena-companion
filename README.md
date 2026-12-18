@@ -43,37 +43,6 @@ A central requirement is that sensing, decision-making, and rendering remain sep
 
 The camera is an independent, optional input; its failure does not stop desktop awareness or conversation. `HumanStateEngine` owns the behaviour policy, and `StateController` coordinates the runtime and publishes its decisions.
 
-## Interaction pipeline
-
-An app switch or a continued foreground session updates context. Rather than asking a model to guess what the user is doing, the runtime evaluates the evidence and selects a predefined conversational line only if the interaction is appropriate.
-
-```mermaid
-sequenceDiagram
-    participant OS as macOS
-    participant S as StateController
-    participant M as WorkingMemory
-    participant P as BehaviourPolicy
-    participant UI as Presentation
-
-    OS->>S: Foreground observation + idle sample
-    S->>M: App activity and session time
-    M-->>S: Candidate context moments
-    S->>P: Context and state estimates
-    P-->>S: BehaviourDecision
-    alt Interaction requested
-        S->>UI: BehaviourDecided (EventBus)
-        Note over UI: Revalidate request and choose dialogue
-        UI-->>P: Displayed or rejected
-        opt User replies
-            UI->>P: Reply outcome
-        end
-    else Quiet, cooldown, or insufficient evidence
-        Note over S,UI: No bubble is shown
-    end
-```
-
-For example, a long confirmed foreground stint can produce a check-in asking whether the user is still working. An idle interval alone cannot establish whether someone is thinking, away, or using a phone. The dialogue is deliberately phrased as a question.
-
 ## Design decisions
 
 - **Context without content.** App Awareness distinguishes foreground duration from estimated active usage and tracks switches and session context. It never reads titles, documents, keystrokes or browser history.
