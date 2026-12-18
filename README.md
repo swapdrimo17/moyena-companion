@@ -10,38 +10,13 @@ Written in Python and PySide6, with optional on-device MediaPipe perception. The
 
 ```mermaid
 flowchart TB
-    subgraph Signals["Local observations"]
-        direction LR
-        App["Foreground app<br/>opt-in"]
-        Idle["Idle time / lock / sleep"]
-        Camera["Camera<br/>opt-in"]
-    end
-
-    App --> Tracker["AppTracker"]
-    Idle --> Controller["StateController<br/>1-second activity sample"]
-    Controller --> Tracker
-    Camera --> Perception["PerceptionController<br/>isolated MediaPipe pipeline"]
-    Perception -->|Observation| Controller
-
-    subgraph Core["Context and decision-making"]
-        Memory["WorkingMemory<br/>session context in RAM"]
-        State["HumanStateEngine<br/>activity / presence / fatigue"]
-        Policy["BehaviourPolicy<br/>evidence, eligibility, pacing"]
-        Memory -->|Context moments| Policy
-        State -->|State estimates| Policy
-    end
-
-    Tracker -->|AppActivity| Memory
-    Controller --> State
-    Click["User click"] --> Policy
-    Policy -->|BehaviourDecided via EventBus| Reactions["StateReactions<br/>revalidate request"]
-    Reactions --> Output["CharacterModel + SpeechController<br/>PySide6 overlay"]
-    Output -.->|Reply or delivery outcome| Policy
+    A["Desktop activity<br/>Apps, switches, idle time"] --> C["Context engine<br/>Session memory and state"]
+    B["Optional camera<br/>Presence cues"] --> C
+    C --> D["Decision engine<br/>When and how to respond"]
+    D --> E["Moyena<br/>Character and conversation"]
 ```
 
-A central requirement is that sensing, decision-making, and rendering remain separate. The core operates on typed observations and estimates, not screenshots or application content. The policy can reject an interaction even when a contextual event has occurred.
-
-The camera is an independent, optional input; its failure does not stop desktop awareness or conversation. `HumanStateEngine` owns the behaviour policy, and `StateController` coordinates the runtime and publishes its decisions.
+Moyena observes local signals, builds context for the current session, and decides whether to check in, suggest a break, or stay quiet. Clicking the character also starts an interaction. Both app awareness and camera perception are optional.
 
 ## Design decisions
 
