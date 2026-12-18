@@ -8,12 +8,11 @@ Written in Python and PySide6, with optional on-device MediaPipe perception. The
 
 ## System architecture
 
-```mermaid
-flowchart TB
-    A["Desktop activity<br/>Apps, switches, idle time"] --> C["Context engine<br/>Session memory and state"]
-    B["Optional camera<br/>Presence cues"] --> C
-    C --> D["Decision engine<br/>When and how to respond"]
-    D --> E["Moyena<br/>Character and conversation"]
+```text
+APP ACTIVITY──────┐
+                  ├──► CONTEXT ──► DECISION ──► MOYENA
+OPTIONAL CAMERA───┘                    ▲           │
+                                       └─ reply ───┘
 ```
 
 Moyena observes local signals, builds context for the current session, and decides whether to check in, suggest a break, or stay quiet. Clicking the character also starts an interaction. Both app awareness and camera perception are optional.
@@ -56,15 +55,15 @@ The current runtime maintains temporary working memory. The next stage adds pers
 
 **Proposed architecture — not part of the default runtime yet**
 
-```mermaid
-flowchart LR
-    Events["Opt-in<br/>observations"] -.-> DB[("SQLite<br/>local memory")]
-    DB -.-> Retriever["Structured<br/>retrieval"]
-    Retriever -.-> LLM["Qwen<br/>grounded candidate"]
-    LLM -.-> Gate{"Grounding<br/>and policy"}
-    Gate -->|Valid| Dialogue["Dialogue"]
-    Gate -->|Fallback| Template["Reviewed<br/>template"]
-    Template --> Dialogue
+```text
+OPT-IN DATA ──► SQLITE ──► RETRIEVAL ──► QWEN
+                                        │
+                                        ▼
+                                  GROUNDING CHECK
+                                    │         │
+                                  valid    fallback
+                                    ▼         ▼
+                                  REPLY    TEMPLATE
 ```
 
 | Component | Status |
