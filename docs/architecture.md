@@ -1,5 +1,7 @@
 # Moyena architecture
 
+The desktop companion is made up of a Qt interface, a Qt-independent state and dialogue layer, opt-in desktop awareness, and an optional camera pipeline. This document covers those boundaries and describes the camera subsystem in more detail. For permission and storage behavior, see [privacy and local data](privacy.md).
+
 <p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="media/architecture-dark.svg">
@@ -15,14 +17,21 @@
 | `config.py` | no | TOML load, validation and atomic save |
 | `perception/` | no | camera capture, MediaPipe face landmarks (in a network-isolated worker process), frame quality, reliability and temporal features (eyes, blinks, mouth, head pose) on two worker threads |
 | `interpretation/` | no | presence: here, away, just came back |
-| `state/` | no | aggregate computer activity (system idle time, lock, sleep), fatigue evidence against a personal baseline, the break-offer policy |
+| `state/` | no | computer activity (system idle time, lock, sleep), fatigue evidence, and policies governing breaks and proactive interactions |
+| `awareness/` | no | opt-in foreground application observation, app stints, estimated active time, and transient session context |
+| `dialogue/` | no | contextual dialogue catalogue, selection, interaction feedback and pacing |
 | `character/` | no | behaviour state machine, personality and utility-based choice, ambient life, optional movement, reactions to state and presence |
 | `appearance/` | no | Qt-free skin and expression schema: twelve expressions, four skins, a separate blink layer |
 | `ui/` | yes | the overlay window, renderer and skin painter, menu bar and context menu, diagnostics, and the controllers that bring perception and state results onto the UI thread |
 | `app.py` | yes | wires everything and owns the event loop |
 
-Everything outside `ui/` and `app.py` imports no Qt, so it is unit-tested
-without a display and can be reused by background components.
+The core, awareness, state, dialogue, perception and character logic are kept separate from Qt so they can be tested without a display. The UI layer coordinates rendering and delivers observations to the core.
+
+## Desktop awareness and engagement
+
+App Awareness is independent of camera perception. With permission, the tracker observes the foreground application and measures time in front separately from estimated active use. Session observations are kept in working memory; private apps are excluded from tracking. The context and policy layers use this information to decide whether to offer a break, ask a question or wait. Explicit user requests and interaction modes control pacing. The current conversation path selects predefined lines rather than relying on a language model. See [`awareness/`](../src/moyena/awareness/) and [`dialogue/`](../src/moyena/dialogue/).
+
+Persistent memory and structured retrieval are not part of this implementation yet. The [local LLM spike](../spike/llm/) remains a separate experimental environment.
 
 ## Event flow
 
@@ -64,7 +73,7 @@ for it.
 | Paused | off (one static repaint) | off |
 | Hidden | off | off |
 
-There are no other periodic timers. SIGINT/SIGTERM reach the Qt loop through
+These are the character rendering timers; state collection and engagement have their own scheduling. SIGINT/SIGTERM reach the Qt loop through
 `signal.set_wakeup_fd` and a `QSocketNotifier`, so no polling timer is needed
 to let Python see signals.
 
@@ -95,8 +104,8 @@ to let Python see signals.
    newest first: save config, close overlay, remove tray icon, restore signal
    handlers. A failing hook is logged and the rest still run.
 
-With the camera off, Moyena starts no threads or child processes. With the
-camera on, it runs exactly two worker threads (see Perception below). The
+With the camera off, the perception engine starts no threads or child processes. With the
+camera on, the perception engine runs two worker threads (see Perception below). The
 "stop perception" hook is registered last, so it runs first and the camera is
 released before anything else shuts down.
 
