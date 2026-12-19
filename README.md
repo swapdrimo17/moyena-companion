@@ -1,31 +1,32 @@
 # Moyena
 
-Moyena is a context-aware desktop companion for macOS. It observes local activity, builds a short-lived understanding of a work session, and decides when to start a conversation, offer a break, or stay quiet.
+**A local-first, context-aware desktop companion for macOS.**
+
+[![Python 3.11](https://img.shields.io/badge/python-3.11-3776AB)](pyproject.toml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-555)](LICENSE)
+[![macOS 15+](https://img.shields.io/badge/macOS-15%2B-333333)](#run-locally)
+[![Package version: 0.1.0](https://img.shields.io/badge/version-0.1.0-276749)](pyproject.toml)
+
+[Quick start](#run-locally) · [Architecture](#system-architecture) · [Memory & RAG](#memory-and-local-intelligence) · [Privacy](docs/privacy.md)
+
+I'm building Moyena around a simple question: can a desktop companion know when to speak without knowing what's on the user's screen?
+
+Moyena observes local activity, builds a temporary picture of the current session and starts short conversations or offers breaks at appropriate moments. It lives in a small animated desktop window and also responds when clicked.
 
 <img src="docs/media/moyena-demo.gif" alt="Moyena's animated desktop character and interactive speech bubble" width="640">
 
-Written in Python and PySide6, with optional on-device MediaPipe perception. The default runtime needs neither a language model nor a cloud API.
+The runtime is built in Python and PySide6. MediaPipe provides optional camera perception. No language model, paid API or cloud service is required for the default runtime.
 
 ## System architecture
 
 ```text
-APP ACTIVITY──────┐
+APP ACTIVITY ─────┐
                   ├──► CONTEXT ──► DECISION ──► MOYENA
-OPTIONAL CAMERA───┘                    ▲           │
+OPTIONAL CAMERA ──┘                    ▲           │
                                        └─ reply ───┘
 ```
 
-Moyena observes local signals, builds context for the current session, and decides whether to check in, suggest a break, or stay quiet. Clicking the character also starts an interaction. Both app awareness and camera perception are optional.
-
-## Design decisions
-
-- **Context without content.** App Awareness distinguishes foreground duration from estimated active usage and tracks switches and session context. It never reads titles, documents, keystrokes or browser history.
-- **Bounded concurrency.** The optional perception pipeline uses separate capture and inference threads. A single-slot latest-frame buffer replaces stale frames rather than allowing a queue to grow.
-- **Process isolation.** MediaPipe runs in a network-restricted helper process, communicating over binary pipes. Isolation is verified before the camera opens; camera perception fails closed if that boundary cannot be established.
-- **Interaction control.** Quiet, Balanced, and Companion modes regulate unsolicited messages. Requests are revalidated before presentation, and delivery outcomes and explicit replies return to the policy.
-- **Testable core.** Awareness, state and dialogue logic are independent of Qt. Simulated timelines exercise the real interaction policy without a camera, network, or desktop window.
-
-The camera remains optional. Its detailed worker, landmark and temporal-processing pipeline is documented in [docs/architecture.md](docs/architecture.md).
+The context engine holds observations and estimates in memory. A deterministic policy decides whether an interaction is appropriate; the dialogue catalogue supplies its words. Replies feed back into the policy. App awareness and camera perception are independent, opt-in inputs.
 
 ## Run locally
 
@@ -49,6 +50,16 @@ uv run moyena --self-check
 
 Linux and Windows can be used for development, with platform limitations. Camera perception is unavailable on Windows; the desktop overlay and helper isolation target macOS.
 
+## Design decisions
+
+- **Context without content.** App Awareness distinguishes foreground duration from estimated active usage and tracks switches and session context. It never reads titles, documents, keystrokes or browser history.
+- **Bounded concurrency.** The optional perception pipeline uses separate capture and inference threads. A single-slot latest-frame buffer replaces stale frames rather than allowing a queue to grow.
+- **Process isolation.** MediaPipe runs in a network-restricted helper process, communicating over binary pipes. Isolation is verified before the camera opens; camera perception fails closed if that boundary cannot be established.
+- **Interaction control.** Quiet, Balanced, and Companion modes regulate unsolicited messages. Requests are revalidated before presentation, and delivery outcomes and explicit replies return to the policy.
+- **Testable core.** Awareness, state and dialogue logic are independent of Qt. Simulated timelines exercise the real interaction policy without a camera, network, or desktop window.
+
+The camera remains optional. Its detailed worker, landmark and temporal-processing pipeline is documented in [docs/architecture.md](docs/architecture.md).
+
 ## Memory and local intelligence
 
 The current runtime maintains temporary working memory. The next stage adds persistent context so Moyena can remember preferences and patterns across sessions.
@@ -56,14 +67,14 @@ The current runtime maintains temporary working memory. The next stage adds pers
 **Proposed architecture — not part of the default runtime yet**
 
 ```text
-OPT-IN DATA ──► SQLITE ──► RETRIEVAL ──► QWEN
-                                        │
-                                        ▼
-                                  GROUNDING CHECK
-                                    │         │
-                                  valid    fallback
-                                    ▼         ▼
-                                  REPLY    TEMPLATE
+OPT-IN DATA ──► SQLITE ──► RAG ──► QWEN
+                                  │
+                                  ▼
+                            GROUNDING CHECK
+                              │         │
+                            valid    fallback
+                              ▼         ▼
+                            REPLY    TEMPLATE
 ```
 
 | Component | Status |
