@@ -3,6 +3,10 @@
 Milestone 1 adds the App Awareness submenu and the Interaction Mode submenu.
 App names reach a menu item only through ``menu_text``, which escapes the
 ``&`` Qt would take for a keyboard mnemonic; nothing here logs a name.
+
+Milestone 2 adds the Memory submenu: what memory is doing now (a label), a
+switch, and "Memory…" for the window where everything stored can be looked
+at, exported and deleted. The submenu shows no stored value.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ from moyena.appearance.skins import SKINS
 from moyena.awareness.model import MODE_LIMITS, InteractionMode
 from moyena.character.behaviours import EXPLORE_FREQUENCIES, HOP_FREQUENCIES
 from moyena.core.events import CharacterState
+from moyena.memory.contract import MemoryState
 from moyena.ui.renderer import CharacterRenderer
 
 log = logging.getLogger(__name__)
@@ -55,6 +60,26 @@ AWARENESS_EXPLANATION = (
 )
 """Shown once, the first time App Awareness is turned on (plain text)."""
 
+# The sentence of the explanation's last paragraph that memory does not
+# change: it stays when the rest of that paragraph is reworded.
+_MEETING_APPS_NOTE = (
+    "Meeting apps only make her quiet; she cannot tell whether you are sharing your screen."
+)
+
+
+def awareness_explanation(memory_on: bool) -> str:
+    """The explanation shown the first time App Awareness is turned on. With
+    memory on, "forgotten when you quit" is no longer the whole truth: the
+    last paragraph then says what memory keeps (the words are the Memory
+    window's, read only when they are needed)."""
+    if not memory_on:
+        return AWARENESS_EXPLANATION
+    from moyena.ui.memory_window import AWARENESS_EXPLANATION_MEMORY  # noqa: PLC0415
+
+    kept = AWARENESS_EXPLANATION.split("\n\n")[:-1]
+    return "\n\n".join([*kept, f"{AWARENESS_EXPLANATION_MEMORY} {_MEETING_APPS_NOTE}"])
+
+
 PRIVATE_LIST_DAMAGED = (
     "App Awareness stays off: the private apps list in Moyena's config.toml has "
     "an entry she cannot read, so she could not keep that app private.\n\n"
@@ -74,6 +99,14 @@ def list_full_message(kind: str, limit: int) -> str:
         f"Remove one from {title} first; nothing was added."
     )
 
+
+# Milestone 2: the Memory submenu's label, by what memory is doing.
+MEMORY_STATUS: dict[MemoryState, str] = {
+    MemoryState.OFF: "Memory: off",
+    MemoryState.ON: "Memory: on",
+    MemoryState.PAUSED: "Memory: off (what was stored is kept)",
+}
+MEMORY_NOT_RECORDING_STATUS = "Memory: on, but not recording now (see Memory…)"
 
 MAX_MENU_NAME = 40
 
@@ -141,6 +174,23 @@ class AwarenessMenuState:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class MemoryActions:
+    """What the Memory items call."""
+
+    on_toggle: Callable[[], None]  # turn memory on (asks first) or off (asks keep or delete)
+    on_show: Callable[[], None]  # open the Memory window
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryMenuState:
+    """What the Memory items show: whether the user has memory on, and one
+    line of fixed words about what it is doing."""
+
+    enabled: bool
+    status: str
+
+
 class ControlMenu(QObject):
     """One menu used by both the overlay's right-click and the tray icon."""
 
@@ -166,6 +216,7 @@ class ControlMenu(QObject):
         on_check_ins: Callable[[str], None] | None = None,
         on_end_do_not_disturb: Callable[[], None] | None = None,
         awareness: AwarenessActions | None = None,
+        memory: MemoryActions | None = None,
     ) -> None:
         super().__init__()
         self.menu = QMenu()
@@ -198,6 +249,7 @@ class ControlMenu(QObject):
             self.calm_action.setToolTip("Only breathing and blinking; no other idle animation")
         self._add_check_in_items(on_check_ins, on_end_do_not_disturb)
         self._add_awareness_items(awareness)
+        self._add_memory_items(memory)
         self._add_animation_items(on_hop_frequency, on_toggle_arrival, on_toggle_window_mode)
         self.skin_actions = {} if on_skin is None else self._add_skin_items(on_skin)
         self._add_movement_items(on_movement_mode, on_movement_frequency, on_return_home)
@@ -396,6 +448,39 @@ class ControlMenu(QObject):
             menu.addAction(action)
             out[bundle_id] = action
         return out
+
+    # -- Milestone 2: Memory -------------------------------------------------------
+
+    def _add_memory_items(self, actions: MemoryActions | None) -> None:
+        """A Memory submenu: what it is doing now (a label), the switch, and
+        the window."""
+        self.memory_menu: QMenu | None = None
+        self.memory_status_action: QAction | None = None
+        self.memory_action: QAction | None = None
+        self.memory_window_action: QAction | None = None
+        if actions is None:
+            return
+        menu = self.menu.addMenu("Memory")
+        menu.setToolTipsVisible(True)
+        self.memory_menu = menu
+        self.memory_status_action = QAction(MEMORY_STATUS[MemoryState.OFF], menu)
+        self.memory_status_action.setEnabled(False)  # a label, not a command
+        menu.addAction(self.memory_status_action)
+        self.memory_action = self._checkable_in(menu, "Memory", actions.on_toggle)
+        self.memory_action.setToolTip(
+            "Keeps what you choose in one file on this Mac, so Moyena still knows it "
+            "after a restart. Asks first; nothing is recorded until you agree"
+        )
+        self.memory_window_action = QAction("Memory…", menu)
+        self.memory_window_action.setToolTip("Look at, export or delete what is stored")
+        self.memory_window_action.triggered.connect(actions.on_show)
+        menu.addAction(self.memory_window_action)
+
+    def refresh_memory(self, view: MemoryMenuState) -> None:
+        if self.memory_action is None or self.memory_status_action is None:
+            return
+        self.memory_status_action.setText(view.status)
+        self.memory_action.setChecked(view.enabled)
 
     def _checkable_in(self, menu: QMenu, text: str, on_toggle: Callable[[], None]) -> QAction:
         action = QAction(text, menu)

@@ -13,6 +13,13 @@ read as markup, and each line is cut to one bounded line. A private app is
 never shown: the working memory never names one. The panel refreshes about
 once a second while it is open and stops when it is closed. Nothing here is
 logged.
+
+Milestone 2. With memory on, what is shown here is no longer everything
+Moyena keeps, so the footnote says what memory keeps and where to look, and
+"Clear what Moyena knows" also deletes today's stored activity: otherwise the
+next launch would recall what was just cleared. The panel says that delete
+happened only once memory confirms it is on disk. The words for this are the
+Memory window's and are read only while memory is on.
 """
 
 from __future__ import annotations
@@ -27,6 +34,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWi
 from moyena.awareness.model import ContextSnapshot, Knowledge
 from moyena.dialogue.feedback import Outcome
 from moyena.dialogue.feedback_store import FeedbackRow
+from moyena.memory.contract import MemorySettings
 from moyena.state.schema import Topic
 
 REFRESH_MS = 1000
@@ -50,6 +58,7 @@ COUNTS_STOPPED = (
 )
 COUNTS_NONE = "None yet."
 DELETE_FAILED = "Could not delete the reply counts. Try again, or delete feedback.json by hand."
+CLEAR = "Clear what Moyena knows"
 CLEARED = "Cleared."
 DELETED = "Reply counts deleted."
 
@@ -104,7 +113,11 @@ class KnowsPanel(QWidget):
     now. ``reply_counts``: the store's rows, or None when the store is off.
     ``on_clear``: clear what Moyena knows. ``on_delete_counts``: delete the
     counts; False if the file could not be deleted. ``counts_saved``: with
-    the store off, whether counts saved before are still on disk."""
+    the store off, whether counts saved before are still on disk.
+    ``memory_settings``: the ``[memory]`` settings memory runs with now
+    (``enabled`` False while memory is off); None when there is no memory.
+    ``forget_today``: delete today's stored activity and report, later, whether
+    that is on disk."""
 
     def __init__(
         self,
@@ -114,10 +127,16 @@ class KnowsPanel(QWidget):
         on_clear: Callable[[], None],
         on_delete_counts: Callable[[], bool],
         counts_saved: Callable[[], bool] = lambda: False,
+        memory_settings: Callable[[], MemorySettings] | None = None,
+        forget_today: Callable[[Callable[[bool], None]], None] | None = None,
         interval_ms: int = REFRESH_MS,
     ) -> None:
         super().__init__(None)
         self._counts_saved = counts_saved
+        self._memory_settings = memory_settings
+        self._forget_today = forget_today
+        self._deletes_waiting = 0  # deletes of today asked for and not yet answered
+        self._delete_failed = False
         self._snapshot = snapshot
         self._reply_counts = reply_counts
         self._on_clear = on_clear
@@ -143,7 +162,7 @@ class KnowsPanel(QWidget):
         self.status = _plain_label("")
         layout.addWidget(self.status)
         buttons = QHBoxLayout()
-        self.clear_button = QPushButton("Clear what Moyena knows")
+        self.clear_button = QPushButton(CLEAR)
         self.clear_button.clicked.connect(self.clear)
         self.delete_button = QPushButton("Delete reply counts")
         self.delete_button.clicked.connect(self.delete_counts)
@@ -167,6 +186,30 @@ class KnowsPanel(QWidget):
         for knowledge, lines in grouped.items():
             self.labels[knowledge.value].setText("\n".join(lines) or NOTHING)
         self.labels["counts"].setText(self._counts_text())
+        self._show_memory_words()
+
+    def _memory(self) -> MemorySettings | None:
+        """The memory settings while memory is on and can be told to forget;
+        None otherwise, and then the panel is exactly the Milestone 1 panel."""
+        if self._memory_settings is None or self._forget_today is None:
+            return None
+        settings = self._memory_settings()
+        return settings if settings.enabled else None
+
+    def _show_memory_words(self) -> None:
+        """The footnote and the clear button say what is true now."""
+        settings = self._memory()
+        if settings is None:
+            footnote, button = FOOTNOTE, CLEAR
+        else:
+            from moyena.ui import memory_window as words  # noqa: PLC0415 (only with memory on)
+
+            footnote = words.knows_footnote(settings) or FOOTNOTE
+            button = words.KNOWS_CLEAR_WITH_MEMORY
+        if self.footnote.text() != footnote:
+            self.footnote.setText(footnote)
+        if self.clear_button.text() != button:
+            self.clear_button.setText(button)
 
     def _counts_text(self) -> str:
         rows = self._reply_counts()
@@ -190,9 +233,36 @@ class KnowsPanel(QWidget):
     # -- buttons -----------------------------------------------------------------
 
     def clear(self) -> None:
+        """Clear what is held while Moyena runs. With memory on, today's
+        stored activity is deleted too, and only memory's own confirmation
+        makes the panel say so."""
         self._on_clear()
-        self.status.setText(CLEARED)
+        forget_today = self._forget_today
+        if self._memory() is None or forget_today is None:
+            self.status.setText(CLEARED)
+            self.refresh()
+            return
+        from moyena.ui.memory_window import KNOWS_CLEARING  # noqa: PLC0415
+
+        if not self._deletes_waiting:
+            self._delete_failed = False
+        self._deletes_waiting += 1
+        self.status.setText(KNOWS_CLEARING)
         self.refresh()
+        forget_today(self._today_forgotten)
+
+    def _today_forgotten(self, ok: bool) -> None:
+        from moyena.ui.memory_window import (  # noqa: PLC0415
+            KNOWS_CLEAR_NOT_CONFIRMED,
+            KNOWS_CLEARED_WITH_MEMORY,
+        )
+
+        self._deletes_waiting = max(0, self._deletes_waiting - 1)
+        self._delete_failed = self._delete_failed or ok is not True
+        if not self._deletes_waiting:
+            self.status.setText(
+                KNOWS_CLEAR_NOT_CONFIRMED if self._delete_failed else KNOWS_CLEARED_WITH_MEMORY
+            )
 
     def delete_counts(self) -> None:
         ok = self._on_delete_counts()
@@ -202,7 +272,8 @@ class KnowsPanel(QWidget):
     # -- open and closed -----------------------------------------------------------
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 (Qt override)
-        self.status.setText("")
+        if not self._deletes_waiting:
+            self.status.setText("")
         self.refresh()
         self._timer.start()
         super().showEvent(event)
