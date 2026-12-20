@@ -1189,23 +1189,26 @@ def test_the_end_of_a_hold_is_not_taken_for_a_break_point() -> None:
     tiers = BREAKPOINT_TIERS[C]
     assert tiers is not None
 
-    def first_said(gate: Gate | None, opens_at: float) -> float:
-        """A moment on offer in the middle of typing, from the start."""
-        pol = BehaviourPolicy(config(), proactive_gate=gate)
-        s = Script(pol, curious=False)
+    def first_said(hold: tuple[float, float] | None) -> float:
+        """A moment on offer in the middle of typing from the start, its
+        topic held by the gate from ``hold[0]`` to ``hold[1]``."""
+        gate = Gate()
+        s = Script(BehaviourPolicy(config(), proactive_gate=gate), curious=False)
         t, idle = 0.0, tiers.soft_idle
         while not s.shown:
-            if gate is not None and t >= opens_at:
-                gate.blocked.clear()
+            holding = hold is not None and hold[0] <= t < hold[1]
+            gate.blocked = {Topic.MOMENT_SETTLED} if holding else set()
             typing = moment(t, Moment.SETTLED_IN, episode=1.0, at_breakpoint=False, idle=idle)
             s.extra = (typing,)
             s.tick(t)
             t += 1.0
         return s.shown[0][0]
 
-    assert first_said(None, 0.0) == tiers.soft_after  # the control: she waits for a softer one
-    said = first_said(Gate({Topic.MOMENT_SETTLED}), 1000.0)
-    assert said == 1000.0 + tiers.soft_after  # the wait began when the hold ended
+    assert first_said(None) == tiers.soft_after  # the control: she waits for a softer one
+    # Held from the start: the wait begins when the hold ends.
+    assert first_said((0.0, 1000.0)) == 1000.0 + tiers.soft_after
+    # Held after she had begun to wait: that wait does not count either.
+    assert first_said((tiers.soft_after / 2, 1000.0)) == 1000.0 + tiers.soft_after
 
 
 # == Apps are told apart ignoring case =======================================================
