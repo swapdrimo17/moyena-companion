@@ -33,8 +33,6 @@ from moyena.app import (
     MEMORY_UNAVAILABLE,
     POLICY_VERSION,
     MoyenaApp,
-    _GateSwitch,
-    _SittingSwitch,
     create_qt_app,
 )
 from moyena.awareness.model import (
@@ -49,7 +47,6 @@ from moyena.core.events import CharacterState
 from moyena.dialogue.feedback import Outcome, QuietAppRequested
 from moyena.dialogue.feedback_store import FILENAME as FEEDBACK_FILENAME
 from moyena.dialogue.feedback_store import FeedbackStore
-from moyena.memory.activity import SittingRecorder
 from moyena.memory.contract import (
     AnswerRecorded,
     ForgetApp,
@@ -66,7 +63,6 @@ from moyena.memory.contract import (
     RecallQuery,
     SettingChanged,
 )
-from moyena.memory.recall import RecallGate
 from moyena.memory.vocab import TOPICS
 from moyena.state.activity import ActivitySample
 from moyena.state.schema import Topic
@@ -445,8 +441,10 @@ out = {
     "sink_is_store": app.state.policy.feedback_sink is app.feedback_store,
     "recorders": [
         app._answer_recorder is not None, app._preference_recorder is not None,
-        app._sitting_switch.target is not None, app._stint_switch.target is not None,
-        app._gate_switch.target is not None,
+        app._sitting_recorder is not None, app._stint_recorder is not None,
+        app._recall_gate is not None, app._stint_switch.target is not None,
+        app.state._memory_port is not None, app.state._sitting is not None,
+        app.state._recall_gate is not None,
     ],
     "menu": [app.menu.memory_status_action.text(), app.menu.memory_action.isChecked()],
 }
@@ -477,7 +475,7 @@ def test_with_memory_off_nothing_of_memory_is_built_loaded_or_written(tmp_path: 
     assert out["service"] is False
     assert out["state"] == "off"
     assert out["sink_is_store"] is True
-    assert out["recorders"] == [False] * 5
+    assert out["recorders"] == [False] * 9
     assert out["menu"] == ["Memory: off", False]
     assert "memory" not in out["files"]
 
@@ -495,7 +493,10 @@ def test_memory_starts_off_and_the_factory_is_never_asked(
     assert app.memory.state is MemoryState.OFF
     assert app.state.policy.feedback_sink is app.feedback_store
     assert not (tmp_path / "memory").exists()
-    assert not app._gate_switch.blocks(Topic.CHAT_PLAIN, time.monotonic())
+    # The behaviour controller runs exactly as it does without memory.
+    assert app.state._memory_port is None
+    assert app.state._sitting is None and app.state._recall_gate is None
+    assert app._stint_switch.target is None
 
 
 # -- turning memory on: the consent screen -------------------------------------------
@@ -607,12 +608,12 @@ def test_a_setting_edited_by_hand_is_not_consent(
     service = factory.service
     assert service.calls[:2] == [("start",), ("sync_private_apps", ())]
     assert service.state is MemoryState.OFF
-    service.preferences_loaded = False  # whatever the service says about them
     app._refresh_menu()
     assert not memory_switch(app).isChecked()
     assert memory_status(app) == MEMORY_STATUS[MemoryState.OFF]
     assert not app._memory_settings_shown().enabled
-    assert not app._gate_switch.blocks(Topic.CHAT_PLAIN, time.monotonic())
+    gate = app._recall_gate
+    assert gate is not None and not gate.blocks(Topic.CHAT_PLAIN, time.monotonic())
     app.state.tick()
     assert service.queries == []
     asked: list[int] = []
@@ -657,9 +658,13 @@ def test_launch_with_memory_on_starts_the_service_and_sweeps_the_private_list_on
         ]
         assert service.forgets() == []
         assert service.state is MemoryState.ON
-        assert a._sitting_switch.target is not None
-        assert a._stint_switch.target is not None
-        assert a._gate_switch.target is not None
+        # The controller was built with the three parts; the tracker's sink
+        # is the stand-in, with the stint recorder behind it.
+        assert a.state._memory_port is service
+        assert a.state._sitting is a._sitting_recorder is not None
+        assert a.state._recall_gate is a._recall_gate is not None
+        assert a.state.tracker._sink is a._stint_switch
+        assert a._stint_switch.target is a._stint_recorder is not None
         assert a.state.policy.feedback_sink is not a.feedback_store
         a._refresh_menu()
         assert memory_switch(a).isChecked()
@@ -685,11 +690,13 @@ def test_recall_waits_for_the_stated_preferences(tmp_path: Path, sensor: FakeSen
         a.state.tick()
         assert service.queries == []
         # Not knowing is not "no preference": a companion topic waits.
-        assert a._gate_switch.blocks(Topic.CHAT_PLAIN, time.monotonic())
+        gate = a.state._recall_gate
+        assert gate is not None and gate is a._recall_gate
+        assert gate.blocks(Topic.CHAT_PLAIN, time.monotonic())
         service.preferences_loaded = True
         a.state.tick()
         assert [type(q) for q in service.queries] == [RecallQuery]
-        assert not a._gate_switch.blocks(Topic.CHAT_PLAIN, time.monotonic())
+        assert not gate.blocks(Topic.CHAT_PLAIN, time.monotonic())
     finally:
         a.lifecycle.stop()
 
@@ -720,7 +727,10 @@ def test_a_kept_file_gets_a_service_at_launch_but_memory_stays_off(
         assert spoken is not None
         a.speech.bubble.replied.emit(spoken.replies[0])
         assert service.submitted == []
-        assert not a._gate_switch.blocks(Topic.CHAT_PLAIN, time.monotonic())
+        # The kept file is ticked (its window's queries need their deadline);
+        # nothing is sampled and no bubble is held for it.
+        assert a.state._memory_port is service
+        assert a.state._sitting is None and a.state._recall_gate is None
     finally:
         a.lifecycle.stop()
 
@@ -867,42 +877,43 @@ def test_the_memory_window_can_not_turn_memory_on(app: MoyenaApp, factory: Facto
     assert factory.built == []
 
 
-def test_the_activity_choice_holds_every_sample_whatever_the_caller_passes() -> None:
-    chosen = [False]
-    samples: list[bool] = []
+def test_turning_memory_on_and_off_later_reaches_the_controller(
+    app: MoyenaApp, factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The controller takes the parts when it is built; after that they
+    reach it through ``set_memory``, with the Activity and Apps choices."""
+    given: list[tuple[object, object, object]] = []
+    choices: list[tuple[bool, bool]] = []
 
-    class Target:
-        def sample(self, monotonic: float, wall: float, **flags: object) -> None:
-            samples.append(flags["activity_on"] is True)
+    def set_memory(*, memory_port: object, sitting: object, recall_gate: object) -> None:
+        given.append((memory_port, sitting, recall_gate))
 
-    switch = _SittingSwitch(lambda: chosen[0])
+    def set_memory_choices(activity: bool, apps: bool) -> None:
+        choices.append((activity, apps))
 
-    def feed() -> None:
-        switch.sample(
-            1.0,
-            2.0,
-            idle_seconds=0.0,
-            locked=False,
-            awake_event=None,
-            private_in_front=False,
-            awareness_on=True,
-            activity_on=True,
-        )
+    monkeypatch.setattr(app.state, "set_memory", set_memory, raising=False)
+    monkeypatch.setattr(app.state, "set_memory_choices", set_memory_choices, raising=False)
+    app.toggle_awareness()
+    service = turn_memory_on(app, factory, apps=True)
+    sitting, gate = app._sitting_recorder, app._recall_gate
+    assert sitting is not None and gate is not None
+    # First the service alone (nothing is agreed yet), then the recorder and
+    # the gate once the user said yes.
+    assert given == [(service, None, None), (service, sitting, gate)]
+    assert choices[0] == (False, False) and choices[-1] == (True, True)
 
-    feed()  # no recorder: nothing happens
-    switch.target = Target()  # type: ignore[assignment]
-    feed()
-    chosen[0] = True
-    feed()
-    assert samples == [False, True]
+    app._apply_memory_settings(replace(app.config.memory, activity=False), "memory_window")
+    assert choices[-1] == (False, True)
+    assert len(given) == 2  # a choice replaces no part
 
+    app._apply_memory_settings(replace(app.config.memory, enabled=False), "memory_window")
+    assert given[-1] == (service, None, None)  # kept, ticked, nothing sampled or held
+    assert choices[-1] == (False, False)
 
-def test_the_stand_ins_have_every_public_name_of_what_they_stand_for() -> None:
-    """The controller is given the stand-ins where it names the classes."""
-    for real, stand_in in ((SittingRecorder, _SittingSwitch), (RecallGate, _GateSwitch)):
-        public = {name for name in vars(real) if not name.startswith("_")}
-        assert public and public <= set(dir(stand_in))
-    assert {"faults", "hours_dropped"} <= set(dir(_SittingSwitch))  # the recorder's counters
+    agree(app)
+    service.finish_consent(True)
+    assert given[-1] == (service, sitting, gate)
+    assert choices[-1] == (True, False)
 
 
 # -- answers ----------------------------------------------------------------------------
@@ -1045,11 +1056,20 @@ def test_deleting_everything_turns_the_setting_off_because_the_consent_went_too(
 ) -> None:
     service = turn_memory_on(app, factory)
     del service.calls[:]
-    app.memory.forget(ForgetEverything())  # as the Memory window's "Delete everything" does
-    QApplication.processEvents()
+    answers: list[bool] = []
+    # As the Memory window's "Delete everything" does: through the app's port.
+    app.memory.forget(ForgetEverything(), answers.append)
+    assert app.config.memory.enabled  # not before memory answered
+    assert service.named("set_settings") == []  # and nothing is asked across the delete
+    app._refresh_menu()
+    assert not memory_switch(app).isChecked()  # the consent is already gone
+    service.finish_forget(True)
+    assert answers == [True]
     assert not app.config.memory.enabled and saved(tmp_path)["enabled"] is False
-    assert service.named("set_settings") == []  # nothing is asked of it after the delete
+    names = [call[0] for call in service.calls if call[0] in ("forget", "set_settings")]
+    assert names == ["forget", "set_settings"]
     assert not memory_switch(app).isChecked()
+    del service.calls[:]
     # Turning it on again asks again.
     agree(app)
     assert service.named("grant_consent") == [("grant_consent", True, True, False)]
