@@ -90,7 +90,7 @@ class Write:
     number among all submits and forgets, and the forget epoch (events on
     either side of a forget are never merged)."""
 
-    event: MemoryEvent
+    event: MemoryEvent = field(repr=False)  # it may name an app: never in a repr
     seq: int
     generation: int
     epoch: int
@@ -110,7 +110,7 @@ class Forget:
 class Sweep:
     """The private list as it stands now."""
 
-    private: frozenset[str]
+    private: frozenset[str] = field(repr=False)
 
 
 @dataclass(slots=True)
@@ -204,7 +204,7 @@ class Opened:
     failure: str | None
     file: bool
     consent_version: int
-    preferences: tuple[StoredPreference, ...] | None
+    preferences: tuple[StoredPreference, ...] | None = field(repr=False)
     legacy_imported: bool
     replaced_damaged: bool
 
@@ -213,7 +213,7 @@ class Opened:
 class Forgot:
     ticket: int
     ok: bool
-    preferences: tuple[PreferenceKey, ...] = ()
+    preferences: tuple[PreferenceKey, ...] = field(default=(), repr=False)
     file: bool = True
 
 
@@ -251,7 +251,7 @@ class Imported:
 
 @dataclass(frozen=True, slots=True)
 class Loaded:
-    preferences: tuple[StoredPreference, ...]
+    preferences: tuple[StoredPreference, ...] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)

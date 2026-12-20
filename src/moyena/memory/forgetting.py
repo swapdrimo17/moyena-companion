@@ -387,7 +387,7 @@ class Verdict:
     False: the preference itself, without a row in its history. ``removed``:
     time to take out of the totals around a dropped stint."""
 
-    event: MemoryEvent | None
+    event: MemoryEvent | None = field(repr=False)  # it may name an app
     history: bool = True
     removed: tuple[AppTime, ...] = ()
 

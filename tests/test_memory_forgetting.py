@@ -776,6 +776,12 @@ class Race:
             self.cleared.add(scope.category)
         elif isinstance(scope, ForgetEverything):
             self.empty_days, self.gone_apps, self.cleared = set(), set(), set()
+        elif isinstance(scope, ForgetRecord):
+            # One stored row, whichever event it came from: no claim is made
+            # about the rows of its table (an app's row takes its stints).
+            names = {"app_stint", "day_app"} if scope.table == "app" else {scope.table}
+            for sent in self.sent:
+                sent.unsure = sent.unsure or sent.table in names
 
     def forget(self, scope: ForgetScope, *, wait: bool) -> None:
         assert self.rig is not None

@@ -496,12 +496,12 @@ class Deleted:
     went with it. ``done`` is False for an order the store cannot carry out."""
 
     done: bool = True
-    preferences: tuple[PreferenceKey, ...] = ()
+    preferences: tuple[PreferenceKey, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
 class StoredPreference:
-    key: PreferenceKey
+    key: PreferenceKey = field(repr=False)  # it may name an app: never in a repr
     value: str
     stated_at: int
 
