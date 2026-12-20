@@ -375,7 +375,7 @@ def test_a_preference_stated_while_the_control_lane_is_full_is_in_force_and_save
         assert rig.service.stated_preferences == {BREAK: "never"}
         assert sv.NOTICE_PREFERENCES_UNSAVED in rig.service.notices()
         rig.service.submit(answer(NOON + 600, thread_id=999))  # dropped, and counted
-        assert rig.service.stats()["dropped"] >= 2
+        assert rig.service.stats()["dropped"] == 1
         hook.release()
         rig.settle()
         assert count(rig.file, "preference") == 0 and count(rig.file, "interaction") == 65

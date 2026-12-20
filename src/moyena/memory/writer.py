@@ -325,6 +325,7 @@ class Lanes:
         self._ready = threading.Condition(self._lock)
         self._control: deque[Command] = deque()
         self._capped = 0  # commands in the control lane that count against its cap
+        self._flush_waits = False  # a flush is queued: a second one would add nothing
         self._stints: deque[Write] = deque()
         self._sittings: dict[tuple[int, int, int], Write] = {}
         self._totals: dict[tuple[str, int | None, int, int], tuple[fg.AppTotals, int, int]] = {}
@@ -352,6 +353,10 @@ class Lanes:
                     self.control_refused += 1
                     return PUT_FULL
                 self._capped += 1
+            elif isinstance(command, Flush):
+                if self._flush_waits:
+                    return PUT_OK  # so a writer that is stuck is not sent one a tick
+                self._flush_waits = True
             self._control.append(command)
             self._note_depth()
             self._ready.notify()
@@ -439,6 +444,7 @@ class Lanes:
             commands = list(self._control)
             self._control.clear()
             self._capped = 0
+            self._flush_waits = False
             return commands
 
     def has_control(self) -> bool:

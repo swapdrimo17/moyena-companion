@@ -305,7 +305,7 @@ class MemoryService:
                 commits += writer.commits
                 unit = max(unit, writer.unit_longest_s)
                 high = max(high, writer.lanes.high_water)
-                dropped += writer.lanes.observations_dropped + writer.lanes.control_refused
+                dropped += writer.lanes.observations_dropped
             return {
                 "commits": commits,
                 "longest_unit_s": unit,
@@ -927,7 +927,7 @@ class MemoryService:
         self._commits += writer.commits
         self._unit_longest_s = max(self._unit_longest_s, writer.unit_longest_s)
         self._high_water = max(self._high_water, writer.lanes.high_water)
-        self._dropped += writer.lanes.observations_dropped + writer.lanes.control_refused
+        self._dropped += writer.lanes.observations_dropped
 
     def _resume(self) -> None:
         """Memory is turned on: open the file if there is one. Whether it
