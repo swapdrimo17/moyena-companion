@@ -323,9 +323,11 @@ def table(file: Path, name: str) -> list[tuple[object, ...]]:
     return rows(file, f"SELECT * FROM {name} ORDER BY 1, 2")
 
 
-def everything(file: Path, *, without: Collection[str] = ("meta",)) -> dict[str, list[object]]:
+def everything(
+    file: Path, *, without: Collection[str] = ("meta",)
+) -> dict[str, list[tuple[object, ...]]]:
     """Every table's rows, for comparing two files."""
-    return {name: list(table(file, name)) for name in TABLES if name not in without}
+    return {name: table(file, name) for name in TABLES if name not in without}
 
 
 def profile_bytes(folder: Path) -> bytes:

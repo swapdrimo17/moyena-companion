@@ -69,6 +69,8 @@ HEAP_LIMIT_BYTES = 8 * 1024 * 1024
 PAGE_LIMIT_MAX = 1000
 
 _LIVE_SITTINGS = 16
+_WAITING_APPS = 256  # apps whose time waits for their sitting's first update
+_WAITING_ROWS = 64  # stint and answer rows that wait for it
 _DEBTS = 48
 _DAYS_COUNTED = 4
 _SETTINGS_REMEMBERED = 32
@@ -375,7 +377,10 @@ _SUMMARY_SOURCES: tuple[tuple[str, str], ...] = (
         "(SELECT " + _QUARTER.replace("{of}", "MAX").replace("{at}", "ended_at") + " "
         "FROM sitting s WHERE s.day = {d})",
     ),
-    ("active_s", "(SELECT SUM(s.active_s) FROM sitting s WHERE s.day = {d})"),
+    # A day's active time is that of its hours, not of the sittings that
+    # started in it: a sitting can run past four in the morning, and an app's
+    # time is taken out of a day by its hours too (see ``_remove_app``).
+    ("active_s", "(SELECT SUM(h.active_s) FROM day_hour h WHERE h.day = {d})"),
     ("observed_s", "(SELECT SUM(h.observed_s) FROM day_hour h WHERE h.day = {d})"),
     ("sittings", "(SELECT NULLIF(COUNT(*), 0) FROM sitting s WHERE s.day = {d})"),
     ("longest_sitting_s", "(SELECT MAX(s.active_s) FROM sitting s WHERE s.day = {d})"),
@@ -443,6 +448,23 @@ class _Live:
     row: int | None = None
     removed: int = 0
     gone: bool = False  # the user deleted this very sitting
+    # A stint or an answer can be written before the first update of the
+    # sitting it happened in (the recorder sends that at its next flush).
+    # What they would have put under the sitting's row waits here for it:
+    # app -> (seconds, stints), and the rows to be linked.
+    waiting: dict[int, tuple[int, int]] = field(default_factory=dict)
+    stint_rows: list[int] = field(default_factory=list)
+    answer_rows: list[int] = field(default_factory=list)
+
+    def copy(self) -> _Live:
+        return _Live(
+            self.row,
+            self.removed,
+            self.gone,
+            dict(self.waiting),
+            list(self.stint_rows),
+            list(self.answer_rows),
+        )
 
 
 @dataclass(slots=True)
@@ -460,7 +482,7 @@ class _Ram:
 
     def copy(self) -> _Ram:
         return _Ram(
-            {k: _Live(v.row, v.removed, v.gone) for k, v in self.sittings.items()},
+            {k: v.copy() for k, v in self.sittings.items()},
             self.stale_below,
             dict(self.debt),
             dict(self.stint_rows),
@@ -992,7 +1014,8 @@ class Store:
         app_id = None
         if event.bundle_id is not None:
             app_id = self._app(event.bundle_id, event.app_category, at.day)
-        self._x(
+        live = self._attached(event.sitting_key)
+        cursor = self._x(
             "INSERT INTO interaction(day, at, utc_offset_min, thread_id, kind, topic, "
             "started_by, reply, moment, line_id, mode, sitting_id, sitting_min, app_id, "
             "policy_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1008,12 +1031,14 @@ class Store:
                 event.moment,
                 event.line_id,
                 event.mode,
-                self._sitting_row(event.sitting_key),
+                None if live is None else live.row,
                 event.sitting_min,
                 app_id,
                 event.policy_version,
             ),
         )
+        if live is not None and live.row is None and len(live.answer_rows) < _WAITING_ROWS:
+            live.answer_rows.append(int(cursor.lastrowid or 0))
         self._touch(at.day, at.utc_offset_min)
 
     def _live(self, key: int) -> _Live | None:
@@ -1033,11 +1058,35 @@ class Store:
                     return None
         return live
 
-    def _sitting_row(self, key: int | None) -> int | None:
+    def _attached(self, key: int | None) -> _Live | None:
+        """The sitting something happened in, if it can still be told: one
+        of this run, not deleted. Its row may not exist yet."""
         if key is None:
             return None
-        live = self._ram.sittings.get(key)
-        return None if live is None or live.gone else live.row
+        live = self._live(key)
+        return None if live is None or live.gone else live
+
+    def _link_waiting(self, live: _Live) -> None:
+        """The sitting has its row: what was written before it is put under it."""
+        for app_id, (seconds, stints) in live.waiting.items():
+            self._add_sitting_app(live.row, app_id, seconds, stints)
+        for table, key, waiting in (
+            ("app_stint", "stint_id", live.stint_rows),
+            ("interaction", "interaction_id", live.answer_rows),
+        ):
+            for row_id in waiting:
+                self._x(f"UPDATE {table} SET sitting_id = ? WHERE {key} = ?", (live.row, row_id))
+        live.waiting.clear()
+        live.stint_rows.clear()
+        live.answer_rows.clear()
+
+    def _add_sitting_app(self, sitting_id: int | None, app_id: int, seconds: int, n: int) -> None:
+        self._x(
+            "INSERT INTO sitting_app(sitting_id, app_id, active_s, stints) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(sitting_id, app_id) DO UPDATE SET "
+            "active_s = active_s + excluded.active_s, stints = stints + excluded.stints",
+            (sitting_id, app_id, seconds, n),
+        )
 
     def _put_sitting(self, event: SittingUpdate) -> None:
         live = self._live(event.key)
@@ -1077,6 +1126,7 @@ class Store:
                 ),
             )
             live.row = cursor.lastrowid
+            self._link_waiting(live)
         self._touch(at.day, at.utc_offset_min)
         for delta in event.hours:
             self._add_hour(delta, at.utc_offset_min)
@@ -1104,13 +1154,16 @@ class Store:
     def _put_stint(self, event: StintFinished) -> None:
         at = event.span
         app_id = self._app(event.bundle_id, event.app_category, at.day)
-        sitting_id = self._sitting_row(event.sitting_key)
+        live = self._attached(event.sitting_key)
         if event.active_s >= STINT_ROW_MIN_S:
-            self._stint_row(event, app_id, sitting_id)
+            row = self._stint_row(event, app_id, None if live is None else live.row)
+            if live is not None and live.row is None and row is not None:
+                live.stint_rows[_WAITING_ROWS - 1 :] = []  # bounded: the oldest are linked
+                live.stint_rows.append(row)
         shares = fg.hour_shares(at, event.active_s)
-        self._add_app_time(app_id, sitting_id, {at.day: 1}, shares, at.utc_offset_min)
+        self._add_app_time(app_id, live, {at.day: 1}, shares, at.utc_offset_min)
 
-    def _stint_row(self, event: StintFinished, app_id: int, sitting_id: int | None) -> None:
+    def _stint_row(self, event: StintFinished, app_id: int, sitting_id: int | None) -> int | None:
         at = event.span
         counted = self._ram.stint_rows
         if at.day not in counted:
@@ -1120,13 +1173,14 @@ class Store:
         if counted[at.day] >= STINT_ROWS_PER_DAY:
             self._touch(at.day, at.utc_offset_min)
             self._x("UPDATE day_summary SET capped = 1 WHERE day = ?", (at.day,))
-            return
+            return None
         counted[at.day] += 1
-        self._x(
+        cursor = self._x(
             "INSERT INTO app_stint(app_id, sitting_id, day, started_at, ended_at, "
             "utc_offset_min, active_s) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (app_id, sitting_id, at.day, at.from_at, at.to_at, at.utc_offset_min, event.active_s),
         )
+        return cursor.lastrowid
 
     def add_totals(self, totals: fg.AppTotals) -> None:
         """Stints that lost their rows to a full queue: the time still counts."""
@@ -1139,7 +1193,7 @@ class Store:
         hours = tuple((day, hour, seconds) for (day, hour), seconds in totals.hours.items())
         self._add_app_time(
             app_id,
-            self._sitting_row(totals.sitting_key),
+            self._attached(totals.sitting_key),
             totals.stints,
             hours,
             totals.utc_offset_min,
@@ -1148,14 +1202,15 @@ class Store:
     def _add_app_time(
         self,
         app_id: int,
-        sitting_id: int | None,
+        live: _Live | None,
         stints: Mapping[str, int],
         hours: Iterable[tuple[str, int, int]],
         utc_offset_min: int,
     ) -> None:
         """Every stint, of any length, adds to the app's time per hour, per
         day and per sitting. These are what a later delete of the app takes
-        out of the totals around it."""
+        out of the totals around it. A sitting that has no row yet keeps its
+        share in RAM until it has one."""
         per_day: dict[str, int] = dict.fromkeys(stints, 0)
         for day, hour, seconds in hours:
             per_day[day] = per_day.get(day, 0) + seconds
@@ -1174,13 +1229,14 @@ class Store:
                 (day, app_id, seconds, stints.get(day, 0)),
             )
             self._touch(day, utc_offset_min)
-        if sitting_id is not None:
-            self._x(
-                "INSERT INTO sitting_app(sitting_id, app_id, active_s, stints) VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(sitting_id, app_id) DO UPDATE SET "
-                "active_s = active_s + excluded.active_s, stints = stints + excluded.stints",
-                (sitting_id, app_id, sum(per_day.values()), sum(stints.values())),
-            )
+        if live is None:
+            return
+        seconds, count = sum(per_day.values()), sum(stints.values())
+        if live.row is not None:
+            self._add_sitting_app(live.row, app_id, seconds, count)
+        elif app_id in live.waiting or len(live.waiting) < _WAITING_APPS:
+            held = live.waiting.get(app_id, (0, 0))
+            live.waiting[app_id] = (held[0] + seconds, held[1] + count)
 
     def remove_app_time(self, gone: fg.AppTime) -> None:
         """Take the time of a stint that will never be stored (its app was
@@ -1270,7 +1326,16 @@ class Store:
                 "SELECT 1 FROM sitting WHERE sitting_id = ?", (live.row,)
             ):
                 live.row = None
+            for app_id in [a for a in live.waiting if not self._has("app", "app_id", a)]:
+                del live.waiting[app_id]
+            live.stint_rows = [r for r in live.stint_rows if self._has("app_stint", "stint_id", r)]
+            live.answer_rows = [
+                r for r in live.answer_rows if self._has("interaction", "interaction_id", r)
+            ]
         self._x(_ORPHANS)
+
+    def _has(self, table: str, key: str, row_id: int) -> bool:
+        return bool(self._count(f"SELECT 1 FROM {table} WHERE {key} = ?", (row_id,)))
 
     def delete_day(self, day: str) -> None:
         """A day: its sittings, stints, answers, preference history and all
@@ -1450,6 +1515,7 @@ class Store:
                     "SELECT active_s FROM sitting_app WHERE sitting_id = ? AND app_id = ?",
                     (live.row, app_id),
                 )
+            live.removed += live.waiting.pop(app_id, (0, 0))[0]
         if self._ram.sittings:
             # A sitting of this run may not have reported all its hours yet.
             # Where an hour holds less than the app's time in it, the rest is
@@ -1480,10 +1546,16 @@ class Store:
             "dirty = 1 FROM day_app da WHERE da.day = day_summary.day AND da.app_id = ?",
             (app_id,),
         )
+        # The longest sitting: from the sittings that are left while there are
+        # any. Where retention has taken them it cannot be known how much of
+        # the stored figure was this app, so all of the app's time that day
+        # is taken out of it.
         self._x(
-            "UPDATE day_summary SET longest_sitting_s = min(active_s, COALESCE("
+            "UPDATE day_summary SET longest_sitting_s = COALESCE("
             "(SELECT MAX(s.active_s) FROM sitting s WHERE s.day = day_summary.day), "
-            "longest_sitting_s)) WHERE day IN (SELECT day FROM day_app WHERE app_id = ?)",
+            "max(0, min(day_summary.active_s, day_summary.longest_sitting_s - da.active_s))) "
+            "FROM day_app da WHERE da.day = day_summary.day AND da.app_id = ? "
+            "AND day_summary.computed_at > 0",  # a day never summarised has no figure yet
             (app_id,),
         )
         self._x("DELETE FROM app WHERE app_id = ?", (app_id,))
@@ -1580,21 +1652,30 @@ class Store:
         day, started_at, ended_at, offset, seconds = row
         at = Span(started_at, ended_at, offset, day)
         watched = fg.hour_shares(at, ended_at - started_at)
+        per_day: dict[str, tuple[int, int]] = {}
         for (share_day, hour, part), (_, _, elapsed) in zip(
             fg.hour_shares(at, seconds), watched, strict=True
         ):
+            had = per_day.get(share_day, (0, 0))
+            per_day[share_day] = (had[0] + part, had[1] + elapsed)
             self._x(
                 "UPDATE day_hour SET active_s = max(0, active_s - ?), "
                 "observed_s = max(0, observed_s - ?) WHERE day = ? AND hour = ?",
                 (part, elapsed, share_day, hour),
             )
         self._x("DELETE FROM sitting WHERE sitting_id = ?", (sitting_id,))
+        for share_day, (part, elapsed) in per_day.items():
+            self._x(
+                "UPDATE day_summary SET active_s = max(0, active_s - ?), "
+                "observed_s = max(0, observed_s - ?), dirty = 1 WHERE day = ?",
+                (part, elapsed, share_day),
+            )
         self._x(
-            "UPDATE day_summary SET active_s = max(0, active_s - ?), "
-            "sittings = max(0, sittings - 1), dirty = 1, longest_sitting_s = COALESCE("
+            "UPDATE day_summary SET sittings = max(0, sittings - 1), dirty = 1, "
+            "longest_sitting_s = COALESCE("
             "(SELECT MAX(s.active_s) FROM sitting s WHERE s.day = day_summary.day), "
             "CASE WHEN sittings <= 1 THEN 0 ELSE longest_sitting_s END) WHERE day = ?",
-            (seconds, day),
+            (day,),
         )
         for live in self._ram.sittings.values():
             if live.row == sitting_id:
