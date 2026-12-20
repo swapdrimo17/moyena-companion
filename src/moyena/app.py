@@ -1789,12 +1789,17 @@ class MoyenaApp:
             # The stint in progress began before the user agreed: none of it is kept.
             self._stint_recorder.start_after(time.monotonic())
         import_counts = result.import_counts
-        service.grant_consent(
-            answers=result.answers,
-            activity=result.activity,
-            apps=result.apps,
-            on_done=lambda ok: self._consent_stored(ok, before, import_counts),
-        )
+        try:
+            service.grant_consent(
+                answers=result.answers,
+                activity=result.activity,
+                apps=result.apps,
+                on_done=lambda ok: self._consent_stored(ok, before, import_counts),
+            )
+        except Exception as exc:
+            self._memory_fault(exc)
+            self._consent_stored(False, before, False)
+            return
         self._memory_changed()
 
     def _consent_stored(self, ok: bool, before: config_mod.Config, import_counts: bool) -> None:
@@ -1814,7 +1819,10 @@ class MoyenaApp:
             return
         if not self.config.memory.enabled:
             return  # turned off again while the file was being made
-        service.set_settings(self.config.memory)
+        try:
+            service.set_settings(self.config.memory)
+        except Exception as exc:
+            self._memory_fault(exc)
         self._record_settings_change(before, self.config, "menu")
         log.info("Memory turned on")
         if import_counts:
@@ -1875,7 +1883,10 @@ class MoyenaApp:
                 self._recall_wanted = False
                 if self._sitting_recorder is not None:
                     self._sitting_recorder.forget()  # the open sitting is dropped, not stored
-            service.set_settings(settings)
+            try:
+                service.set_settings(settings)
+            except Exception as exc:
+                self._memory_fault(exc)
             self._record_settings_change(before, self.config, source)
         if before.memory.enabled and not settings.enabled:
             log.info("Memory turned off")
@@ -1888,7 +1899,19 @@ class MoyenaApp:
         self._apply_memory_settings(replace(self.config.memory, enabled=False), "memory_window")
         if delete:
             window = self.memory_window
-            self.memory.forget(ForgetEverything(), None if window is None else window.turn_off_done)
+            self._memory_forget(
+                ForgetEverything(), None if window is None else window.turn_off_done
+            )
+
+    def _memory_forget(self, scope: ForgetScope, on_done: OnDone | None) -> None:
+        """Ask memory to forget. A request it could not even take is answered
+        "not confirmed", so nothing ever says a delete happened when it did not."""
+        try:
+            self.memory.forget(scope, on_done)
+        except Exception as exc:
+            self._memory_fault(exc)
+            if on_done is not None:
+                on_done(False)
 
     def _on_memory_forget(self, scope: ForgetScope) -> None:
         """Told before a forget is queued. Deleting everything deletes the
@@ -1910,7 +1933,7 @@ class MoyenaApp:
     def _forget_today(self, on_done: Callable[[bool], None]) -> None:
         """ "Clear what Moyena knows" with memory on: today's stored activity
         goes too, or the next launch would recall what was just cleared."""
-        self.memory.forget(ForgetDay(_memory_days()[0]), on_done)
+        self._memory_forget(ForgetDay(_memory_days()[0]), on_done)
 
     # Recall at launch.
 
