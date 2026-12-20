@@ -1931,7 +1931,7 @@ class Store:
     def sequences(self) -> dict[str, int]:
         """The highest id ever given per table, so ids stay unused after a
         round trip."""
-        rows = self._x("SELECT name, seq FROM sqlite_sequence").fetchall()
+        rows = self._x("SELECT name, seq FROM sqlite_sequence ORDER BY name").fetchall()
         return {str(name): int(seq) for name, seq in rows}
 
     def load_table(
