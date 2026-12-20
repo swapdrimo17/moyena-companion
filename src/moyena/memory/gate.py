@@ -1,0 +1,229 @@
+"""The gate: what may enter memory at all, decided on the caller's thread.
+
+An event passes only if memory and its category are on, the user has agreed,
+every value is in the closed vocabulary of ``moyena.memory.vocab``, and its
+app, if it has one, is not on the private list as it stands now. No I/O.
+
+A refusal is counted under a fixed reason. Nothing is logged here, and a
+refused value is never kept, so a count is all that can be learned of it.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Collection
+from dataclasses import replace
+
+from moyena.memory import vocab
+from moyena.memory.clock import Span, memory_day
+from moyena.memory.contract import (
+    AnswerRecorded,
+    Category,
+    MemoryEvent,
+    MemorySettings,
+    PreferenceStated,
+    SettingChanged,
+    SittingUpdate,
+    StintFinished,
+    category_of,
+)
+
+MEMORY_OFF = "memory_off"
+NO_CONSENT = "no_consent"
+CATEGORY_OFF = "category_off"
+STORE_FULL = "store_full"
+PRIVATE_APP = "private_app"
+NOT_IN_VOCABULARY = "not_in_vocabulary"
+BAD_SHAPE = "bad_shape"
+REASONS = (
+    MEMORY_OFF,
+    NO_CONSENT,
+    CATEGORY_OFF,
+    STORE_FULL,
+    PRIVATE_APP,
+    NOT_IN_VOCABULARY,
+    BAD_SHAPE,
+)
+
+BUNDLE_ID_MAX = 255
+_NUMBER = re.compile(r"-?[0-9]{1,12}(\.[0-9]{1,6})?\Z")
+_MAX_SPAN_S = 48 * 3600
+_MAX_OFFSET_MIN = 16 * 60
+_MAX_HOURS = 48
+_MAX_WHOLE = 2**53
+
+
+class _Refused(Exception):  # noqa: N818 - control flow, not an error
+    """Carries the fixed reason, and nothing of the event."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def is_value(value: str) -> bool:
+    """An identifier or a plain number: what a setting's value may be."""
+    return vocab.is_ident(value) or _NUMBER.match(value) is not None
+
+
+def canonical_bundle_id(bundle_id: str) -> str | None:
+    """A bundle identifier as it is stored and compared: lower case. None
+    when it could not be one (empty, too long, spaces, anything unprintable)."""
+    lowered = bundle_id.lower()
+    if not 0 < len(lowered) <= BUNDLE_ID_MAX:
+        return None
+    if not lowered.isascii() or not lowered.isprintable() or " " in lowered:
+        return None
+    return lowered
+
+
+def _whole(value: object, least: int = 0) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and least <= value < _MAX_WHOLE
+
+
+def _need(ok: bool, reason: str = NOT_IN_VOCABULARY) -> None:
+    if not ok:
+        raise _Refused(reason)
+
+
+def _check_span(at: Span) -> None:
+    _need(_whole(at.from_at, 1) and _whole(at.to_at, at.from_at), BAD_SHAPE)
+    _need(at.to_at - at.from_at <= _MAX_SPAN_S, BAD_SHAPE)
+    _need(_whole(at.utc_offset_min, -_MAX_OFFSET_MIN), BAD_SHAPE)
+    _need(at.utc_offset_min <= _MAX_OFFSET_MIN, BAD_SHAPE)
+    _need(at.day == memory_day(at.from_at, at.utc_offset_min), BAD_SHAPE)
+
+
+class MemoryGate:
+    """Admits an event, or counts why it did not. The service keeps
+    ``settings``, ``consented``, ``full`` and the private list current."""
+
+    def __init__(self, settings: MemorySettings, private_apps: Collection[str] = ()) -> None:
+        self.settings = settings
+        self.consented = False
+        self.full = False  # the file is at its hard cap: no more observations
+        self._private: frozenset[str] = frozenset(private_apps)
+        self.rejections: dict[str, int] = dict.fromkeys(REASONS, 0)
+        self.app_links_removed = 0
+        self._checks: dict[type, Callable[[MemoryEvent], MemoryEvent]] = {
+            PreferenceStated: self._preference,
+            SettingChanged: self._setting,
+            AnswerRecorded: self._answer,
+            SittingUpdate: self._sitting,
+            StintFinished: self._stint,
+        }
+
+    def set_private_apps(self, bundle_ids: Collection[str]) -> None:
+        """The private list, already canonical (lower case; a web app as its
+        browser)."""
+        self._private = frozenset(bundle_ids)
+
+    @property
+    def private_apps(self) -> frozenset[str]:
+        return self._private
+
+    def admit(self, event: MemoryEvent) -> MemoryEvent | None:
+        """The event as it may be stored, or None. An answer keeps its row
+        and loses its link to an app that may not be stored."""
+        try:
+            check = self._checks.get(type(event))
+            _need(check is not None, BAD_SHAPE)
+            assert check is not None
+            self._allowed(event)
+            _check_span(event.span)
+            return check(event)
+        except _Refused as refused:
+            self.rejections[refused.reason] += 1
+            return None
+
+    def _allowed(self, event: MemoryEvent) -> None:
+        category = category_of(event)
+        _need(self.settings.enabled, MEMORY_OFF)
+        _need(self.consented, NO_CONSENT)
+        _need(self.settings.allows(category), CATEGORY_OFF)
+        _need(not self.full or category is Category.ANSWERS, STORE_FULL)
+
+    def _app(self, bundle_id: str) -> str:
+        """The canonical identifier of an app that may be stored."""
+        _need(self.settings.allows(Category.APPS), CATEGORY_OFF)
+        canonical = canonical_bundle_id(bundle_id)
+        _need(canonical is not None, BAD_SHAPE)
+        assert canonical is not None
+        _need(canonical not in self._private, PRIVATE_APP)
+        return canonical
+
+    def _preference(self, event: MemoryEvent) -> MemoryEvent:
+        assert isinstance(event, PreferenceStated)
+        _need(event.subject_kind in vocab.SUBJECT_KINDS)
+        _need(event.source in vocab.SOURCES)
+        values = vocab.PREFERENCE_VALUES.get(event.attribute)
+        _need(values is not None and event.value in values)
+        _need((event.subject_kind == "topic") == (event.topic is not None), BAD_SHAPE)
+        _need((event.subject_kind == "app") == (event.bundle_id is not None), BAD_SHAPE)
+        _need(event.topic is None or event.topic in vocab.TOPICS)
+        if event.bundle_id is None:
+            return event
+        return replace(event, bundle_id=self._app(event.bundle_id))
+
+    def _setting(self, event: MemoryEvent) -> MemoryEvent:
+        assert isinstance(event, SettingChanged)
+        _need(vocab.is_ident(event.setting))
+        _need(is_value(event.new_value))
+        _need(event.old_value is None or is_value(event.old_value))
+        _need(event.source in vocab.SOURCES)
+        _need(event.topic is None or event.topic in vocab.TOPICS)
+        if event.bundle_id is None:
+            return event
+        return replace(event, bundle_id=self._app(event.bundle_id))
+
+    def _answer(self, event: MemoryEvent) -> MemoryEvent:
+        assert isinstance(event, AnswerRecorded)
+        _need(event.kind in vocab.KINDS and event.topic in vocab.TOPICS)
+        _need(event.reply in vocab.REPLIES and event.mode in vocab.MODES)
+        _need(event.started_by in vocab.STARTED_BY)
+        _need(event.moment is None or event.moment in vocab.MOMENTS)
+        _need(event.line_id is None or vocab.is_ident(event.line_id))
+        _need(_whole(event.thread_id) and _whole(event.policy_version), BAD_SHAPE)
+        _need(event.sitting_key is None or _whole(event.sitting_key), BAD_SHAPE)
+        _need(event.sitting_min is None or _whole(event.sitting_min), BAD_SHAPE)
+        if event.bundle_id is None:
+            _need(event.app_category is None, BAD_SHAPE)
+            return event
+        _need(event.app_category in vocab.APP_CATEGORIES)
+        canonical = canonical_bundle_id(event.bundle_id)
+        storable = (
+            canonical is not None
+            and self.settings.allows(Category.APPS)
+            and canonical not in self._private
+        )
+        if not storable:
+            self.app_links_removed += 1
+            return replace(event, bundle_id=None, app_category=None)
+        return replace(event, bundle_id=canonical)
+
+    def _sitting(self, event: MemoryEvent) -> MemoryEvent:
+        assert isinstance(event, SittingUpdate)
+        _need(event.start_kind in vocab.START_KINDS)
+        _need(event.end_reason in vocab.END_REASONS)
+        _need(_whole(event.key) and _whole(event.active_s), BAD_SHAPE)
+        _need(len(event.hours) <= _MAX_HOURS, BAD_SHAPE)
+        for delta in event.hours:
+            _need(_whole(delta.hour) and delta.hour <= 23, BAD_SHAPE)
+            _need(_whole(delta.active_s) and _whole(delta.observed_s), BAD_SHAPE)
+            _need(_is_day(delta.day), BAD_SHAPE)
+        return event
+
+    def _stint(self, event: MemoryEvent) -> MemoryEvent:
+        assert isinstance(event, StintFinished)
+        _need(event.app_category in vocab.APP_CATEGORIES)
+        _need(_whole(event.active_s), BAD_SHAPE)
+        _need(event.sitting_key is None or _whole(event.sitting_key), BAD_SHAPE)
+        canonical = self._app(event.bundle_id)
+        return event if canonical == event.bundle_id else replace(event, bundle_id=canonical)
+
+
+_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+
+
+def _is_day(value: object) -> bool:
+    return isinstance(value, str) and _DAY.match(value) is not None
