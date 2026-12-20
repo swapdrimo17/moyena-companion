@@ -1247,6 +1247,10 @@ class Writer(threading.Thread):
             while not job.cancelled and exporter.step():
                 yield
             ok = not job.cancelled
+        except OSError as error:
+            # The place the export was to go could not be written. That is
+            # the export's failure, not the memory file's: recording goes on.
+            log.warning("memory: an export could not be written (%s)", type(error).__name__)
         finally:
             if self._export is not None and self._export[1] is job:
                 self._export = None
