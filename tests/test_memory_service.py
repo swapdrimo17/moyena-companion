@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from moyena.awareness import webapps
 from moyena.memory import forgetting as fg
 from moyena.memory import gate as gt
 from moyena.memory import recall, retrieval
@@ -861,6 +862,34 @@ def test_a_web_app_is_stored_as_its_browser_and_listing_it_makes_the_browser_pri
         rig.service.submit(stint("com.google.Chrome", NOON + 900, 300))
         rig.flush()
         assert b"chrome" not in profile_bytes(rig.folder).lower()
+
+
+def test_whatever_the_rest_of_moyena_holds_private_memory_holds_private_too() -> None:
+    listed = [" Com.Apple.Safari ", X.upper(), "com.google.Chrome.app.abcdef", ""]
+    gate = gt.MemoryGate(ALL_ON, listed)
+    candidates = [
+        "com.apple.safari",
+        "COM.APPLE.SAFARI",
+        "com.apple.Safari.WebApp.1234-ABCD",
+        X,
+        f"  {X}  ",
+        "com.google.Chrome.app.abcdef",
+        "com.google.Chrome.app.other",
+        "com.google.Chrome",
+        "org.mozilla.firefox",
+        Y,
+        "",
+    ]
+    covered = [c for c in candidates if webapps.covered_by_private(c, listed)]
+    assert len(covered) >= 6
+    assert all(gate.is_private(candidate) for candidate in covered)
+    # A listed web app shares its stored identifier with its browser and its
+    # other web apps, so for memory they are private with it.
+    assert gate.is_private("com.google.Chrome") and gate.is_private("com.google.Chrome.app.other")
+    assert not gate.is_private(Y) and not gate.is_private("org.mozilla.firefox")
+    assert not gate.is_private("")
+    assert gt.canonical_bundle_id("com.apple.Safari.WebApp.1234-ABCD") == "com.apple.safari"
+    assert gt.canonical_bundle_id("Has Spaces") is None and gt.canonical_bundle_id(7) is None
 
 
 def test_listing_an_app_as_private_sweeps_it_out_to_the_second(tmp_path: Path) -> None:
