@@ -934,6 +934,10 @@ class MemoryService:
         holds the user's agreement is known when it has been opened."""
         if not self._file:
             self._prefs_loaded = True  # nothing was ever stated to a file that is not there
+            if (self._folder / fg.MARKER_NAME).exists():
+                # A delete of everything that a kill cut short after the file
+                # itself was gone: the memory thread finishes it, then stops.
+                self._stop_when_idle(self._start_writer())
             return
         self._prefs_loaded = False
         self._opening = True

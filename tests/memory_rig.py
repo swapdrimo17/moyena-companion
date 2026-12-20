@@ -107,6 +107,54 @@ class Clock:
         return self.now
 
 
+class Killed(BaseException):
+    """Raised from the hook to end the memory thread where it stands, as a
+    kill of the app would: nothing more is written, nothing is tidied up."""
+
+
+class Hook:
+    """The writer's step hook: sees every step, and can hold the memory
+    thread at one, slow it down, make a step fail, or kill the thread."""
+
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+        self.threads: set[int] = set()
+        self.hold_at: set[str] = set()
+        self.held = threading.Event()  # set while the thread waits at a held step
+        self.go = threading.Event()
+        self.sleep: dict[str, float] = {}
+        self.fail: dict[str, int] = {}  # step -> how many more times it raises
+        self.error: Callable[[], BaseException] = lambda: RuntimeError("the step failed")
+        self.kill_at: str | None = None
+        self.jitter: Callable[[], float] | None = None
+
+    def __call__(self, name: str) -> None:
+        self.seen.append(name)
+        self.threads.add(threading.get_ident())
+        if self.jitter is not None:
+            time.sleep(self.jitter())
+        if name in self.hold_at:
+            self.held.set()
+            self.go.wait(WAIT_S)
+            self.held.clear()
+        if name in self.sleep:
+            time.sleep(self.sleep[name])
+        if self.kill_at == name:
+            self.kill_at = None
+            raise Killed
+        if self.fail.get(name, 0) > 0:
+            self.fail[name] -= 1
+            raise self.error()
+
+    def hold(self, name: str) -> None:
+        self.go.clear()
+        self.hold_at.add(name)
+
+    def release(self) -> None:
+        self.hold_at.clear()
+        self.go.set()
+
+
 class Rig:
     """One service on one folder, with the poster and clock it was given."""
 
