@@ -1903,6 +1903,7 @@ class MoyenaApp:
             awareness_on=lambda: self.config.awareness.enabled,
             choose_export_path=self._choose_export_path,
             notices=self._memory_notices,
+            on_confirm_clock=self._confirm_memory_clock,
             **questions,
         )
         # The file is kept readable while the window shows, also when memory
@@ -1951,6 +1952,19 @@ class MoyenaApp:
         except Exception as exc:
             self._memory_fault(exc)
             return ()
+
+    def _confirm_memory_clock(self) -> None:
+        """The Memory window's "The date on this Mac is right": the purge
+        that waited for it may run."""
+        # ``confirm_clock`` is the service's own addition to its fixed
+        # surface (SERVICE_API, DEPARTURES), so it is asked for by name.
+        confirm = getattr(self.memory_service, "confirm_clock", None)
+        if not callable(confirm):
+            return
+        try:
+            confirm()
+        except Exception as exc:
+            self._memory_fault(exc)
 
     def _memory_app_name(self, bundle_id: str) -> str:
         """An app's name for the Memory window, looked up when a row is shown
