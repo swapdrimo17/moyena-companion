@@ -1495,10 +1495,8 @@ class MoyenaApp:
         choices."""
         parts = self._memory_parts()
         if parts != self._state_parts:
-            set_memory = getattr(self.state, "set_memory", None)
-            if callable(set_memory):
-                self._state_parts = parts
-                set_memory(memory_port=parts[0], sitting=parts[1], recall_gate=parts[2])
+            self._state_parts = parts
+            self.state.set_memory(memory_port=parts[0], sitting=parts[1], recall_gate=parts[2])
         self._tell_state_memory_choices()
 
     def _ensure_memory_service(self) -> MemoryServiceLike | None:
@@ -1636,10 +1634,10 @@ class MoyenaApp:
         """The user's Activity and Apps choices as memory runs with them:
         the controller passes the first to the sitting recorder with every
         sample. Both are off for it until it is told."""
-        setter = getattr(self.state, "set_memory_choices", None)
-        if callable(setter):
-            memory = self._memory_settings_shown()
-            setter(memory.allows(Category.ACTIVITY), memory.allows(Category.APPS))
+        memory = self._memory_settings_shown()
+        self.state.set_memory_choices(
+            memory.allows(Category.ACTIVITY), memory.allows(Category.APPS)
+        )
 
     def _sync_private_apps(self) -> None:
         """The private list changed: memory removes every listed app from its
