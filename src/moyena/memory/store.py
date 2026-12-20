@@ -7,7 +7,10 @@ SQLite call can ever run on the UI thread.
 
 What the schema can hold is fixed here: times, counts, and short lowercase
 identifiers. No column can take free text, a name or a binary value; the
-closed lists of identifiers are the gate's business.
+closed lists of identifiers are the gate's business. An app is held as its
+bundle identifier alone, and that column takes only what a bundle identifier
+is made of (letters, digits, dots, hyphens, underscores): not a sentence,
+not an address.
 
 Deleting is exact. The day tables are running totals, so every delete takes
 its amounts out of them in the same transaction, and deleting an app takes
@@ -205,7 +208,9 @@ SCHEMA: tuple[str, ...] = (
     f"""CREATE TABLE app (
       app_id    INTEGER PRIMARY KEY AUTOINCREMENT,
       bundle_id TEXT NOT NULL UNIQUE CHECK (bundle_id = lower(bundle_id)
-                                            AND length(bundle_id) BETWEEN 1 AND 255),
+                                            AND length(bundle_id) BETWEEN 1 AND 255
+                                            AND bundle_id GLOB '[a-z0-9]*'
+                                            AND bundle_id NOT GLOB '*[^a-z0-9._-]*'),
       category  TEXT NOT NULL {_ident("category")},
       first_day TEXT NOT NULL {_day("first_day")},
       last_day  TEXT NOT NULL {_day("last_day")}
@@ -539,6 +544,7 @@ class Store:
         self._touched: set[str] = set()
         self.replaced_damaged = False
         self.late_updates = 0  # updates for a sitting that is long over, or deleted
+        self.commits = 0  # write transactions that reached the disk
         conn.set_progress_handler(self._out_of_time, 1000)
 
     # -- Opening ------------------------------------------------------------------
@@ -658,6 +664,7 @@ class Store:
             }
             self._conn.executemany("INSERT INTO meta(key, value) VALUES (?, ?)", rows.items())
             self._x("COMMIT")
+            self.commits += 1
         except BaseException:
             self._rollback()
             raise
@@ -787,6 +794,7 @@ class Store:
             if flushed and now is not None:
                 self._set_meta("last_flush_at", str(now))
             self._x("COMMIT")
+            self.commits += 1
         except BaseException:
             self._rollback()
             self._ram = before
@@ -1487,6 +1495,7 @@ class Store:
             return Deleted(done=False)
         preferences: tuple[PreferenceKey, ...] = ()
         if table == "app":
+            preferences = tuple(p.key for p in self._preferences("WHERE p.app_id = ?", (row_id,)))
             self._remove_app(row_id)
         elif table == "app_stint":
             self._delete_stint(row_id)
@@ -1729,11 +1738,13 @@ class Store:
         return self._rows(_SUMMARY_NOW, (SUMMARY_VERSION, now, day))
 
     def app_usage(self, since_day: str, limit: int) -> tuple[Mapping[str, object], ...]:
+        """App time per day since ``since_day``: one ``day_app`` row with its
+        app per day and app, the newest day and the most time first."""
         return self._rows(
-            "SELECT a.bundle_id AS bundle_id, a.category AS category, "
-            "SUM(d.active_s) AS active_s, SUM(d.stints) AS stints, COUNT(*) AS days, "
-            "MAX(d.day) AS last_day FROM day_app d JOIN app a ON a.app_id = d.app_id "
-            "WHERE d.day >= ? GROUP BY d.app_id ORDER BY active_s DESC, a.app_id LIMIT ?",
+            "SELECT d.day AS day, d.app_id AS app_id, a.bundle_id AS bundle_id, "
+            "a.category AS category, d.active_s AS active_s, d.stints AS stints "
+            "FROM day_app d JOIN app a ON a.app_id = d.app_id "
+            "WHERE d.day >= ? ORDER BY d.day DESC, d.active_s DESC, d.app_id LIMIT ?",
             (since_day, _page(limit)),
         )
 
@@ -1746,11 +1757,13 @@ class Store:
         )
         if topic is not None:
             return self._rows(
-                select + "WHERE i.topic = ? AND i.at >= ? ORDER BY i.at DESC LIMIT ?",
+                select + "WHERE i.topic = ? AND i.at >= ? "
+                "ORDER BY i.at DESC, i.interaction_id DESC LIMIT ?",
                 (topic, since_at, _page(limit)),
             )
         return self._rows(
-            select + "WHERE i.day >= ? AND i.at >= ? ORDER BY i.interaction_id DESC LIMIT ?",
+            select + "WHERE i.day >= ? AND i.at >= ? "
+            "ORDER BY i.at DESC, i.interaction_id DESC LIMIT ?",
             (_utc_day(since_at, -3), since_at, _page(limit)),
         )
 
@@ -1774,30 +1787,34 @@ class Store:
         )
 
     def counts(self) -> tuple[Mapping[str, object], ...]:
-        """Rows per table, the file's size and the oldest and newest day."""
-        out: dict[str, object] = {
-            f"rows_{table}": self._count(f"SELECT COUNT(*) FROM {table}") for table in TABLES
-        }
-        out["file_bytes"] = self.file_bytes()
-        out["used_bytes"] = self.used_bytes()
-        out["oldest_day"] = self._one("SELECT MIN(day) FROM day_summary")
-        out["newest_day"] = self._one("SELECT MAX(day) FROM day_summary")
-        out["revision"] = self._meta_int("revision") or 0
-        return (out,)
+        """Rows per table (one row each: ``table``, ``rows``), then one row
+        with the file's size and the oldest and newest day."""
+        out: list[Mapping[str, object]] = [
+            {"table": table, "rows": self._count(f"SELECT COUNT(*) FROM {table}")}
+            for table in TABLES
+        ]
+        out.append(
+            {
+                "size_bytes": self.file_bytes(),
+                "oldest_day": self._one("SELECT MIN(day) FROM day_summary"),
+                "newest_day": self._one("SELECT MAX(day) FROM day_summary"),
+            }
+        )
+        return tuple(out)
 
     def recall(self, today: str, now: int) -> tuple[Mapping[str, object], ...]:
         """What Moyena takes into a new run: yesterday's summary, the end of
         the last sitting, the current stated preferences. Each row says
-        which it is under ``recall``."""
+        which table it is from under ``table``."""
         out: list[Mapping[str, object]] = []
         for row in self.day_summary(_shift(today, -1), now):
-            out.append({"recall": "yesterday", **row})
+            out.append({"table": "day_summary", **row})
         last = self._rows(
-            "SELECT day, ended_at, utc_offset_min, end_reason, active_s FROM sitting "
-            "ORDER BY sitting_id DESC LIMIT 1"
+            "SELECT sitting_id, day, started_at, ended_at, utc_offset_min, active_s, "
+            "start_kind, end_reason FROM sitting ORDER BY ended_at DESC, sitting_id DESC LIMIT 1"
         )
-        out.extend({"recall": "last_sitting", **row} for row in last)
-        out.extend({"recall": "preference", **row} for row in self.preferences())
+        out.extend({"table": "sitting", **row} for row in last)
+        out.extend({"table": "preference", **row} for row in self.preferences())
         return tuple(out)
 
     # -- Export and its round trip ----------------------------------------------------------

@@ -4,6 +4,12 @@ An event passes only if memory and its category are on, the user has agreed,
 every value is in the closed vocabulary of ``moyena.memory.vocab``, and its
 app, if it has one, is not on the private list as it stands now. No I/O.
 
+An app is known by one identifier: lower case, and a web app as its browser
+(``moyena.awareness.webapps``). The private list is taken as the user wrote
+it; a listed browser covers its web apps, and a listed web app covers its
+browser too, because the two are stored under one identifier and memory
+could not keep them apart afterwards.
+
 A refusal is counted under a fixed reason. Nothing is logged here, and a
 refused value is never kept, so a count is all that can be learned of it.
 """
@@ -14,6 +20,7 @@ import re
 from collections.abc import Callable, Collection
 from dataclasses import replace
 
+from moyena.awareness import webapps
 from moyena.memory import vocab
 from moyena.memory.clock import Span, memory_day
 from moyena.memory.contract import (
@@ -46,6 +53,7 @@ REASONS = (
 )
 
 BUNDLE_ID_MAX = 255
+_BUNDLE_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,254}\Z")
 _NUMBER = re.compile(r"-?[0-9]{1,12}(\.[0-9]{1,6})?\Z")
 _MAX_SPAN_S = 48 * 3600
 _MAX_OFFSET_MIN = 16 * 60
@@ -66,15 +74,27 @@ def is_value(value: str) -> bool:
     return vocab.is_ident(value) or _NUMBER.match(value) is not None
 
 
-def canonical_bundle_id(bundle_id: str) -> str | None:
-    """A bundle identifier as it is stored and compared: lower case. None
-    when it could not be one (empty, too long, spaces, anything unprintable)."""
-    lowered = bundle_id.lower()
-    if not 0 < len(lowered) <= BUNDLE_ID_MAX:
+def canonical_bundle_id(bundle_id: object) -> str | None:
+    """A bundle identifier as it is stored and compared: lower case, and a
+    web app as its browser. None when it could not be one: not text, empty,
+    too long, or anything but letters, digits, dots, hyphens and underscores
+    (so never a sentence, a path or an address)."""
+    if not isinstance(bundle_id, str):
         return None
-    if not lowered.isascii() or not lowered.isprintable() or " " in lowered:
-        return None
-    return lowered
+    known_as = webapps.canonical_bundle_id(bundle_id).lower()
+    return known_as if _BUNDLE_ID.match(known_as) is not None else None
+
+
+def private_keys(bundle_ids: Collection[str]) -> frozenset[str]:
+    """The private list as memory compares it: every listed identifier as
+    written (case and surrounding space aside) and as it would be stored."""
+    keys: set[str] = set()
+    for listed in bundle_ids:
+        if not isinstance(listed, str) or not listed.strip():
+            continue
+        keys.add(listed.strip().casefold())
+        keys.add(webapps.canonical_bundle_id(listed).lower())
+    return frozenset(keys)
 
 
 def _whole(value: object, least: int = 0) -> bool:
@@ -102,7 +122,7 @@ class MemoryGate:
         self.settings = settings
         self.consented = False
         self.full = False  # the file is at its hard cap: no more observations
-        self._private: frozenset[str] = frozenset(private_apps)
+        self._private: frozenset[str] = private_keys(private_apps)
         self.rejections: dict[str, int] = dict.fromkeys(REASONS, 0)
         self.app_links_removed = 0
         self._checks: dict[type, Callable[[MemoryEvent], MemoryEvent]] = {
@@ -114,13 +134,21 @@ class MemoryGate:
         }
 
     def set_private_apps(self, bundle_ids: Collection[str]) -> None:
-        """The private list, already canonical (lower case; a web app as its
-        browser)."""
-        self._private = frozenset(bundle_ids)
+        """The private list as the user wrote it."""
+        self._private = private_keys(bundle_ids)
 
     @property
     def private_apps(self) -> frozenset[str]:
+        """The list as it is compared (see ``private_keys``)."""
         return self._private
+
+    def is_private(self, bundle_id: str) -> bool:
+        """Whether the private list covers this app: it is listed, it is a
+        web app of a listed browser, or it shares its stored identifier
+        with a listed web app."""
+        if bundle_id.strip().casefold() in self._private:
+            return True
+        return webapps.canonical_bundle_id(bundle_id).lower() in self._private
 
     def admit(self, event: MemoryEvent) -> MemoryEvent | None:
         """The event as it may be stored, or None. An answer keeps its row
@@ -149,7 +177,7 @@ class MemoryGate:
         canonical = canonical_bundle_id(bundle_id)
         _need(canonical is not None, BAD_SHAPE)
         assert canonical is not None
-        _need(canonical not in self._private, PRIVATE_APP)
+        _need(not self.is_private(bundle_id), PRIVATE_APP)
         return canonical
 
     def _preference(self, event: MemoryEvent) -> MemoryEvent:
@@ -194,7 +222,7 @@ class MemoryGate:
         storable = (
             canonical is not None
             and self.settings.allows(Category.APPS)
-            and canonical not in self._private
+            and not self.is_private(event.bundle_id)
         )
         if not storable:
             self.app_links_removed += 1

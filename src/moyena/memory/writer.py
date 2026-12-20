@@ -63,6 +63,7 @@ OBSERVATION_CAP = 512
 BATCH = 64  # observations per transaction: one unit of work
 MERGE_WITHIN_S = 1
 CLOSE_BUDGET_S = 1.5  # of the two seconds a quit may take
+PAGE_ROWS_MAX = 999  # the most rows one answer carries (the store reads one more)
 JOIN_PREVIOUS_S = 5.0
 
 PUT_OK = 0
@@ -332,6 +333,7 @@ class Lanes:
         self.observations_dropped = 0  # nothing could be kept
         self.control_refused = 0
         self.settings_merged = 0
+        self.high_water = 0  # the most that ever waited in both lanes together
 
     @property
     def closed(self) -> bool:
@@ -351,6 +353,7 @@ class Lanes:
                     return PUT_FULL
                 self._capped += 1
             self._control.append(command)
+            self._note_depth()
             self._ready.notify()
             return PUT_OK
 
@@ -389,12 +392,18 @@ class Lanes:
                 if not self._room():
                     return False
                 self._sittings[key] = item
+                self._note_depth()
                 return True
             if not self._room():
                 assert isinstance(event, StintFinished)
                 return self._fold(item)
             self._stints.append(item)
+            self._note_depth()
             return True
+
+    def _note_depth(self) -> None:
+        depth = len(self._control) + self._count()
+        self.high_water = max(self.high_water, depth)
 
     def _count(self) -> int:
         return len(self._stints) + len(self._sittings) + len(self._totals)
@@ -477,6 +486,14 @@ class Lanes:
             return left
 
 
+def _asked_for(query: MemoryQuery) -> int:
+    """How many rows a query may return. One more is read, to know whether
+    the answer is complete."""
+    if isinstance(query, AppUsageQuery | RecentAnswersQuery | TablePageQuery):
+        return min(max(query.limit, 1), PAGE_ROWS_MAX)
+    return PAGE_ROWS_MAX
+
+
 # -- The writer --------------------------------------------------------------------
 
 
@@ -517,6 +534,8 @@ class Writer(threading.Thread):
         self.progress_at = monotonic()
         self.abandoned = False
         self.unit_longest_s = 0.0
+        self.counted = False  # the service has taken this writer's counts
+        self._commits_before = 0  # of files this writer has closed since
         self._folder = folder
         self._settings = settings
         self._consent = consent
@@ -549,6 +568,19 @@ class Writer(threading.Thread):
         store = self._store
         if store is not None:
             store.interrupt()
+
+    @property
+    def commits(self) -> int:
+        """Write transactions that reached the disk. A count, for the budget."""
+        store = self._store
+        return self._commits_before + (store.commits if store is not None else 0)
+
+    def _close_store(self) -> None:
+        store = self._store
+        if store is not None:
+            self._commits_before += store.commits
+            self._store = None
+            store.close()
 
     def abandon(self) -> None:
         """The service has given up on this thread. It stops at its next
@@ -619,9 +651,7 @@ class Writer(threading.Thread):
             crashed = True
             log.warning("memory: the last flush failed (%s)", type(error).__name__)
         self._cancel_export()
-        if store is not None:
-            store.close()
-            self._store = None
+        self._close_store()
         file = False
         with contextlib.suppress(Exception):
             file = self._file_exists()
@@ -693,9 +723,7 @@ class Writer(threading.Thread):
 
     def _close_after(self, error: BaseException) -> str:
         log.warning("memory: the file could not be read (%s)", type(error).__name__)
-        if self._store is not None:
-            self._store.close()
-            self._store = None
+        self._close_store()
         return UNAVAILABLE
 
     def _opened(self, failure: str | None) -> Opened:
@@ -1031,12 +1059,14 @@ class Writer(threading.Thread):
 
     def _wipe(self) -> bool:
         """Delete everything: connection closed, then backup, journal and the
-        file itself unlinked, the file last. A new empty file follows only if
-        memory stays on."""
+        file itself unlinked, the file last. The user's agreement was in the
+        file and goes with it, so no new file follows: one is made only when
+        the user agrees again."""
         started = self._monotonic()
         self._held = None
         self._jobs.clear()
         self._flushing = self._maintaining = False
+        self._consent = 0
         if not self._folder.is_dir():
             return True
         try:
@@ -1044,17 +1074,12 @@ class Writer(threading.Thread):
         except OSError:
             log.warning("memory: the delete could not be made durable first")
         self._step("marker_written")
-        if self._store is not None:
-            self._store.close()
-            self._store = None
+        self._close_store()
         self._step("closed")
         self._destroy()
         self._full = False
-        if self._may_create() and self._open_file:
-            self._ensure_store()
-            self._step("recreated")
         log.debug("memory: deleted everything in %.1f ms", (self._monotonic() - started) * 1000)
-        return not any(path.exists() for path in self._leftovers()) or self._store is not None
+        return not any(path.exists() for path in self._leftovers())
 
     def _leftovers(self) -> tuple[Path, ...]:
         assert self._module is not None
@@ -1090,7 +1115,8 @@ class Writer(threading.Thread):
         if rows is None:
             result = QueryResult(command.generation, ok=False, complete=False)
         else:
-            result = QueryResult(command.generation, rows)
+            limit = _asked_for(command.query)
+            result = QueryResult(command.generation, rows[:limit], complete=len(rows) <= limit)
         self._report(Answered(command.ticket, result))
 
     def _rows(self, store: Store, command: Ask) -> tuple[dict[str, object], ...] | None:
@@ -1100,14 +1126,14 @@ class Writer(threading.Thread):
         if isinstance(query, DaySummaryQuery):
             rows = store.day_summary(query.day, now)
         elif isinstance(query, AppUsageQuery):
-            rows = store.app_usage(query.since_day, query.limit)
+            rows = store.app_usage(query.since_day, _asked_for(query) + 1)
         elif isinstance(query, RecentAnswersQuery):
-            rows = store.recent_answers(query.since_at, query.topic, query.limit)
+            rows = store.recent_answers(query.since_at, query.topic, _asked_for(query) + 1)
         elif isinstance(query, PreferencesQuery):
             rows = store.preferences()
         elif isinstance(query, TablePageQuery):
             try:
-                rows = store.table_page(query.table, query.offset, query.limit)
+                rows = store.table_page(query.table, query.offset, _asked_for(query) + 1)
             except ValueError:
                 return None
         elif isinstance(query, CountsQuery):
