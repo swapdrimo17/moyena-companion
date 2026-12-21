@@ -325,7 +325,8 @@ class QueryResult:
     """Rows as plain mappings of column name to value. ``generation`` is the
     file's generation when it was read: a result older than the port's
     current generation has been forgotten and must be thrown away. ``ok`` is
-    False when memory is off, late or failing; ``rows`` is then empty."""
+    False when memory is off, late or failing, and when anything at all was
+    forgotten after the read began; ``rows`` is then empty."""
 
     generation: int
     rows: tuple[Mapping[str, object], ...] = ()

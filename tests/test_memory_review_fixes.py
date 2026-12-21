@@ -6,6 +6,8 @@ ones; the file lives in the test's ``tmp_path``.
 
 from __future__ import annotations
 
+import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -27,17 +29,22 @@ from moyena.memory import writer as wr
 from moyena.memory.activity import SittingRecorder, StintRecorder
 from moyena.memory.clock import WallAnchor
 from moyena.memory.contract import (
+    AppUsageQuery,
     Category,
+    ForgetApp,
     ForgetCategory,
     ForgetDay,
     ForgetEverything,
     ForgetLegacyCounts,
+    ForgetRecord,
     ForgetScope,
     MemorySettings,
     NullMemory,
     PrivateTime,
+    QueryResult,
 )
 from moyena.memory.gate import MemoryGate
+from moyena.memory.recall import RecallGate, RecallSnapshot, request_recall
 from tests import memory_rig as mr
 from tests.memory_rig import ALL_ON, DAY, NOON, OFFSET, Hook, Rig, at, rows, running
 
@@ -412,3 +419,101 @@ def test_memory_that_is_off_has_no_legacy_counts_to_forget() -> None:
     done: list[bool] = []
     NullMemory().forget(ForgetLegacyCounts(), done.append)
     assert done == [True]
+
+
+# -- 3. An answer read before a forget is void after it ----------------------------------
+
+YESTERDAY_NOON = NOON - mr.DAY_S
+YESTERDAY = "2026-12-15"
+
+
+def _stored_days(rig: Rig) -> None:
+    service = rig.service
+    service.submit(mr.sitting(1, YESTERDAY_NOON, 1800, active=1500))
+    service.submit(mr.stint(mr.X, YESTERDAY_NOON, 900, sitting_key=1))
+    service.submit(mr.stint(mr.X, NOON - 600, 300))
+    service.submit(mr.stint(mr.Y, NOON - 300, 200))
+    rig.flush()
+    service.tick(rig.clock.now, 0.0)  # the day closes: yesterday gets its summary
+    rig.settle()
+
+
+def _answer_waits(rig: Rig) -> None:
+    """The memory thread has read and answered; nothing was delivered yet."""
+    deadline = time.monotonic() + mr.WAIT_S
+    while rig.poster._calls.empty():
+        assert time.monotonic() < deadline
+        time.sleep(0.002)
+
+
+def test_a_recall_read_before_a_day_was_deleted_carries_nothing_of_it(tmp_path: Path) -> None:
+    with running(tmp_path) as rig:
+        _stored_days(rig)
+        fresh: list[RecallSnapshot] = []
+        request_recall(rig.service, fresh.append, yesterday=YESTERDAY, deadline_s=5.0)
+        rig.poster.until(lambda: bool(fresh))
+        assert fresh[0].yesterday is not None and fresh[0].last_sitting_ended_at is not None
+
+        gate = RecallGate(rig.service, launched_at=0.0)
+        got: list[RecallSnapshot] = []
+        request_recall(rig.service, got.append, yesterday=YESTERDAY, deadline_s=5.0)
+        _answer_waits(rig)
+        done: list[bool] = []
+        rig.service.forget(ForgetDay(YESTERDAY), done.append)  # the user deletes yesterday
+        rig.poster.until(lambda: bool(done and got))
+        assert done == [True]
+        assert got[0].yesterday is None and got[0].last_sitting_ended_at is None
+        gate.accept(got[0])
+        held = gate.snapshot
+        assert held is None or (held.yesterday is None and held.last_sitting_ended_at is None)
+
+
+@pytest.mark.parametrize("how", ["forget_app", "forget_record", "made_private", "category_off"])
+def test_a_page_read_before_any_forget_is_delivered_as_not_available(
+    tmp_path: Path, how: str
+) -> None:
+    with running(tmp_path) as rig:
+        _stored_days(rig)
+        service = rig.service
+        out: list[QueryResult] = []
+        service.query(AppUsageQuery(since_day="2000-01-01"), out.append, deadline_s=5.0)
+        _answer_waits(rig)
+        if how == "forget_app":
+            service.forget(ForgetApp(mr.X))
+        elif how == "forget_record":
+            service.forget(ForgetRecord("interaction", 1))  # nothing to do with the page
+        elif how == "made_private":
+            service.sync_private_apps((mr.X,))
+        else:
+            service.set_settings(replace(service.settings, apps=False))
+        rig.poster.until(lambda: bool(out))
+        assert out[0].ok is False and out[0].rows == ()
+        rig.settle()
+        # Asked after the forget, the answer is good again.
+        again = rig.ask(AppUsageQuery(since_day="2000-01-01"))
+        assert again.ok is True
+        if how in ("forget_app", "made_private"):
+            assert mr.X not in repr(again.rows) and mr.Y in repr(again.rows)
+
+
+def test_a_forget_issued_while_an_answer_waits_to_be_delivered_voids_it(tmp_path: Path) -> None:
+    """The answer passes two hops on the caller's thread. A forget between
+    them is still a forget after the read."""
+    with running(tmp_path) as rig:
+        _stored_days(rig)
+        service = rig.service
+        out: list[QueryResult] = []
+        service.query(AppUsageQuery(since_day="2000-01-01"), out.append, deadline_s=5.0)
+        _answer_waits(rig)
+        rig.poster._calls.get_nowait()()  # the report is taken in; the result is posted on
+        assert out == []
+        service.forget(ForgetApp(mr.X))
+        rig.poster.until(lambda: bool(out))
+        assert out[0].ok is False and out[0].rows == ()
+
+
+def test_an_answer_no_forget_touched_is_delivered_as_it_was_read(tmp_path: Path) -> None:
+    with running(tmp_path) as rig:
+        _stored_days(rig)
+        result = rig.ask(AppUsageQuery(since_day="2000-01-01"))
+        assert result.ok is True and len(result.rows) >= 2

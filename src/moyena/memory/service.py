@@ -13,6 +13,10 @@ What it keeps in RAM:
 * The generation: a number raised by turning memory off and by forgetting
   everything. Every event and every answer carries it, and what is older is
   thrown away wherever it is.
+* The forget epoch: a number raised by every forget of any scope, a newly
+  private app included. A query is stamped with it, and an answer that was
+  read before a later forget is delivered as "not available" (``ok`` False,
+  no rows): it may hold what was just forgotten.
 * The stated preferences, written through: one is in force the moment it is
   stated, before the file hears of it, and it stays in force and is tried
   again if the file cannot take it. Consumers read this copy and nothing
@@ -158,6 +162,7 @@ class _Waiting:
     due: float = 0.0
     job: wr.ExportJob | None = None
     everything: bool = False
+    epoch: int = 0  # the forget epoch a query was asked in
 
 
 def _local_offset(wall: Callable[[], float]) -> Callable[[], int]:
@@ -447,7 +452,10 @@ class MemoryService:
             return
         item = wr.Write(admitted, self._seq, self._generation, self._epoch)
         if isinstance(admitted, PrivateTime):
-            # Never refused and never behind a flush: it takes time out.
+            # Never refused and never behind a flush: it takes time out. It
+            # counts as a forget: what was read before it holds that time.
+            self._epoch += 1
+            item.epoch = self._epoch
             writer.lanes.put_control(item, always=True)
         elif isinstance(admitted, SittingUpdate | StintFinished):
             if writer.lanes.put_observation(item):
@@ -737,7 +745,8 @@ class MemoryService:
                 self._post_result(on_result, QueryResult(self._generation, ok=False))
                 return
             due = self._monotonic() + max(deadline_s, 0.0)
-            ticket = self._wait(_Waiting(_ASK, writer, result=on_result, due=due))
+            waiting = _Waiting(_ASK, writer, result=on_result, due=due, epoch=self._epoch)
+            ticket = self._wait(waiting)
             ask = wr.Ask(query, self._generation, due, self._today(), ticket)
             if writer.lanes.put_control(ask) != wr.PUT_OK:
                 self._fail(ticket)
@@ -988,8 +997,10 @@ class MemoryService:
                 waiting = self._take(report.ticket)
                 if waiting is not None and waiting.result is not None:
                     result = report.result
-                    if result.generation != self._generation:
-                        result = QueryResult(self._generation, ok=False)  # forgotten since
+                    if result.generation != self._generation or waiting.epoch != self._epoch:
+                        # Read before a forget, of whatever scope: it may hold
+                        # what was forgotten, so none of it is passed on.
+                        result = QueryResult(self._generation, ok=False)
                     self._post_result(waiting.result, result)
             elif isinstance(report, wr.Exported | wr.Imported):
                 waiting = self._take(report.ticket)
@@ -1172,7 +1183,17 @@ class MemoryService:
             self._post(lambda: self._call(on_done, ok))
 
     def _post_result(self, on_result: OnResult, result: QueryResult) -> None:
-        self._post(lambda: self._call(on_result, result))
+        """Hand a result to the caller's thread. A forget that is issued
+        while it waits there voids it too."""
+        epoch = self._epoch
+
+        def deliver() -> None:
+            current = result
+            if result.ok and (epoch != self._epoch or result.generation != self._generation):
+                current = QueryResult(self._generation, ok=False)
+            self._call(on_result, current)
+
+        self._post(deliver)
 
     def _call(self, callback: Callable[..., None], value: object) -> None:
         """On the caller's thread: never after ``close`` returned, and a
