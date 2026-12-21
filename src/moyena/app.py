@@ -24,7 +24,12 @@ behaviour controller gets the service, the sitting recorder and
 the recall gate when it is built, if memory is on at launch, and through its
 ``set_memory`` when memory is turned on or off later; the tracker takes its
 stint sink only once, so it is given ``_StintSwitch``, which does nothing
-until the stint recorder is attached. Logs say what happened in fixed words
+until the stint recorder is attached. With memory on the older reply counts
+are no longer written, so the policy's learned ordering of moments is seeded
+from memory instead: read once when memory can first be read, dropped at once
+by a forget that could have removed an answer and read again after its
+answer, and dropped for the reply counts' own seed when memory is turned
+off. Logs say what happened in fixed words
 and counts: never a stored value, an app or a path inside the memory folder.
 """
 
