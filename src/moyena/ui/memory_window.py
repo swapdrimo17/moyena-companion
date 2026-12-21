@@ -148,6 +148,14 @@ PREF_SAVED = "Saved"
 PREF_IN_FORCE = "In force"
 PREF_NOT_SAVED = "In force, not saved to the file yet"
 NO_NOTICES = "None."
+# The notice memory gives when this Mac's clock is far from the last time it
+# wrote (``moyena.memory.service.NOTICE_CLOCK``). Repeated here because this
+# window knows only the contract; a test holds the two together.
+CLOCK_NOTICE = (
+    "This Mac's clock is more than seven days away from the last time memory was written. "
+    "Nothing is removed for being old until the clock is confirmed."
+)
+CONFIRM_CLOCK = "The date on this Mac is right"
 DAYS_NOTE = (
     "A day runs from 04:00 to 04:00 and gets its row when it closes. Today can be "
     "deleted with Delete today."
@@ -810,6 +818,8 @@ class MemoryWindow(QWidget):
     ``awareness_on``: whether App Awareness is on. ``choose_export_path``:
     ask where to export; None if the user cancelled. ``notices``: lines to
     show on the Overview (memory stopped itself, a preference not yet saved).
+    ``on_confirm_clock``: the user says the date is right, after the notice
+    that the clock looks wrong; the button is shown only beside that notice.
     ``confirm``: the question before a destructive step. ``ask_turn_off``:
     True to delete everything, False to keep, None to cancel. ``home`` and
     ``today`` exist for tests."""
@@ -825,6 +835,7 @@ class MemoryWindow(QWidget):
         awareness_on: Callable[[], bool],
         choose_export_path: Callable[[], Path | None],
         notices: Callable[[], Sequence[str]],
+        on_confirm_clock: Callable[[], None] | None = None,
         confirm: Callable[[str], bool] = _ask_to_go_on,
         ask_turn_off: Callable[[], bool | None] = _ask_keep_or_delete,
         home: Path | None = None,
@@ -839,7 +850,7 @@ class MemoryWindow(QWidget):
         self._app_name = app_name
         self._awareness_on = awareness_on
         self._choose_export_path = choose_export_path
-        self._notices = notices
+        self._notices, self._on_confirm_clock = notices, on_confirm_clock
         self._confirm = confirm
         self._ask_turn_off = ask_turn_off
         self._home = home
@@ -913,6 +924,10 @@ class MemoryWindow(QWidget):
         layout.addWidget(_plain_label("Notices", bold=True))
         self.notices_label = _plain_label(NO_NOTICES)
         layout.addWidget(self.notices_label)
+        self.confirm_clock_button = QPushButton(CONFIRM_CLOCK)
+        self.confirm_clock_button.clicked.connect(self.confirm_clock)
+        self.confirm_clock_button.setVisible(False)  # only beside the clock notice
+        layout.addWidget(self.confirm_clock_button, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addStretch(1)
         return page
 
@@ -1219,6 +1234,9 @@ class MemoryWindow(QWidget):
             self.choice_notes[category].setText(text)
         lines = [_notice_line(line) for line in list(self._notices())[:MAX_NOTICES]]
         self.notices_label.setText("\n".join(f"• {line}" for line in lines if line) or NO_NOTICES)
+        self.confirm_clock_button.setVisible(
+            self._on_confirm_clock is not None and _notice_line(CLOCK_NOTICE) in lines
+        )
         self.turn_off_button.setEnabled(settings.enabled)
         self._sync_retention(settings)
         self._show_preferences()
@@ -1413,6 +1431,14 @@ class MemoryWindow(QWidget):
             self._sync()  # the box unticks again
             return
         self._on_settings(replace(settings, **{category.value: checked}))
+        self._sync()
+
+    def confirm_clock(self) -> None:
+        """ "The date on this Mac is right": memory may remove what is old
+        again. The notice goes when memory takes it back, not before."""
+        if self._on_confirm_clock is None:
+            return
+        self._on_confirm_clock()
         self._sync()
 
     def apply_retention(self) -> None:
