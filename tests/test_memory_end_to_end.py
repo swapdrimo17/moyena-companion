@@ -59,11 +59,16 @@ from moyena.character.state_reactions import StateReactions
 from moyena.memory.clock import memory_day
 from moyena.memory.contract import (
     AppUsageQuery,
+    Category,
     CountsQuery,
     DaySummaryQuery,
+    ForgetApp,
+    ForgetCategory,
+    ForgetDay,
     MemoryQuery,
     MemoryState,
     PreferenceKey,
+    PreferencesQuery,
     QueryResult,
     RecallQuery,
     RecentAnswersQuery,
@@ -1002,11 +1007,17 @@ def held_in_ram(app: MoyenaApp, now: float) -> str:
     return repr(held).lower()
 
 
-def facts_now(desk: Desk, app: MoyenaApp) -> str:
-    """The retriever's facts with app facts let through, and their lines, as text."""
-    retriever = StructuredRetriever(
+def app_retriever(app: MoyenaApp) -> StructuredRetriever:
+    """A retriever on the app's own port, with app facts let through."""
+    return StructuredRetriever(
         app.memory, now=time.perf_counter, utc_offset_min=lambda: OFFSET, app_facts=True
     )
+
+
+def facts_now(desk: Desk, app: MoyenaApp, retriever: StructuredRetriever | None = None) -> str:
+    """The retriever's facts and their lines, as text. ``retriever``: one
+    that was built, and asked, earlier in the run."""
+    retriever = retriever or app_retriever(app)
     now = dt.datetime.fromtimestamp(desk.clock.wall, dt.timezone(dt.timedelta(minutes=OFFSET)))
     got: list[MemoryContext] = []
     retriever.context_for(
@@ -1200,3 +1211,338 @@ def test_an_app_marked_private_while_in_front_leaves_the_totals_of_a_run_that_ne
     control = run(tmp_path / "control", private_from_the_start=True)
     assert control["day_app"] == [(DAY, EDITOR, 150)]
     assert run(tmp_path / "marked", private_from_the_start=False) == control
+
+
+# -- 7. Pending writes: a forget while the morning is still in the queue ----------------
+
+DAY_TABLES = ("sitting", "app_stint", "interaction", "preference_event", "day_hour", "day_app")
+DAY_TWO = NOON + 20 * HOUR_S  # 08:00 on NEXT_DAY, where the second launch begins
+
+
+def of_day(file: Path, day: str) -> dict[str, list[tuple[object, ...]]]:
+    """Every row dated ``day``, table by table."""
+    found = {
+        t: rows(file, f"SELECT * FROM {t} WHERE day = ? ORDER BY 1, 2", (day,)) for t in DAY_TABLES
+    }
+    found["hour_app"] = rows(file, "SELECT * FROM hour_app WHERE day = ? ORDER BY 1, 2, 3", (day,))
+    found["day_summary"] = rows(
+        file,
+        "SELECT active_s, observed_s, sittings, longest_sitting_s, answered FROM day_summary "
+        "WHERE day = ?",
+        (day,),
+    )
+    return found
+
+
+def click_an_answer(app: MoyenaApp) -> str:
+    start_a_conversation(app)
+    spoken = app.speech.spoken
+    assert spoken is not None
+    reply = spoken.replies[0]
+    app.speech.bubble.replied.emit(reply)
+    return str(reply.value)
+
+
+def a_day_on_disk_and_a_morning_still_queued(desk: Desk) -> MoyenaApp:
+    """Day one, written and closed by a quit: Editor 120 s, the canary 90 s,
+    Mail 70 s, an answer and a stated preference. The next morning, launched
+    again and nothing of it flushed: Editor 100 s, the canary 80 s, Mail 30 s,
+    Editor 20 s and still in front, and an answer (which is written at once)."""
+    app = desk.launch()
+    app.toggle_awareness()
+    desk.turn_on(app, apps=True)
+    for seen, seconds in ((EDITOR_APP, 120), (CANARY_APP, 90), (MAIL_APP, 70)):
+        desk.switch(app, seen)
+        desk.use(app, seconds)
+    click_an_answer(app)
+    recorder = app._preference_recorder
+    assert recorder is not None
+    assert recorder.state("topic", "frequency", "less", "menu", topic=Topic.COMPANION_CHAT)
+    desk.quit(app)
+
+    desk.clock.sleep(20 * HOUR_S)
+    app = desk.launch()
+    desk.settle(app)
+    for seen, seconds in ((EDITOR_APP, 100), (CANARY_APP, 80), (MAIL_APP, 30), (EDITOR_APP, 20)):
+        desk.switch(app, seen)
+        desk.use(app, seconds)
+    click_an_answer(app)
+    desk.settle(app)
+    # The morning's activity is in the queue and the recorders, not in the file.
+    assert count(desk.file, "sitting", "day = ?", (NEXT_DAY,)) == 0
+    assert count(desk.file, "app_stint", "day = ?", (NEXT_DAY,)) == 0
+    assert count(desk.file, "interaction", "day = ?", (NEXT_DAY,)) == 1
+    gate = app._recall_gate
+    assert gate is not None and gate.snapshot is not None and gate.snapshot.yesterday is not None
+    return app
+
+
+def shown(desk: Desk, app: MoyenaApp, retriever: StructuredRetriever | None = None) -> str:
+    """Everything memory hands out, as text: every query's rows, the recall
+    snapshot the app holds, and the retriever's facts and lines."""
+    gate = app._recall_gate
+    snapshot = None if gate is None else gate.snapshot
+    held = None
+    if snapshot is not None:
+        held = (snapshot.yesterday, snapshot.last_sitting_ended_at, dict(snapshot.preferences))
+    return repr((everything_read(desk, app), held, facts_now(desk, app, retriever))).lower()
+
+
+def flush_quit_and_launch_again(desk: Desk, app: MoyenaApp) -> MoyenaApp:
+    """What follows a forget: the queue is written, thirty more seconds of
+    use, a quit (which stores what is in progress), and the next launch."""
+    desk.flush(app)
+    desk.use(app, 30)
+    desk.quit(app)
+    app = desk.launch()
+    desk.settle(app)
+    desk.use(app, 2)
+    desk.settle(app)
+    return app
+
+
+def test_everything_forgotten_with_a_morning_queued_leaves_nothing_anywhere(desk: Desk) -> None:
+    app = a_day_on_disk_and_a_morning_still_queued(desk)
+    retriever = app_retriever(app)
+    assert "interaction" in facts_now(desk, app, retriever)
+
+    app.show_memory_window()
+    window = app.memory_window
+    assert window is not None
+    window.delete_everything()
+    desk.settle(app)
+    assert window.status.text() == DELETED
+    window.close()
+
+    def nothing(app: MoyenaApp, retriever: StructuredRetriever | None = None) -> None:
+        assert not desk.file.exists()
+        assert not desk.memory_dir.exists() or list(desk.memory_dir.iterdir()) == []
+        assert app.memory.state is MemoryState.OFF and not app.config.memory.enabled
+        assert app._recall_gate is None or app._recall_gate.snapshot is None
+        assert facts_now(desk, app, retriever) == "([], ())"
+        assert desk.ask(app, RecallQuery()).rows == ()
+        assert dict(app.memory.stated_preferences) == {}
+
+    nothing(app, retriever)
+    app = flush_quit_and_launch_again(desk, app)  # the queue has nowhere to go
+    nothing(app)
+    assert app.memory_service is None and memory_threads() == []
+
+
+def test_today_cleared_with_a_morning_queued_keeps_yesterday_and_nothing_of_the_morning(
+    desk: Desk,
+) -> None:
+    from moyena.ui.memory_window import KNOWS_CLEARED_WITH_MEMORY  # noqa: PLC0415
+
+    app = a_day_on_disk_and_a_morning_still_queued(desk)
+    yesterday = of_day(desk.file, DAY)
+    retriever = app_retriever(app)
+    assert NEXT_DAY in facts_now(desk, app, retriever) or "today" in facts_now(desk, app)
+    cleared_at = round(desk.clock.wall)
+
+    # "Clear what Moyena knows", which with memory on also deletes today.
+    app.show_knows_panel()
+    panel = app.knows_panel
+    assert panel is not None
+    panel.clear()
+    desk.settle(app)
+    assert panel.status.text() == KNOWS_CLEARED_WITH_MEMORY
+    panel.close()
+    gate = app._recall_gate
+    assert gate is not None and gate.snapshot is None  # what was recalled at launch is let go
+
+    desk.flush(app)
+    morning = of_day(desk.file, NEXT_DAY)
+    assert all(found == [] for found in morning.values()), morning
+    assert of_day(desk.file, DAY) == yesterday
+    told = shown(desk, app, retriever)
+    assert "today" not in told and NEXT_DAY not in told.replace(f"'last_day': '{NEXT_DAY}'", "")
+
+    app = flush_quit_and_launch_again(desk, app)
+    assert of_day(desk.file, DAY) == yesterday
+    # Today holds only what came after the clearing. The cleared tracker knew
+    # no app until it next looked (ten seconds on), and time with no known
+    # app in front is not a sitting: twenty of the thirty seconds are.
+    assert rows(
+        desk.file,
+        "SELECT started_at > ?, active_s FROM sitting WHERE day = ?",
+        (cleared_at, NEXT_DAY),
+    ) == [(1, 20)]
+    assert count(desk.file, "interaction", "day = ?", (NEXT_DAY,)) == 0
+    assert count(desk.file, "app_stint", "day = ?", (NEXT_DAY,)) == 0
+    assert rows(
+        desk.file,
+        "SELECT a.bundle_id, d.active_s FROM day_app d JOIN app a USING (app_id) WHERE day = ?",
+        (NEXT_DAY,),
+    ) == [(EDITOR, 20)]
+    asked = desk.ask(app, DaySummaryQuery(NEXT_DAY))
+    assert [(r["active_s"], r["answered"]) for r in asked.rows] == [(20, 0)]
+    gate = app._recall_gate
+    assert gate is not None and gate.snapshot is not None
+    recalled = gate.snapshot.yesterday
+    assert recalled is not None and (recalled.day, recalled.active_s) == (DAY, 279)
+    assert desk.ask(app, RecentAnswersQuery(since_at=DAY_TWO)).rows == ()
+    assert "earlier today" not in facts_now(desk, app)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="review finding 6: after a day is deleted, app.last_day still names it",
+)
+def test_a_cleared_day_is_named_by_no_row(desk: Desk) -> None:
+    app = a_day_on_disk_and_a_morning_still_queued(desk)
+    assert desk.forget(app, ForgetDay(NEXT_DAY))
+    desk.flush(app)
+    assert NEXT_DAY.encode() not in desk.file.read_bytes()
+
+
+def test_an_app_deleted_with_its_stints_queued_never_reaches_the_file(desk: Desk) -> None:
+    app = a_day_on_disk_and_a_morning_still_queued(desk)
+    retriever = app_retriever(app)
+    assert "zzcanary" in shown(desk, app, retriever)
+
+    assert desk.forget(app, ForgetApp(CANARY))
+
+    def never_there(app: MoyenaApp, retriever: StructuredRetriever | None = None) -> None:
+        assert b"zzcanary" not in profile_bytes(desk.memory_dir).lower()
+        assert "zzcanary" not in shown(desk, app, retriever)
+        assert rows(desk.file, "SELECT bundle_id FROM app ORDER BY 1") == [(EDITOR,), (MAIL,)]
+
+    never_there(app, retriever)
+    # Yesterday's sitting and hour lost its 90 s at once.
+    assert rows(desk.file, "SELECT active_s FROM sitting") == [(279 - 90,)]
+    desk.flush(app)
+    never_there(app, retriever)
+    # The morning's sitting is written without the 80 s that were on their way.
+    assert rows(desk.file, "SELECT active_s FROM sitting WHERE day = ?", (NEXT_DAY,)) == [
+        (229 - 80,)
+    ]
+    assert rows(desk.file, "SELECT active_s FROM day_hour WHERE day = ?", (NEXT_DAY,)) == [
+        (229 - 80,)
+    ]
+    app = flush_quit_and_launch_again(desk, app)
+    never_there(app)
+    assert rows(
+        desk.file,
+        "SELECT a.bundle_id, d.active_s, d.stints FROM day_app d JOIN app a USING (app_id) "
+        "WHERE d.day = ? ORDER BY 1",
+        (NEXT_DAY,),
+    ) == [(EDITOR, 150, 2), (MAIL, 30, 1)]
+    gate = app._recall_gate
+    assert gate is not None and gate.snapshot is not None and gate.snapshot.yesterday is not None
+    assert gate.snapshot.yesterday.active_s == 279 - 90
+
+
+def test_answers_deleted_as_a_category_leave_no_answer_and_no_preference(desk: Desk) -> None:
+    app = a_day_on_disk_and_a_morning_still_queued(desk)
+    activity = rows(desk.file, "SELECT * FROM sitting"), rows(desk.file, "SELECT * FROM day_hour")
+    retriever = app_retriever(app)
+    assert "interaction" in facts_now(desk, app, retriever)
+    service = app.memory_service
+    assert service is not None and len(service.stated_preferences) == 1
+
+    assert desk.forget(app, ForgetCategory(Category.ANSWERS))
+
+    def none_left(app: MoyenaApp, retriever: StructuredRetriever | None = None) -> None:
+        for table in ("interaction", "preference", "preference_event", "legacy_reply_count"):
+            assert count(desk.file, table) == 0
+        assert rows(desk.file, "SELECT DISTINCT answered FROM day_summary") == [(0,)]
+        assert dict(app.memory.stated_preferences) == {}
+        told = facts_now(desk, app, retriever)
+        assert "interaction" not in told and "preference" not in told and "told me" not in told
+        for table in ("interaction", "preference", "preference_event", "legacy_reply_count"):
+            assert desk.ask(app, TablePageQuery(table)).rows == ()
+        gate = app._recall_gate
+        assert gate is not None
+        assert gate.snapshot is None or dict(gate.snapshot.preferences) == {}
+        assert desk.ask(app, RecentAnswersQuery(since_at=0)).rows == ()
+        assert desk.ask(app, PreferencesQuery()).rows == ()
+
+    none_left(app, retriever)
+    assert (
+        rows(desk.file, "SELECT * FROM sitting"),
+        rows(desk.file, "SELECT * FROM day_hour"),
+    ) == activity  # what was not asked to go stays
+    app = flush_quit_and_launch_again(desk, app)
+    none_left(app)
+    assert count(desk.file, "sitting") == 2 and count(desk.file, "app_stint") == 5
+
+
+def test_activity_deleted_as_a_category_takes_the_queued_morning_with_it(desk: Desk) -> None:
+    app = a_day_on_disk_and_a_morning_still_queued(desk)
+    retriever = app_retriever(app)
+    assert "day_summary" in facts_now(desk, app, retriever)
+    deleted_at = round(desk.clock.wall)
+
+    assert desk.forget(app, ForgetCategory(Category.ACTIVITY))
+
+    def none_from_before(app: MoyenaApp) -> None:
+        assert count(desk.file, "sitting", "started_at <= ?", (deleted_at,)) == 0
+        assert count(desk.file, "day_hour", "day = ?", (DAY,)) == 0
+        assert rows(
+            desk.file, "SELECT sittings, active_s FROM day_summary WHERE day = ?", (DAY,)
+        ) in (
+            [],
+            [(0, 0)],
+        )
+
+    none_from_before(app)
+    desk.flush(app)
+    none_from_before(app)
+    for table in ("sitting", "day_hour", "sitting_app"):
+        assert count(desk.file, table) == 0
+    assert "day_summary:" not in facts_now(desk, app, retriever)
+    for table in ("sitting", "day_hour", "sitting_app"):
+        assert desk.ask(app, TablePageQuery(table)).rows == ()
+    for day in (DAY, NEXT_DAY):
+        figures = desk.ask(app, DaySummaryQuery(day)).rows
+        assert [(r["active_s"], r["sittings"], r["first_activity_q"]) for r in figures] in (
+            [],
+            [(0, 0, None)],
+        )
+    gate = app._recall_gate
+    assert gate is not None and gate.snapshot is None
+    assert count(desk.file, "interaction") == 2 and count(desk.file, "preference") == 1
+
+    app = flush_quit_and_launch_again(desk, app)
+    none_from_before(app)
+    # Only the thirty seconds after the delete are a sitting.
+    assert rows(desk.file, "SELECT day, started_at > ?, active_s FROM sitting", (deleted_at,)) == [
+        (NEXT_DAY, 1, 29)
+    ]
+    assert rows(desk.file, "SELECT day, active_s FROM day_hour") == [(NEXT_DAY, 29)]
+    gate = app._recall_gate
+    assert gate is not None and gate.snapshot is not None
+    recalled = gate.snapshot.yesterday
+    assert recalled is None or (recalled.active_s, recalled.sittings) == (0, 0)
+
+
+def test_apps_deleted_as_a_category_drop_the_stints_that_were_on_their_way(desk: Desk) -> None:
+    app = a_day_on_disk_and_a_morning_still_queued(desk)
+    retriever = app_retriever(app)
+    assert "com.example." in shown(desk, app, retriever)
+    deleted_at = round(desk.clock.wall)
+    sittings = rows(desk.file, "SELECT * FROM sitting")
+
+    assert desk.forget(app, ForgetCategory(Category.APPS))
+    desk.flush(app)
+
+    for table in ("app", "app_stint", "day_app", "sitting_app", "hour_app"):
+        assert count(desk.file, table) == 0
+    assert count(desk.file, "interaction", "app_id IS NOT NULL") == 0
+    assert b"com.example." not in profile_bytes(desk.memory_dir).lower()
+    assert "com.example." not in shown(desk, app, retriever)
+    # The sittings are Activity, which was not asked to go: yesterday's is as it was.
+    assert rows(desk.file, "SELECT * FROM sitting WHERE day = ?", (DAY,)) == sittings
+    assert rows(desk.file, "SELECT active_s FROM sitting WHERE day = ?", (NEXT_DAY,)) == [(229,)]
+
+    app = flush_quit_and_launch_again(desk, app)
+    # Apps is still on: the editor is stored again, from the delete onwards only.
+    assert rows(desk.file, "SELECT bundle_id, first_day FROM app") == [(EDITOR, NEXT_DAY)]
+    assert count(desk.file, "app_stint") == 0
+    assert rows(desk.file, "SELECT day, active_s, stints FROM day_app") == [(NEXT_DAY, 30, 1)]
+    raw = profile_bytes(desk.memory_dir).lower()
+    assert b"zzcanary" not in raw and MAIL.encode() not in raw
+    told = shown(desk, app)
+    assert "zzcanary" not in told and MAIL not in told
+    assert deleted_at < desk.clock.wall
