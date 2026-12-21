@@ -6,6 +6,7 @@ ones; the file lives in the test's ``tmp_path``.
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -675,3 +676,77 @@ def test_the_follow_up_to_an_answer_that_was_left_out_is_left_out_too() -> None:
     follow_up = FeedbackRecord(7.0, 7, context, Topic.FOLLOW_UP.value, fine)
     assert recorder.answered(follow_up, started_by="follow_up", follows=6) is False
     assert len(port.events) == 2
+
+
+# -- 5. A kept file is looked after at launch while memory is off -------------------------
+
+OFF = MemorySettings(enabled=False)
+
+
+def _memory_threads() -> int:
+    return sum(1 for thread in threading.enumerate() if thread.name == wr.THREAD_NAME)
+
+
+def test_an_app_made_private_while_memory_was_off_leaves_the_kept_file_at_launch(
+    tmp_path: Path,
+) -> None:
+    with running(tmp_path) as rig:
+        rig.service.submit(mr.sitting(1, NOON, 1800))
+        rig.service.submit(mr.stint(mr.X, NOON, 900, sitting_key=1))
+        rig.service.submit(mr.stint(mr.Y, NOON + 900, 900, sitting_key=1))
+        rig.flush()
+        assert mr.count(rig.file, "app") == 2
+    rig = Rig(tmp_path, OFF, private=(mr.X,)).start()  # relaunched: off, the app now private
+    try:
+        assert rig.service.state is MemoryState.PAUSED
+        assert rows(rig.file, "SELECT bundle_id FROM app") == [(mr.Y,)]
+        assert rows(rig.file, "SELECT active_s FROM sitting") == [(900,)]
+        assert rig.service._writer is None and _memory_threads() == 0  # it stopped again
+    finally:
+        rig.close()
+    assert mr.X.encode() not in mr.profile_bytes(tmp_path)
+
+
+def test_a_kept_file_is_purged_at_launch_while_memory_is_off(tmp_path: Path) -> None:
+    long_ago = NOON - 200 * mr.DAY_S  # answers are kept 180 days
+    with running(tmp_path) as rig:
+        rig.service.submit(mr.answer(long_ago))
+        rig.service.submit(mr.answer(NOON - mr.DAY_S))
+        rig.settle()
+        assert mr.count(rig.file, "interaction") == 2
+    rig = Rig(tmp_path, OFF).start()
+    try:
+        assert rows(rig.file, "SELECT at FROM interaction") == [(NOON - mr.DAY_S,)]
+        assert rig.service._writer is None and _memory_threads() == 0
+        assert rig.service.state is MemoryState.PAUSED
+    finally:
+        rig.close()
+
+
+def test_the_private_list_changing_while_memory_is_off_sweeps_the_kept_file(
+    tmp_path: Path,
+) -> None:
+    with running(tmp_path) as rig:
+        rig.service.submit(mr.stint(mr.X, NOON, 900))
+        rig.service.submit(mr.stint(mr.Y, NOON + 900, 900))
+        rig.flush()
+    rig = Rig(tmp_path, OFF).start()
+    try:
+        assert mr.count(rig.file, "app") == 2
+        rig.service.sync_private_apps((mr.X,))
+        rig.settle()
+        assert rows(rig.file, "SELECT bundle_id FROM app") == [(mr.Y,)]
+        assert rig.service._writer is None and _memory_threads() == 0
+    finally:
+        rig.close()
+
+
+def test_memory_off_and_no_file_starts_no_thread_and_makes_no_folder(tmp_path: Path) -> None:
+    folder = tmp_path / "memory"
+    rig = Rig(folder, OFF).start()
+    try:
+        assert rig.service.state is MemoryState.OFF
+        assert rig.service._writer is None and _memory_threads() == 0
+        assert rig.poster.posted == 0 and not folder.exists()
+    finally:
+        rig.close()

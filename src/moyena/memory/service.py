@@ -331,6 +331,15 @@ class MemoryService:
             self._file = self._exists()
             if self._settings.enabled:
                 self._resume()
+            elif self._file or (self._folder / fg.MARKER_NAME).exists():
+                # Turned off with the file kept. What is kept is still looked
+                # after once at every launch: an app made private since leaves
+                # it, a delete that a kill cut short is finished, and what is
+                # past its retention is purged. Then the thread stops again.
+                # Without a file no thread is started at all.
+                writer = self._start_writer()
+                writer.lanes.put_control(wr.Maintain(self._today()), always=True)
+                self._stop_when_idle(writer)
 
     def grant_consent(
         self,
