@@ -12,10 +12,13 @@ The public surface, by module:
   paused); ``MemorySettings`` and ``Category`` (answers, activity, apps, and
   the retention of each kind in days); the events ``PreferenceStated``,
   ``SettingChanged``, ``AnswerRecorded``, ``SittingUpdate`` (open, extend,
-  close) and ``StintFinished``, each with its observed ``Span``; the forget
+  close) and ``StintFinished``, each with its observed ``Span``, and
+  ``PrivateTime`` (counted time of an app made private while in front: it
+  names no app and is only ever taken out of totals); the forget
   scopes ``ForgetEverything``, ``ForgetDay``, ``ForgetRange``,
-  ``ForgetCategory``, ``ForgetApp``, ``ForgetRecord`` and
-  ``ForgetRecentChoices``; the named queries ``DaySummaryQuery``,
+  ``ForgetCategory``, ``ForgetApp``, ``ForgetRecord``,
+  ``ForgetRecentChoices`` and ``ForgetLegacyCounts`` (the reply counts
+  brought along from feedback.json); the named queries ``DaySummaryQuery``,
   ``AppUsageQuery``, ``RecentAnswersQuery``, ``PreferencesQuery``,
   ``TablePageQuery``, ``CountsQuery`` and ``RecallQuery``, and the
   ``QueryResult`` they are answered with (it carries the generation).
@@ -67,5 +70,6 @@ Rules for this package: standard library only; nothing from perception, the
 camera, model code or Qt; ``sqlite3`` is imported in ``store.py`` alone, and
 only when memory is turned on. Data lives in ``<folder of
 config.toml>/memory/memory.sqlite3`` (folder 0700, file 0600) with the
-marker ``forget.pending`` beside it.
+marker ``forget.pending`` beside it and, only while an export is being
+written, ``export.pending``: where its partial file is.
 """

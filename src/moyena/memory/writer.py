@@ -48,7 +48,7 @@ from moyena.memory.contract import (
     StintFinished,
     TablePageQuery,
 )
-from moyena.memory.export import Exporter
+from moyena.memory.export import Exporter, forget_note, remove_stale
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -104,6 +104,8 @@ class Forget:
     order: fg.Order | None
     tombstone: fg.Tombstone | None
     ticket: int | None
+    seq: int = 0  # where it stands among the submits, and when it was issued:
+    issued_at: int = 0  # for the rule of a delete only the file can name
 
 
 @dataclass(slots=True)
@@ -147,8 +149,12 @@ class Consent:
 
 @dataclass(slots=True)
 class Legacy:
+    """The older reply counts, to be brought in once. ``seq`` orders the
+    request among the forgets."""
+
     rows: tuple[tuple[str, str, int], ...]
     ticket: int
+    seq: int = 0
 
 
 @dataclass(slots=True)
@@ -215,6 +221,7 @@ class Forgot:
     ok: bool
     preferences: tuple[PreferenceKey, ...] = field(default=(), repr=False)
     file: bool = True
+    app: str | None = field(default=None, repr=False)  # the app a record of ``app`` was
 
 
 @dataclass(frozen=True, slots=True)
@@ -686,6 +693,7 @@ class Writer(threading.Thread):
         pending: tuple[fg.Order, ...] = ()
         if self._folder.is_dir():
             pending = self._marker.pending()
+            remove_stale(self._folder)  # the partial export of a run that was killed
         if any(order.kind == fg.EVERYTHING for order in pending):
             # A delete of everything that a kill cut short: finish it first.
             self._destroy()
@@ -1012,9 +1020,14 @@ class Writer(threading.Thread):
 
     def _forget(self, command: Forget) -> None:
         self._cancel_export()
-        if command.tombstone is not None:
-            self._rules.add(command.tombstone)
-        order = command.order
+        order, tombstone = command.order, command.tombstone
+        app = self._app_of_record(order)
+        if app is not None:
+            # A record of the app table is the app: what is still on its way
+            # for it is dropped as after ``ForgetApp``, or it would come back.
+            tombstone = fg.Tombstone(command.seq, command.issued_at, fg.APP, bundle_id=app)
+        if tombstone is not None:
+            self._rules.add(tombstone)
         ok, deleted = True, None
         if order is not None and order.kind == fg.EVERYTHING:
             ok = self._wipe()
@@ -1022,7 +1035,18 @@ class Writer(threading.Thread):
             ok, deleted = self._carry_out(order)
         if command.ticket is not None:
             preferences = deleted.preferences if deleted is not None else ()
-            self._report(Forgot(command.ticket, ok, preferences, self._file_exists()))
+            self._report(Forgot(command.ticket, ok, preferences, self._file_exists(), app))
+
+    def _app_of_record(self, order: fg.Order | None) -> str | None:
+        """The app a delete of one record of the ``app`` table names."""
+        store = self._store
+        if store is None or order is None or order.kind != fg.RECORD or order.table != "app":
+            return None
+        try:
+            return store.bundle_of(order.row_id) if order.row_id is not None else None
+        except Exception as error:
+            log.warning("memory: an app's record could not be read (%s)", self._trouble(error))
+            return None
 
     def _carry_out(self, order: fg.Order) -> tuple[bool, Deleted | None]:
         """One delete: named in the marker, carried out in one transaction,
@@ -1095,6 +1119,7 @@ class Writer(threading.Thread):
     def _destroy(self) -> None:
         assert self._module is not None
         self._module.destroy_files(self._folder, self._step)
+        forget_note(self._folder)
         self._marker.clear()
         self._step("marker_removed")
         if not self._may_create():
@@ -1243,7 +1268,8 @@ class Writer(threading.Thread):
         if store is None or job.cancelled or self._export is not None:
             self._report(Exported(job.ticket, False))
             return
-        exporter = Exporter(store, job.path, module.TABLES)
+        remove_stale(self._folder)
+        exporter = Exporter(store, job.path, module.TABLES, self._folder)
         self._export = (exporter, job)
         self._jobs.append(self._export_job(exporter, job))
 
@@ -1252,6 +1278,8 @@ class Writer(threading.Thread):
         try:
             while not job.cancelled and exporter.step():
                 yield
+            # Cancelled while the last step ran: the finished file goes too
+            # (``abandon``), so that "not exported" leaves no export behind.
             ok = not job.cancelled
         except OSError as error:
             # The place the export was to go could not be written. That is
@@ -1282,7 +1310,8 @@ class Writer(threading.Thread):
     # -- The older reply counts ---------------------------------------------------------
 
     def _import_legacy(self, command: Legacy) -> None:
-        store = self._ensure_store()
+        # Counts the user deleted since this was asked for do not come back.
+        store = None if self._rules.forgot_legacy(command.seq) else self._ensure_store()
         if store is None:
             self._report(Imported(command.ticket, False))
             return

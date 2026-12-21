@@ -19,6 +19,13 @@ request id is only the key it is looked up by.
 Every value is checked against the closed lists (``vocab``) before an event
 is built. What does not fit is refused and counted; the value itself is
 never logged, kept or put in an error.
+
+A topic the camera decides is stored under the name it shares with its plain
+twin, and so only an answer that both twins offer is stored under that name
+(``vocab.storable_answer``). An answer only one of them offers is left out,
+and so is the answer to the bubble that follows it up, which would otherwise
+be a follow-up with nothing before it. What is stored of such a conversation
+is then exactly what an unanswered bubble leaves: nothing.
 """
 
 from __future__ import annotations
@@ -55,6 +62,7 @@ from moyena.memory.vocab import (
     STARTED_BY,
     SUBJECT_KINDS,
     is_ident,
+    storable_answer,
     storable_topic,
 )
 from moyena.state.schema import Topic
@@ -63,6 +71,7 @@ if TYPE_CHECKING:
     from moyena.dialogue.feedback import FeedbackRecord, Outcome
 
 THREADS_KEPT = 64  # answered bubbles whose thread is remembered; a follow-up comes soon or never
+_LEFT_OUT = 0  # in place of a thread: the answer was not stored, nor is what follows it up
 _THREAD_BITS = 53  # a whole number every JSON reader keeps exactly
 
 # A bundle id as memory keeps it: lower case, as the sensor and tracker
@@ -150,6 +159,7 @@ class AnswerRecorder:
         self._policy_version = policy_version
         self._episode = episode
         self.refused = 0  # answers not handed on: a value outside the closed lists
+        self.left_out = 0  # answers that would have told a camera's topic from its twin
         self.apps_left_out = 0  # answers handed on without an app that did not fit
         # Request id of an answered bubble -> its thread. Bounded: the oldest goes.
         self._threads: OrderedDict[int, int] = OrderedDict()
@@ -226,6 +236,10 @@ class AnswerRecorder:
             or (line_id is not None and not is_ident(line_id))
         ):
             return self._refuse()
+        if not storable_answer(storable_topic(topic), reply.value) or self._follows_left_out(
+            who, topic, follows
+        ):
+            return self._leave_out(request_id, who, topic, reply)
         if not self._listening:
             self._listening = True
             self._port.add_forget_listener(self._forgotten)
@@ -272,7 +286,7 @@ class AnswerRecorder:
                 self._later = None
             else:
                 self._again = None
-        if thread is None:
+        if not thread:  # none, or the asking was left out
             thread = _new_thread_id()
         self._threads[request_id] = thread
         while len(self._threads) > THREADS_KEPT:
@@ -282,6 +296,26 @@ class AnswerRecorder:
         elif reply is Reply.REMIND_LATER:
             self._later = thread
         return thread
+
+    def _follows_left_out(self, who: str, topic: Topic, follows: int | None) -> bool:
+        """Whether this is the answer to a bubble asked for in an answer that
+        was left out."""
+        if who != "follow_up" or topic is Topic.BREAK_REMINDER:
+            return False
+        asked_in = self._again if follows is None else self._threads.get(follows)
+        return asked_in == _LEFT_OUT
+
+    def _leave_out(self, request_id: int, who: str, topic: Topic, reply: Reply) -> bool:
+        """Not stored, and remembered as such for the bubble it may ask for."""
+        self.left_out += 1
+        self._threads[request_id] = _LEFT_OUT
+        while len(self._threads) > THREADS_KEPT:
+            self._threads.popitem(last=False)
+        if reply is Reply.REMIND_IN_A_BIT:
+            self._again = _LEFT_OUT
+        elif who == "follow_up" and topic is not Topic.BREAK_REMINDER:
+            self._again = None  # the bubble that was asked for is answered
+        return False
 
     def _forget_threads(self) -> None:
         if self._threads:
@@ -406,7 +440,10 @@ class PreferenceRecorder:
 
     ``state`` is for a preference config.toml has no key for (how often she
     may bring a topic up); ``settings_changed`` is for the history of the
-    keys it has. With memory off or paused both do nothing.
+    keys it has. With memory off or paused by the user's choice both do
+    nothing. A file that is failing is not that choice: a preference stated
+    then is still handed on, so that it is in force from the service's RAM
+    and written when the file takes it again.
     """
 
     def __init__(
@@ -437,7 +474,7 @@ class PreferenceRecorder:
         ``subject_kind`` 'global' takes neither a topic nor an app, 'topic'
         a topic (a camera-derived one counts as the plain topic of its
         kind), 'app' a bundle id. Anything else is refused and counted."""
-        if self._port.state is not MemoryState.ON:
+        if not self._keeps_preferences():
             return False
         subject = _subject(subject_kind, topic, bundle_id)
         allowed = PREFERENCE_VALUES.get(attribute) if isinstance(attribute, str) else None
@@ -472,6 +509,15 @@ class PreferenceRecorder:
                 )
             )
         return True
+
+    def _keeps_preferences(self) -> bool:
+        """Whether a preference stated now is kept. The service says so
+        itself (``keeps_preferences``: on by the user's choice, whatever the
+        file is doing); a port that does not is asked for its state."""
+        keeps = getattr(self._port, "keeps_preferences", None)
+        if isinstance(keeps, bool):
+            return keeps
+        return self._port.state is MemoryState.ON
 
     def settings_changed(self, old_config: object, new_config: object, source: str) -> int:
         """The config changed from ``old_config`` to ``new_config`` (two

@@ -13,6 +13,10 @@ What it keeps in RAM:
 * The generation: a number raised by turning memory off and by forgetting
   everything. Every event and every answer carries it, and what is older is
   thrown away wherever it is.
+* The forget epoch: a number raised by every forget of any scope, a newly
+  private app included. A query is stamped with it, and an answer that was
+  read before a later forget is delivered as "not available" (``ok`` False,
+  no rows): it may hold what was just forgotten.
 * The stated preferences, written through: one is in force the moment it is
   stated, before the file hears of it, and it stays in force and is tried
   again if the file cannot take it. Consumers read this copy and nothing
@@ -46,6 +50,7 @@ from moyena.memory.contract import (
     ForgetApp,
     ForgetCategory,
     ForgetEverything,
+    ForgetRecentChoices,
     ForgetRecord,
     ForgetScope,
     MemoryEvent,
@@ -56,6 +61,7 @@ from moyena.memory.contract import (
     OnResult,
     PreferenceKey,
     PreferenceStated,
+    PrivateTime,
     QueryResult,
     SittingUpdate,
     StintFinished,
@@ -157,6 +163,7 @@ class _Waiting:
     due: float = 0.0
     job: wr.ExportJob | None = None
     everything: bool = False
+    epoch: int = 0  # the forget epoch a query was asked in
 
 
 def _local_offset(wall: Callable[[], float]) -> Callable[[], int]:
@@ -265,6 +272,20 @@ class MemoryService:
         return self._prefs_view
 
     @property
+    def keeps_preferences(self) -> bool:
+        """True while a preference stated now is kept: memory is on by the
+        user's choice, with consent and with Answers on. A file that is
+        failing does not make it False: the preference is in force from RAM
+        and is written when the file takes it."""
+        settings = self._settings
+        return (
+            not self._closed
+            and settings.enabled
+            and self._gate.consented
+            and settings.allows(Category.ANSWERS)
+        )
+
+    @property
     def needs_consent(self) -> bool:
         return (
             self._settings.enabled
@@ -325,6 +346,15 @@ class MemoryService:
             self._file = self._exists()
             if self._settings.enabled:
                 self._resume()
+            elif self._file or (self._folder / fg.MARKER_NAME).exists():
+                # Turned off with the file kept. What is kept is still looked
+                # after once at every launch: an app made private since leaves
+                # it, a delete that a kill cut short is finished, and what is
+                # past its retention is purged. Then the thread stops again.
+                # Without a file no thread is started at all.
+                writer = self._start_writer()
+                writer.lanes.put_control(wr.Maintain(self._today()), always=True)
+                self._stop_when_idle(writer)
 
     def grant_consent(
         self,
@@ -445,7 +475,13 @@ class MemoryService:
             self._refused += 1
             return
         item = wr.Write(admitted, self._seq, self._generation, self._epoch)
-        if isinstance(admitted, SittingUpdate | StintFinished):
+        if isinstance(admitted, PrivateTime):
+            # Never refused and never behind a flush: it takes time out. It
+            # counts as a forget: what was read before it holds that time.
+            self._epoch += 1
+            item.epoch = self._epoch
+            writer.lanes.put_control(item, always=True)
+        elif isinstance(admitted, SittingUpdate | StintFinished):
             if writer.lanes.put_observation(item):
                 self._since_flush += 1
         elif writer.lanes.put_control(item) != wr.PUT_OK:
@@ -512,7 +548,12 @@ class MemoryService:
                 order = fg.order_for(scope, issued, self._offset())
                 tombstone = fg.tombstone_for(scope, self._seq, issued)
             ticket = self._wait(_Waiting(_FORGET, writer, done=on_done))
-            writer.lanes.put_control(wr.Forget(order, tombstone, ticket), always=True)
+            command = wr.Forget(order, tombstone, ticket, self._seq, issued)
+            writer.lanes.put_control(command, always=True)
+            if isinstance(scope, ForgetRecentChoices):
+                # What is in force follows the file: a preference stated in
+                # the range is gone, one stated before it stands again.
+                writer.lanes.put_control(wr.Reload(), always=True)
             self._stop_when_idle(writer)
 
     def _forget_everything(self, on_done: OnDone | None) -> None:
@@ -576,11 +617,16 @@ class MemoryService:
 
     def _forget_in_ram(self, scope: ForgetScope) -> None:
         """What a forget takes out of the stated preferences held here. A
-        day, a range or the recent choices leave them: what was stated stays
-        in force, only the record of when it was said goes."""
+        day or a range leaves them: what was stated stays in force, only the
+        record of when it was said goes. The recent choices take every
+        preference stated in their range: those not on disk yet go here, and
+        those in the file when the writer names them (``_forgot``)."""
         if isinstance(scope, ForgetEverything):
             return  # cleared with everything else
-        if isinstance(scope, ForgetApp):
+        if isinstance(scope, ForgetRecentChoices):
+            start = int(self._wall()) - max(scope.days, 0) * 86400
+            gone = [key for key, held in self._unsaved.items() if held[0].span.from_at >= start]
+        elif isinstance(scope, ForgetApp):
             gone = [key for key in self._prefs if key.bundle_id == scope.bundle_id]
         elif isinstance(scope, ForgetCategory) and scope.category is Category.ANSWERS:
             gone = list(self._prefs)
@@ -733,7 +779,8 @@ class MemoryService:
                 self._post_result(on_result, QueryResult(self._generation, ok=False))
                 return
             due = self._monotonic() + max(deadline_s, 0.0)
-            ticket = self._wait(_Waiting(_ASK, writer, result=on_result, due=due))
+            waiting = _Waiting(_ASK, writer, result=on_result, due=due, epoch=self._epoch)
+            ticket = self._wait(waiting)
             ask = wr.Ask(query, self._generation, due, self._today(), ticket)
             if writer.lanes.put_control(ask) != wr.PUT_OK:
                 self._fail(ticket)
@@ -784,7 +831,8 @@ class MemoryService:
                 self._answer(on_done, False)
                 return
             ticket = self._wait(_Waiting(_LEGACY, writer, done=on_done))
-            writer.lanes.put_control(wr.Legacy(kept, ticket), always=True)
+            self._seq += 1
+            writer.lanes.put_control(wr.Legacy(kept, ticket, self._seq), always=True)
 
     def import_export(self, path: Path, on_done: OnDone) -> None:
         """Build the memory file from an export. For the round-trip test: the
@@ -983,8 +1031,10 @@ class MemoryService:
                 waiting = self._take(report.ticket)
                 if waiting is not None and waiting.result is not None:
                     result = report.result
-                    if result.generation != self._generation:
-                        result = QueryResult(self._generation, ok=False)  # forgotten since
+                    if result.generation != self._generation or waiting.epoch != self._epoch:
+                        # Read before a forget, of whatever scope: it may hold
+                        # what was forgotten, so none of it is passed on.
+                        result = QueryResult(self._generation, ok=False)
                     self._post_result(waiting.result, result)
             elif isinstance(report, wr.Exported | wr.Imported):
                 waiting = self._take(report.ticket)
@@ -1060,6 +1110,8 @@ class MemoryService:
         waiting = self._take(report.ticket)
         for key in report.preferences:
             self._drop_preference(key)
+        if report.app is not None:  # a record of the app table: as ``ForgetApp``
+            self._forget_in_ram(ForgetApp(report.app))
         if waiting is None:
             return
         if waiting.writer is self._writer or self._writer is None:
@@ -1167,7 +1219,17 @@ class MemoryService:
             self._post(lambda: self._call(on_done, ok))
 
     def _post_result(self, on_result: OnResult, result: QueryResult) -> None:
-        self._post(lambda: self._call(on_result, result))
+        """Hand a result to the caller's thread. A forget that is issued
+        while it waits there voids it too."""
+        epoch = self._epoch
+
+        def deliver() -> None:
+            current = result
+            if result.ok and (epoch != self._epoch or result.generation != self._generation):
+                current = QueryResult(self._generation, ok=False)
+            self._call(on_result, current)
+
+        self._post(deliver)
 
     def _call(self, callback: Callable[..., None], value: object) -> None:
         """On the caller's thread: never after ``close`` returned, and a

@@ -37,6 +37,7 @@ from moyena.memory.contract import (
     ForgetCategory,
     ForgetDay,
     ForgetEverything,
+    ForgetLegacyCounts,
     ForgetRange,
     ForgetRecentChoices,
     ForgetRecord,
@@ -44,6 +45,7 @@ from moyena.memory.contract import (
     HourDelta,
     MemoryEvent,
     PreferenceStated,
+    PrivateTime,
     SettingChanged,
     SittingUpdate,
     StintFinished,
@@ -167,6 +169,8 @@ def order_for(  # noqa: PLR0911 (one return per scope)
     if isinstance(scope, ForgetRecentChoices):
         start = issued_at - max(scope.days, 0) * _DAY
         return Order(CHOICES, from_at=start, to_at=issued_at + 1, utc_offset_min=utc_offset_min)
+    if isinstance(scope, ForgetLegacyCounts):
+        return Order(LEGACY)
     if isinstance(scope, ForgetEverything):
         return Order(EVERYTHING)
     raise TypeError("not a forget scope")
@@ -367,6 +371,8 @@ def tombstone_for(  # noqa: PLR0911 (one return per scope)
     if isinstance(scope, ForgetRecentChoices):
         start = issued_at - max(scope.days, 0) * _DAY
         return Tombstone(seq, issued_at, CHOICES, from_at=start)
+    if isinstance(scope, ForgetLegacyCounts):
+        return Tombstone(seq, issued_at, LEGACY)  # stops an import that is still on its way
     return None
 
 
@@ -538,7 +544,7 @@ class Rules:
                 continue
             if tombstone.kind == CATEGORY and tombstone.category is not Category.APPS:
                 continue
-            if tombstone.kind == CHOICES:
+            if tombstone.kind in (CHOICES, LEGACY):
                 continue
             low, high = tombstone.bounds(seq, totals.utc_offset_min)
             for day, hour in list(totals.hours):
@@ -552,6 +558,18 @@ class Rules:
             if not totals.hours:
                 return None, ()
         return totals, ()
+
+    def forgot_legacy(self, seq: int) -> bool:
+        """Whether the older reply counts were deleted after number ``seq``:
+        an import asked for before that delete may not bring them back."""
+        return any(
+            tombstone.seq > seq
+            and (
+                tombstone.kind in (EVERYTHING, LEGACY)
+                or (tombstone.kind == CATEGORY and tombstone.category is Category.ANSWERS)
+            )
+            for tombstone in self._tombstones
+        )
 
     def _apply_private(self, event: MemoryEvent) -> Verdict:
         bundle_id = getattr(event, "bundle_id", None)
@@ -576,8 +594,8 @@ def _time_of_totals(totals: AppTotals) -> AppTime:
 def _concerns(tombstone: Tombstone, event: MemoryEvent) -> bool:
     """Whether a rule is about this kind of event at all."""
     kind = tombstone.kind
-    if kind in (EVERYTHING, DAY, RANGE):
-        return True
+    if kind in (EVERYTHING, DAY, RANGE, LEGACY):
+        return kind != LEGACY  # the older counts are no event: see ``Rules.forgot_legacy``
     if kind == CHOICES:
         return isinstance(event, _MOMENTS)
     bundle_id = getattr(event, "bundle_id", None)
@@ -586,7 +604,7 @@ def _concerns(tombstone: Tombstone, event: MemoryEvent) -> bool:
     if tombstone.category is Category.ANSWERS:
         return isinstance(event, _MOMENTS)
     if tombstone.category is Category.ACTIVITY:
-        return isinstance(event, SittingUpdate)
+        return isinstance(event, SittingUpdate | PrivateTime)
     return isinstance(event, StintFinished) or bundle_id is not None
 
 
@@ -601,9 +619,10 @@ def _apply_one(tombstone: Tombstone, verdict: Verdict, seq: int) -> Verdict:
         return _apply_to_sitting(event, verdict, low, high)
     if isinstance(event, StintFinished):
         return _apply_to_stint(tombstone, event, verdict, low, high)
-    if not low <= event.span.from_at < high:
-        return verdict
-    return _apply_to_moment(tombstone, event, verdict)
+    if isinstance(event, PrivateTime):
+        return _apply_to_private_time(event, verdict, low, high)
+    inside = low <= event.span.from_at < high
+    return _apply_to_moment(tombstone, event, verdict) if inside else verdict
 
 
 def _apply_to_moment(
@@ -618,9 +637,10 @@ def _apply_to_moment(
         if isinstance(event, AnswerRecorded):  # the answer stays; its link to the app goes
             return replace(verdict, event=replace(event, bundle_id=None, app_category=None))
         return replace(verdict, event=None)
-    if isinstance(event, PreferenceStated) and tombstone.kind in (DAY, RANGE, CHOICES):
+    if isinstance(event, PreferenceStated) and tombstone.kind in (DAY, RANGE):
         # What was stated stays in force; its entry in the history is not written.
         return replace(verdict, history=False)
+    # The recent choices: a preference stated in the range goes with them.
     return replace(verdict, event=None)
 
 
@@ -657,6 +677,22 @@ def _apply_to_stint(
         removed += (_time_of_stint(event, event.active_s - kept, _respan(event.span, cut)),)
     clipped = replace(event, span=_respan(event.span, part), active_s=kept)
     return replace(verdict, event=clipped, removed=removed)
+
+
+def _apply_to_private_time(event: PrivateTime, verdict: Verdict, low: int, high: int) -> Verdict:
+    """Time to take out of totals a delete has already removed is not taken
+    out a second time: only the part outside the deleted range is."""
+    part = _clip(event.span, low, high)
+    if part is None:
+        return replace(verdict, event=None)
+    if part == (event.span.from_at, event.span.to_at):
+        return verdict
+    clipped = replace(
+        event,
+        span=_respan(event.span, part),
+        active_s=_scaled(event.active_s, event.span, part),
+    )
+    return replace(verdict, event=clipped)
 
 
 Step = Callable[[str], None]

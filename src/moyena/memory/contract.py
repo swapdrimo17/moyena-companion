@@ -8,6 +8,10 @@ caller has to ask whether memory is on.
 Everything here is a small frozen value. Nothing holds an app's name, a
 bubble's words or any other free text: values are short identifiers from
 closed vocabularies, numbers and times. The store checks that again.
+
+No value here prints an app, a stated value or a stored row: those fields
+are left out of every ``repr``, so that a log line, a traceback or an
+assertion message that shows one of these values cannot carry them.
 """
 
 from __future__ import annotations
@@ -85,10 +89,10 @@ class PreferenceStated:
     span: Span
     subject_kind: str
     attribute: str
-    value: str
+    value: str = field(repr=False)
     source: str  # 'reply' | 'menu' | 'settings' | 'memory_window'
     topic: str | None = None
-    bundle_id: str | None = None
+    bundle_id: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,11 +103,11 @@ class SettingChanged:
 
     span: Span
     setting: str
-    new_value: str
+    new_value: str = field(repr=False)
     source: str
-    old_value: str | None = None
+    old_value: str | None = field(default=None, repr=False)
     topic: str | None = None
-    bundle_id: str | None = None
+    bundle_id: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,7 +128,8 @@ class AnswerRecorded:
     line_id: str | None = None
     sitting_key: int | None = None
     sitting_min: int | None = None
-    bundle_id: str | None = None  # only with app memory on; never a private app
+    # Only with app memory on; never a private app.
+    bundle_id: str | None = field(default=None, repr=False)
     app_category: str | None = None
 
 
@@ -162,20 +167,35 @@ class StintFinished:
     the per-sitting, per-hour and per-day app totals."""
 
     span: Span
-    bundle_id: str  # lower case
+    bundle_id: str = field(repr=False)  # lower case
     app_category: str
     active_s: int
     sitting_key: int | None = None
 
 
-MemoryEvent = PreferenceStated | SettingChanged | AnswerRecorded | SittingUpdate | StintFinished
+@dataclass(frozen=True, slots=True)
+class PrivateTime:
+    """Active time that was counted and may not stay: the stretch in
+    progress in an app the user has just made private. It names no app and
+    leaves no row. Its seconds are taken out of the sitting, the hours and
+    the day they were counted in, as if that stretch had been a private
+    period from its start."""
+
+    span: Span
+    active_s: int
+    sitting_key: int | None = None
+
+
+MemoryEvent = (
+    PreferenceStated | SettingChanged | AnswerRecorded | SittingUpdate | StintFinished | PrivateTime
+)
 
 
 def category_of(event: MemoryEvent) -> Category:
     """Which of the user's choices an event falls under."""
     if isinstance(event, StintFinished):
         return Category.APPS
-    if isinstance(event, SittingUpdate):
+    if isinstance(event, SittingUpdate | PrivateTime):
         return Category.ACTIVITY
     return Category.ANSWERS
 
@@ -185,7 +205,7 @@ class PreferenceKey:
     subject_kind: str
     attribute: str
     topic: str | None = None
-    bundle_id: str | None = None
+    bundle_id: str | None = field(default=None, repr=False)
 
 
 # -- Forgetting -------------------------------------------------------------------
@@ -230,6 +250,12 @@ class ForgetRecentChoices:
     days: int = 7
 
 
+@dataclass(frozen=True, slots=True)
+class ForgetLegacyCounts:
+    """The reply counts that were brought along from the older
+    feedback.json ("Delete reply counts"). Nothing else."""
+
+
 ForgetScope = (
     ForgetEverything
     | ForgetDay
@@ -238,6 +264,7 @@ ForgetScope = (
     | ForgetApp
     | ForgetRecord
     | ForgetRecentChoices
+    | ForgetLegacyCounts
 )
 
 
@@ -303,10 +330,11 @@ class QueryResult:
     """Rows as plain mappings of column name to value. ``generation`` is the
     file's generation when it was read: a result older than the port's
     current generation has been forgotten and must be thrown away. ``ok`` is
-    False when memory is off, late or failing; ``rows`` is then empty."""
+    False when memory is off, late or failing, and when anything at all was
+    forgotten after the read began; ``rows`` is then empty."""
 
     generation: int
-    rows: tuple[Mapping[str, object], ...] = ()
+    rows: tuple[Mapping[str, object], ...] = field(default=(), repr=False)
     ok: bool = True
     complete: bool = True
 

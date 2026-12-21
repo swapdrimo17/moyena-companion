@@ -208,7 +208,11 @@ def test_an_app_marked_private_while_in_front_is_never_named_again(memory_first:
     no_canary(m)
     m.use(2 * MIN)  # the next updates: not a switch, not recorded, not sunk
     no_canary(m)
-    assert len(m.sunk()) == sunk_before
+    # The stretch in progress is handed over once, as time of no app, so that
+    # a sink that had counted it can take it out of its totals.
+    handed = m.sunk()[sunk_before:]
+    assert [(s.app, s.active_seconds) for s in handed] == [(PRIVATE_APP, 33.0 * MIN)]
+    assert "zzcanary" not in repr(handed).casefold()
     assert "left_app" not in m.panel() and m.panel()["switches"][1].endswith(": 0")
     m.idle(4 * MIN)
     assert m.now() == []  # nothing while a private app is in front

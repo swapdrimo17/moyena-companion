@@ -956,18 +956,19 @@ def test_the_private_list_is_swept_every_time_the_file_is_opened(tmp_path: Path)
         assert rows(rig.file, "SELECT active_s FROM sitting ORDER BY 1") == [(1890,)] * 3
 
 
-def test_with_memory_off_the_file_is_swept_as_soon_as_it_is_opened_or_the_list_grows(
+def test_with_memory_off_the_file_is_swept_at_launch_and_whenever_the_list_grows(
     tmp_path: Path,
 ) -> None:
     folder = tmp_path / "memory"
     stored(folder)
     rig = Rig(folder, OFF, private=[X]).start()
     try:
-        assert rig.service.state is MemoryState.PAUSED and not memory_threads()
-        assert X.encode() in profile_bytes(folder)  # not opened: nothing can read it either
+        # A kept file is swept once at launch; the thread it took is gone again.
+        assert rig.service.state is MemoryState.PAUSED
+        until_no_thread(rig)
+        assert X.encode() not in profile_bytes(folder)
         rig.service.hold_open()  # the Memory window
         rig.settle()
-        assert X.encode() not in profile_bytes(folder)
         assert rig.ask(TablePageQuery("app")).rows[0]["bundle_id"] == Y
         rig.service.release()
         until_no_thread(rig)

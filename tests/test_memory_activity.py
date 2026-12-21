@@ -38,7 +38,7 @@ from moyena.memory.activity import (
     StintRecorder,
     front_app_for_answers,
 )
-from moyena.memory.clock import WallAnchor
+from moyena.memory.clock import WallAnchor, span
 from moyena.memory.contract import (
     Category,
     ForgetApp,
@@ -54,6 +54,7 @@ from moyena.memory.contract import (
     MemoryState,
     NullMemory,
     OnDone,
+    PrivateTime,
     SittingUpdate,
     StintFinished,
 )
@@ -1128,12 +1129,23 @@ def test_a_private_identity_is_never_recorded() -> None:
     recorder = StintRecorder(
         port, anchor, utc_offset_min=lambda: 0, apps_on=lambda: True, sitting=lambda: (1, 0)
     )
-    recorder.record_stint(AppStint(PRIVATE_APP, 1000.0, 1090.0, 80.0))
     recorder.record_stint(AppStint(EDITOR, 1000.0, None, 80.0))  # unfinished: not for memory
     recorder.record_stint(AppStint(AppIdentity("  ", "", AppCategory.OTHER), 1000.0, 1090.0, 80.0))
     recorder.record_stint(AppStint(EDITOR, 1000.0, 1090.0, float("nan")))
     assert port.events == []
-    assert (recorder.refused, recorder.faults) == (4, 0)
+    assert (recorder.refused, recorder.faults) == (3, 0)
+    # The stretch in progress in an app made private just now is handed over
+    # without the app. It is not recorded: its time is taken out, and that
+    # happens with the Apps choice off as well.
+    for choice in (lambda: True, lambda: False):
+        port.events.clear()
+        taker = StintRecorder(
+            port, anchor, utc_offset_min=lambda: 0, apps_on=choice, sitting=lambda: (1, 0)
+        )
+        taker.record_stint(AppStint(PRIVATE_APP, 1000.0, 1090.0, 80.0))
+        assert port.events == [PrivateTime(span(TEN, TEN + 90, 0), 80, 1)]
+        assert not hasattr(port.events[0], "bundle_id")
+        assert (taker.refused, taker.faults) == (0, 0)
 
 
 def test_a_stint_the_anchor_cannot_date_is_dropped_and_counted() -> None:

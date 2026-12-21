@@ -354,8 +354,10 @@ def test_forgetting_the_recent_choices_deletes_answers_and_changes_of_the_last_d
         assert rig.forget(ForgetRecentChoices(days=7))
         assert rows(rig.file, "SELECT at FROM interaction") == [(old,)]
         assert rows(rig.file, "SELECT at FROM preference_event") == [(old + 1,)]
-        assert count(rig.file, "preference") == 1 and count(rig.file, "sitting") == 1
-        assert len(rig.service.stated_preferences) == 1  # still in force
+        # A preference stated inside the range is one of the recent choices: it goes
+        # with its history, from the file and from what is in force.
+        assert count(rig.file, "preference") == 0 and count(rig.file, "sitting") == 1
+        assert len(rig.service.stated_preferences) == 0
 
 
 def test_forgetting_everything_leaves_no_file_no_journal_no_marker_and_no_consent(
@@ -752,6 +754,13 @@ class Race:
         if any(covers(scope, sent) for scope in self.live):
             sent.forgotten = True  # stopped by a forget of this run
             return
+        if sent.app is not None and any(
+            isinstance(s, ForgetRecord) and s.table == "app" for s in self.live
+        ):
+            # An app forgotten by its record is forgotten like one forgotten
+            # by its name: what is dated before the forget is stopped too.
+            # Which app that record was, only the file knew: no claim is made.
+            sent.unsure = True
         self.empty_days.discard(day)
         for category, names in CATEGORY_TABLES.items():
             if sent.table in names:

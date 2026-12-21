@@ -32,6 +32,7 @@ from tests.memory_rig import (
     TABLES,
     Clock,
     Hook,
+    Killed,
     Rig,
     X,
     Y,
@@ -252,6 +253,145 @@ def test_any_forget_stops_an_export_so_it_cannot_carry_out_what_is_deleted(
     assert exported == [False] and forgotten == [True]
     left = sorted(p.name for p in tmp_path.iterdir())
     assert left == ([] if everything_goes else ["memory"])
+
+
+def test_a_forget_during_the_last_step_of_an_export_leaves_no_finished_file(
+    full: Rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The export completes its file, and a forget arrives before the memory
+    thread looks again: "not exported" must not leave the export behind."""
+    finished, go = threading.Event(), threading.Event()
+    real = ex.Exporter._finish
+
+    def finish(exporter: ex.Exporter) -> None:
+        real(exporter)
+        finished.set()
+        go.wait(20)
+
+    monkeypatch.setattr(ex.Exporter, "_finish", finish)
+    out = tmp_path / "export.json"
+    exported: list[bool] = []
+    forgotten: list[bool] = []
+    full.service.export(out, exported.append)
+    assert finished.wait(10) and out.exists()  # complete, under its final name
+    full.service.forget(ForgetApp(X), forgotten.append)
+    go.set()
+    full.poster.until(lambda: bool(exported) and bool(forgotten))
+    full.settle()
+    assert exported == [False] and forgotten == [True]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["memory"]
+    assert ex.NOTE_NAME not in {p.name for p in full.folder.iterdir()}
+    monkeypatch.setattr(ex.Exporter, "_finish", real)
+    assert export(full, out) and X not in out.read_text(encoding="utf-8")
+
+
+# -- A kill in the middle of one --------------------------------------------------------------
+
+
+def killed_export(folder: Path, out: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Fill ``folder``, start an export to ``out`` and kill the app in the
+    middle of it. Returns the partial file the kill left."""
+    out.parent.mkdir(exist_ok=True)
+    calls: list[int] = []
+    real_step, real_abandon = ex.Exporter.step, ex.Exporter.abandon
+
+    def step(exporter: ex.Exporter) -> bool:
+        calls.append(1)
+        if len(calls) == 4:
+            raise Killed
+        return real_step(exporter)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ex, "SLICE_ROWS", 2)
+        patch.setattr(ex.Exporter, "step", step)
+        patch.setattr(ex.Exporter, "abandon", lambda exporter: None)  # a kill tidies nothing
+        rig = Rig(folder, ALL_ON, clock=Clock(LATER)).start()
+        try:
+            rig.consent()
+            fill(rig)
+            done: list[bool] = []
+            rig.service.export(out, done.append)
+            no_memory_thread(rig)
+        finally:
+            rig.close()
+    assert real_abandon is ex.Exporter.abandon
+    partial = out.with_name(out.name + ".part")
+    assert partial.exists() and b"rows" in partial.read_bytes() and not out.exists()
+    return partial
+
+
+@pytest.mark.parametrize("memory", ["on", "off"])
+def test_the_partial_file_of_a_killed_export_is_removed_at_the_next_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory: str
+) -> None:
+    folder = tmp_path / "memory"
+    partial = killed_export(folder, tmp_path / "out" / "export.json", monkeypatch)
+    rig = Rig(folder, ALL_ON if memory == "on" else OFF, clock=Clock(LATER)).start()
+    try:
+        rig.settle()
+        if memory == "off":
+            no_memory_thread(rig)
+        assert not partial.exists() and list(partial.parent.iterdir()) == []
+        assert not (folder / ex.NOTE_NAME).exists()
+    finally:
+        rig.close()
+
+
+def test_a_partial_file_that_could_not_be_reached_is_removed_at_the_next_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder, away = tmp_path / "memory", tmp_path / "away"
+    partial = killed_export(folder, tmp_path / "out" / "export.json", monkeypatch)
+    (tmp_path / "out").rename(away)  # the disk it is on is not there at the next launch
+    with running(folder, clock=Clock(LATER)) as rig:
+        rig.settle()
+        assert json.loads((folder / ex.NOTE_NAME).read_text()) == [str(partial)]
+        away.rename(tmp_path / "out")
+        assert export(rig, tmp_path / "out" / "other.json")
+        assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["other.json"]
+        assert not (folder / ex.NOTE_NAME).exists()
+
+
+def test_only_a_partial_export_of_ours_is_ever_removed(tmp_path: Path) -> None:
+    folder, out = tmp_path / "memory", tmp_path / "out"
+    folder.mkdir()
+    out.mkdir()
+    ours = out / "export.json.part"
+    ours.write_text('{"format": "moyena-memory-export", "version": 1,\n"tables": {')
+    empty = out / "empty.json.part"
+    empty.write_bytes(b"")
+    download = out / "film.mkv.part"  # another program's partial file: never touched
+    download.write_bytes(b"\x1a\x45\xdf\xa3 not ours")
+    report = out / "report.json"  # named in the note by mistake or by someone else
+    report.write_text('{"format": "moyena-memory-export"}')
+    link = out / "link.json.part"
+    link.symlink_to(report)
+    gone = out / "gone.json.part"
+    unmounted = tmp_path / "no-such-disk" / "export.json.part"
+    names = [str(p) for p in (ours, empty, download, report, link, gone, unmounted)]
+    (folder / ex.NOTE_NAME).write_text(json.dumps(names))
+    assert ex.remove_stale(folder) == 1
+    assert sorted(p.name for p in out.iterdir()) == [
+        "film.mkv.part",
+        "link.json.part",
+        "report.json",
+    ]
+    assert json.loads((folder / ex.NOTE_NAME).read_text()) == [str(unmounted)]
+    (folder / ex.NOTE_NAME).write_text("not a note")
+    assert ex.remove_stale(folder) == 0 and list(folder.iterdir()) == []
+
+
+def test_deleting_everything_takes_the_note_of_an_unreachable_partial_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "memory"
+    killed_export(folder, tmp_path / "out" / "export.json", monkeypatch)
+    (tmp_path / "out").rename(tmp_path / "away")
+    with running(folder, clock=Clock(LATER)) as rig:
+        rig.settle()
+        assert (folder / ex.NOTE_NAME).exists()
+        assert rig.forget(ForgetEverything()) is True
+        assert not folder.exists()
 
 
 def test_only_one_export_runs_at_a_time(

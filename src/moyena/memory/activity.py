@@ -42,7 +42,11 @@ sitting is continuous use between pauses.
 
 ``StintRecorder`` is the tracker's ``StintSink``. It turns each finished
 stint of a non-private app into a ``StintFinished`` and passes the tracker's
-forget calls on. It never raises into the tracker.
+forget calls on. It never raises into the tracker. A stint of
+``PRIVATE_APP`` is the stretch in progress in an app the user has just made
+private: it becomes a ``PrivateTime``, which names no app and takes those
+seconds out of the sitting and the hours they were counted in, whether or
+not the Apps choice is on.
 
 No app identity is logged, counted by name or put in a ``repr`` here.
 """
@@ -73,6 +77,7 @@ from moyena.memory.contract import (
     HourDelta,
     MemoryPort,
     MemoryState,
+    PrivateTime,
     SittingUpdate,
     StintFinished,
 )
@@ -480,9 +485,10 @@ class StintRecorder:
 
     Stints of any length are handed over: the store decides what gets a row.
     A stint that cannot be recorded is dropped and counted, never logged:
-    ``refused`` (private, unfinished, from before ``start_after``, or without
-    a usable identifier), ``undated`` (the anchor has no sample yet) and
-    ``faults`` (something raised).
+    ``refused`` (unfinished, from before ``start_after``, or without a usable
+    identifier), ``undated`` (the anchor has no sample yet) and ``faults``
+    (something raised). A stint of ``PRIVATE_APP`` is never recorded: its
+    time is taken out (see the module's docstring).
     """
 
     def __init__(
@@ -524,7 +530,9 @@ class StintRecorder:
 
     def record_stint(self, stint: AppStint) -> None:
         try:
-            event = self._event(stint)
+            if self._port.state is not MemoryState.ON:
+                return  # not asked for: nothing is built
+            event = self._private_time(stint) if stint.app.is_private else self._event(stint)
             if event is not None:
                 self._port.submit(event)
         except Exception as exc:
@@ -547,10 +555,10 @@ class StintRecorder:
             self._fault(exc)
 
     def _event(self, stint: AppStint) -> StintFinished | None:
-        if self._port.state is not MemoryState.ON or not self._apps_on():
+        if not self._apps_on():
             return None  # not asked for: nothing is built
         app, ended, active = stint.app, stint.ended, stint.active_seconds
-        if app.is_private or ended is None or not math.isfinite(active):
+        if ended is None or not math.isfinite(active):
             self.refused += 1
             return None
         if self._not_before is not None and stint.started < self._not_before:
@@ -576,6 +584,32 @@ class StintRecorder:
             key = None if open_sitting is None else open_sitting[0]
         active_s = min(max(0, int(active)), when.to_at - when.from_at)
         return StintFinished(when, bundle_id, app.category.value, active_s, key)
+
+    def _private_time(self, stint: AppStint) -> PrivateTime | None:
+        """The stretch in progress in an app made private just now: what was
+        counted of it must go. Dated like a stint, and without an app. Of a
+        stretch that began before ``start_after`` only the part since then
+        can have been counted, so no more than that is taken out."""
+        ended, active = stint.ended, stint.active_seconds
+        if ended is None or not math.isfinite(active):
+            self.refused += 1
+            return None
+        started = stint.started
+        if self._not_before is not None and started < self._not_before:
+            started = min(self._not_before, ended)
+        end_wall = self._anchor.wall(ended)
+        if end_wall is None or not math.isfinite(end_wall):
+            self.undated += 1
+            return None
+        length = max(0.0, ended - started)
+        when = span(end_wall - length, end_wall, self._utc_offset_min())
+        if self._sitting_at is not None:
+            key = self._sitting_at(stint.started)
+        else:
+            open_sitting = self._sitting()
+            key = None if open_sitting is None else open_sitting[0]
+        active_s = min(max(0, math.ceil(active)), when.to_at - when.from_at)
+        return PrivateTime(when, active_s, key) if active_s else None
 
     def _fault(self, exc: Exception) -> None:
         self.faults += 1

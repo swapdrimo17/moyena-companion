@@ -29,6 +29,7 @@ from moyena.memory.contract import (
     MemoryEvent,
     MemorySettings,
     PreferenceStated,
+    PrivateTime,
     SettingChanged,
     SittingUpdate,
     StintFinished,
@@ -131,6 +132,7 @@ class MemoryGate:
             AnswerRecorded: self._answer,
             SittingUpdate: self._sitting,
             StintFinished: self._stint,
+            PrivateTime: self._private_time,
         }
 
     def set_private_apps(self, bundle_ids: Collection[str]) -> None:
@@ -169,7 +171,9 @@ class MemoryGate:
         _need(self.settings.enabled, MEMORY_OFF)
         _need(self.consented, NO_CONSENT)
         _need(self.settings.allows(category), CATEGORY_OFF)
-        _need(not self.full or category is Category.ANSWERS, STORE_FULL)
+        # A full file takes no more observations. Time that must leave it still does.
+        kept = category is Category.ANSWERS or isinstance(event, PrivateTime)
+        _need(not self.full or kept, STORE_FULL)
 
     def _app(self, bundle_id: str) -> str:
         """The canonical identifier of an app that may be stored."""
@@ -208,6 +212,7 @@ class MemoryGate:
         assert isinstance(event, AnswerRecorded)
         _need(event.kind in vocab.KINDS and event.topic in vocab.TOPICS)
         _need(event.reply in vocab.REPLIES and event.mode in vocab.MODES)
+        _need(vocab.storable_answer(event.topic, event.reply))
         _need(event.started_by in vocab.STARTED_BY)
         _need(event.moment is None or event.moment in vocab.MOMENTS)
         _need(event.line_id is None or vocab.is_ident(event.line_id))
@@ -239,6 +244,12 @@ class MemoryGate:
             _need(_whole(delta.hour) and delta.hour <= 23, BAD_SHAPE)
             _need(_whole(delta.active_s) and _whole(delta.observed_s), BAD_SHAPE)
             _need(_is_day(delta.day), BAD_SHAPE)
+        return event
+
+    def _private_time(self, event: MemoryEvent) -> MemoryEvent:
+        assert isinstance(event, PrivateTime)
+        _need(_whole(event.active_s), BAD_SHAPE)
+        _need(event.sitting_key is None or _whole(event.sitting_key), BAD_SHAPE)
         return event
 
     def _stint(self, event: MemoryEvent) -> MemoryEvent:
