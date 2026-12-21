@@ -1,0 +1,1202 @@
+"""Milestone 2 end to end: persistent memory through the running app.
+
+Everything here is the real thing: ``MoyenaApp`` builds the real
+``MemoryService`` through its default factory, the memory thread writes a real
+SQLite file under ``tmp_path``, and the test looks at that file with a
+read-only connection of its own. Only what the app takes from outside is
+replaced: the front-app sensor, the activity source and the clock.
+
+The clock is scripted. ``time.time`` and ``time.monotonic`` are the test's
+for the length of a test, also where a default argument holds one of them
+(the behaviour controller's clock, the service's wall clock, the sleep
+detector), and the time zone is fixed five hours behind UTC. The memory
+thread keeps the real monotonic clock for its own deadlines, so nothing here
+waits on scripted time.
+
+Apps are synthetic (``com.example.…``). The canary ``com.example.zzcanary``
+is the app that gets marked private or deleted; it must never reach a log.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import stat
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6.QtWidgets")
+
+from PySide6.QtWidgets import QApplication
+
+from moyena import config as cfg
+from moyena.app import MoyenaApp, create_qt_app
+from moyena.awareness.model import (
+    PRIVATE_APP,
+    AppCategory,
+    AppIdentity,
+    AwarenessSettings,
+    ForegroundObservation,
+    ForegroundSource,
+)
+from moyena.awareness.webapps import (
+    browser_name,
+    canonical_bundle_id,
+    covered_by_private,
+    is_web_app,
+)
+from moyena.character.state import CharacterModel
+from moyena.character.state_reactions import StateReactions
+from moyena.memory.clock import memory_day
+from moyena.memory.contract import (
+    AppUsageQuery,
+    CountsQuery,
+    DaySummaryQuery,
+    MemoryQuery,
+    MemoryState,
+    PreferenceKey,
+    QueryResult,
+    RecallQuery,
+    RecentAnswersQuery,
+    TablePageQuery,
+)
+from moyena.memory.retrieval import (
+    Evidence,
+    FactKind,
+    MemoryContext,
+    Purpose,
+    RetrievalQuery,
+    StructuredRetriever,
+    render_lines,
+)
+from moyena.memory.vocab import storable_topic
+from moyena.state.activity import ActivitySample, SleepDetector
+from moyena.state.events import BehaviourDecided
+from moyena.state.policy import PolicyConfig
+from moyena.state.schema import Topic
+from moyena.ui.memory_consent import DECLINED, ConsentResult
+from moyena.ui.memory_window import DELETED, DELETING
+from moyena.ui.speech import SpeechController
+from moyena.ui.state_controller import StateController
+from tests.memory_rig import TABLES, count, everything, profile_bytes, rows
+
+OFFSET = -300  # minutes ahead of UTC with TZ=EST5
+NOON = 1_797_440_400  # 2026-12-16 12:00 local
+DAY = "2026-12-16"
+NEXT_DAY = "2026-12-17"
+HOUR_S = 3600
+DAY_S = 86400
+WAIT_S = 20.0
+
+EDITOR = "com.example.editor"
+MAIL = "com.example.mail"
+CANARY = "com.example.zzcanary"
+CANARY_NAME = "ZZCanary Notes"
+BROWSER = "com.apple.Safari"
+
+
+def identity(
+    bundle_id: str, name: str = "", category: AppCategory = AppCategory.OTHER
+) -> AppIdentity:
+    return AppIdentity.create(bundle_id, name or bundle_id.rsplit(".", 1)[-1].title(), category)
+
+
+class ScriptedClock:
+    """The wall clock and the monotonic clock, moved by hand. A sleep moves
+    the wall clock alone, as macOS does."""
+
+    def __init__(self, wall: float = NOON, monotonic: float = 5000.0) -> None:
+        self.wall = float(wall)
+        self.mono = float(monotonic)
+        self.slept = 0.0
+
+    def time(self) -> float:
+        return self.wall
+
+    def monotonic(self) -> float:
+        return self.mono
+
+    def inclusive(self) -> float:
+        return self.mono + self.slept
+
+    def advance(self, seconds: float) -> None:
+        self.wall += seconds
+        self.mono += seconds
+
+    def sleep(self, seconds: float) -> None:
+        self.wall += seconds
+        self.slept += seconds
+
+    def day(self) -> str:
+        return memory_day(round(self.wall), OFFSET)
+
+
+class Sensor:
+    """What is in front as macOS has it (``app``), reported by the rules of
+    the real sensor: a private app without its identity, a private browser
+    covering its web apps, and a web app as its browser, never by its name."""
+
+    def __init__(self) -> None:
+        self.settings = AwarenessSettings()
+        self.app: AppIdentity | None = identity(EDITOR, "Editor", AppCategory.CODE)
+        self.reads = 0
+
+    def set_settings(self, settings: AwarenessSettings) -> None:
+        self.settings = settings
+
+    def read(self, at: float, source: ForegroundSource) -> ForegroundObservation | None:
+        if not self.settings.enabled:
+            raise AssertionError("the sensor was read while App Awareness was off")
+        self.reads += 1
+        app = self.app
+        if app is not None and covered_by_private(app.bundle_id, self.settings.private_apps):
+            app = PRIVATE_APP
+        elif app is not None and is_web_app(app.bundle_id):
+            parent = canonical_bundle_id(app.bundle_id)
+            app = AppIdentity.create(parent, browser_name(parent), AppCategory.BROWSER)
+        return ForegroundObservation(at, app, source)
+
+
+class Activity:
+    """The idle time and the lock as the script sets them, on the scripted clock."""
+
+    idle_available = True
+    lock_available = True
+
+    def __init__(self, clock: ScriptedClock) -> None:
+        self._clock = clock
+        self.idle = 0.0
+        self.locked = False
+
+    def sample(self) -> ActivitySample:
+        return ActivitySample(self._clock.mono, self.idle, self.locked)
+
+
+def _defaults(cls: type) -> dict[str, object]:
+    """The keyword defaults of a class's constructor."""
+    found: dict[str, object] | None = cls.__init__.__kwdefaults__  # type: ignore[misc]
+    assert found is not None
+    return found
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Iterator[ScriptedClock]:
+    from moyena.memory.service import MemoryService  # noqa: PLC0415
+
+    scripted = ScriptedClock()
+    old_tz = os.environ.get("TZ")
+    os.environ["TZ"] = "EST5"
+    time.tzset()
+    monkeypatch.setattr(time, "time", scripted.time)
+    monkeypatch.setattr(time, "monotonic", scripted.monotonic)
+    # Where a default argument was bound to the real clock at import.
+    for clocked in (StateController, CharacterModel, StateReactions, SpeechController):
+        monkeypatch.setitem(_defaults(clocked), "clock", scripted.monotonic)
+    monkeypatch.setitem(_defaults(MemoryService), "wall", scripted.time)
+    sleep = _defaults(SleepDetector)
+    monkeypatch.setitem(sleep, "monotonic", scripted.monotonic)
+    monkeypatch.setitem(sleep, "inclusive", scripted.inclusive)
+    try:
+        yield scripted
+    finally:
+        if old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old_tz
+        time.tzset()
+
+
+@pytest.fixture
+def sensor() -> Sensor:
+    return Sensor()
+
+
+class Desk:
+    """One profile folder and the apps launched on it, one after another."""
+
+    def __init__(self, folder: Path, clock: ScriptedClock, sensor: Sensor) -> None:
+        self.folder = folder
+        self.clock = clock
+        self.sensor = sensor
+        self.activity = Activity(clock)
+        self.apps: list[MoyenaApp] = []
+        self.policy_config: PolicyConfig | None = None
+        self.decided: list[Topic | None] = []
+
+    @property
+    def config_path(self) -> Path:
+        return self.folder / "config.toml"
+
+    @property
+    def memory_dir(self) -> Path:
+        return cfg.memory_dir(self.config_path)
+
+    @property
+    def file(self) -> Path:
+        return self.memory_dir / "memory.sqlite3"
+
+    def she_speaks_soon(self) -> None:
+        """Before the first launch: a check-in after five minutes of use
+        (the shortest the settings allow), with nothing held at the start."""
+        defaults = cfg.Config()
+        companion = replace(defaults.companion, check_in_minutes=5)
+        cfg.save(replace(defaults, companion=companion), self.config_path)
+        self.policy_config = PolicyConfig(startup_hold=False)
+
+    def launch(self) -> MoyenaApp:
+        app = MoyenaApp(
+            create_qt_app([]),
+            self.config_path,
+            app_sensor=self.sensor,
+            activity_source=self.activity,
+            policy_config=self.policy_config,
+        )
+        app.confirm_awareness = lambda _text: True
+        app.tell_memory = lambda _text: None
+        app.confirm_memory_step = lambda _text: True
+        self.decided = []
+        app.bus.subscribe(BehaviourDecided, lambda e: self.decided.append(e.decision.topic))
+        app.start()
+        app.state._timer.stop()  # the script ticks; no tick of Qt's comes in between
+        self.apps.append(app)
+        return app
+
+    def quit(self, app: MoyenaApp) -> None:
+        app.lifecycle.stop()
+        QApplication.processEvents()
+
+    # -- time ------------------------------------------------------------------
+
+    def use(self, app: MoyenaApp, seconds: int, *, idle: float = 0.0, locked: bool = False) -> None:
+        """``seconds`` one-second ticks with this idle time and lock."""
+        self.activity.locked = locked
+        for _ in range(seconds):
+            self.clock.advance(1.0)
+            self.activity.idle = idle
+            self._tick(app)
+
+    def away(self, app: MoyenaApp, seconds: int) -> None:
+        """No input for ``seconds``: the idle time grows by one each tick."""
+        self.activity.locked = False
+        for n in range(1, seconds + 1):
+            self.clock.advance(1.0)
+            self.activity.idle = float(n)
+            self._tick(app)
+        self.activity.idle = 0.0
+
+    @staticmethod
+    def _tick(app: MoyenaApp) -> None:
+        """What a second of the running app does: the controller's tick, and
+        the character's own deadlines, which a Qt timer would have applied."""
+        app.state.tick()
+        app.overlay.sync()
+
+    def switch(self, app: MoyenaApp, to: AppIdentity | None) -> None:
+        """Another app comes to the front; the switch watcher says so."""
+        self.sensor.app = to
+        if app.state.awareness_active:
+            app.state.on_app_switched()
+
+    # -- memory ----------------------------------------------------------------
+
+    def settle(self, app: MoyenaApp) -> None:
+        """Until the memory thread has nothing left to do and everything it
+        posted has run on this thread."""
+        deadline = time.perf_counter() + WAIT_S
+        quiet = 0
+        while quiet < 3:
+            QApplication.processEvents()
+            poster = app._memory_poster
+            waiting = poster is not None and poster.waiting > 0
+            service = app.memory_service
+            busy = False
+            if service is not None:
+                for writer in (service._writer, service._previous):  # type: ignore[attr-defined]
+                    busy = busy or (writer is not None and writer.is_alive() and not _rests(writer))
+            quiet = 0 if (waiting or busy) else quiet + 1
+            if time.perf_counter() > deadline:
+                raise AssertionError("memory did not settle")
+            time.sleep(0.002)
+
+    def flush(self, app: MoyenaApp) -> None:
+        sitting = app._sitting_recorder
+        if sitting is not None:
+            sitting.flush()
+        app.memory.flush()
+        self.settle(app)
+
+    def turn_on(
+        self,
+        app: MoyenaApp,
+        *,
+        answers: bool = True,
+        activity: bool = True,
+        apps: bool = False,
+        import_counts: bool = False,
+    ) -> None:
+        """The menu's Memory switch, answered with "Turn memory on"."""
+        app.ask_memory_consent = lambda: ConsentResult(
+            accepted=True,
+            answers=answers,
+            activity=activity,
+            apps=apps,
+            import_counts=import_counts,
+        )
+        switch = app.menu.memory_action
+        assert switch is not None
+        switch.trigger()
+        self.settle(app)
+        assert app.memory.state is MemoryState.ON
+
+    def ask(self, app: MoyenaApp, query: MemoryQuery) -> QueryResult:
+        got: list[QueryResult] = []
+        app.memory.query(query, got.append, deadline_s=5.0)
+        deadline = time.perf_counter() + WAIT_S
+        while not got:
+            QApplication.processEvents()
+            if time.perf_counter() > deadline:
+                raise AssertionError("memory did not answer")
+            time.sleep(0.002)
+        return got[0]
+
+    def forget(self, app: MoyenaApp, scope: object) -> bool:
+        done: list[bool] = []
+        app.memory.forget(scope, done.append)  # type: ignore[arg-type]
+        deadline = time.perf_counter() + WAIT_S
+        while not done:
+            QApplication.processEvents()
+            if time.perf_counter() > deadline:
+                raise AssertionError("the forget was never answered")
+            time.sleep(0.002)
+        self.settle(app)
+        return done[0]
+
+
+def _rests(writer: object) -> bool:
+    lanes = writer.lanes  # type: ignore[attr-defined]
+    return bool(writer.idle and not lanes.has_control() and not writer._jobs)  # type: ignore[attr-defined]
+
+
+@pytest.fixture
+def desk(tmp_path: Path, clock: ScriptedClock, sensor: Sensor) -> Iterator[Desk]:
+    made = Desk(tmp_path, clock, sensor)
+    yield made
+    for app in made.apps:
+        app.lifecycle.stop()
+    QApplication.processEvents()
+
+
+def memory_threads() -> list[str]:
+    return [t.name for t in threading.enumerate() if "memory" in t.name.lower()]
+
+
+def mode_of(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+class Watching:
+    """The policy's feedback sink, with a note of every bubble that ended
+    without an answer. Everything is passed on to the real sink."""
+
+    def __init__(self, sink: object) -> None:
+        self._sink = sink
+        self.unanswered: list[tuple[Topic, str]] = []
+
+    def record(self, feedback: object) -> None:
+        self._sink.record(feedback)  # type: ignore[attr-defined]
+
+    def record_outcome(self, topic: Topic, outcome: object) -> None:
+        self.unanswered.append((topic, outcome.value))  # type: ignore[attr-defined]
+        self._sink.record_outcome(topic, outcome)  # type: ignore[attr-defined]
+
+
+def watch_unanswered(app: MoyenaApp) -> Watching:
+    policy = app.state.policy
+    watching = Watching(policy.feedback_sink)
+    policy.feedback_sink = watching
+    return watching
+
+
+def until_she_speaks(desk: Desk, app: MoyenaApp, limit: int = 7200) -> Topic:
+    """Tick until a bubble of her own with answers is showing; its topic."""
+    for _ in range(limit):
+        spoken = app.speech.spoken
+        if spoken is not None and spoken.replies and spoken.request_id is not None:
+            assert spoken.topic is not None
+            return spoken.topic
+        desk.use(app, 1)
+    raise AssertionError("she never said anything of her own")
+
+
+def until_quiet(desk: Desk, app: MoyenaApp, limit: int = 900) -> None:
+    """Tick until no bubble is showing."""
+    for _ in range(limit):
+        if app.speech.spoken is None:
+            return
+        desk.use(app, 1)
+    raise AssertionError("the bubble never went away")
+
+
+# -- 1. Off by default ---------------------------------------------------------------
+
+_OFF_SCRIPT = """
+import json, sys, threading
+from pathlib import Path
+from moyena.app import MoyenaApp, create_qt_app
+
+folder = Path(sys.argv[1])
+seen = set()
+
+def look():
+    seen.update(name for name in ("sqlite3", "_sqlite3") if name in sys.modules)
+    seen.update(t.name for t in threading.enumerate() if "memory" in t.name.lower())
+
+app = MoyenaApp(create_qt_app([]), folder / "config.toml")
+look()
+app.start()
+for _ in range(5):
+    app.state.tick()
+    look()
+app._on_click()
+look()
+app.lifecycle.stop()
+look()
+print("RESULT " + json.dumps({
+    "seen": sorted(seen),
+    "state": app.memory.state.value,
+    "files": sorted(p.name for p in folder.rglob("*")),
+}))
+"""
+
+
+def test_off_by_default_a_launch_and_a_quit_leave_nothing_of_memory(tmp_path: Path) -> None:
+    """The shipped default, in a process of its own: no memory folder, no
+    thread called moyena-memory at any point, and ``sqlite3`` never imported,
+    also not by the quit."""
+    done = subprocess.run(
+        [sys.executable, "-c", _OFF_SCRIPT, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    line = next(x for x in done.stdout.splitlines() if x.startswith("RESULT "))
+    out = json.loads(line.removeprefix("RESULT "))
+    assert out["seen"] == []
+    assert out["state"] == "off"
+    assert "memory" not in out["files"]
+    assert not any("sqlite" in name or "forget" in name for name in out["files"])
+
+
+# -- 2. Consent ----------------------------------------------------------------------
+
+
+def test_agreeing_in_the_menu_makes_the_file_and_turns_memory_on(desk: Desk) -> None:
+    app = desk.launch()
+    assert app.memory.state is MemoryState.OFF
+    assert not desk.memory_dir.exists() and memory_threads() == []
+
+    desk.turn_on(app)
+
+    assert app.memory.state is MemoryState.ON
+    assert desk.file.is_file()
+    assert mode_of(desk.file) == 0o600
+    assert mode_of(desk.memory_dir) == 0o700
+    assert memory_threads() == ["moyena-memory"]
+    assert rows(desk.file, "SELECT value FROM meta WHERE key = 'consent_version'") == [("1",)]
+    switch = app.menu.memory_action
+    assert switch is not None and switch.isChecked()
+    assert app.config.memory.enabled
+    # Only what was agreed to is there: the two notes of turning it on.
+    assert count(desk.file, "sitting") == count(desk.file, "app") == 0
+
+
+def test_declining_in_the_menu_makes_nothing(desk: Desk) -> None:
+    app = desk.launch()
+    app.ask_memory_consent = lambda: DECLINED
+    switch = app.menu.memory_action
+    assert switch is not None
+    switch.trigger()
+    QApplication.processEvents()
+    assert app.memory.state is MemoryState.OFF
+    assert app.memory_service is None
+    assert not desk.memory_dir.exists()
+    assert memory_threads() == []
+    assert not app.config.memory.enabled and not switch.isChecked()
+    desk.use(app, 5)
+    desk.quit(app)
+    assert not desk.memory_dir.exists()
+    assert not any("sqlite" in p.name or "forget" in p.name for p in desk.folder.rglob("*"))
+
+
+# -- 3. Preferences and answers (2B.2), and what a new launch starts with (A2, 2C) -----
+
+
+def start_a_conversation(app: MoyenaApp) -> None:
+    """A click on her: the one conversation opens, with its answers."""
+    app._on_click()
+    spoken = app.speech.spoken
+    assert spoken is not None and spoken.replies
+
+
+def test_what_was_stated_and_answered_is_on_disk_and_an_unanswered_bubble_is_not(
+    desk: Desk,
+) -> None:
+    desk.she_speaks_soon()
+    app = desk.launch()
+    desk.turn_on(app)
+    seen = watch_unanswered(app)
+    before = count(desk.file, "preference_event")
+
+    # A bubble of her own, left alone until it goes: ignored.
+    ignored = until_she_speaks(desk, app)
+    until_quiet(desk, app)
+    # The next one is closed with a click on its words: dismissed.
+    dismissed = until_she_speaks(desk, app)
+    app.speech.bubble.closed.emit()
+    until_quiet(desk, app)
+    assert (ignored, "ignored") in seen.unanswered
+    assert (dismissed, "dismissed") in seen.unanswered
+    desk.flush(app)
+    assert count(desk.file, "interaction") == 0
+    assert rows(desk.file, "SELECT answered FROM day_summary") in ([], [(0,)])
+
+    # A setting changed in the menu, a preference stated, and one answer clicked.
+    app.toggle_quiet()
+    recorder = app._preference_recorder
+    assert recorder is not None
+    assert recorder.state("topic", "frequency", "less", "menu", topic=Topic.COMPANION_CHAT)
+    start_a_conversation(app)
+    spoken = app.speech.spoken
+    assert spoken is not None
+    reply = spoken.replies[0]
+    assert spoken.topic is not None
+    app.speech.bubble.replied.emit(reply)
+    desk.flush(app)
+
+    assert rows(
+        desk.file,
+        "SELECT kind, topic, started_by, reply, day, at, utc_offset_min FROM interaction",
+    ) == [
+        (
+            "conversation",
+            storable_topic(spoken.topic),
+            "user",
+            reply.value,
+            DAY,
+            round(desk.clock.wall),
+            OFFSET,
+        )
+    ]
+    assert rows(
+        desk.file, "SELECT subject_kind, topic, attribute, value, source FROM preference"
+    ) == [("topic", "companion_chat", "frequency", "less", "menu")]
+    history = rows(
+        desk.file,
+        "SELECT setting, old_value, new_value, source FROM preference_event WHERE event_id > ?",
+        (before,),
+    )
+    assert history == [
+        ("quiet_mode", "off", "on", "menu"),
+        ("frequency", None, "less", "menu"),
+    ]
+    # Nothing in the file says how many bubbles there were, or that two went unanswered.
+    assert count(desk.file, "interaction") == 1
+    stored = {name: len(found) for name, found in everything(desk.file).items()}
+    assert stored["sitting"] == stored["app"] == stored["legacy_reply_count"] == 0
+    assert len(seen.unanswered) >= 2
+
+
+def context_now(desk: Desk, app: MoyenaApp) -> MemoryContext:
+    """What the retriever hands a conversation at this scripted moment."""
+    retriever = StructuredRetriever(
+        app.memory, now=time.perf_counter, utc_offset_min=lambda: OFFSET
+    )
+    now = dt.datetime.fromtimestamp(desk.clock.wall, dt.timezone(dt.timedelta(minutes=OFFSET)))
+    got: list[MemoryContext] = []
+    retriever.context_for(
+        RetrievalQuery(Purpose.CHAT, None, now), deadline_s=5.0, on_context=got.append
+    )
+    deadline = time.perf_counter() + WAIT_S
+    while not got:
+        QApplication.processEvents()
+        assert time.perf_counter() < deadline, "the retriever never answered"
+        time.sleep(0.002)
+    return got[0]
+
+
+def test_the_next_launch_has_the_stated_preferences_before_she_speaks_and_recalls_yesterday(
+    desk: Desk,
+) -> None:
+    desk.she_speaks_soon()
+    app = desk.launch()
+    desk.turn_on(app)
+    # Day one. Without a stated preference she checks in after five minutes.
+    assert until_she_speaks(desk, app) is Topic.CHECK_IN_ACTIVE
+    said_after = desk.clock.mono - 5000.0
+    until_quiet(desk, app)
+    start_a_conversation(app)
+    spoken = app.speech.spoken
+    assert spoken is not None
+    reply = spoken.replies[0]
+    app.speech.bubble.replied.emit(reply)
+    recorder = app._preference_recorder
+    assert recorder is not None
+    assert recorder.state("global", "frequency", "never", "menu")
+    assert recorder.state("topic", "frequency", "less", "menu", topic=Topic.COMPANION_CHAT)
+    desk.quit(app)
+    assert memory_threads() == []
+    assert count(desk.file, "preference") == 2 and count(desk.file, "interaction") == 1
+
+    # The next morning.
+    desk.clock.sleep(20 * HOUR_S)
+    assert desk.clock.day() == NEXT_DAY
+    app = desk.launch()
+    gate, service = app._recall_gate, app.memory_service
+    assert gate is not None and service is not None
+    launched = desk.clock.mono
+    # The file is still being opened: what a stated preference could forbid is held.
+    assert not service.preferences_loaded
+    assert gate.blocks(Topic.COMPANION_CHAT, launched)
+    assert gate.blocks(Topic.CHECK_IN_ACTIVE, launched)
+    assert app.state.policy._proactive_gate == gate.blocks
+    desk.settle(app)
+    # Loaded, from the file, before a single second of the new day has been lived.
+    assert service.preferences_loaded and desk.clock.mono == launched
+    assert dict(service.stated_preferences) == {
+        PreferenceKey("global", "frequency"): "never",
+        PreferenceKey("topic", "frequency", "companion_chat"): "less",
+    }
+    assert gate.forbids(Topic.CHECK_IN_ACTIVE) and gate.forbids(Topic.COMPANION_CHAT)
+    desk.use(app, int(said_after) * 3)
+    assert desk.decided == []  # the "never" of yesterday keeps her quiet today
+    desk.settle(app)
+    snapshot = gate.snapshot
+    assert snapshot is not None and snapshot.generation == service.generation
+    assert snapshot.preferences == dict(service.stated_preferences)
+
+    # What a conversation would be handed: what was stated first, then yesterday's answer.
+    context = context_now(desk, app)
+    stated = [f for f in context.facts if f.kind is FactKind.PREFERENCE]
+    assert [(f.entity, f.metric, f.value, f.evidence) for f in stated] == [
+        ("everything", "frequency", "never", Evidence.RECORDED),
+        ("companion_chat", "frequency", "less", Evidence.RECORDED),
+    ]
+    assert context.facts[: len(stated)] == tuple(stated)
+    answers = [f for f in context.facts if f.kind is FactKind.OUTCOME]
+    assert [(f.entity, f.period, f.value, f.evidence) for f in answers] == [
+        ("conversation", "yesterday", reply.value, Evidence.OBSERVED)
+    ]
+    assert all(line and CANARY not in line for line in render_lines(context))
+
+    # She speaks again once the user takes the "never" back.
+    recorder = app._preference_recorder
+    assert recorder is not None
+    assert recorder.state("global", "frequency", "normal", "menu")
+    assert until_she_speaks(desk, app) is not None
+
+
+# -- 4. Activity (2B.3): sittings, hours and the day's summary ------------------------
+
+LATE = NOON + 15 * HOUR_S + 20 * 60  # 03:20 the next morning: still memory day DAY
+SUMMARY_FIGURES = (
+    "day",
+    "active_s",
+    "observed_s",
+    "sittings",
+    "longest_sitting_s",
+    "answered",
+    "first_activity_q",
+    "last_activity_q",
+)
+# First and last activity are quarter hours after the midnight the memory day
+# began with, so 03:20 and 03:47 on the morning after are 27:15 and 27:45.
+SUMMARY_OF_DAY = (DAY, 658 + 299 + 199, 1299 + 199, 3, 658, 0, 27 * 60 + 15, 27 * 60 + 45)
+
+
+def test_an_hour_with_idle_a_lock_and_a_sleep_becomes_sittings_and_a_summary_on_the_right_days(
+    desk: Desk,
+) -> None:
+    """The script, from 03:20: ten minutes of use; 400 s without input; five
+    minutes of use; two minutes locked; 200 s of use; half an hour asleep
+    (the monotonic clock stands still); five minutes of use; quit.
+
+    Time between two samples is active when the later one shows input more
+    recent than 60 s, so the first sitting keeps counting for 59 s after the
+    last input and is dated to there, not to where the idle limit was hit.
+    """
+    desk.clock.wall = float(LATE)
+    t0 = LATE
+    assert desk.clock.day() == DAY
+    app = desk.launch()
+    app.toggle_awareness()
+    desk.turn_on(app, activity=True, apps=False)
+
+    desk.use(app, 600)
+    desk.away(app, 400)
+    desk.use(app, 300)
+    desk.use(app, 120, locked=True)
+    desk.use(app, 200)
+    desk.clock.sleep(1800)
+    desk.use(app, 300)
+    assert desk.clock.day() == NEXT_DAY
+    desk.flush(app)
+
+    assert rows(
+        desk.file,
+        "SELECT day, started_at - ?, ended_at - ?, active_s, start_kind, end_reason, "
+        "utc_offset_min FROM sitting ORDER BY sitting_id",
+        (t0, t0),
+    ) == [
+        (DAY, 1, 659, 658, "app_start", "idle", OFFSET),
+        (DAY, 1001, 1300, 299, "return", "lock", OFFSET),
+        (DAY, 1421, 1620, 199, "unlock", "sleep", OFFSET),
+        # Dated by the wall clock: the half hour asleep lies before it.
+        (NEXT_DAY, 3421, 3720, 299, "wake", "open", OFFSET),
+    ]
+    assert rows(desk.file, "SELECT * FROM day_hour ORDER BY day, hour") == [
+        (DAY, 3, 658 + 299 + 199, 1299 + 199),
+        (NEXT_DAY, 4, 299, 299),
+    ]
+    # Asked for, the day that closed at 04:00 has its figures whether or not
+    # its stored summary has caught up with the sitting that ended it.
+    asked = desk.ask(app, DaySummaryQuery(DAY))
+    assert asked.ok and len(asked.rows) == 1
+    assert [asked.rows[0][name] for name in SUMMARY_FIGURES] == list(SUMMARY_OF_DAY)
+    # With Apps off nothing says which app any of it was.
+    for table in ("app", "app_stint", "day_app", "sitting_app", "hour_app"):
+        assert count(desk.file, table) == 0
+
+    desk.quit(app)
+    assert rows(desk.file, "SELECT end_reason FROM sitting ORDER BY sitting_id") == [
+        ("idle",),
+        ("lock",),
+        ("sleep",),
+        ("other",),  # the sitting that was open at quit is stored, and closed
+    ]
+
+    # Later that day the stored summary is final, and she starts with its figures.
+    desk.clock.sleep(6 * HOUR_S)
+    app = desk.launch()
+    desk.settle(app)
+    desk.use(app, 2)
+    desk.settle(app)
+    stored = ", ".join(SUMMARY_FIGURES)
+    assert rows(desk.file, f"SELECT {stored}, dirty FROM day_summary WHERE day = ?", (DAY,)) == [
+        (*SUMMARY_OF_DAY, 0)
+    ]
+    gate = app._recall_gate
+    assert gate is not None and gate.snapshot is not None
+    yesterday = gate.snapshot.yesterday
+    assert yesterday is not None
+    assert (yesterday.day, yesterday.active_s, yesterday.sittings) == (DAY, 1156, 3)
+    assert gate.snapshot.last_sitting_ended_at == t0 + 3720
+
+
+# -- 5. Apps (2B.4): stints, totals, and the exact delete of one app -------------------
+
+EDITOR_APP = identity(EDITOR, "Editor", AppCategory.CODE)
+MAIL_APP = identity(MAIL, "Mail", AppCategory.MESSAGING)
+CANARY_APP = identity(CANARY, CANARY_NAME, AppCategory.DOCUMENTS)
+
+
+def app_script(desk: Desk, app: MoyenaApp, *, canary: bool) -> None:
+    """Editor 200 s, the canary 150 s, Mail 70 s, the canary 40 s, Editor
+    100 s, Mail 20 s. Without the canary the same seconds pass with the app
+    before it still in front and no input, which is what a file that never
+    held the canary must look like: time in which nothing counted."""
+
+    def canary_or_nothing(seconds: int) -> None:
+        if canary:
+            desk.switch(app, CANARY_APP)
+            desk.use(app, seconds)
+        else:
+            desk.use(app, seconds, idle=120.0)
+
+    desk.switch(app, EDITOR_APP)
+    desk.use(app, 200)
+    canary_or_nothing(150)
+    desk.switch(app, MAIL_APP)
+    desk.use(app, 70)
+    canary_or_nothing(40)
+    desk.switch(app, EDITOR_APP)
+    desk.use(app, 100)
+    desk.switch(app, MAIL_APP)
+    desk.use(app, 20)
+    desk.switch(app, EDITOR_APP)  # ends Mail's last stint
+    desk.use(app, 1)
+    desk.flush(app)
+
+
+def totals(file: Path) -> dict[str, list[tuple[object, ...]]]:
+    """Every figure in the file, with apps by identifier and sittings by
+    their order. Left out: record numbers (never reused, so a deleted app
+    leaves a gap) and when a stint started and ended."""
+    return {
+        "app": rows(file, "SELECT bundle_id, category, first_day, last_day FROM app ORDER BY 1"),
+        "sitting": rows(
+            file,
+            "SELECT day, started_at, ended_at, active_s, start_kind, end_reason FROM sitting "
+            "ORDER BY sitting_id",
+        ),
+        "app_stint": rows(
+            file,
+            "SELECT a.bundle_id, s.day, s.active_s, "
+            "(SELECT COUNT(*) FROM sitting x WHERE x.sitting_id <= s.sitting_id) "
+            "FROM app_stint s JOIN app a USING (app_id) ORDER BY s.stint_id",
+        ),
+        "day_hour": rows(file, "SELECT * FROM day_hour ORDER BY day, hour"),
+        "day_app": rows(
+            file,
+            "SELECT d.day, a.bundle_id, d.active_s, d.stints FROM day_app d JOIN app a "
+            "USING (app_id) ORDER BY 1, 2",
+        ),
+        "sitting_app": rows(
+            file,
+            "SELECT (SELECT COUNT(*) FROM sitting x WHERE x.sitting_id <= s.sitting_id), "
+            "a.bundle_id, s.active_s, s.stints FROM sitting_app s JOIN app a USING (app_id) "
+            "ORDER BY 1, 2",
+        ),
+        "hour_app": rows(
+            file,
+            "SELECT h.day, h.hour, a.bundle_id, h.active_s FROM hour_app h JOIN app a "
+            "USING (app_id) ORDER BY 1, 2, 3",
+        ),
+        "day_summary": rows(
+            file, "SELECT day, active_s, observed_s, sittings, longest_sitting_s FROM day_summary"
+        ),
+    }
+
+
+def test_deleting_an_app_in_the_memory_window_leaves_a_file_that_never_held_it(
+    tmp_path: Path, clock: ScriptedClock
+) -> None:
+    def run(folder: Path, *, canary: bool) -> tuple[Desk, MoyenaApp]:
+        folder.mkdir()
+        clock.wall, clock.mono, clock.slept = float(NOON), 5000.0, 0.0
+        desk = Desk(folder, clock, Sensor())
+        app = desk.launch()
+        app.toggle_awareness()
+        desk.turn_on(app, apps=True)
+        app_script(desk, app, canary=canary)
+        return desk, app
+
+    never, never_app = run(tmp_path / "never", canary=False)
+    never_running = totals(never.file)
+    never.quit(never_app)
+    never_quit = totals(never.file)
+    desk, app = run(tmp_path / "seen", canary=True)
+    try:
+        # Long and short stints of both kinds of app are there.
+        assert rows(
+            desk.file,
+            "SELECT a.bundle_id, s.active_s FROM app_stint s JOIN app a USING (app_id) "
+            "ORDER BY s.stint_id",
+        ) == [(EDITOR, 200), (CANARY, 150), (MAIL, 70), (EDITOR, 100)]
+        assert rows(
+            desk.file,
+            "SELECT a.bundle_id, d.active_s, d.stints FROM day_app d JOIN app a USING (app_id) "
+            "ORDER BY 1",
+        ) == [(EDITOR, 300, 2), (MAIL, 90, 2), (CANARY, 190, 2)]
+        before = totals(desk.file)
+        assert before != never_running
+
+        # "Delete an app…" in the Memory window.
+        app.show_memory_window()
+        window = app.memory_window
+        assert window is not None
+        window.tabs.setCurrentIndex(4)
+        desk.settle(app)
+        box = window.app_box
+        at = box.findData(CANARY)
+        assert at >= 0
+        box.setCurrentIndex(at)
+        window.delete_app()
+        assert window.status.text() == DELETING
+        desk.settle(app)
+        assert window.status.text() == DELETED
+        assert box.findData(CANARY) == -1
+        window.close()
+        desk.flush(app)
+
+        after = totals(desk.file)
+        assert after == never_running
+        # The seconds went out of the figures around it, to the second.
+        assert after["sitting"][0][3] == before["sitting"][0][3] - 190  # type: ignore[operator]
+        assert after["day_hour"][0][2] == before["day_hour"][0][2] - 190  # type: ignore[operator]
+        assert CANARY.encode() not in profile_bytes(desk.folder).lower()
+        desk.quit(app)
+        assert totals(desk.file) == never_quit
+        assert b"zzcanary" not in profile_bytes(desk.folder).lower()
+    finally:
+        desk.quit(app)
+
+
+def test_with_apps_off_no_app_is_ever_written(desk: Desk) -> None:
+    app = desk.launch()
+    app.toggle_awareness()
+    desk.turn_on(app, apps=False)
+    app_script(desk, app, canary=True)
+    start_a_conversation(app)
+    spoken = app.speech.spoken
+    assert spoken is not None
+    app.speech.bubble.replied.emit(spoken.replies[0])
+    desk.quit(app)
+    for table in ("app", "app_stint", "day_app", "sitting_app", "hour_app"):
+        assert count(desk.file, table) == 0
+    assert rows(desk.file, "SELECT app_id FROM interaction") == [(None,)]
+    assert count(desk.file, "sitting") == 1  # Activity is on: the sitting, and nothing of apps
+    raw = profile_bytes(desk.memory_dir).lower()
+    assert all(name.encode() not in raw for name in (EDITOR, MAIL, CANARY))
+
+
+# -- 6. Private apps -------------------------------------------------------------------
+
+WEB_APP = identity(BROWSER + ".WebApp.0A1B2C3D-ZZSITE", "ZZSite Example", AppCategory.BROWSER)
+PRIVATE_BYTES = (b"zzcanary", b"zzsite", b"safari", b"webapp")
+
+
+def export_bytes(desk: Desk, app: MoyenaApp, name: str = "export.json") -> bytes:
+    path = desk.folder / name
+    done: list[bool] = []
+    app.memory.export(path, done.append)
+    deadline = time.perf_counter() + WAIT_S
+    while not done:
+        QApplication.processEvents()
+        assert time.perf_counter() < deadline, "the export was never answered"
+        time.sleep(0.002)
+    assert done == [True]
+    assert mode_of(path) == 0o600
+    return path.read_bytes()
+
+
+def held_in_ram(app: MoyenaApp, now: float) -> str:
+    """Everything the running app holds that could name an app, as text."""
+    activity = app.state.tracker.activity(now)
+    apps = [activity.current, *(stint.app for stint in activity.recent), app._menu_app]
+    names = [f"{a.bundle_id} {a.display_name}" for a in apps if a is not None]
+    snapshot = app.state.memory.snapshot(now)
+    front = app.state.memory.front_app(now)
+    service = app.memory_service
+    stated = [] if service is None else [key.bundle_id for key in service.stated_preferences]
+    recorders = (app._answer_recorder, app._stint_recorder, app._sitting_recorder)
+    held = [
+        names,
+        [(item.key, item.label) for item in snapshot.items],
+        None if front is None else (front.bundle_id, front.display_name),
+        stated,
+        [vars(r) if hasattr(r, "__dict__") else repr(r) for r in recorders],
+        [app.menu.mark_private_action.text(), app.menu.mark_quiet_action.text()],
+    ]
+    return repr(held).lower()
+
+
+def facts_now(desk: Desk, app: MoyenaApp) -> str:
+    """The retriever's facts with app facts let through, and their lines, as text."""
+    retriever = StructuredRetriever(
+        app.memory, now=time.perf_counter, utc_offset_min=lambda: OFFSET, app_facts=True
+    )
+    now = dt.datetime.fromtimestamp(desk.clock.wall, dt.timezone(dt.timedelta(minutes=OFFSET)))
+    got: list[MemoryContext] = []
+    retriever.context_for(
+        RetrievalQuery(Purpose.CHAT, None, now, max_items=50),
+        deadline_s=5.0,
+        on_context=got.append,
+    )
+    deadline = time.perf_counter() + WAIT_S
+    while not got:
+        QApplication.processEvents()
+        assert time.perf_counter() < deadline, "the retriever never answered"
+        time.sleep(0.002)
+    context = got[0]
+    told = [(f.fact_id, f.entity, f.value) for f in context.facts]
+    return repr((told, render_lines(context, app_name=lambda bundle_id: bundle_id))).lower()
+
+
+def everything_read(desk: Desk, app: MoyenaApp) -> str:
+    """Every row every query returns, as text."""
+    out: list[object] = []
+    for table in TABLES:
+        out.append(desk.ask(app, TablePageQuery(table)).rows)
+    out.append(desk.ask(app, AppUsageQuery(since_day="2026-01-01")).rows)
+    out.append(desk.ask(app, RecentAnswersQuery(since_at=0)).rows)
+    out.append(desk.ask(app, RecallQuery()).rows)
+    out.append(desk.ask(app, CountsQuery()).rows)
+    return repr(out).lower()
+
+
+def test_an_app_marked_private_mid_run_is_gone_from_the_file_and_from_ram_for_good(  # noqa: PLR0915 (one run, from the marking to the launch after it)
+    desk: Desk,
+) -> None:
+    app = desk.launch()
+    app.toggle_awareness()
+    desk.turn_on(app, apps=True)
+    desk.switch(app, EDITOR_APP)
+    desk.use(app, 100)
+    desk.switch(app, CANARY_APP)
+    desk.use(app, 150)
+    desk.switch(app, WEB_APP)  # a web app: kept as its browser, never by its own name
+    desk.use(app, 80)
+    desk.switch(app, CANARY_APP)
+    desk.use(app, 40)
+    # With the canary in front: something stated about it, and an answer clicked.
+    recorder = app._preference_recorder
+    assert recorder is not None
+    assert recorder.state("app", "frequency", "less", "menu", bundle_id=CANARY)
+    start_a_conversation(app)
+    spoken = app.speech.spoken
+    assert spoken is not None
+    app.speech.bubble.replied.emit(spoken.replies[0])
+    desk.flush(app)
+    desk.use(app, 30)  # and more of it, not yet written anywhere
+
+    raw = profile_bytes(desk.memory_dir).lower()
+    assert b"zzcanary" in raw and b"com.apple.safari" in raw
+    assert b"webapp" not in raw and b"zzsite" not in raw
+    assert rows(desk.file, "SELECT COUNT(*) FROM interaction WHERE app_id IS NOT NULL") == [(1,)]
+    assert "zzcanary" in held_in_ram(app, desk.clock.mono)
+    # In the file: its finished stint of 150 s. Its stretch in progress (40 s
+    # at the last write, 70 s by now) is only inside the sitting's own total.
+    assert rows(desk.file, "SELECT active_s FROM sitting") == [(100 + 150 + 80 + 40 - 1,)]
+    assert rows(
+        desk.file,
+        "SELECT s.active_s FROM sitting_app s JOIN app a USING (app_id) WHERE a.bundle_id = ?",
+        (CANARY,),
+    ) == [(150,)]
+
+    app._add_listed_app("private", CANARY)  # the menu's "Keep this app private"
+    desk.settle(app)
+
+    def nowhere(*, names: tuple[bytes, ...] = (b"zzcanary",)) -> None:
+        raw = profile_bytes(desk.memory_dir).lower()
+        assert not any(name in raw for name in names)
+        ram = held_in_ram(app, desk.clock.mono)
+        read = everything_read(desk, app)
+        facts = facts_now(desk, app)
+        for name in names:
+            word = name.decode()
+            assert word not in ram and word not in read and word not in facts
+
+    nowhere()
+    assert rows(desk.file, "SELECT bundle_id FROM app ORDER BY 1") == [
+        (BROWSER.lower(),),
+        (EDITOR,),
+    ]
+    assert rows(desk.file, "SELECT app_id FROM interaction") == [(None,)]  # the answer stays
+    assert count(desk.file, "preference") == 0
+    assert count(desk.file, "preference_event", "setting = 'frequency'") == 0
+    # Its finished stretch is out of the sitting and the hour it fell in. (The
+    # stretch in progress has a test of its own, below.)
+    assert rows(desk.file, "SELECT active_s <= 369 - 150 FROM sitting") == [(1,)]
+    assert rows(desk.file, "SELECT active_s <= 369 - 150 FROM day_hour") == [(1,)]
+
+    # It stays in front, private now: none of that time is recorded at all.
+    desk.use(app, 60)
+    desk.switch(app, EDITOR_APP)
+    desk.use(app, 50)
+    desk.flush(app)
+    nowhere()
+    assert rows(
+        desk.file,
+        "SELECT a.bundle_id, d.active_s FROM day_app d JOIN app a USING (app_id) ORDER BY 1",
+    ) == [(BROWSER.lower(), 80), (EDITOR, 100)]
+    assert b"zzcanary" not in export_bytes(desk, app)
+
+    desk.quit(app)
+    assert b"zzcanary" not in profile_bytes(desk.memory_dir).lower()
+    app = desk.launch()
+    desk.settle(app)
+    desk.use(app, 2)
+    desk.settle(app)
+    nowhere()
+
+    # A private browser covers its web apps: what was kept as the browser goes,
+    # and the web app in front is no longer recorded.
+    desk.switch(app, WEB_APP)
+    desk.use(app, 70)
+    app._add_listed_app("private", BROWSER)
+    desk.settle(app)
+    desk.use(app, 70)
+    desk.switch(app, EDITOR_APP)
+    desk.use(app, 5)
+    desk.flush(app)
+    nowhere(names=PRIVATE_BYTES)
+    assert rows(desk.file, "SELECT bundle_id FROM app") == [(EDITOR,)]
+    exported = export_bytes(desk, app, "second.json").lower()
+    assert not any(name in exported for name in PRIVATE_BYTES)
+    assert EDITOR.encode() in exported
+    desk.quit(app)
+    raw = profile_bytes(desk.memory_dir).lower()
+    assert not any(name in raw for name in PRIVATE_BYTES)
+
+
+def active_seconds(file: Path) -> dict[str, list[tuple[object, ...]]]:
+    """Every stored total of active time."""
+    return {
+        "sitting": rows(file, "SELECT SUM(active_s) FROM sitting"),
+        "day_hour": rows(file, "SELECT day, hour, active_s FROM day_hour ORDER BY 1, 2"),
+        "day_app": rows(
+            file,
+            "SELECT d.day, a.bundle_id, d.active_s FROM day_app d JOIN app a USING (app_id) "
+            "ORDER BY 1, 2",
+        ),
+        "hour_app": rows(
+            file,
+            "SELECT h.day, h.hour, a.bundle_id, h.active_s FROM hour_app h JOIN app a "
+            "USING (app_id) ORDER BY 1, 2, 3",
+        ),
+    }
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="review finding 1: an app made private while its stint is open keeps that time",
+)
+def test_an_app_marked_private_while_in_front_leaves_the_totals_of_a_run_that_never_saw_it(
+    tmp_path: Path, clock: ScriptedClock
+) -> None:
+    """The A1 rule for the stretch in progress: editor 100 s, the canary 70 s
+    (written once, at 40 s), marked private while in front, 60 s more of it,
+    editor 50 s. The control has the canary private from the start."""
+
+    def run(folder: Path, *, private_from_the_start: bool) -> dict[str, list[tuple[object, ...]]]:
+        folder.mkdir()
+        clock.wall, clock.mono, clock.slept = float(NOON), 5000.0, 0.0
+        desk = Desk(folder, clock, Sensor())
+        app = desk.launch()
+        try:
+            app.toggle_awareness()
+            desk.turn_on(app, apps=True)
+            if private_from_the_start:
+                app._add_listed_app("private", CANARY)
+            desk.switch(app, EDITOR_APP)
+            desk.use(app, 100)
+            desk.switch(app, CANARY_APP)
+            desk.use(app, 40)
+            desk.flush(app)
+            desk.use(app, 30)
+            if not private_from_the_start:
+                app._add_listed_app("private", CANARY)
+            desk.settle(app)
+            desk.use(app, 60)
+            desk.switch(app, EDITOR_APP)
+            desk.use(app, 50)
+        finally:
+            desk.quit(app)
+        assert b"zzcanary" not in profile_bytes(desk.memory_dir).lower()
+        return active_seconds(desk.file)
+
+    control = run(tmp_path / "control", private_from_the_start=True)
+    assert control["day_app"] == [(DAY, EDITOR, 150)]
+    assert run(tmp_path / "marked", private_from_the_start=False) == control
