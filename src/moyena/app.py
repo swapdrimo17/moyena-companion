@@ -38,6 +38,7 @@ import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
@@ -97,6 +98,8 @@ from moyena.memory.contract import (
     OnDone,
     OnResult,
     PreferenceKey,
+    QueryResult,
+    TablePageQuery,
 )
 from moyena.perception.isolation.errors import WORKER_LOST_HELP
 from moyena.perception.schema import CameraState
@@ -1770,19 +1773,64 @@ class MoyenaApp:
             if ok is not True:
                 log.warning("Reply counts not brought along: the copy was not confirmed")
                 return
-            gone = finish_import(path)
-            store = self.feedback_store
-            if gone and store.enabled:
-                # The counts live in memory now. The store starts again from
-                # nothing, without its clear listeners: the user did not ask
-                # to forget, so what the counts seeded in the policy stays.
-                store.set_enabled(False)
-                store.set_enabled(True)
+            self._reply_counts_moved(finish_import(path))
             log.info("Reply counts brought along: %d rows", len(rows))
-            self._refresh_knows_panel()
-            self._refresh_memory_window()
 
         service.import_legacy_counts(rows, imported)
+
+    def _reply_counts_moved(self, gone: bool) -> None:
+        """The older reply counts are in memory and feedback.json was asked
+        to go (``gone``: it did)."""
+        store = self.feedback_store
+        if gone and store.enabled:
+            # The counts live in memory now. The store starts again from
+            # nothing, without its clear listeners: the user did not ask
+            # to forget, so what the counts seeded in the policy stays.
+            store.set_enabled(False)
+            store.set_enabled(True)
+        self._refresh_knows_panel()
+        self._refresh_memory_window()
+
+    def _finish_reply_counts_import(self, service: MemoryServiceLike) -> None:
+        """At launch, once memory is on: an import that was cut short between
+        memory's commit and the removal of feedback.json is finished, so the
+        same counts are not kept, shown and counted in two places.
+
+        The file goes only when memory says the import happened and holds
+        exactly the counts the file would bring. Any other file is not that
+        import's (never brought along, or written since) and is left alone.
+        Nothing is asked of memory when there is no file."""
+        path = self.feedback_store.path
+        try:
+            if not path.is_file():
+                return
+        except OSError:
+            return
+        from moyena.memory.legacy import finish_import, legacy_rows  # noqa: PLC0415
+
+        answers: dict[str, QueryResult] = {}
+
+        def answered(table: str, result: QueryResult) -> None:
+            answers[table] = result
+            if len(answers) < 2 or self.memory_service is not service:
+                return
+            marks, counts = answers["meta"], answers["legacy_reply_count"]
+            if not (marks.ok and marks.complete and counts.ok and counts.complete):
+                return  # not known: the file stays, and the next launch asks again
+            if not any(row.get("key") == "legacy_import" for row in marks.rows):
+                return
+            plan = legacy_rows(path)
+            in_file = {(row.topic, row.outcome): row.count for row in plan.rows}
+            in_memory = {
+                (row.get("topic"), row.get("outcome")): row.get("count") for row in counts.rows
+            }
+            if not plan.importable or in_file != in_memory:
+                return
+            self._reply_counts_moved(finish_import(path))
+            log.info("Reply counts: an import that was cut short is finished")
+
+        for table in ("meta", "legacy_reply_count"):
+            service.query(TablePageQuery(table), partial(answered, table), deadline_s=5.0)
 
     def _apply_memory_settings(self, settings: MemorySettings, source: str) -> None:
         """Every change to the ``[memory]`` settings after the consent: a
@@ -1868,6 +1916,7 @@ class MoyenaApp:
 
         try:
             request_recall(service, self._recalled, yesterday=_memory_days()[1])
+            self._finish_reply_counts_import(service)
         except Exception as exc:
             self._memory_fault(exc)
 

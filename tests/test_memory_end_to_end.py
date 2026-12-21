@@ -61,7 +61,9 @@ from moyena.awareness.webapps import (
 )
 from moyena.character.state import CharacterModel
 from moyena.character.state_reactions import StateReactions
-from moyena.dialogue.feedback import Reply
+from moyena.dialogue.feedback import Outcome, Reply
+from moyena.dialogue.feedback_store import FILENAME as FEEDBACK_FILENAME
+from moyena.dialogue.feedback_store import FeedbackStore
 from moyena.memory.clock import memory_day
 from moyena.memory.contract import (
     AppUsageQuery,
@@ -2361,3 +2363,167 @@ def test_a_tick_with_memory_on_costs_within_a_millisecond_of_one_with_memory_off
     finally:
         off_desk.quit(off)
         on_desk.quit(on)
+
+
+# -- The gaps: the date after a long absence, and the older reply counts ----------------
+
+
+def test_after_a_long_absence_nothing_is_purged_until_the_date_is_confirmed_in_the_window(
+    desk: Desk,
+) -> None:
+    from moyena.memory.service import NOTICE_CLOCK  # noqa: PLC0415
+
+    app = desk.launch()
+    app.toggle_awareness()
+    desk.turn_on(app)
+    app._apply_memory_settings(replace(app.config.memory, retain_activity_days=30), "memory_window")
+    desk.use(app, 120)
+    desk.quit(app)
+    old = "started_at < ?", (NOON + DAY_S,)
+    assert count(desk.file, "sitting", *old) == 1
+
+    # Forty days on by this Mac's clock: past the thirty-day limit, and more
+    # than a week since memory last wrote. The clock may be wrong.
+    desk.clock.sleep(40 * DAY_S)
+    app = desk.launch()
+    desk.settle(app)
+    desk.use(app, 3)
+    desk.settle(app)
+    assert count(desk.file, "sitting", *old) == 1  # nothing is removed for being old
+    app.show_memory_window()
+    window = app.memory_window
+    assert window is not None
+    desk.settle(app)
+    assert NOTICE_CLOCK in window.notices_label.text()
+    assert window.confirm_clock_button.isVisible()
+
+    window.confirm_clock_button.click()  # "The date on this Mac is right"
+    desk.settle(app)
+    desk.use(app, 2)
+    desk.settle(app)
+    assert count(desk.file, "sitting", *old) == 0  # the purge that waited has run
+    assert NOTICE_CLOCK not in window.notices_label.text()
+    assert not window.confirm_clock_button.isVisible()
+    window.close()
+
+
+def reply_counts_file(desk: Desk) -> Path:
+    """feedback.json as Milestone 1 left it: two accepted check-ins, a break
+    put off, and one bubble nobody answered."""
+    path = desk.folder / FEEDBACK_FILENAME
+    store = FeedbackStore(path, enabled=True)
+    store.record_outcome(Topic.CHECK_IN_ACTIVE, Outcome.ACCEPTED)
+    store.record_outcome(Topic.CHECK_IN_ACTIVE, Outcome.ACCEPTED)
+    store.record_outcome(Topic.BREAK_FATIGUE, Outcome.SNOOZED)
+    store.record_outcome(Topic.CHECK_IN_ACTIVE, Outcome.IGNORED)
+    assert path.is_file()
+    return path
+
+
+BROUGHT_ALONG = [("break", "snoozed", 1), ("check_in_active", "accepted", 2)]
+
+
+def older_counts(desk: Desk) -> list[tuple[object, ...]]:
+    return rows(desk.file, "SELECT topic, outcome, count FROM legacy_reply_count ORDER BY 1, 2")
+
+
+def test_reply_counts_brought_along_are_in_memory_once_and_the_file_goes_last(desk: Desk) -> None:
+    path = reply_counts_file(desk)
+    app = desk.launch()
+    app._set_awareness("reply counts", feedback_store=True)
+    desk.turn_on(app, import_counts=True)
+    assert older_counts(desk) == BROUGHT_ALONG  # nothing of the unanswered bubble
+    assert not path.exists()
+    assert app.feedback_store.summary() == ()
+    desk.quit(app)
+    app = desk.launch()
+    desk.settle(app)
+    desk.use(app, 3)
+    desk.settle(app)
+    assert older_counts(desk) == BROUGHT_ALONG and not path.exists()
+
+
+def test_an_import_cut_short_before_the_file_was_removed_is_finished_at_the_next_launch(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from moyena.memory import legacy  # noqa: PLC0415
+
+    path = reply_counts_file(desk)
+    app = desk.launch()
+    app._set_awareness("reply counts", feedback_store=True)
+    # The kill comes after memory's commit and before feedback.json is removed.
+    with monkeypatch.context() as killed:
+        killed.setattr(legacy, "finish_import", lambda _path: False)
+        desk.turn_on(app, import_counts=True)
+        desk.quit(app)
+    assert older_counts(desk) == BROUGHT_ALONG and path.is_file()
+
+    app = desk.launch()
+    desk.settle(app)
+    desk.use(app, 3)
+    desk.settle(app)
+    # Counted once, in memory; the file that held the same counts is gone,
+    # and the older store starts again from nothing.
+    assert older_counts(desk) == BROUGHT_ALONG
+    assert not path.exists()
+    assert app.feedback_store.summary() == ()
+    # Asking again, as a second "bring my reply counts along" would, adds nothing.
+    service = app.memory_service
+    assert service is not None
+    app._import_reply_counts(service)
+    desk.settle(app)
+    assert older_counts(desk) == BROUGHT_ALONG
+
+
+def test_a_second_import_of_a_file_still_on_disk_counts_nothing_twice(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from moyena.memory import legacy  # noqa: PLC0415
+
+    path = reply_counts_file(desk)
+    app = desk.launch()
+    app._set_awareness("reply counts", feedback_store=True)
+    with monkeypatch.context() as killed:
+        killed.setattr(legacy, "finish_import", lambda _path: False)
+        desk.turn_on(app, import_counts=True)
+    assert older_counts(desk) == BROUGHT_ALONG and path.is_file()
+    service = app.memory_service
+    assert service is not None
+    app._import_reply_counts(service)  # in the same run, the file still there
+    desk.settle(app)
+    assert older_counts(desk) == BROUGHT_ALONG
+    assert not path.exists()  # and this time the removal went through
+
+
+def test_reply_counts_gathered_after_an_import_are_left_alone_at_launch(desk: Desk) -> None:
+    reply_counts_file(desk)
+    app = desk.launch()
+    app._set_awareness("reply counts", feedback_store=True)
+    desk.turn_on(app, import_counts=True)
+    desk.quit(app)
+    # A file that is not the one imported: other counts, written since.
+    path = desk.folder / FEEDBACK_FILENAME
+    later = FeedbackStore(path, enabled=True)
+    later.record_outcome(Topic.CHECK_IN_ACTIVE, Outcome.DECLINED)
+    before = path.read_bytes()
+
+    app = desk.launch()
+    desk.settle(app)
+    desk.use(app, 3)
+    desk.settle(app)
+    assert path.read_bytes() == before
+    assert older_counts(desk) == BROUGHT_ALONG
+
+
+def test_reply_counts_not_brought_along_stay_where_they_are(desk: Desk) -> None:
+    path = reply_counts_file(desk)
+    before = path.read_bytes()
+    app = desk.launch()
+    app._set_awareness("reply counts", feedback_store=True)
+    desk.turn_on(app, import_counts=False)
+    desk.quit(app)
+    app = desk.launch()
+    desk.settle(app)
+    desk.use(app, 3)
+    desk.settle(app)
+    assert path.read_bytes() == before and older_counts(desk) == []
