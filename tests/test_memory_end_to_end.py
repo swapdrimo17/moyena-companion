@@ -2274,7 +2274,8 @@ def test_the_next_day_the_panel_shows_yesterday_until_that_day_is_deleted_in_the
     desk.settle(app)
     panel = open_panel(app)
     # What the file still holds is this morning's two seconds, stored at the quit.
-    assert earlier_days(desk, app) == "• Today so far: about 1 session. (Estimated)"
+    # Today belongs to the panel's other groups: nothing of it is listed here.
+    assert earlier_days(desk, app) == "Nothing from earlier days yet."
     assert "Yesterday" not in panel.text() and reply.replace("_", " ") not in panel.text()
 
     # None of it was logged: not a line, and not what a line was made from.

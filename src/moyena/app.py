@@ -487,8 +487,12 @@ class _RecallView:
 
             lines = render_lines(context)
             self._context = context
+            # Today is what the panel's other groups show from working memory;
+            # this group is for what was kept from before.
             self._lines = tuple(
-                (fact.knowledge, line) for fact, line in zip(context.facts, lines, strict=True)
+                (fact.knowledge, line)
+                for fact, line in zip(context.facts, lines, strict=True)
+                if fact.period != "today"
             )
         self._answered = True
         self._failed = not read
