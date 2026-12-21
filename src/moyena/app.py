@@ -402,7 +402,8 @@ class _CountedPort(_MemorySwitch):
         tally.asked += 1
 
         def answered(result: QueryResult) -> None:
-            if result.ok and self._now() <= tally.due:
+            # Read, from the file as it is now, and in time.
+            if result.ok and result.generation == self.generation and self._now() <= tally.due:
                 tally.read += 1
             on_result(result)
 
