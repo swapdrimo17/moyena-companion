@@ -48,7 +48,7 @@ from moyena.memory.contract import (
     StintFinished,
     TablePageQuery,
 )
-from moyena.memory.export import Exporter
+from moyena.memory.export import Exporter, forget_note, remove_stale
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -693,6 +693,7 @@ class Writer(threading.Thread):
         pending: tuple[fg.Order, ...] = ()
         if self._folder.is_dir():
             pending = self._marker.pending()
+            remove_stale(self._folder)  # the partial export of a run that was killed
         if any(order.kind == fg.EVERYTHING for order in pending):
             # A delete of everything that a kill cut short: finish it first.
             self._destroy()
@@ -1118,6 +1119,7 @@ class Writer(threading.Thread):
     def _destroy(self) -> None:
         assert self._module is not None
         self._module.destroy_files(self._folder, self._step)
+        forget_note(self._folder)
         self._marker.clear()
         self._step("marker_removed")
         if not self._may_create():
@@ -1266,7 +1268,8 @@ class Writer(threading.Thread):
         if store is None or job.cancelled or self._export is not None:
             self._report(Exported(job.ticket, False))
             return
-        exporter = Exporter(store, job.path, module.TABLES)
+        remove_stale(self._folder)
+        exporter = Exporter(store, job.path, module.TABLES, self._folder)
         self._export = (exporter, job)
         self._jobs.append(self._export_job(exporter, job))
 
@@ -1275,6 +1278,8 @@ class Writer(threading.Thread):
         try:
             while not job.cancelled and exporter.step():
                 yield
+            # Cancelled while the last step ran: the finished file goes too
+            # (``abandon``), so that "not exported" leaves no export behind.
             ok = not job.cancelled
         except OSError as error:
             # The place the export was to go could not be written. That is

@@ -70,5 +70,6 @@ Rules for this package: standard library only; nothing from perception, the
 camera, model code or Qt; ``sqlite3`` is imported in ``store.py`` alone, and
 only when memory is turned on. Data lives in ``<folder of
 config.toml>/memory/memory.sqlite3`` (folder 0700, file 0600) with the
-marker ``forget.pending`` beside it.
+marker ``forget.pending`` beside it and, only while an export is being
+written, ``export.pending``: where its partial file is.
 """
