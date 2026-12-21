@@ -36,7 +36,6 @@ and counts: never a stored value, an app or a path inside the memory folder.
 from __future__ import annotations
 
 import datetime as dt
-import importlib
 import logging
 import math
 import signal
@@ -289,12 +288,19 @@ def _real_memory_service(
 ) -> MemoryServiceLike:
     """The real service. Its module (and through it the store and
     ``sqlite3``) is imported here and nowhere else in the app, so that with
-    memory off none of it is ever loaded."""
-    module = importlib.import_module("moyena.memory.service")
-    service: MemoryServiceLike = module.MemoryService(
-        folder, settings=settings, post=post, private_apps=private_apps
-    )
-    return service
+    memory off none of it is ever loaded. It is a plain import statement, not
+    a name in a string: the packaged app holds only the modules PyInstaller
+    can find by reading the imports."""
+    from moyena.memory.service import MemoryService  # noqa: PLC0415
+
+    return MemoryService(folder, settings=settings, post=post, private_apps=private_apps)
+
+
+def _why_not(exc: Exception) -> str:
+    """The kind of error only: its text could hold a path or a value. A
+    missing module is named, which is neither."""
+    missing = f": {exc.name}" if isinstance(exc, ModuleNotFoundError) else ""
+    return type(exc).__name__ + missing
 
 
 class _MemorySwitch:
@@ -1726,8 +1732,7 @@ class MoyenaApp:
             service.sync_private_apps(private)
         except Exception as exc:
             poster.close()
-            # The kind of error only: its text could hold a path or a value.
-            log.error("Memory could not be started (%s)", type(exc).__name__)
+            log.error("Memory could not be started (%s)", _why_not(exc))
             return None
         self._memory_poster = poster
         self.memory_service = service

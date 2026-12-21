@@ -238,7 +238,9 @@ show, only when the user turns the camera off and on again, and nothing falls
 back to MediaPipe in the app process: `MediaPipeFaceLandmarker` refuses to
 start outside the worker. The rest of the companion runs as with the camera
 off. `moyena --self-check` runs the whole sequence and prints each probe's
-outcome.
+outcome. It also turns memory on in a temporary folder, stores one answer,
+reads it back after a reopen and deletes it, so a build that left part of
+memory out fails there.
 
 On macOS the packaged app contains MediaPipe only inside
 `Contents/Helpers/MoyenaPerception.app`, whose single entitlement is the sandbox.
