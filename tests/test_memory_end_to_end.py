@@ -98,6 +98,13 @@ from moyena.state.activity import ActivitySample, SleepDetector
 from moyena.state.events import BehaviourDecided
 from moyena.state.policy import PolicyConfig
 from moyena.state.schema import COMPANION_TOPICS, Topic
+from moyena.ui.knows_panel import (
+    RECALL_FAILED,
+    RECALL_NONE,
+    RECALL_NOTE,
+    RECALL_TITLE,
+    KnowsPanel,
+)
 from moyena.ui.memory_consent import DECLINED, ConsentResult
 from moyena.ui.memory_window import DELETED, DELETING
 from moyena.ui.speech import SpeechController
@@ -2155,6 +2162,186 @@ def test_never_for_everything_holds_every_bubble_of_her_own_while_the_file_canno
         assert not service.preferences_loaded
         # Read, the preference forbids every topic; unread, it must not forbid fewer.
         assert desk.decided == []
+
+
+# -- 11b. What she recalls from earlier days, in "What Moyena knows" (2C) ----------------
+
+
+def open_panel(app: MoyenaApp) -> KnowsPanel:
+    app.show_knows_panel()
+    panel = app.knows_panel
+    assert panel is not None and panel.isVisible()
+    return panel
+
+
+def earlier_days(desk: Desk, app: MoyenaApp) -> str:
+    """The lines of the panel's group "From earlier days", once memory has
+    answered. Memory has fifty real milliseconds for an answer; one that
+    missed them is asked for again, as the open panel does every minute."""
+    panel = app.knows_panel
+    assert panel is not None and panel.isVisible()
+    deadline = time.perf_counter() + WAIT_S
+    while True:
+        desk.settle(app)
+        text = panel.recall_label.text()
+        if text and text != RECALL_FAILED:
+            return text
+        assert time.perf_counter() < deadline, "the panel never got its lines"
+        if text == RECALL_FAILED:
+            panel._recall_timer.timeout.emit()
+        time.sleep(0.005)
+
+
+def a_day_and_the_next_morning(desk: Desk) -> tuple[MoyenaApp, str]:
+    """Day one, with memory and Apps on and the canary private: Editor in
+    front for five minutes, the canary for two, Editor for three more, and
+    one answer clicked. A quit, and the launch of the next morning."""
+    app = desk.launch()
+    app.ask_memory_turn_off = lambda: False  # "keep what is stored"
+    app.toggle_awareness()
+    app._add_listed_app("private", CANARY)
+    desk.turn_on(app, apps=True)
+    for seen, seconds in ((EDITOR_APP, 300), (CANARY_APP, 120), (EDITOR_APP, 180)):
+        desk.switch(app, seen)
+        desk.use(app, seconds)
+    reply = click_an_answer(app)
+    desk.quit(app)
+
+    desk.clock.sleep(20 * HOUR_S)
+    assert desk.clock.day() == NEXT_DAY
+    app = desk.launch()
+    app.ask_memory_turn_off = lambda: False
+    desk.settle(app)
+    desk.use(app, 2)  # the first seconds of the new day: yesterday is summarised
+    desk.settle(app)
+    # The canary's two minutes are in no figure.
+    assert rows(
+        desk.file,
+        "SELECT active_s, sittings, longest_sitting_s, answered FROM day_summary WHERE day = ?",
+        (DAY,),
+    ) == [(478, 2, 299, 1)]
+    return app, reply
+
+
+def lines_of_yesterday(reply: str) -> list[str]:
+    """What the panel shows on day two of ``a_day_and_the_next_morning``."""
+    return [
+        f"• Yesterday you chose '{reply.replace('_', ' ')}' (conversation). (Seen)",
+        "• Yesterday: about 8 min active. (Estimated)",
+        "• Yesterday: longest session about 5 min. (Estimated)",
+        "• Yesterday: about 2 sessions. (Estimated)",
+        "• Yesterday: about 8 min with code apps in front. (Estimated)",
+    ]
+
+
+def test_the_next_day_the_panel_shows_yesterday_until_that_day_is_deleted_in_the_memory_window(
+    desk: Desk, every_log_record: EveryRecord
+) -> None:
+    app, reply = a_day_and_the_next_morning(desk)
+    panel = open_panel(app)
+    assert panel.recall_shown and panel.recall_label.text() == ""  # opening waited for nothing
+    lines = earlier_days(desk, app).split("\n")
+    assert lines == lines_of_yesterday(reply)
+    shown = panel.text()
+    assert RECALL_TITLE in shown and RECALL_NOTE in shown
+    # Apps is on and the canary was in front for two minutes: no app is in a line.
+    group = "\n".join(part.text() for part in panel._recall_group).lower()
+    for word in ("zzcanary", "editor", "com.example", "one app"):
+        assert word not in group
+    assert "zzcanary" not in shown.lower()
+
+    # Yesterday is deleted in the Memory window, with the panel left open.
+    app.show_memory_window()
+    window = app.memory_window
+    assert window is not None
+    desk.settle(app)
+    assert panel.recall_label.text().split("\n") == lines
+    window._delete_day_of("day_summary", {"day": DAY})
+    assert panel.recall_label.text() == ""  # gone before the delete is confirmed
+    assert window.status.text() == DELETING
+    assert earlier_days(desk, app) == RECALL_NONE
+    assert window.status.text() == DELETED
+    for line in lines:
+        assert line not in panel.text()
+    window.close()
+    panel.refresh()
+    assert panel.recall_label.text() == RECALL_NONE
+
+    desk.quit(app)
+    assert count(desk.file, "day_summary", "day = ?", (DAY,)) == 0
+    assert count(desk.file, "interaction") == 0
+    app = desk.launch()
+    desk.settle(app)
+    panel = open_panel(app)
+    # What the file still holds is this morning's two seconds, stored at the quit.
+    assert earlier_days(desk, app) == "• Today so far: about 1 session. (Estimated)"
+    assert "Yesterday" not in panel.text() and reply.replace("_", " ") not in panel.text()
+
+    # None of it was logged: not a line, and not what a line was made from.
+    said = [line.removeprefix("• ").rsplit(" (", 1)[0].lower() for line in lines]
+    # The answer by its identifier only when that is more than one plain word.
+    chosen = (reply, reply.replace("_", " ")) if "_" in reply else ()
+    for _logger, text in every_log_record.texts:
+        low = text.lower()
+        for secret in (*said, *chosen, "8 min", "yesterday"):
+            assert secret not in low, text
+
+
+def test_the_recalled_lines_go_when_memory_is_turned_off_and_return_when_it_is_on_again(
+    desk: Desk,
+) -> None:
+    app, reply = a_day_and_the_next_morning(desk)
+    panel = open_panel(app)
+    lines = earlier_days(desk, app).split("\n")
+    assert lines == lines_of_yesterday(reply)
+
+    app.toggle_memory()  # the menu's switch: the Memory window asks, and is told "keep"
+    assert not panel.recall_shown  # at once
+    desk.settle(app)
+    assert app.memory.state is MemoryState.PAUSED and not app.config.memory.enabled
+    window = app.memory_window
+    assert window is not None
+    window.close()
+    desk.settle(app)
+    panel.refresh()
+    panel._recall_timer.timeout.emit()  # a minute later: still nothing is asked or shown
+    desk.settle(app)
+    assert not panel.recall_shown and panel.recall_label.text() == ""
+    for word in (RECALL_TITLE, RECALL_NOTE, "Yesterday"):
+        assert word not in panel.text()
+    assert count(desk.file, "day_summary", "day = ?", (DAY,)) == 1  # kept, and not on show
+
+    desk.turn_on(app, apps=True)
+    assert panel.recall_shown
+    assert earlier_days(desk, app).split("\n") == lines
+
+
+def test_a_file_that_cannot_be_read_says_so_in_the_panel_and_the_lines_come_when_it_can(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with the_file_held_by_another_process(desk, monkeypatch, never_for=Topic.COMPANION_CHAT) as app:
+        service = app.memory_service
+        assert service is not None and service.state is MemoryState.PAUSED
+        panel = open_panel(app)
+        desk.settle(app)
+        assert panel.recall_shown and panel.recall_label.text() == RECALL_FAILED
+        desk.use(app, 5)
+        panel.refresh()
+        panel._recall_timer.timeout.emit()
+        desk.settle(app)
+        assert panel.recall_label.text() == RECALL_FAILED
+        assert not service.preferences_loaded
+
+    # The file can be read again: the panel, still open, gets its lines.
+    deadline = time.perf_counter() + WAIT_S
+    while not service.preferences_loaded:
+        desk.use(app, 1)
+        desk.settle(app)
+        assert time.perf_counter() < deadline, "the file was never tried again"
+    desk.use(app, 1)
+    lines = earlier_days(desk, app).split("\n")
+    assert lines[0] == "• You told me the frequency for 'companion chat': 'never'. (You said)"
+    assert "zzcanary" not in panel.text().lower()
 
 
 # -- 12. The budget in the app ----------------------------------------------------------

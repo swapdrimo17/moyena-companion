@@ -32,7 +32,9 @@ from moyena.app import (
     MEMORY_FILENAME,
     MEMORY_UNAVAILABLE,
     POLICY_VERSION,
+    RECALL_VIEW_DEADLINE_S,
     MoyenaApp,
+    _memory_days,
     create_qt_app,
 )
 from moyena.awareness.model import (
@@ -49,6 +51,8 @@ from moyena.dialogue.feedback_store import FILENAME as FEEDBACK_FILENAME
 from moyena.dialogue.feedback_store import FeedbackStore
 from moyena.memory.contract import (
     AnswerRecorded,
+    AppUsageQuery,
+    DaySummaryQuery,
     ForgetApp,
     ForgetDay,
     ForgetEverything,
@@ -61,13 +65,26 @@ from moyena.memory.contract import (
     OnDone,
     OnResult,
     PreferenceKey,
+    QueryResult,
     RecallQuery,
+    RecentAnswersQuery,
     SettingChanged,
 )
 from moyena.memory.vocab import TOPICS
 from moyena.state.activity import ActivitySample
 from moyena.state.schema import Topic
-from moyena.ui.knows_panel import CLEAR, CLEARED, FOOTNOTE
+from moyena.ui.knows_panel import (
+    CLEAR,
+    CLEARED,
+    FOOTNOTE,
+    MAX_RECALLED,
+    RECALL_ASK_MS,
+    RECALL_FAILED,
+    RECALL_NONE,
+    RECALL_NOTE,
+    RECALL_TITLE,
+    KnowsPanel,
+)
 from moyena.ui.knows_panel import DELETED as REPLY_COUNTS_DELETED
 from moyena.ui.memory_consent import DECLINED, ConsentResult
 from moyena.ui.memory_window import (
@@ -161,6 +178,7 @@ class FakeService:
         self.forget_done: list[OnDone | None] = []
         self.import_done: Callable[[bool], None] | None = None
         self.queries: list[MemoryQuery] = []
+        self.waiting: list[tuple[MemoryQuery, OnResult, float]] = []
         self.on_close: Callable[[], None] = lambda: None
 
     # -- beyond the port -------------------------------------------------------
@@ -267,6 +285,27 @@ class FakeService:
 
     def query(self, query: MemoryQuery, on_result: OnResult, *, deadline_s: float = 0.05) -> None:
         self.queries.append(query)
+        self.waiting.append((query, on_result, deadline_s))
+
+    def answer_waiting(
+        self,
+        rows: Callable[[MemoryQuery], Sequence[Mapping[str, object]]] = lambda _query: (),
+        *,
+        ok: bool = True,
+        generation: int | None = None,
+    ) -> list[MemoryQuery]:
+        """Answer every query still waiting, as the real service would post
+        it: with the rows ``rows`` gives for it, or as one that failed."""
+        waiting, self.waiting = self.waiting, []
+        for query, on_result, _deadline_s in waiting:
+            on_result(
+                QueryResult(
+                    generation=self.generation if generation is None else generation,
+                    rows=tuple(rows(query)) if ok else (),
+                    ok=ok,
+                )
+            )
+        return [query for query, _on_result, _deadline_s in waiting]
 
     def export(self, path: Path, on_done: OnDone) -> None:
         self.calls.append(("export", path))
@@ -429,6 +468,8 @@ for _ in range(3):
     app.state.tick()
 app._refresh_menu()
 app.show_knows_panel()
+app.knows_panel._recall_timer.timeout.emit()  # a minute with the panel open
+app.knows_panel.refresh()
 banned = (
     "sqlite3", "_sqlite3", "moyena.memory.service", "moyena.memory.store",
     "moyena.memory.writer", "moyena.memory.answers", "moyena.memory.activity",
@@ -449,6 +490,10 @@ out = {
         app.state._recall_gate is not None,
     ],
     "menu": [app.menu.memory_status_action.text(), app.menu.memory_action.isChecked()],
+    "earlier_days": [
+        app._recall_view is not None, app.knows_panel.recall_shown,
+        "From earlier days" in app.knows_panel.text(),
+    ],
 }
 app.lifecycle.stop()
 out["files"] = sorted(p.name for p in folder.iterdir())
@@ -479,6 +524,8 @@ def test_with_memory_off_nothing_of_memory_is_built_loaded_or_written(tmp_path: 
     assert out["sink_is_store"] is True
     assert out["recorders"] == [False] * 9
     assert out["menu"] == ["Memory: off", False]
+    # The panel was opened: no retriever, no group "From earlier days".
+    assert out["earlier_days"] == [False, False, False]
     assert "memory" not in out["files"]
 
 
@@ -1231,6 +1278,489 @@ def test_deleting_reply_counts_with_memory_says_deleted_only_when_memory_confirm
     assert "deleted" not in panel.status.text()
     QApplication.processEvents()
     assert panel.status.text() == MoyenaApp.REPLY_COUNTS_NOT_CONFIRMED
+
+
+# -- "What Moyena knows": from earlier days ------------------------------------------------
+
+CHAT_LESS = PreferenceKey("topic", "frequency", topic="companion_chat")
+CANARY_PREFERENCE = PreferenceKey("app", "frequency", bundle_id=CANARY_ID)
+DAY_BEFORE_LINES = (
+    "• You told me the frequency for 'companion chat': 'less'. (You said)",
+    "• Yesterday you chose 'take break' (suggest break). (Seen)",
+    "• Yesterday: about 190 min active. (Estimated)",
+    "• Yesterday: longest session about 70 min. (Estimated)",
+    "• Yesterday: about 5 sessions. (Estimated)",
+    "• Yesterday: about 40 min with code apps in front. (Estimated)",
+)
+STATED_ONLY = DAY_BEFORE_LINES[0]  # what is stated is held in RAM, whatever the file gives
+
+
+def the_day_before(query: MemoryQuery) -> Sequence[Mapping[str, object]]:
+    """What the file holds of yesterday, as the named queries return it: a
+    summary, one answer, and the canary app in every place an app can be."""
+    _today, yesterday = _memory_days()
+    if isinstance(query, DaySummaryQuery) and query.day == yesterday:
+        return [
+            {
+                "day": yesterday,
+                "active_s": 11400,
+                "observed_s": 13200,
+                "sittings": 5,
+                "longest_sitting_s": 4200,
+                "answered": 1,
+                "first_activity_q": 540,
+                "last_activity_q": 1065,
+            }
+        ]
+    if isinstance(query, RecentAnswersQuery):
+        return [
+            {
+                "interaction_id": 7,
+                "day": yesterday,
+                "at": round(time.time()) - 86400,
+                "kind": "suggest_break",
+                "topic": "break",
+                "reply": "take_break",
+                "started_by": "moyena",
+                "mode": "balanced",
+                "app_id": 5,
+                "bundle_id": CANARY_ID,
+            }
+        ]
+    if isinstance(query, AppUsageQuery):
+        return [
+            {
+                "day": yesterday,
+                "bundle_id": CANARY_ID,
+                "category": "code",
+                "active_s": 2400,
+                "stints": 3,
+            }
+        ]
+    return []
+
+
+def open_panel(app: MoyenaApp) -> KnowsPanel:
+    app.show_knows_panel()
+    panel = app.knows_panel
+    assert panel is not None and panel.isVisible()
+    return panel
+
+
+def a_minute_passes(panel: KnowsPanel) -> None:
+    """The panel's once-a-minute timer fires."""
+    panel._recall_timer.timeout.emit()
+
+
+def earlier_days(panel: KnowsPanel) -> str:
+    """The lines of the group as they are on screen."""
+    return panel.recall_label.text()
+
+
+def memory_with_a_day_before(app: MoyenaApp, factory: Factory, **choices: bool) -> FakeService:
+    service = turn_memory_on(app, factory, **choices)
+    service.stated[CHAT_LESS] = "less"
+    service.stated[CANARY_PREFERENCE] = "never"
+    del service.queries[:], service.waiting[:]
+    return service
+
+
+def test_with_memory_on_the_panel_shows_what_she_recalls_and_how_each_line_is_known(
+    app: MoyenaApp, factory: Factory
+) -> None:
+    service = memory_with_a_day_before(app, factory, apps=True)
+    panel = open_panel(app)
+    # The call that opened the panel came back with nothing read yet.
+    assert panel.recall_shown and earlier_days(panel) == ""
+    assert [type(query) for query in service.queries] == [
+        RecentAnswersQuery,
+        DaySummaryQuery,
+        DaySummaryQuery,
+        AppUsageQuery,
+    ]
+    assert {deadline_s for _q, _r, deadline_s in service.waiting} == {RECALL_VIEW_DEADLINE_S}
+    assert RECALL_VIEW_DEADLINE_S == 0.05
+
+    service.answer_waiting(the_day_before)
+    assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
+    assert len(DAY_BEFORE_LINES) == MAX_RECALLED == 6
+    shown = panel.text()
+    assert RECALL_TITLE == "From earlier days" and RECALL_TITLE in shown
+    assert RECALL_NOTE in shown and "memory file" in RECALL_NOTE and "Memory…" in RECALL_NOTE
+    assert "export" in RECALL_NOTE and "delete" in RECALL_NOTE
+    # What is seen now stays in its own groups: nothing recalled is filed under them.
+    for key in ("observed", "estimated", "inferred", "unknown"):
+        assert "Yesterday" not in panel.labels[key].text()
+        assert "You told me" not in panel.labels[key].text()
+
+
+def test_no_app_is_named_or_counted_in_the_recalled_lines_whatever_the_apps_choice_is(
+    app: MoyenaApp, factory: Factory
+) -> None:
+    """The canary is in an answer's row, in the app totals and in a stated
+    preference, and Apps is on: the retriever is still built without app
+    facts, so none of it reaches a line."""
+    service = memory_with_a_day_before(app, factory, apps=True)
+    assert app.config.memory.apps
+    panel = open_panel(app)
+    service.answer_waiting(the_day_before)
+    view = app._recall_view
+    assert view is not None and view._retriever._app_facts is False
+    shown = panel.text().lower()
+    assert earlier_days(panel)
+    for word in (CANARY_ID, CANARY_NAME.lower(), "zzcanary", "one app", "com."):
+        assert word not in shown
+
+
+def test_nothing_recalled_is_said_in_one_line(app: MoyenaApp, factory: Factory) -> None:
+    service = turn_memory_on(app, factory)
+    panel = open_panel(app)
+    service.answer_waiting()
+    assert earlier_days(panel) == RECALL_NONE == "Nothing from earlier days yet."
+
+
+def test_the_lines_are_asked_for_on_opening_after_a_memory_change_and_once_a_minute(
+    app: MoyenaApp, factory: Factory
+) -> None:
+    service = memory_with_a_day_before(app, factory)
+    app._memory_changed()
+    assert service.queries == []  # the panel is not open: nobody asked
+
+    panel = open_panel(app)
+    assert len(service.queries) == 4
+    service.answer_waiting(the_day_before)
+    for _ in range(5):  # the panel's own refresh, about once a second
+        panel.refresh()
+    app._refresh_knows_panel()
+    assert len(service.queries) == 4
+    assert panel._recall_timer.isActive() and panel._recall_timer.interval() == RECALL_ASK_MS
+    assert RECALL_ASK_MS == 60_000
+
+    a_minute_passes(panel)
+    assert len(service.queries) == 8
+    assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)  # until the answer is in
+    service.answer_waiting()
+    assert earlier_days(panel) == STATED_ONLY
+
+    app._apply_memory_settings(replace(app.config.memory, activity=False), "memory_window")
+    assert len(service.queries) == 12
+    service.answer_waiting(the_day_before)
+    assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
+
+    panel.close()
+    assert not panel._recall_timer.isActive()
+    assert earlier_days(panel) == ""  # a closed panel keeps no line
+    app._memory_changed()
+    assert len(service.queries) == 12
+    panel = open_panel(app)
+    assert len(service.queries) == 16 and earlier_days(panel) == ""
+
+
+def test_an_answer_to_an_older_request_is_not_shown(app: MoyenaApp, factory: Factory) -> None:
+    service = memory_with_a_day_before(app, factory)
+    panel = open_panel(app)
+    service.answer_waiting()
+    assert earlier_days(panel) == STATED_ONLY
+    a_minute_passes(panel)
+    older, service.waiting = service.waiting, []
+    a_minute_passes(panel)
+    newer, service.waiting = service.waiting, older
+    service.answer_waiting(the_day_before)  # the older request's answer, late
+    assert earlier_days(panel) == STATED_ONLY
+    service.waiting = newer
+    service.answer_waiting()
+    assert earlier_days(panel) == STATED_ONLY
+    panel.refresh()
+    assert earlier_days(panel) == STATED_ONLY
+
+
+def test_memory_that_cannot_be_read_says_so_and_the_next_answer_replaces_it(
+    app: MoyenaApp, factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = memory_with_a_day_before(app, factory)
+    panel = open_panel(app)
+    service.answer_waiting(ok=False)
+    assert earlier_days(panel) == RECALL_FAILED == "Could not read memory just now."
+    a_minute_passes(panel)
+    service.answer_waiting(the_day_before)
+    assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
+
+    # One query of the four fails: what came is not passed off as everything.
+    a_minute_passes(panel)
+    failing, service.waiting = service.waiting[:1], service.waiting[1:]
+    service.answer_waiting(the_day_before)
+    service.waiting = failing
+    service.answer_waiting(ok=False)
+    assert earlier_days(panel) == RECALL_FAILED
+
+    # Rows read from a file that is no longer the file are not shown either.
+    a_minute_passes(panel)
+    service.answer_waiting(the_day_before, generation=service.generation - 1)
+    assert earlier_days(panel) == RECALL_FAILED
+
+    # A port that raises breaks nothing.
+    def broken(query: MemoryQuery, on_result: OnResult, *, deadline_s: float = 0.05) -> None:
+        raise RuntimeError(f"cannot read {CANARY_ID}")
+
+    a_minute_passes(panel)
+    service.answer_waiting(the_day_before)
+    assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
+    monkeypatch.setattr(service, "query", broken)
+    a_minute_passes(panel)
+    assert earlier_days(panel) == RECALL_FAILED
+
+
+def test_memory_that_never_answers_is_a_failure_within_a_refresh(
+    app: MoyenaApp, factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = memory_with_a_day_before(app, factory)
+    panel = open_panel(app)
+    service.answer_waiting(the_day_before)
+    a_minute_passes(panel)
+    panel.refresh()
+    assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)  # still within its time
+
+    real = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real() + 1.0)
+    panel.refresh()
+    assert earlier_days(panel) == RECALL_FAILED
+    service.answer_waiting(the_day_before)  # far too late: not taken
+    panel.refresh()
+    assert earlier_days(panel) == RECALL_FAILED
+
+
+def test_memory_that_is_not_reading_shows_no_lines(app: MoyenaApp, factory: Factory) -> None:
+    """The setting says on and the consent is in the file, but the service
+    is not recording (its file cannot be opened, or it stopped itself)."""
+    service = memory_with_a_day_before(app, factory)
+    panel = open_panel(app)
+    service.answer_waiting(the_day_before)
+    service.state = MemoryState.PAUSED
+    panel.refresh()
+    assert earlier_days(panel) == RECALL_FAILED
+    asked = len(service.queries)
+    a_minute_passes(panel)
+    assert len(service.queries) == asked and earlier_days(panel) == RECALL_FAILED
+    service.state = MemoryState.ON
+    a_minute_passes(panel)
+    service.answer_waiting(the_day_before)
+    assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
+
+
+def test_any_forget_empties_the_lines_at_once_and_they_are_asked_for_only_after_its_answer(
+    app: MoyenaApp, factory: Factory
+) -> None:
+    service = memory_with_a_day_before(app, factory)
+    panel = open_panel(app)
+    service.answer_waiting(the_day_before)
+    asked = len(service.queries)
+    a_minute_passes(panel)  # a request is on its way when the forget comes
+    on_its_way, service.waiting = service.waiting, []
+    asked += 4
+
+    done: list[bool] = []
+    app.memory.forget(ForgetDay(_memory_days()[1]), done.append)
+    assert earlier_days(panel) == ""  # gone before the delete is confirmed
+    assert panel.recall_shown
+    service.waiting = on_its_way
+    service.answer_waiting(the_day_before)  # read before the forget: never shown
+    assert earlier_days(panel) == ""
+    panel.refresh()
+    a_minute_passes(panel)
+    app._memory_changed()
+    assert len(service.queries) == asked and earlier_days(panel) == ""
+
+    service.finish_forget(True)
+    assert done == [True]
+    assert len(service.queries) == asked + 4  # asked again, now that it is answered
+    service.answer_waiting()
+    assert earlier_days(panel) == STATED_ONLY
+
+    # Two forgets on their way: asked again only after the second answer.
+    app.memory.forget(ForgetLegacyCounts(), done.append)
+    app.memory.forget(ForgetDay(_memory_days()[0]), done.append)
+    assert earlier_days(panel) == ""
+    service.finish_forget(False)
+    assert len(service.queries) == asked + 4
+    service.finish_forget(True)
+    assert len(service.queries) == asked + 8
+
+
+def test_a_forget_nobody_waits_for_empties_the_lines_until_the_next_minute(
+    app: MoyenaApp, factory: Factory
+) -> None:
+    """An app made private is swept out with no answer to wait for."""
+    service = memory_with_a_day_before(app, factory)
+    panel = open_panel(app)
+    service.answer_waiting(the_day_before)
+    asked = len(service.queries)
+    for listener in list(service.listeners):
+        listener(ForgetApp(CANARY_ID))
+    assert earlier_days(panel) == ""
+    panel.refresh()
+    assert earlier_days(panel) == "" and len(service.queries) == asked
+    a_minute_passes(panel)
+    service.answer_waiting(the_day_before)
+    assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
+
+
+def test_clearing_what_moyena_knows_empties_the_lines_until_todays_delete_is_answered(
+    app: MoyenaApp, factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = memory_with_a_day_before(app, factory)
+    panel = open_panel(app)
+    service.answer_waiting(the_day_before)
+    asked = len(service.queries)
+    panel.clear_button.click()
+    assert earlier_days(panel) == "" and len(service.queries) == asked
+    service.finish_forget(True)
+    assert len(service.queries) == asked + 4
+    service.answer_waiting(the_day_before)
+    assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
+
+    def refuse(scope: ForgetScope, on_done: OnDone | None = None) -> None:
+        raise RuntimeError("memory cannot take it")
+
+    monkeypatch.setattr(service, "forget", refuse)
+    panel.clear_button.click()  # the lines go even when memory does not take the delete
+    assert earlier_days(panel) == ""
+    assert len(service.queries) == asked + 8  # no answer will come: asked again at once
+    service.answer_waiting(the_day_before)
+    assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
+
+
+def test_lines_of_a_generation_that_is_gone_are_not_shown(app: MoyenaApp, factory: Factory) -> None:
+    service = memory_with_a_day_before(app, factory)
+    panel = open_panel(app)
+    service.answer_waiting(the_day_before)
+    assert earlier_days(panel)
+    service.generation += 1
+    panel.refresh()
+    assert earlier_days(panel) == ""
+
+
+def test_turning_memory_off_takes_the_group_away_and_on_brings_it_back_after_the_consent(
+    app: MoyenaApp, factory: Factory
+) -> None:
+    service = memory_with_a_day_before(app, factory)
+    panel = open_panel(app)
+    service.answer_waiting(the_day_before)
+    assert RECALL_TITLE in panel.text()
+
+    app._apply_memory_settings(replace(app.config.memory, enabled=False), "memory_window")
+    assert service.state is MemoryState.PAUSED
+    assert not panel.recall_shown and earlier_days(panel) == ""
+    for word in (RECALL_TITLE, RECALL_NOTE, "Yesterday", "You told me"):
+        assert word not in panel.text()
+    asked = len(service.queries)
+    a_minute_passes(panel)
+    panel.refresh()
+    assert len(service.queries) == asked and not panel.recall_shown
+
+    agree(app)
+    assert panel.recall_shown and earlier_days(panel) == ""
+    a_minute_passes(panel)
+    assert len(service.queries) == asked  # the consent is not in the file yet
+    service.finish_consent(True)
+    assert len(service.queries) == asked + 4
+    service.answer_waiting(the_day_before)
+    assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
+
+
+def test_deleting_everything_takes_the_group_away_before_and_after_the_answer(
+    app: MoyenaApp, factory: Factory
+) -> None:
+    service = memory_with_a_day_before(app, factory)
+    panel = open_panel(app)
+    service.answer_waiting(the_day_before)
+    asked = len(service.queries)
+    app.memory.forget(ForgetEverything(), None)
+    assert earlier_days(panel) == ""
+    service.finish_forget(True)
+    assert not app.config.memory.enabled
+    assert not panel.recall_shown and RECALL_TITLE not in panel.text()
+    assert len(service.queries) == asked
+
+
+def test_a_panel_opened_while_the_file_is_still_being_read_gets_its_lines_when_it_is(
+    tmp_path: Path, sensor: FakeSensor
+) -> None:
+    cfg.save(replace(cfg.Config(), memory=MemorySettings(enabled=True)), tmp_path / "config.toml")
+    factory = Factory(consented=True)
+    app = MoyenaApp(
+        create_qt_app([]),
+        tmp_path / "config.toml",
+        app_sensor=sensor,
+        activity_source=FakeActivity(),
+        memory_factory=factory,
+    )
+    service = factory.service
+    service.state = MemoryState.PAUSED  # as the real one is until the file is open
+    service.preferences_loaded = False
+    app.start()
+    try:
+        app.state.tick()
+        panel = open_panel(app)
+        assert earlier_days(panel) == RECALL_FAILED and service.queries == []
+        service.state = MemoryState.ON
+        service.preferences_loaded = True
+        service.stated[CHAT_LESS] = "less"
+        app.state.tick()
+        assert [type(query) for query in service.queries] == [
+            RecallQuery,
+            RecentAnswersQuery,
+            DaySummaryQuery,
+            DaySummaryQuery,
+            AppUsageQuery,
+        ]
+        service.answer_waiting(the_day_before)
+        assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
+    finally:
+        app.lifecycle.stop()
+
+
+def test_nothing_recalled_reaches_the_log(
+    app: MoyenaApp,
+    factory: Factory,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    service = memory_with_a_day_before(app, factory, apps=True)
+    panel = open_panel(app)
+    service.answer_waiting(the_day_before)
+    assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
+    a_minute_passes(panel)
+    service.answer_waiting(ok=False)
+    app.memory.forget(ForgetDay(_memory_days()[1]), lambda _ok: None)
+    service.finish_forget(True)
+    service.answer_waiting(the_day_before)
+
+    def broken(query: MemoryQuery, on_result: OnResult, *, deadline_s: float = 0.05) -> None:
+        raise RuntimeError(f"cannot read {CANARY_ID} in {service.file_path}")
+
+    monkeypatch.setattr(service, "query", broken)
+    a_minute_passes(panel)
+    panel.close()
+    app.lifecycle.stop()
+    text = caplog.text.lower()
+    said = [line.removeprefix("• ").rsplit(" (", 1)[0].lower() for line in DAY_BEFORE_LINES]
+    for secret in (
+        *said,
+        "take break",
+        "take_break",
+        "companion chat",
+        "companion_chat",
+        "190 min",
+        "yesterday",
+        "you told me",
+        CANARY_ID,
+        CANARY_NAME.lower(),
+        MEMORY_FILENAME,
+        "cannot read",
+    ):
+        assert secret not in text
+    assert str(cfg.memory_dir(app.config_path)).lower() not in text
 
 
 # -- the menu's words -----------------------------------------------------------------------
