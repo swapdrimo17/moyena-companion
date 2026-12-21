@@ -17,7 +17,10 @@ memory file is kept from before. The recorders are built with it and never
 without it. Turning memory on always goes through the consent screen; the
 Memory window and the "What Moyena knows" panel talk to ``self.memory``, the
 one port the app has for its whole life (``NullMemory`` until a service
-exists). The behaviour controller gets the service, the sitting recorder and
+exists). With memory on the panel also shows what she recalls from earlier
+days: ``_RecallView`` holds memory's retriever, built when the panel first
+asks and never with memory off, and lets go of its lines at any forget. The
+behaviour controller gets the service, the sitting recorder and
 the recall gate when it is built, if memory is on at launch, and through its
 ``set_memory`` when memory is turned on or off later; the tracker takes its
 stint sink only once, so it is given ``_StintSwitch``, which does nothing
@@ -55,6 +58,7 @@ from moyena.awareness.model import (
     AppIdentity,
     AppStint,
     InteractionMode,
+    Knowledge,
     StintForget,
     StintSink,
 )
@@ -110,7 +114,7 @@ from moyena.state.pacing import PacingStore
 from moyena.state.policy import PolicyConfig
 from moyena.state.schema import ActivityState, ComputerState, Topic
 from moyena.ui.diagnostics import DiagnosticsPanel
-from moyena.ui.knows_panel import KnowsPanel
+from moyena.ui.knows_panel import MAX_RECALLED, KnowsPanel, Recalled
 from moyena.ui.macos import (
     IS_MACOS,
     DisplayOptionsWatcher,
@@ -149,6 +153,7 @@ if TYPE_CHECKING:
     from moyena.memory.activity import SittingRecorder, StintRecorder
     from moyena.memory.answers import AnswerRecorder, PreferenceRecorder
     from moyena.memory.recall import RecallGate, RecallSnapshot
+    from moyena.memory.retrieval import MemoryContext
     from moyena.ui.memory_bridge import UiPoster
     from moyena.ui.memory_consent import ConsentResult
     from moyena.ui.memory_window import MemoryWindow
@@ -175,6 +180,7 @@ MEMORY_FILENAME = "memory.sqlite3"  # in ``config.memory_dir``; the service owns
 MEMORY_FORGET_MARKER = "forget.pending"  # a delete that was not finished before a kill
 MEMORY_CLOSE_SECONDS = 2.0  # how long quitting waits for memory, at most
 EXPORT_FILENAME = "moyena-memory.json"
+RECALL_VIEW_DEADLINE_S = 0.05  # memory's time to answer for "What Moyena knows"
 MEMORY_UNAVAILABLE = (
     "Memory could not be turned on, so it stays off and nothing is recorded. "
     "Try again from Moyena's menu."
@@ -270,12 +276,22 @@ class _MemorySwitch:
     port later. Forget listeners added before the service exists reach it
     when it is attached. ``on_emptied`` is called after a delete of
     everything asked for through this port has been answered (and after its
-    own ``on_done``): the consent went with the file."""
+    own ``on_done``): the consent went with the file. ``on_forget_asked``
+    and ``on_forget_answered`` are called around every forget that will be
+    answered, one for one: before it is handed on, and after its ``on_done``
+    (or when it could not be handed on at all)."""
 
-    def __init__(self, on_emptied: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        on_emptied: Callable[[], None],
+        on_forget_asked: Callable[[], None] = lambda: None,
+        on_forget_answered: Callable[[], None] = lambda: None,
+    ) -> None:
         self._port: MemoryPort = NullMemory()
         self._listeners: list[Callable[[ForgetScope], None]] = []
         self._on_emptied = on_emptied
+        self._on_forget_asked = on_forget_asked
+        self._on_forget_answered = on_forget_answered
 
     def attach(self, port: MemoryPort) -> None:
         self._port = port
@@ -302,16 +318,32 @@ class _MemorySwitch:
         self._port.submit(event)
 
     def forget(self, scope: ForgetScope, on_done: OnDone | None = None) -> None:
-        if not isinstance(scope, ForgetEverything):
-            self._port.forget(scope, on_done)
+        everything = isinstance(scope, ForgetEverything)
+        if on_done is None and not everything:
+            self._port.forget(scope)  # nobody waits for it, and no answer is asked for
             return
+        open_ = [True]  # this forget has not been answered yet
+
+        def settled() -> None:
+            if open_[0]:
+                open_[0] = False
+                self._on_forget_answered()
 
         def answered(ok: bool) -> None:
-            if on_done is not None:
-                on_done(ok)
-            self._on_emptied()
+            try:
+                if on_done is not None:
+                    on_done(ok)
+                if everything:
+                    self._on_emptied()
+            finally:
+                settled()
 
-        self._port.forget(scope, answered)
+        self._on_forget_asked()
+        try:
+            self._port.forget(scope, answered)
+        except Exception:
+            settled()  # it was not taken: no answer will follow
+            raise
 
     def sync_private_apps(self, bundle_ids: Collection[str]) -> None:
         self._port.sync_private_apps(bundle_ids)
@@ -334,6 +366,159 @@ class _MemorySwitch:
 
     def close(self, timeout_s: float = 2.0) -> None:
         self._port.close(timeout_s)
+
+
+class _Tally:
+    """The queries of one request for the lines from earlier days: how many
+    were asked, and how many memory read and answered in time."""
+
+    __slots__ = ("asked", "due", "read")
+
+    def __init__(self, due: float) -> None:
+        self.asked = 0
+        self.read = 0
+        self.due = due
+
+
+class _CountedPort(_MemorySwitch):
+    """The port the recall view's retriever asks through: the app's port,
+    with the queries of each request counted. The retriever answers with what
+    it has when a query fails or is late; the count tells that answer from
+    one where memory was read in full. Nothing else differs."""
+
+    def __init__(self, port: MemoryPort, now: Callable[[], float]) -> None:
+        super().__init__(lambda: None)
+        self.attach(port)
+        self._now = now
+        self._tally = _Tally(0.0)
+
+    def count(self, due: float) -> _Tally:
+        """A new count, for the request that is asked next."""
+        self._tally = _Tally(due)
+        return self._tally
+
+    def query(self, query: MemoryQuery, on_result: OnResult, *, deadline_s: float = 0.05) -> None:
+        tally = self._tally
+        tally.asked += 1
+
+        def answered(result: QueryResult) -> None:
+            if result.ok and self._now() <= tally.due:
+                tally.read += 1
+            on_result(result)
+
+        super().query(query, answered, deadline_s=deadline_s)
+
+
+class _RecallView:
+    """What the "What Moyena knows" panel shows from earlier days: memory's
+    retriever, asked without waiting for it, and the lines of its last answer.
+
+    It is built the first time the panel needs it with memory on, and never
+    before: with memory off there is no retriever, and its module is not
+    imported. The retriever is built with app facts off, whatever the user's
+    Apps choice is, so no app is named or counted in any line.
+
+    Nothing that may have been forgotten is shown. The lines go at once when
+    anything is forgotten (``emptied`` is then called, inside the forget, and
+    must ask nothing of memory), and whatever was asked before that is void.
+    A context whose generation is gone is dropped when it is looked at. An
+    answer where memory was not read in full is a failure, never "nothing".
+    ``changed`` is called when an answer has arrived. Nothing here is logged.
+    """
+
+    def __init__(
+        self,
+        port: MemoryPort,
+        *,
+        changed: Callable[[], None],
+        emptied: Callable[[], None],
+    ) -> None:
+        from moyena.memory.retrieval import StructuredRetriever  # noqa: PLC0415 (only with memory)
+
+        self._port = _CountedPort(port, self._now)
+        self._retriever = StructuredRetriever(
+            self._port, now=self._now, utc_offset_min=_utc_offset_min, app_facts=False
+        )
+        self._changed = changed
+        self._emptied = emptied
+        self._serial = 0  # the request whose answer is still wanted
+        self._context: MemoryContext | None = None  # what the lines were made from
+        self._lines: tuple[tuple[Knowledge, str], ...] = ()
+        self._answered = False
+        self._failed = False
+        self._looking = False
+        port.add_forget_listener(self._on_forget)
+
+    @staticmethod
+    def _now() -> float:
+        return time.monotonic()
+
+    def ask(self) -> None:
+        """Ask memory again. This returns at once: the answer comes through
+        memory's callbacks, and until it does the lines stay as they are."""
+        from moyena.memory.retrieval import Purpose, RetrievalQuery  # noqa: PLC0415
+
+        self._serial += 1
+        serial = self._serial
+        tally = self._port.count(self._now() + RECALL_VIEW_DEADLINE_S)
+        zone = dt.timezone(dt.timedelta(minutes=_utc_offset_min()))
+        query = RetrievalQuery(
+            Purpose.PROACTIVE, None, dt.datetime.fromtimestamp(time.time(), zone), MAX_RECALLED
+        )
+        try:
+            self._retriever.context_for(
+                query,
+                deadline_s=RECALL_VIEW_DEADLINE_S,
+                on_context=partial(self._take, serial, tally),
+            )
+        except Exception:
+            self._take(serial, tally, None)
+            raise
+
+    def _take(self, serial: int, tally: _Tally, context: MemoryContext | None) -> None:
+        if serial != self._serial:
+            return  # asked before a newer request, a forget or a close: not wanted
+        self._serial += 1  # one answer for one request
+        self._context, self._lines = None, ()
+        read = context is not None and tally.asked > 0 and tally.read == tally.asked
+        if context is not None and read and self._retriever.is_current(context):
+            from moyena.memory.retrieval import render_lines  # noqa: PLC0415
+
+            lines = render_lines(context)
+            self._context = context
+            self._lines = tuple(
+                (fact.knowledge, line) for fact, line in zip(context.facts, lines, strict=True)
+            )
+        self._answered = True
+        self._failed = not read
+        if not self._looking:
+            self._changed()
+
+    def shown(self) -> Recalled:
+        """What to show now. Called about once a second while the panel is
+        open, so a request memory never answered ends here, as a failure."""
+        self._looking = True
+        try:
+            self._retriever.expire()
+        finally:
+            self._looking = False
+        context = self._context
+        if context is not None and not self._retriever.is_current(context):
+            self.empty()  # that generation was forgotten
+        elif self._answered and not self._failed and self._port.state is not MemoryState.ON:
+            self.empty()  # memory stopped: what it said is not kept on show
+            self._answered = self._failed = True
+        return Recalled(self._lines, self._answered, self._failed)
+
+    def empty(self) -> None:
+        """Hold no line, and take no answer to what was asked so far."""
+        self._serial += 1
+        self._context, self._lines = None, ()
+        self._answered = self._failed = False
+
+    def _on_forget(self, scope: ForgetScope) -> None:
+        self.empty()
+        self._emptied()
 
 
 class _StintSwitch:
@@ -1294,6 +1479,7 @@ class MoyenaApp:
         """ "Clear what Moyena knows": every app record goes, before this returns."""
         self.state.clear_awareness()
         self._forget_menu_app()
+        self._empty_recalled()  # asked for again once today's delete is answered
         self._refresh_knows_panel()
 
     def _forget_menu_app(self) -> None:
@@ -1365,6 +1551,9 @@ class MoyenaApp:
                 counts_saved=self._reply_counts_saved,
                 memory_settings=self._memory_settings_shown,
                 forget_today=self._forget_today,
+                recalled=self._recalled_shown,
+                ask_recalled=self._ask_recalled,
+                recall_closed=self._drop_recalled,
             )
         self.knows_panel.show()
         self.knows_panel.raise_()
@@ -1425,7 +1614,11 @@ class MoyenaApp:
         tracker's sink and the questions tests may answer for the user. With
         memory off that is all: no service, no recorder, no import of either."""
         self._memory_factory: MemoryFactory = factory or _real_memory_service
-        self.memory = _MemorySwitch(self._memory_emptied)
+        self.memory = _MemorySwitch(self._memory_emptied, self._forget_asked, self._forget_answered)
+        # The lines from earlier days in "What Moyena knows": built when the
+        # panel first asks with memory on (None: no retriever, no import).
+        self._recall_view: _RecallView | None = None
+        self._forgets_unanswered = 0  # forgets asked for whose answer is still to come
         self.memory_service: MemoryServiceLike | None = None
         self._memory_poster: UiPoster | None = None
         self._stint_switch = _StintSwitch()
@@ -1664,6 +1857,10 @@ class MoyenaApp:
         """Memory was turned on or off, or a choice changed: everything that
         shows it says so now."""
         self._sync_state_memory()
+        if self._memory_enabled():
+            self._ask_recalled_if_open()
+        else:
+            self._empty_recalled()  # off or paused: nothing recalled stays on show
         self._refresh_knows_panel()
         self._refresh_memory_window()
         self._refresh_menu()
@@ -1954,10 +2151,73 @@ class MoyenaApp:
             self._finish_reply_counts_import(service)
         except Exception as exc:
             self._memory_fault(exc)
+        self._ask_recalled_if_open()  # a panel opened before the file was read
 
     def _recalled(self, snapshot: RecallSnapshot) -> None:
         if self._recall_gate is not None:
             self._recall_gate.accept(snapshot)  # refused if forgotten since it was read
+
+    # From earlier days, in "What Moyena knows" (Milestone 2C).
+
+    def _recalled_shown(self) -> Recalled | None:
+        """What the panel's group from earlier days shows now. None, and so
+        no group, unless the user has memory on; what was held then goes."""
+        view = self._recall_view
+        if not self._memory_enabled():
+            if view is not None:
+                view.empty()
+            return None
+        return Recalled() if view is None else view.shown()
+
+    def _ask_recalled(self) -> None:
+        """Ask memory for the lines from earlier days: when the panel opens,
+        once a minute while it is open, after a memory change and after a
+        forget was answered. It returns at once and the lines follow. Not
+        while a forget is still unanswered, and not before the consent is in
+        the file: what would be read then is about to change."""
+        if not self._memory_enabled() or self._consent_pending or self._forgets_unanswered:
+            return
+        try:
+            if self._recall_view is None:
+                self._recall_view = _RecallView(
+                    self.memory, changed=self._recalled_arrived, emptied=self._recalled_emptied
+                )
+            self._recall_view.ask()
+        except Exception as exc:
+            self._memory_fault(exc)
+
+    def _ask_recalled_if_open(self) -> None:
+        if self.knows_panel is not None and self.knows_panel.isVisible():
+            self._ask_recalled()
+
+    def _recalled_arrived(self) -> None:
+        if self.knows_panel is not None:
+            self.knows_panel.show_recalled()
+
+    def _recalled_emptied(self) -> None:
+        """Called inside a forget, before it is even queued: the panel's
+        lines go, and nothing is asked of memory here."""
+        if self.knows_panel is not None:
+            self.knows_panel.empty_recalled()
+
+    def _empty_recalled(self) -> None:
+        """The lines from earlier days go now, from the holder and the panel."""
+        self._drop_recalled()
+        self._recalled_emptied()
+
+    def _drop_recalled(self) -> None:
+        if self._recall_view is not None:
+            self._recall_view.empty()
+
+    def _forget_asked(self) -> None:
+        self._forgets_unanswered += 1
+
+    def _forget_answered(self) -> None:
+        """A forget's ``on_done`` has run. Only now, and only when no other
+        forget is still on its way, are the lines asked for again."""
+        self._forgets_unanswered = max(0, self._forgets_unanswered - 1)
+        if not self._forgets_unanswered:
+            self._ask_recalled_if_open()
 
     # The Memory window.
 
