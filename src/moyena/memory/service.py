@@ -50,6 +50,7 @@ from moyena.memory.contract import (
     ForgetApp,
     ForgetCategory,
     ForgetEverything,
+    ForgetRecentChoices,
     ForgetRecord,
     ForgetScope,
     MemoryEvent,
@@ -534,6 +535,10 @@ class MemoryService:
                 tombstone = fg.tombstone_for(scope, self._seq, issued)
             ticket = self._wait(_Waiting(_FORGET, writer, done=on_done))
             writer.lanes.put_control(wr.Forget(order, tombstone, ticket), always=True)
+            if isinstance(scope, ForgetRecentChoices):
+                # What is in force follows the file: a preference stated in
+                # the range is gone, one stated before it stands again.
+                writer.lanes.put_control(wr.Reload(), always=True)
             self._stop_when_idle(writer)
 
     def _forget_everything(self, on_done: OnDone | None) -> None:
@@ -597,11 +602,16 @@ class MemoryService:
 
     def _forget_in_ram(self, scope: ForgetScope) -> None:
         """What a forget takes out of the stated preferences held here. A
-        day, a range or the recent choices leave them: what was stated stays
-        in force, only the record of when it was said goes."""
+        day or a range leaves them: what was stated stays in force, only the
+        record of when it was said goes. The recent choices take every
+        preference stated in their range: those not on disk yet go here, and
+        those in the file when the writer names them (``_forgot``)."""
         if isinstance(scope, ForgetEverything):
             return  # cleared with everything else
-        if isinstance(scope, ForgetApp):
+        if isinstance(scope, ForgetRecentChoices):
+            start = int(self._wall()) - max(scope.days, 0) * 86400
+            gone = [key for key, held in self._unsaved.items() if held[0].span.from_at >= start]
+        elif isinstance(scope, ForgetApp):
             gone = [key for key in self._prefs if key.bundle_id == scope.bundle_id]
         elif isinstance(scope, ForgetCategory) and scope.category is Category.ANSWERS:
             gone = list(self._prefs)

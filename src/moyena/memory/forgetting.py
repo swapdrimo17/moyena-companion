@@ -637,9 +637,10 @@ def _apply_to_moment(
         if isinstance(event, AnswerRecorded):  # the answer stays; its link to the app goes
             return replace(verdict, event=replace(event, bundle_id=None, app_category=None))
         return replace(verdict, event=None)
-    if isinstance(event, PreferenceStated) and tombstone.kind in (DAY, RANGE, CHOICES):
+    if isinstance(event, PreferenceStated) and tombstone.kind in (DAY, RANGE):
         # What was stated stays in force; its entry in the history is not written.
         return replace(verdict, history=False)
+    # The recent choices: a preference stated in the range goes with them.
     return replace(verdict, event=None)
 
 

@@ -430,6 +430,26 @@ _ORPHANS = "DELETE FROM app WHERE " + " AND ".join(
 )
 
 
+# Every day an app has anything on, by app: what its first and last day are
+# worked out from after a delete. One pass over each table.
+_APP_DAYS = (
+    "SELECT app_id, day FROM app_stint "
+    "UNION ALL SELECT app_id, day FROM day_app "
+    "UNION ALL SELECT app_id, day FROM hour_app "
+    "UNION ALL SELECT app_id, day FROM interaction WHERE app_id IS NOT NULL "
+    "UNION ALL SELECT app_id, day FROM preference_event WHERE app_id IS NOT NULL "
+    "UNION ALL SELECT sa.app_id, s.day FROM sitting_app sa "
+    "JOIN sitting s ON s.sitting_id = sa.sitting_id "
+    f"UNION ALL SELECT app_id, {_DAY_OF.format(at='stated_at')} FROM preference "
+    "WHERE app_id IS NOT NULL"
+)
+_APP_SPANS = (
+    "UPDATE app SET first_day = x.low, last_day = x.high FROM "
+    f"(SELECT app_id, MIN(day) AS low, MAX(day) AS high FROM ({_APP_DAYS}) GROUP BY app_id) x "
+    "WHERE x.app_id = app.app_id AND (app.first_day != x.low OR app.last_day != x.high)"
+)
+
+
 def _shift(day: str, days: int) -> str:
     return (dt.date.fromisoformat(day) + dt.timedelta(days=days)).isoformat()
 
@@ -1307,7 +1327,7 @@ class Store:
         elif kind == fg.RANGE:
             self.delete_range(order.from_at, order.to_at, order.utc_offset_min)
         elif kind == fg.CHOICES:
-            self.delete_choices(order.from_at, order.to_at)
+            result = self.delete_choices(order.from_at, order.to_at)
         elif kind == fg.CATEGORY and order.category is not None:
             self.delete_category(Category(order.category))
         elif kind == fg.APP and order.bundle_id is not None:
@@ -1337,7 +1357,15 @@ class Store:
             live.answer_rows = [
                 r for r in live.answer_rows if self._has("interaction", "interaction_id", r)
             ]
+        self._tidy_apps()
+
+    def _tidy_apps(self) -> None:
+        """After rows went: an app left with nothing (no time, no answer, no
+        preference, no history) loses its row, and every other app's first
+        and last day are worked out again from what is left, so that neither
+        goes on naming a day that was deleted."""
         self._x(_ORPHANS)
+        self._x(_APP_SPANS)
 
     def _has(self, table: str, key: str, row_id: int) -> bool:
         return bool(self._count(f"SELECT 1 FROM {table} WHERE {key} = ?", (row_id,)))
@@ -1442,9 +1470,11 @@ class Store:
             (SUMMARY_VERSION, low, high),
         )
 
-    def delete_choices(self, from_at: int, to_at: int) -> None:
-        """Answers and preference changes of a range. What is stated stays
-        in force; only the record of when it was said goes."""
+    def delete_choices(self, from_at: int, to_at: int) -> Deleted:
+        """Answers and preference changes of a range: the answers, the
+        history, and every preference that was stated in the range. A
+        preference stated then is itself a change of that range, and its
+        row says when it was stated. One stated before the range stays."""
         self._writing()
         first = _utc_day(from_at, -3)
         for table in ("interaction", "preference_event"):
@@ -1452,6 +1482,9 @@ class Store:
                 f"DELETE FROM {table} WHERE at >= ? AND at < ? AND day >= ?",
                 (from_at, to_at, first),
             )
+        stated = "stated_at >= ? AND stated_at < ?"
+        preferences = tuple(p.key for p in self._preferences(f"WHERE p.{stated}", (from_at, to_at)))
+        self._x(f"DELETE FROM preference WHERE {stated}", (from_at, to_at))
         self._x(
             "UPDATE day_summary SET answered = (SELECT COUNT(*) FROM interaction i "
             "WHERE i.day = day_summary.day) WHERE day >= ?",
@@ -1459,6 +1492,7 @@ class Store:
         )
         self._ram.last_setting.clear()
         self._after_delete()
+        return Deleted(preferences=preferences)
 
     def delete_category(self, category: Category) -> None:
         """All rows of one of the user's three choices, and what was derived
@@ -1742,8 +1776,12 @@ class Store:
         return gone
 
     def remove_orphan_apps(self) -> int:
+        """After a purge: apps left with nothing go, and the others' first
+        and last day follow what is left. Returns how many apps went."""
         self._writing()
-        return self._x(_ORPHANS).rowcount
+        gone = self._x(_ORPHANS).rowcount
+        self._x(_APP_SPANS)
+        return gone
 
     def vacuum_step(self, pages: int = VACUUM_PAGES) -> bool:
         """Give up to ``pages`` free pages back to the disk. True while more

@@ -43,6 +43,8 @@ from moyena.memory.contract import (
     ForgetDay,
     ForgetEverything,
     ForgetLegacyCounts,
+    ForgetRange,
+    ForgetRecentChoices,
     ForgetRecord,
     ForgetScope,
     MemoryEvent,
@@ -750,3 +752,149 @@ def test_memory_off_and_no_file_starts_no_thread_and_makes_no_folder(tmp_path: P
         assert rig.poster.posted == 0 and not folder.exists()
     finally:
         rig.close()
+
+
+# -- 6. A delete leaves no pointer to what it deleted -------------------------------------
+
+
+def _two_days_of_apps(rig: Rig) -> None:
+    """X on both days, Y today only."""
+    rig.service.submit(mr.stint(mr.X, YESTERDAY_NOON, 900))
+    rig.service.submit(mr.stint(mr.X, NOON - 600, 300))
+    rig.service.submit(mr.stint(mr.Y, NOON - 300, 200))
+    rig.flush()
+    assert rows(rig.file, "SELECT bundle_id, first_day, last_day FROM app ORDER BY 1") == [
+        (mr.Y, DAY, DAY),
+        (mr.X, YESTERDAY, DAY),
+    ]
+
+
+@pytest.mark.parametrize("how", ["day", "range", "records"])
+def test_after_a_day_is_deleted_no_app_row_still_names_it(tmp_path: Path, how: str) -> None:
+    with running(tmp_path) as rig:
+        _two_days_of_apps(rig)
+        if how == "day":
+            assert rig.forget(ForgetDay(DAY)) is True
+        elif how == "range":
+            assert rig.forget(ForgetRange(NOON - 3600, NOON)) is True
+        else:
+            today = rows(rig.file, "SELECT stint_id FROM app_stint WHERE day = ?", (DAY,))
+            for (stint_id,) in today:
+                assert isinstance(stint_id, int)
+                assert rig.forget(ForgetRecord("app_stint", stint_id)) is True
+        # The app that was used on both days ends on the day that is left;
+        # the app that had only the deleted day has no row at all.
+        assert rows(rig.file, "SELECT bundle_id, first_day, last_day FROM app") == [
+            (mr.X, YESTERDAY, YESTERDAY)
+        ]
+        if how != "records":  # deleting records one by one keeps the day's own, app-less row
+            assert DAY.encode() not in repr(mr.everything(rig.file)).encode()
+        named = "SELECT COUNT(*) FROM {} WHERE day = ?"
+        for table in ("app_stint", "day_app", "hour_app"):
+            assert rows(rig.file, named.format(table), (DAY,)) == [(0,)]
+
+
+def test_after_the_first_day_is_deleted_the_app_starts_on_the_next(tmp_path: Path) -> None:
+    with running(tmp_path) as rig:
+        _two_days_of_apps(rig)
+        assert rig.forget(ForgetDay(YESTERDAY)) is True
+        assert rows(rig.file, "SELECT bundle_id, first_day, last_day FROM app ORDER BY 1") == [
+            (mr.Y, DAY, DAY),
+            (mr.X, DAY, DAY),
+        ]
+
+
+def test_an_app_kept_only_by_a_preference_is_dated_by_it_and_goes_with_it(tmp_path: Path) -> None:
+    with running(tmp_path) as rig:
+        rig.service.submit(mr.stint(mr.X, NOON - 600, 300))
+        rig.service.submit(mr.preference(YESTERDAY_NOON, topic=None, bundle_id=mr.X))
+        rig.flush()
+        assert rig.forget(ForgetDay(DAY)) is True
+        assert rows(rig.file, "SELECT bundle_id, first_day, last_day FROM app") == [
+            (mr.X, YESTERDAY, YESTERDAY)
+        ]
+        (pref_id,) = rows(rig.file, "SELECT pref_id FROM preference")[0]
+        assert isinstance(pref_id, int)
+        assert rig.forget(ForgetDay(YESTERDAY)) is True  # its history goes; the preference stays
+        assert mr.count(rig.file, "app") == 1
+        assert rig.forget(ForgetRecord("preference", pref_id)) is True
+        assert mr.count(rig.file, "app") == 0  # no data and no preference: no row
+
+
+def test_a_purge_moves_an_app_s_first_day_to_what_is_left(tmp_path: Path) -> None:
+    short = MemorySettings(
+        enabled=True, apps=True, retain_activity_days=30, retain_summaries_days=30
+    )
+    long_ago = NOON - 40 * mr.DAY_S
+    with running(tmp_path, short) as rig:
+        rig.service.submit(mr.stint(mr.X, long_ago, 300))
+        rig.service.submit(mr.stint(mr.X, NOON - 600, 300))
+        rig.service.submit(mr.stint(mr.Y, long_ago, 300))
+        rig.flush()
+        assert rows(rig.file, "SELECT first_day FROM app WHERE bundle_id = ?", (mr.X,)) != [(DAY,)]
+        rig.service.tick(rig.clock.now, 0.0)  # at launch: summarise and purge
+        rig.settle()
+        assert rows(rig.file, "SELECT bundle_id, first_day, last_day FROM app") == [
+            (mr.X, DAY, DAY)
+        ]
+
+
+def test_forgetting_the_recent_choices_removes_the_preferences_stated_then(
+    tmp_path: Path,
+) -> None:
+    """A preference stated in the range is a change of that range, and its
+    row says to the second when it was stated."""
+    old = NOON - 10 * mr.DAY_S
+    with running(tmp_path) as rig:
+        service = rig.service
+        service.submit(mr.preference(old, value="less", topic="break"))
+        service.submit(mr.preference(NOON - 50, value="never", topic="chat"))
+        service.submit(mr.answer(NOON - 40))
+        service.submit(mr.answer(old))
+        rig.settle()
+        assert len(service.stated_preferences) == 2
+        assert rig.forget(ForgetRecentChoices(7)) is True
+        assert rows(rig.file, "SELECT topic, value, stated_at FROM preference") == [
+            ("break", "less", old)
+        ]
+        assert rows(rig.file, "SELECT at FROM preference_event") == [(old,)]
+        assert rows(rig.file, "SELECT at FROM interaction") == [(old,)]
+        assert {key.topic: value for key, value in service.stated_preferences.items()} == {
+            "break": "less"
+        }
+        assert str(NOON - 50) not in repr(mr.everything(rig.file))
+    with running(tmp_path) as again:  # and it is not in force at the next launch either
+        again.settle()
+        assert [key.topic for key in again.service.stated_preferences] == ["break"]
+
+
+def test_a_preference_stated_before_the_recent_choices_were_forgotten_is_not_written_after(
+    tmp_path: Path,
+) -> None:
+    rules = fg.Rules()
+    tombstone = fg.tombstone_for(ForgetRecentChoices(7), 5, NOON)
+    assert tombstone is not None
+    rules.add(tombstone)
+    recent = mr.preference(NOON - 50)
+    assert rules.apply(recent, 4).event is None  # stated in the range, still on its way
+    earlier = mr.preference(NOON - 10 * mr.DAY_S)
+    assert rules.apply(earlier, 4) == fg.Verdict(earlier)
+    after = mr.preference(NOON + 5)
+    assert rules.apply(after, 6) == fg.Verdict(after)  # stated after the forget: kept
+    # A day or a range still leaves what was stated in force, without its history.
+    day = fg.Rules()
+    day_rule = fg.tombstone_for(ForgetDay(DAY), 5, NOON)
+    assert day_rule is not None
+    day.add(day_rule)
+    assert day.apply(recent, 4) == fg.Verdict(recent, history=False)
+
+    # A preference that is in force and not on disk yet goes at once.
+    hook = Hook()
+    with running(tmp_path, step=hook) as rig:
+        service = rig.service
+        hook.fail["group_before_commit"] = 1_000_000  # the file takes nothing
+        service.submit(mr.preference(NOON - 50, value="never", topic="chat"))
+        rig.settle()
+        assert len(service.stated_preferences) == 1
+        service.forget(ForgetRecentChoices(7))
+        assert len(service.stated_preferences) == 0
