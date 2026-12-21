@@ -1325,7 +1325,7 @@ class MoyenaApp:
         from moyena.memory.contract import ForgetLegacyCounts  # noqa: PLC0415
         from moyena.ui.knows_panel import DELETE_FAILED, DELETED  # noqa: PLC0415
 
-        answered: list[bool] = []
+        answered: list[str] = []  # the line that says how it ended
 
         def say(text: str) -> None:
             panel = self.knows_panel
@@ -1333,16 +1333,17 @@ class MoyenaApp:
                 panel.status.setText(text)
 
         def under_way() -> None:
-            if not answered:
-                say(self.REPLY_COUNTS_DELETING)
+            # Memory may have answered before the panel wrote its own line
+            # (a request it could not take): its answer is then said again.
+            say(answered[-1] if answered else self.REPLY_COUNTS_DELETING)
 
         def done(ok: bool) -> None:
-            answered.append(ok is True)
             log.info("Reply counts %s", "deleted" if ok is True and file_gone else "not confirmed")
             if ok is not True:
-                say(self.REPLY_COUNTS_NOT_CONFIRMED)
+                answered.append(self.REPLY_COUNTS_NOT_CONFIRMED)
             else:
-                say(DELETED if file_gone else DELETE_FAILED)
+                answered.append(DELETED if file_gone else DELETE_FAILED)
+            say(answered[-1])
             self._refresh_knows_panel()
 
         self._memory_forget(ForgetLegacyCounts(), done)

@@ -1200,7 +1200,7 @@ def test_clearing_with_memory_on_also_deletes_today_and_says_so_only_when_confir
 
 
 def test_deleting_reply_counts_with_memory_says_deleted_only_when_memory_confirms(
-    app: MoyenaApp, factory: Factory
+    app: MoyenaApp, factory: Factory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The counts that were brought along live in the memory file: the
     button must reach them, and its line may not run ahead of the delete."""
@@ -1221,6 +1221,15 @@ def test_deleting_reply_counts_with_memory_says_deleted_only_when_memory_confirm
     service.finish_forget(False)
     assert panel.status.text() == MoyenaApp.REPLY_COUNTS_NOT_CONFIRMED
     QApplication.processEvents()  # the line that says "under way" comes too late to be said
+    assert panel.status.text() == MoyenaApp.REPLY_COUNTS_NOT_CONFIRMED
+
+    def refuse(scope: ForgetScope, on_done: OnDone | None = None) -> None:
+        raise RuntimeError("memory cannot take it")
+
+    monkeypatch.setattr(service, "forget", refuse)
+    panel.delete_button.click()  # answered at once, before the panel wrote its own line
+    assert "deleted" not in panel.status.text()
+    QApplication.processEvents()
     assert panel.status.text() == MoyenaApp.REPLY_COUNTS_NOT_CONFIRMED
 
 
