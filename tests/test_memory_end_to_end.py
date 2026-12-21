@@ -1546,3 +1546,201 @@ def test_apps_deleted_as_a_category_drop_the_stints_that_were_on_their_way(desk:
     told = shown(desk, app)
     assert "zzcanary" not in told and MAIL not in told
     assert deleted_at < desk.clock.wall
+
+
+# -- 8. Turning memory off, and App Awareness off or paused -----------------------------
+
+
+def stored(file: Path) -> dict[str, list[tuple[object, ...]]]:
+    """Every table but the bookkeeping one."""
+    return everything(file)
+
+
+def test_turned_off_and_kept_records_nothing_more_and_no_longer_holds_her_back(  # noqa: PLR0915 (one run, from the switch to the launch after it)
+    desk: Desk,
+) -> None:
+    desk.she_speaks_soon()
+    app = desk.launch()
+    app.ask_memory_turn_off = lambda: False  # "keep what is stored"
+    app.toggle_awareness()
+    desk.turn_on(app, apps=True)
+    recorder = app._preference_recorder
+    assert recorder is not None
+    assert recorder.state("global", "frequency", "never", "menu")
+    desk.switch(app, EDITOR_APP)
+    desk.use(app, 400)
+    assert desk.decided == []  # the stated "never" holds her back
+    desk.switch(app, MAIL_APP)
+    desk.use(app, 70)
+    click_an_answer(app)
+    desk.flush(app)
+    desk.use(app, 20)
+    desk.switch(app, EDITOR_APP)  # Mail's stint is finished and queued; the sitting is open
+    desk.use(app, 30)
+    kept = stored(desk.file)
+    assert kept["sitting"] and kept["app_stint"] and kept["interaction"] and kept["preference"]
+
+    app.toggle_memory()  # the menu's switch: the Memory window asks, and is told "keep"
+    desk.settle(app)
+    window = app.memory_window
+    assert window is not None
+    window.close()
+    desk.settle(app)
+
+    assert app.memory.state is MemoryState.PAUSED and not app.config.memory.enabled
+    switch = app.menu.memory_action
+    assert switch is not None and not switch.isChecked()
+    assert memory_threads() == []  # kept, and nobody is looking: nothing runs
+    # At once: the queue and the open sitting are gone, not written.
+    assert stored(desk.file) == replace_history(kept, stored(desk.file))
+    assert app.state.policy._proactive_gate is None
+    assert dict(app.memory.stated_preferences) == {}
+    assert not recorder.state("topic", "frequency", "less", "menu", topic=Topic.COMPANION_CHAT)
+
+    # Life goes on, unrecorded; and she speaks again, as she does without memory.
+    paused = stored(desk.file)
+    assert until_she_speaks(desk, app) is not None
+    until_quiet(desk, app)
+    click_an_answer(app)
+    desk.switch(app, MAIL_APP)
+    desk.use(app, 200)
+    app.toggle_quiet()
+    desk.flush(app)
+    assert stored(desk.file) == paused
+    desk.quit(app)
+    assert stored(desk.file) == paused
+
+    # The next launch: still off, still kept, still silent on disk.
+    desk.clock.sleep(HOUR_S)
+    app = desk.launch()
+    desk.settle(app)
+    assert app.memory.state is MemoryState.PAUSED
+    assert app.state.policy._proactive_gate is None
+    desk.switch(app, EDITOR_APP)
+    desk.use(app, 120)
+    click_an_answer(app)
+    desk.quit(app)
+    assert stored(desk.file) == paused
+    assert memory_threads() == []
+
+
+def replace_history(
+    before: dict[str, list[tuple[object, ...]]], after: dict[str, list[tuple[object, ...]]]
+) -> dict[str, list[tuple[object, ...]]]:
+    """``before``, with the history as it is ``after``: turning memory off is
+    itself a setting change, and the one row it may add is the last thing
+    memory writes."""
+    extra = [row for row in after["preference_event"] if row not in before["preference_event"]]
+    assert [row[4:] for row in extra] in (
+        [],
+        [("memory_enabled", None, None, "on", "off", "memory_window")],
+    )
+    return {**before, "preference_event": after["preference_event"]}
+
+
+def test_turned_off_with_delete_leaves_no_file_and_nothing_in_the_folder(desk: Desk) -> None:
+    app = desk.launch()
+    app.ask_memory_turn_off = lambda: True  # "delete everything"
+    app.toggle_awareness()
+    desk.turn_on(app, apps=True)
+    desk.switch(app, EDITOR_APP)
+    desk.use(app, 100)
+    click_an_answer(app)
+    desk.flush(app)
+    desk.switch(app, CANARY_APP)
+    desk.use(app, 80)
+    desk.switch(app, EDITOR_APP)
+    desk.use(app, 10)
+    assert desk.file.is_file()
+
+    app.toggle_memory()
+    window = app.memory_window
+    assert window is not None
+    assert window.status.text() == DELETING
+    desk.settle(app)
+    assert window.status.text() == DELETED
+    window.close()
+
+    def nothing_left() -> None:
+        assert not desk.file.exists()
+        assert not desk.memory_dir.exists() or list(desk.memory_dir.iterdir()) == []
+        assert b"zzcanary" not in profile_bytes(desk.folder).lower()
+
+    nothing_left()
+    assert app.memory.state is MemoryState.OFF and not app.config.memory.enabled
+    assert app.state.policy._proactive_gate is None
+    desk.use(app, 60)
+    click_an_answer(app)
+    desk.flush(app)
+    nothing_left()
+    desk.quit(app)
+    nothing_left()
+    assert memory_threads() == []
+    app = desk.launch()
+    assert app.memory_service is None and app.memory.state is MemoryState.OFF
+    desk.use(app, 5)
+    desk.quit(app)
+    nothing_left()
+
+
+ACTIVITY_AND_APPS = (
+    "sitting",
+    "day_hour",
+    "app",
+    "app_stint",
+    "day_app",
+    "sitting_app",
+    "hour_app",
+)
+
+
+def test_no_sitting_and_no_stint_while_app_awareness_is_off_or_paused(desk: Desk) -> None:
+    app = desk.launch()
+    desk.turn_on(app, activity=True, apps=True)
+    assert not app.config.awareness.enabled
+
+    # Memory is on, App Awareness is not: five minutes of use are not recorded.
+    desk.use(app, 300)
+    click_an_answer(app)
+    desk.flush(app)
+    for table in ACTIVITY_AND_APPS:
+        assert count(desk.file, table) == 0
+    assert count(desk.file, "interaction") == 1  # answers need no App Awareness
+    assert desk.sensor.reads == 0
+
+    # Turned on: now there is a sitting, and a stint when the app changes.
+    app.toggle_awareness()
+    desk.switch(app, EDITOR_APP)
+    desk.use(app, 100)
+    desk.switch(app, MAIL_APP)
+    desk.use(app, 70)
+    desk.flush(app)
+    assert rows(desk.file, "SELECT active_s FROM sitting") == [(169,)]
+    assert rows(desk.file, "SELECT active_s FROM app_stint") == [(100,)]
+
+    # "Pause for an hour": Mail's stretch in progress is dropped, and nothing more comes.
+    app.pause_awareness()
+    reads = desk.sensor.reads
+    desk.use(app, 200)
+    desk.switch(app, EDITOR_APP)
+    desk.use(app, 100)
+    desk.flush(app)
+    assert desk.sensor.reads == reads
+    assert rows(desk.file, "SELECT active_s FROM app_stint") == [(100,)]
+    assert count(desk.file, "sitting", "ended_at > ?", (NOON + 300 + 171,)) == 0
+    assert rows(desk.file, "SELECT SUM(active_s) <= 169 FROM day_hour") == [(1,)]
+    assert rows(desk.file, "SELECT bundle_id FROM app") == [(EDITOR,)]
+    paused = stored(desk.file)
+
+    # Resumed and then turned off for good: the same.
+    app.resume_awareness()
+    desk.switch(app, MAIL_APP)
+    desk.use(app, 80)
+    app.toggle_awareness()
+    assert not app.config.awareness.enabled
+    desk.use(app, 150)
+    desk.quit(app)
+    after = stored(desk.file)
+    assert after["app_stint"] == paused["app_stint"]  # Mail's unfinished 80 s were dropped
+    assert rows(desk.file, "SELECT bundle_id FROM app") == [(EDITOR,)]
+    assert count(desk.file, "sitting", "ended_at > ?", (NOON + 300 + 170 + 300 + 81,)) == 0
