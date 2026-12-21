@@ -90,8 +90,13 @@ from moyena.interpretation.presence import Presence, PresenceTracker
 from moyena.memory.clock import memory_day
 from moyena.memory.contract import (
     Category,
+    ForgetCategory,
     ForgetDay,
     ForgetEverything,
+    ForgetLegacyCounts,
+    ForgetRange,
+    ForgetRecentChoices,
+    ForgetRecord,
     ForgetScope,
     MemoryEvent,
     MemoryPort,
@@ -112,7 +117,7 @@ from moyena.state.events import BehaviourDecided, HumanStateUpdated, OfferWithdr
 from moyena.state.pacing import FILENAME as PACING_FILENAME
 from moyena.state.pacing import PacingStore
 from moyena.state.policy import PolicyConfig
-from moyena.state.schema import ActivityState, ComputerState, Topic
+from moyena.state.schema import MOMENT_TOPICS, ActivityState, ComputerState, Topic
 from moyena.ui.diagnostics import DiagnosticsPanel
 from moyena.ui.knows_panel import MAX_RECALLED, KnowsPanel, Recalled
 from moyena.ui.macos import (
@@ -181,6 +186,10 @@ MEMORY_FORGET_MARKER = "forget.pending"  # a delete that was not finished before
 MEMORY_CLOSE_SECONDS = 2.0  # how long quitting waits for memory, at most
 EXPORT_FILENAME = "moyena-memory.json"
 RECALL_VIEW_DEADLINE_S = 0.05  # memory's time to answer for "What Moyena knows"
+_ANSWER_TABLES = frozenset({"interaction", "legacy_reply_count"})
+SEED_NOT_READ = (
+    "Memory: earlier answers could not be read, so they order nothing until the next launch"
+)
 MEMORY_UNAVAILABLE = (
     "Memory could not be turned on, so it stays off and nothing is recorded. "
     "Try again from Moyena's menu."
@@ -191,6 +200,20 @@ def _utc_offset_min() -> int:
     """Minutes this Mac's clock is ahead of UTC now."""
     offset = dt.datetime.now().astimezone().utcoffset() or dt.timedelta()
     return round(offset.total_seconds() / 60)
+
+
+def _takes_answers(scope: ForgetScope) -> bool:
+    """Whether a forget can remove an answer the user clicked or a reply count
+    that was brought along: what the policy's learned ordering is seeded
+    from. Forgetting an app does not: the answer stays, without its app."""
+    if isinstance(scope, ForgetCategory):
+        return scope.category is Category.ANSWERS
+    if isinstance(scope, ForgetRecord):
+        return scope.table in _ANSWER_TABLES
+    return isinstance(
+        scope,
+        ForgetEverything | ForgetDay | ForgetRange | ForgetRecentChoices | ForgetLegacyCounts,
+    )
 
 
 def _memory_days() -> tuple[str, str]:
@@ -279,19 +302,22 @@ class _MemorySwitch:
     own ``on_done``): the consent went with the file. ``on_forget_asked``
     and ``on_forget_answered`` are called around every forget that will be
     answered, one for one: before it is handed on, and after its ``on_done``
-    (or when it could not be handed on at all)."""
+    (or when it could not be handed on at all). ``answer_wanted`` says of a
+    forget nobody else waits for whether the app itself needs its answer."""
 
     def __init__(
         self,
         on_emptied: Callable[[], None],
         on_forget_asked: Callable[[], None] = lambda: None,
         on_forget_answered: Callable[[], None] = lambda: None,
+        answer_wanted: Callable[[ForgetScope], bool] = lambda _scope: False,
     ) -> None:
         self._port: MemoryPort = NullMemory()
         self._listeners: list[Callable[[ForgetScope], None]] = []
         self._on_emptied = on_emptied
         self._on_forget_asked = on_forget_asked
         self._on_forget_answered = on_forget_answered
+        self._answer_wanted = answer_wanted
 
     def attach(self, port: MemoryPort) -> None:
         self._port = port
@@ -319,7 +345,7 @@ class _MemorySwitch:
 
     def forget(self, scope: ForgetScope, on_done: OnDone | None = None) -> None:
         everything = isinstance(scope, ForgetEverything)
-        if on_done is None and not everything:
+        if on_done is None and not everything and not self._answer_wanted(scope):
             self._port.forget(scope)  # nobody waits for it, and no answer is asked for
             return
         open_ = [True]  # this forget has not been answered yet
@@ -1516,7 +1542,6 @@ class MoyenaApp:
     def _delete_brought_counts(self, file_gone: bool) -> None:
         """The counts in the memory file go too. The panel's line says that
         the delete is under way, and how it ended when memory answers."""
-        from moyena.memory.contract import ForgetLegacyCounts  # noqa: PLC0415
         from moyena.ui.knows_panel import DELETE_FAILED, DELETED  # noqa: PLC0415
 
         def say(text: str) -> None:
@@ -1619,7 +1644,15 @@ class MoyenaApp:
         tracker's sink and the questions tests may answer for the user. With
         memory off that is all: no service, no recorder, no import of either."""
         self._memory_factory: MemoryFactory = factory or _real_memory_service
-        self.memory = _MemorySwitch(self._memory_emptied, self._forget_asked, self._forget_answered)
+        self.memory = _MemorySwitch(
+            self._memory_emptied, self._forget_asked, self._forget_answered, self._seed_at_stake
+        )
+        # The policy's learned ordering, seeded from memory's answers while
+        # memory is on (see ``_seed_from_memory``).
+        self._seeds_from_memory = False  # a read was asked for: the seed is memory's to give
+        self._seed_serial = 0  # the read whose answer may still seed
+        self._seed_after_forget = False  # read again once every forget is answered
+        self.memory.add_forget_listener(self._seed_forgotten)
         # The lines from earlier days in "What Moyena knows": built when the
         # panel first asks with memory on (None: no retriever, no import).
         self._recall_view: _RecallView | None = None
@@ -1862,6 +1895,7 @@ class MoyenaApp:
         """Memory was turned on or off, or a choice changed: everything that
         shows it says so now."""
         self._sync_state_memory()
+        self._seed_without_memory()
         if self._memory_enabled():
             self._ask_recalled_if_open()
         else:
@@ -2156,11 +2190,82 @@ class MoyenaApp:
             self._finish_reply_counts_import(service)
         except Exception as exc:
             self._memory_fault(exc)
+        self._seed_from_memory()  # after the import's questions: its answer comes first
         self._ask_recalled_if_open()  # a panel opened before the file was read
 
     def _recalled(self, snapshot: RecallSnapshot) -> None:
         if self._recall_gate is not None:
             self._recall_gate.accept(snapshot)  # refused if forgotten since it was read
+
+    # What the policy learned from earlier answers.
+
+    def _seed_from_memory(self) -> None:
+        """Ask memory for the accepted and snoozed answers per moment topic,
+        and for the reply counts that were brought along: with memory on the
+        older reply counts are no longer written, so this is where the
+        policy's learned ordering comes from after a restart. Asked once
+        when memory can first be read, and once after a forget that could
+        have removed an answer. It returns at once; ``_seed_read`` follows."""
+        service = self.memory_service
+        if service is None or not self._memory_enabled():
+            return
+        self._seeds_from_memory = True
+        self._seed_serial += 1
+        # A forget still on its way: what is read now may be about to go.
+        self._seed_after_forget = self._forgets_unanswered > 0
+        if self._seed_after_forget:
+            return
+        from moyena.memory.seeding import request_positive_counts  # noqa: PLC0415
+
+        try:
+            request_positive_counts(
+                service, MOMENT_TOPICS, partial(self._seed_read, self._seed_serial)
+            )
+        except Exception as exc:
+            self._memory_fault(exc)
+
+    def _seed_read(self, serial: int, counts: Mapping[Topic, int] | None) -> None:
+        """Memory's answer. One asked for before a forget, or before memory
+        was turned off, seeds nothing; nor does a read that failed, was late
+        or was cut short. The reply counts still kept in feedback.json are
+        other answers than memory's, so the two are added."""
+        if serial != self._seed_serial or not self._seeds_from_memory:
+            return
+        if counts is None:
+            log.warning(SEED_NOT_READ)  # fixed words: never what was or was not read
+            return
+        total = dict(counts)
+        if self.feedback_store.enabled:
+            for topic, count in self.feedback_store.positive_counts().items():
+                total[topic] = total.get(topic, 0) + count
+        self.state.policy.seed_preferences(total)
+
+    def _seed_at_stake(self, scope: ForgetScope) -> bool:
+        return self._seeds_from_memory and _takes_answers(scope)
+
+    def _seed_forgotten(self, scope: ForgetScope) -> None:
+        """Called inside a forget, before it is queued. What an answer that
+        may be going taught the policy goes now, not when the delete is
+        confirmed, and whatever was read before this seeds nothing. It is
+        read again, from what is left, once the forget is answered."""
+        if not self._seed_at_stake(scope):
+            return
+        self._seed_serial += 1
+        self._seed_after_forget = True
+        self.state.policy.forget_preferences()
+
+    def _seed_without_memory(self) -> None:
+        """Memory was turned off or paused after it seeded the policy: what
+        it gave goes, and the policy is seeded as it is without memory."""
+        if not self._seeds_from_memory or self._memory_enabled():
+            return
+        self._seeds_from_memory = False
+        self._seed_after_forget = False
+        self._seed_serial += 1
+        policy = self.state.policy
+        policy.forget_preferences()
+        if self.feedback_store.enabled:
+            policy.seed_preferences(self.feedback_store.positive_counts())
 
     # From earlier days, in "What Moyena knows" (Milestone 2C).
 
@@ -2222,6 +2327,8 @@ class MoyenaApp:
         forget is still on its way, are the lines asked for again."""
         self._forgets_unanswered = max(0, self._forgets_unanswered - 1)
         if not self._forgets_unanswered:
+            if self._seed_after_forget:
+                self._seed_from_memory()
             self._ask_recalled_if_open()
 
     # The Memory window.
