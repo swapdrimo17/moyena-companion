@@ -31,7 +31,7 @@ The core, awareness, state, dialogue, perception and character logic are kept se
 
 App Awareness is independent of camera perception. With permission, the tracker observes the foreground application and measures time in front separately from estimated active use. Session observations are kept in working memory; private apps are excluded from tracking. The context and policy layers use this information to decide whether to offer a break, ask a question or wait. Explicit user requests and interaction modes control pacing. The current conversation path selects predefined lines rather than relying on a language model. See [`awareness/`](../src/moyena/awareness/) and [`dialogue/`](../src/moyena/dialogue/).
 
-Persistent memory and structured retrieval are not part of this implementation yet. The [local LLM spike](../spike/llm/) remains a separate experimental environment.
+Persistent memory is opt-in: recorders hand events to a gate and a bounded queue, and one background thread owns the SQLite file, so the interface thread never touches the database. Forgetting is checked inside every write, so a queued event cannot bring back what was deleted. A structured retriever returns dated facts with their evidence level for later reasoning. See [`memory/`](../src/moyena/memory/). The [local LLM spike](../spike/llm/) remains a separate experimental environment.
 
 ## Event flow
 
