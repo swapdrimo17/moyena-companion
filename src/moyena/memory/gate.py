@@ -212,6 +212,7 @@ class MemoryGate:
         assert isinstance(event, AnswerRecorded)
         _need(event.kind in vocab.KINDS and event.topic in vocab.TOPICS)
         _need(event.reply in vocab.REPLIES and event.mode in vocab.MODES)
+        _need(vocab.storable_answer(event.topic, event.reply))
         _need(event.started_by in vocab.STARTED_BY)
         _need(event.moment is None or event.moment in vocab.MOMENTS)
         _need(event.line_id is None or vocab.is_ident(event.line_id))

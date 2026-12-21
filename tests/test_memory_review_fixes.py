@@ -24,11 +24,17 @@ from moyena.awareness.model import (
 )
 from moyena.awareness.tracker import AppTracker
 from moyena.awareness.webapps import canonical_bundle_id
+from moyena.character.interactions import InteractionKind
+from moyena.dialogue.catalogue import CATALOGUE
+from moyena.dialogue.feedback import REPLIES_FOR, FeedbackRecord, Reply
 from moyena.memory import forgetting as fg
+from moyena.memory import vocab
 from moyena.memory import writer as wr
 from moyena.memory.activity import SittingRecorder, StintRecorder
+from moyena.memory.answers import AnswerRecorder
 from moyena.memory.clock import WallAnchor
 from moyena.memory.contract import (
+    AnswerRecorded,
     AppUsageQuery,
     Category,
     ForgetApp,
@@ -38,13 +44,16 @@ from moyena.memory.contract import (
     ForgetLegacyCounts,
     ForgetRecord,
     ForgetScope,
+    MemoryEvent,
     MemorySettings,
+    MemoryState,
     NullMemory,
     PrivateTime,
     QueryResult,
 )
 from moyena.memory.gate import MemoryGate
 from moyena.memory.recall import RecallGate, RecallSnapshot, request_recall
+from moyena.state.schema import Topic
 from tests import memory_rig as mr
 from tests.memory_rig import ALL_ON, DAY, NOON, OFFSET, Hook, Rig, at, rows, running
 
@@ -517,3 +526,152 @@ def test_an_answer_no_forget_touched_is_delivered_as_it_was_read(tmp_path: Path)
         _stored_days(rig)
         result = rig.ask(AppUsageQuery(since_day="2000-01-01"))
         assert result.ok is True and len(result.rows) >= 2
+
+
+# -- 4. A topic the camera decides and its plain twin leave the same rows ----------------
+
+# The kind of bubble each shared topic belongs to, and the policy's episode
+# key of each of the two topics under it.
+TWIN_KIND = {
+    "greet": InteractionKind.GREET,
+    "break": InteractionKind.SUGGEST_BREAK,
+    "chat": InteractionKind.CONVERSATION,
+}
+TWIN_EPISODE = {
+    Topic.GREET_RETURN: "greet",
+    Topic.GREET_RESUMED: "greet",
+    Topic.BREAK_FATIGUE: "fatigue",
+    Topic.BREAK_SESSION: "session",
+    Topic.CHAT_PRESENT: "conversation",
+    Topic.CHAT_PLAIN: "conversation",
+}
+Stored = tuple[str, str, str, str | None, str]
+
+
+class Kept(NullMemory):
+    """A port that is on and keeps what the gate lets through."""
+
+    def __init__(self) -> None:
+        self.gate = MemoryGate(ALL_ON)
+        self.gate.consented = True
+        self.events: list[AnswerRecorded] = []
+
+    @property
+    def state(self) -> MemoryState:
+        return MemoryState.ON
+
+    def submit(self, event: MemoryEvent) -> None:
+        admitted = self.gate.admit(event)
+        if isinstance(admitted, AnswerRecorded):
+            self.events.append(admitted)
+
+    def stored(self) -> set[Stored]:
+        return {(e.topic, e.reply, e.kind, e.moment, e.started_by) for e in self.events}
+
+
+def _answer_recorder(port: Kept, episodes: dict[int, str]) -> AnswerRecorder:
+    return AnswerRecorder(
+        port,
+        wall=lambda: float(NOON),
+        utc_offset_min=lambda: OFFSET,
+        mode=lambda: "balanced",
+        apps_on=lambda: False,
+        front_app=lambda: None,
+        sitting=lambda: None,
+        policy_version=1,
+        episode=episodes.get,
+    )
+
+
+def _offered(topic: Topic) -> set[Reply]:
+    """Every answer some line of ``topic`` can offer: the line lists it and
+    the policy lets a bubble of that kind offer it."""
+    allowed = REPLIES_FOR[TWIN_KIND[vocab.storable_topic(topic)]]
+    return {reply for line in CATALOGUE[topic] for reply in line.replies if reply in allowed}
+
+
+def _stored_from(topic: Topic) -> set[Stored]:
+    """What can be stored of a bubble on ``topic``: every answer it can
+    offer, clicked, through the real recorder and the real gate."""
+    port = Kept()
+    episodes: dict[int, str] = {}
+    recorder = _answer_recorder(port, episodes)
+    kind = TWIN_KIND[vocab.storable_topic(topic)]
+    for request_id, reply in enumerate(sorted(_offered(topic), key=lambda r: r.value), start=1):
+        episodes[request_id] = TWIN_EPISODE[topic]
+        recorder.record(FeedbackRecord(1.0, request_id, kind, topic.value, reply))
+    return port.stored()
+
+
+def _twins() -> dict[str, list[Topic]]:
+    twins: dict[str, list[Topic]] = {}
+    for topic, plain in vocab._PLAIN_TOPIC.items():
+        twins.setdefault(plain, []).append(topic)
+    return twins
+
+
+def test_every_shared_topic_has_two_topics_a_kind_and_a_list_of_answers() -> None:
+    twins = _twins()
+    assert set(twins) == vocab.PLAIN_TOPICS == set(TWIN_KIND) == set(vocab.SHARED_TOPIC_REPLIES)
+    assert all(len(pair) == 2 for pair in twins.values())
+    assert set(TWIN_EPISODE) == set(vocab._PLAIN_TOPIC)
+
+
+@pytest.mark.parametrize("plain", sorted(vocab.PLAIN_TOPICS))
+def test_nothing_stored_under_a_shared_topic_is_reachable_from_only_one_of_its_twins(
+    plain: str,
+) -> None:
+    """Every (topic, reply, kind, moment, started_by) that can be stored
+    under a shared name can come from either topic that shares it."""
+    first, second = _twins()[plain]
+    from_first, from_second = _stored_from(first), _stored_from(second)
+    assert from_first == from_second
+    assert all(row[0] == plain for row in from_first)
+    # The closed list is exactly what both offer: nothing one-sided is in
+    # it, and nothing both offer is lost.
+    both = {reply.value for reply in _offered(first) & _offered(second)}
+    assert vocab.SHARED_TOPIC_REPLIES[plain] == both
+    assert {row[1] for row in from_first} == both
+
+
+def test_the_answer_only_the_camera_s_chat_topic_offers_is_the_one_left_out() -> None:
+    only_present = _offered(Topic.CHAT_PRESENT) - _offered(Topic.CHAT_PLAIN)
+    assert only_present == {Reply.REMIND_IN_A_BIT}  # what the review found
+    assert _offered(Topic.CHAT_PLAIN) <= _offered(Topic.CHAT_PRESENT)
+    gate = MemoryGate(ALL_ON)
+    gate.consented = True
+    kind = InteractionKind.CONVERSATION.value
+    assert gate.admit(mr.answer(kind=kind, topic="chat", started_by="user", reply="so_so"))
+    one_sided = mr.answer(kind=kind, topic="chat", started_by="user", reply="remind_in_a_bit")
+    assert gate.admit(one_sided) is None
+    assert gate.rejections["not_in_vocabulary"] == 1
+    # Under a topic of its own the same answer is stored as before.
+    own = mr.answer(kind=kind, topic="chat_stretch", started_by="user", reply="remind_in_a_bit")
+    assert gate.admit(own) == own
+
+
+def test_the_follow_up_to_an_answer_that_was_left_out_is_left_out_too() -> None:
+    """Otherwise a follow-up with nothing before it would say what was left
+    out. Of that conversation the file holds what an unanswered bubble
+    leaves: nothing."""
+    port = Kept()
+    recorder = _answer_recorder(port, {})
+    talk, context = InteractionKind.CONVERSATION, InteractionKind.CONTEXT
+    again, fine = Reply.REMIND_IN_A_BIT, Reply.GOING_WELL
+    recorder.record(FeedbackRecord(1.0, 1, talk, Topic.CHAT_PRESENT.value, again))
+    recorder.record(FeedbackRecord(2.0, 2, context, Topic.FOLLOW_UP.value, again))  # asked again
+    recorder.record(FeedbackRecord(3.0, 3, context, Topic.FOLLOW_UP.value, fine))
+    assert port.events == [] and recorder.left_out == 3 and recorder.refused == 0
+    # The next conversation is stored as ever, follow-up and thread included.
+    recorder.record(FeedbackRecord(4.0, 4, talk, Topic.CHAT_STRETCH.value, again))
+    recorder.record(FeedbackRecord(5.0, 5, context, Topic.FOLLOW_UP.value, fine))
+    assert [(e.topic, e.reply, e.started_by) for e in port.events] == [
+        ("chat_stretch", "remind_in_a_bit", "user"),
+        ("follow_up", "going_well", "follow_up"),
+    ]
+    assert port.events[0].thread_id == port.events[1].thread_id != 0
+    # And a follow-up named by the bubble it follows is left out the same way.
+    recorder.record(FeedbackRecord(6.0, 6, talk, Topic.CHAT_PRESENT.value, again))
+    follow_up = FeedbackRecord(7.0, 7, context, Topic.FOLLOW_UP.value, fine)
+    assert recorder.answered(follow_up, started_by="follow_up", follows=6) is False
+    assert len(port.events) == 2

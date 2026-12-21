@@ -71,6 +71,13 @@ TOPIC_OF_KIND = {
 }
 
 
+# A topic of the kind that shares its stored name with no other.
+OWN_TOPIC_OF_KIND = {
+    InteractionKind.SUGGEST_BREAK: Topic.BREAK_REMINDER,
+    InteractionKind.CONVERSATION: Topic.CHAT_STRETCH,
+}
+
+
 class FakePort:
     """A ``MemoryPort`` that keeps what it is handed. ``calls`` names every
     call made on it, and every read of anything but ``state``. Like the real
@@ -359,7 +366,19 @@ def test_a_topic_that_exists_because_of_the_camera_is_stored_as_the_plain_one(
 def test_whatever_the_topic_what_is_stored_is_from_the_storable_list(
     topic: Topic, port: FakePort, world: World
 ) -> None:
-    recorder(port, world).record(click(1, Reply.SURE, topic, InteractionKind.CONTEXT))
+    # Under a name two topics share only an answer both of them offer is
+    # stored (and a greeting offers none); under its own name, any answer.
+    shared = vocab.SHARED_TOPIC_REPLIES.get(vocab.storable_topic(topic))
+    replies = [Reply.SURE] if shared is None else [Reply(r) for r in sorted(shared)[:1]]
+    rec = recorder(port, world)
+    rec.record(click(1, Reply.SURE, topic, InteractionKind.CONTEXT))
+    if shared is not None:
+        assert port.answers == [] and rec.left_out == 1  # not an answer of both twins
+        for reply in replies:
+            rec.record(click(2, reply, topic, InteractionKind.CONTEXT))
+    if not replies:
+        assert port.answers == []
+        return
     (got,) = port.answers
     assert got.topic == vocab.storable_topic(topic)
     assert got.topic in vocab.TOPICS
@@ -468,7 +487,7 @@ def test_a_conversation_and_its_follow_up_are_one_thread(port: FakePort, world: 
     """The follow-up of a conversation has a topic of its own, so the plain
     sink knows it for one without being told."""
     rec = recorder(port, world)
-    rec.record(click(6, Reply.REMIND_IN_A_BIT, Topic.CHAT_PLAIN, InteractionKind.CONVERSATION))
+    rec.record(click(6, Reply.REMIND_IN_A_BIT, Topic.CHAT_STRETCH, InteractionKind.CONVERSATION))
     rec.record(click(8, Reply.GOING_WELL, Topic.FOLLOW_UP, InteractionKind.CONTEXT))
     opened, follow_up = port.answers
     assert (opened.started_by, follow_up.started_by) == ("user", "follow_up")
@@ -1250,6 +1269,11 @@ def iter_reply_kinds() -> Iterator[tuple[Reply, InteractionKind]]:
 def test_every_reply_of_every_kind_of_bubble_is_a_row(
     reply: Reply, kind: InteractionKind, port: FakePort, world: World
 ) -> None:
-    recorder(port, world).record(click(1, reply, kind=kind))
+    # On a topic that can offer it: under a name two topics share, only an
+    # answer both of them offer is stored.
+    topic = TOPIC_OF_KIND[kind]
+    if not vocab.storable_answer(vocab.storable_topic(topic), reply.value):
+        topic = OWN_TOPIC_OF_KIND[kind]
+    recorder(port, world).record(click(1, reply, topic, kind))
     (got,) = port.answers
     assert (got.reply, got.kind) == (reply.value, kind.value)

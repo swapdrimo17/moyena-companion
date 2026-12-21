@@ -54,6 +54,42 @@ def storable_topic(topic: Topic) -> str:
 
 TOPICS: frozenset[str] = frozenset(storable_topic(t) for t in Topic)
 REPLIES: frozenset[str] = frozenset(r.value for r in Reply)
+
+# The answers that may be stored under a topic two topics share: only those
+# that both of them offer. An answer only the camera's topic offers ("Ask me
+# in a bit", which she offers in a conversation only while the camera sees
+# the user) would say which of the two it was, however the topic is named.
+# A closed list: a test holds it to the catalogue, so a line that gives one
+# of the two an answer the other lacks fails there before it is stored here.
+SHARED_TOPIC_REPLIES: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        "greet": frozenset(),  # a greeting offers no answers
+        "break": frozenset(r.value for r in (Reply.TAKE_BREAK, Reply.REMIND_LATER, Reply.SKIP)),
+        "chat": frozenset(
+            r.value
+            for r in (
+                Reply.JUST_SAYING_HI,
+                Reply.TELL_JOKE,
+                Reply.WHAT_DO_YOU_KNOW,
+                Reply.GOING_WELL,
+                Reply.SO_SO,
+                Reply.BIT_TIRING,
+                Reply.QUIET_HERE,
+                Reply.DONT_DISTURB,
+            )
+        ),
+    }
+)
+
+
+def storable_answer(topic: str, reply: str) -> bool:
+    """Whether ``reply`` may be stored under the stored topic ``topic``. Any
+    answer may under a topic of its own; under a shared one only an answer
+    that both of its topics offer."""
+    shared = SHARED_TOPIC_REPLIES.get(topic)
+    return shared is None or reply in shared
+
+
 KINDS: frozenset[str] = frozenset(k.value for k in DecisionKind)
 MOMENTS: frozenset[str] = frozenset(m.value for m in Moment)
 APP_CATEGORIES: frozenset[str] = frozenset(c.value for c in AppCategory)
