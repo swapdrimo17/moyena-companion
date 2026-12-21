@@ -22,6 +22,7 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -59,6 +60,7 @@ from moyena.awareness.webapps import (
 )
 from moyena.character.state import CharacterModel
 from moyena.character.state_reactions import StateReactions
+from moyena.dialogue.feedback import Reply
 from moyena.memory.clock import memory_day
 from moyena.memory.contract import (
     AppUsageQuery,
@@ -227,6 +229,74 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> Iterator[ScriptedClock]:
 @pytest.fixture
 def sensor() -> Sensor:
     return Sensor()
+
+
+# -- 11. Log privacy, across every test in this file -------------------------------------
+
+# No app (identifier or name) in any log record of any logger.
+APP_WORDS = ("com.example", "zzcanary", "zzsite", "com.apple.safari", "webapp", "safari")
+# No stored value either: the answers a bubble offers and what a preference
+# is stated about. Identifiers of more than one word only, since a plain
+# English word ("never", "less") proves nothing when it turns up in a sentence.
+VALUE_WORDS = tuple(
+    sorted(
+        {reply.value for reply in Reply if "_" in reply.value}
+        | {storable_topic(topic) for topic in Topic if "_" in storable_topic(topic)}
+        | {"frequency"}
+    )
+)
+# Nothing of where memory lives.
+PATH_WORDS = ("memory.sqlite3", "forget.pending", "/memory/", "export.json", "second.json")
+
+
+class EveryRecord(logging.Handler):
+    """Keeps the text of every log record: the message as formatted, its
+    arguments and whatever an exception adds."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.DEBUG)
+        self.texts: list[tuple[str, str]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            said = record.getMessage()
+        except Exception:
+            said = str(record.msg)
+        more = (
+            "" if record.exc_info is None else logging.Formatter().formatException(record.exc_info)
+        )
+        text = " ".join((said, repr(record.args), str(record.exc_text or ""), more))
+        self.texts.append((record.name, text))
+
+
+def unwanted_in(logger: str, text: str, folder: Path) -> list[str]:
+    """Which of the words that must never be logged ``text`` holds."""
+    low = text.lower()
+    found = [word for word in APP_WORDS + PATH_WORDS if word in low]
+    if str(folder).lower() in low and "memory" in low.split(str(folder).lower(), 1)[1][:40]:
+        found.append("<the memory folder>")
+    if logger.startswith("moyena.memory") or "memory" in low or "recall" in low:
+        found += [word for word in VALUE_WORDS if word in low]
+    return found
+
+
+@pytest.fixture(autouse=True)
+def every_log_record(tmp_path: Path) -> Iterator[EveryRecord]:
+    """Every test in this file runs under it: whatever the app and memory
+    logged, at any level and from setup to the last quit, names no app,
+    holds no stored value and gives no path inside the memory folder."""
+    handler = EveryRecord()
+    root = logging.getLogger()
+    level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        yield handler
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)
+    for logger, text in handler.texts:
+        assert unwanted_in(logger, text, tmp_path) == [], (logger, text)
 
 
 class Desk:
@@ -402,6 +472,40 @@ def desk(tmp_path: Path, clock: ScriptedClock, sensor: Sensor) -> Iterator[Desk]
     for app in made.apps:
         app.lifecycle.stop()
     QApplication.processEvents()
+
+
+def test_the_log_watch_has_something_to_read_and_would_see_what_it_looks_for(
+    desk: Desk, every_log_record: EveryRecord
+) -> None:
+    app = desk.launch()
+    app.toggle_awareness()
+    desk.turn_on(app, apps=True)
+    desk.switch(app, CANARY_APP)
+    desk.use(app, 70)
+    app._add_listed_app("private", CANARY)
+    desk.settle(app)
+    desk.forget(app, ForgetDay(DAY))
+    desk.quit(app)
+    by_logger = {name for name, _ in every_log_record.texts}
+    said = " ".join(text for _, text in every_log_record.texts)
+    assert "moyena.app" in by_logger and any(n.startswith("moyena.memory") for n in by_logger)
+    assert "Memory turned on" in said and "forgot (day)" in said and "flushed" in said
+    assert len(every_log_record.texts) >= 10
+
+    folder = desk.folder
+    assert unwanted_in("moyena.app", f"front app {CANARY}", folder) == ["com.example", "zzcanary"]
+    assert unwanted_in("moyena.app", "Front app: ZZCanary Notes", folder) == ["zzcanary"]
+    assert unwanted_in("moyena.memory.writer", "wrote reply tell_joke", folder) == ["tell_joke"]
+    assert unwanted_in("moyena.app", "Memory: frequency set", folder) == ["frequency"]
+    assert unwanted_in("moyena.app", f"opened {desk.file}", folder) == [
+        "memory.sqlite3",
+        "/memory/",
+        "<the memory folder>",
+    ]
+    assert unwanted_in("moyena.app", f"could not make {desk.memory_dir}", folder) == [
+        "<the memory folder>"
+    ]
+    assert unwanted_in("moyena.memory.writer", "memory: forgot (private), 3 rows", folder) == []
 
 
 def memory_threads() -> list[str]:
