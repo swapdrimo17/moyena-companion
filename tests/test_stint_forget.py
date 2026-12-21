@@ -177,11 +177,14 @@ def test_an_app_marked_private_is_named_to_the_sink_in_lower_case() -> None:
     assert sink.events == [AppStint(CANARY, 0.0, 10.0, 10.0), AppStint(EDITOR, 10.0, 20.0, 10.0)]
     sink.events.clear()
     t.set_settings(private(" Com.ZZCanary.App "))
-    assert sink.events == [ForgetStintsOfApp(CANARY_ID)]
+    # Its last stretch is handed over as time of no app (a sink that counted
+    # it takes it out of its totals), and then the app is named to forget.
+    told = [AppStint(PRIVATE_APP, 20.0, 30.0, 10.0), ForgetStintsOfApp(CANARY_ID)]
+    assert sink.events == told
     assert t.activity(30.0).current is PRIVATE_APP  # scrubbed here in the same call
     run(t, 31.0, 40.0)
     see(t, 40.0, EDITOR)
-    assert sink.events == [ForgetStintsOfApp(CANARY_ID)]  # its last stretch is never handed over
+    assert sink.events == told  # and nothing of it after that
 
 
 # -- suspend and resume ---------------------------------------------------------------
@@ -364,7 +367,11 @@ def test_a_sink_that_fails_to_forget_breaks_nothing_and_logs_no_app(
     run(t, 31.0, 40.0)
     see(t, 40.0, BROWSER)
     assert sink.asked == 3
-    assert sink.stints == [AppStint(EDITOR, 30.0, 40.0, 10.0)]  # tracking goes on
+    # The stretch of the app made private went over as time of no app; tracking goes on.
+    assert sink.stints == [
+        AppStint(PRIVATE_APP, 0.0, 10.0, 10.0),
+        AppStint(EDITOR, 30.0, 40.0, 10.0),
+    ]
     assert caplog.text.count("stint sink failed to forget (RuntimeError)") == 3
     assert "zzcanary" not in caplog.text.casefold()
     assert all(r.exc_info is None for r in caplog.records)  # no traceback with the message
@@ -524,12 +531,14 @@ def test_an_app_marked_private_is_forgotten_by_the_sink() -> None:
     d.sc.set_awareness(ON)
     d.use(30)
     d.sc.set_awareness(private("Com.ZZCanary.App"))
-    assert d.sink.events == [ForgetStintsOfApp(CANARY_ID)]
+    # First the stretch in progress, as time of no app; then the app to forget.
+    told = [AppStint(PRIVATE_APP, 1000.0, 1030.0, 30.0), ForgetStintsOfApp(CANARY_ID)]
+    assert d.sink.events == told
     d.use(30)
     d.switch(EDITOR)
     d.use(30)
     d.sc.stop()
-    assert d.sink.events == [ForgetStintsOfApp(CANARY_ID), AppStint(EDITOR, 1060.0, 1090.0, 30.0)]
+    assert d.sink.events == [*told, AppStint(EDITOR, 1060.0, 1090.0, 30.0)]
 
 
 # -- quit (fault B) ---------------------------------------------------------------------------
