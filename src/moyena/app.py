@@ -1318,7 +1318,7 @@ class MoyenaApp:
         gone = self.feedback_store.clear()
         if self.memory_service is None:
             log.info("Reply counts %s", "deleted" if gone else "could not be deleted")
-            return gone
+            return bool(gone)
         self._delete_brought_counts(gone)
         return None
 

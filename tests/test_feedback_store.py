@@ -411,7 +411,8 @@ def test_answers_to_a_lines_question_count_as_accepted_and_keep_no_words(path: P
         assert absent not in text, absent
 
 
-def test_the_readme_names_every_outcome_the_file_counts() -> None:
-    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-    line = next(ln for ln in readme.splitlines() if "`feedback.json`" in ln)
+def test_the_privacy_note_names_every_outcome_the_file_counts() -> None:
+    # The README's privacy section moved to docs/privacy.md.
+    note = (Path(__file__).resolve().parents[1] / "docs" / "privacy.md").read_text(encoding="utf-8")
+    line = next(ln for ln in note.splitlines() if "`feedback.json`" in ln)
     assert [o.value for o in Outcome if o.value not in line] == []

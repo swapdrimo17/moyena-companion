@@ -1054,8 +1054,9 @@ def test_the_package_build_includes_the_fonts() -> None:
     assert "exclude" not in pyproject.split("[tool.hatch.build.targets.wheel]")[1].split("[")[0]
     spec = (root / "packaging" / "macos" / "Moyena.spec").read_text(encoding="utf-8")
     assert '"assets", "fonts"' in spec and "Fraunces" in spec
-    readme = (root / "README.md").read_text(encoding="utf-8")
-    assert "Fraunces" in readme and "Nunito" in readme and "Fredoka" not in readme
+    # The fonts are credited in docs/credits.md (moved there from the README).
+    credits = (root / "docs" / "credits.md").read_text(encoding="utf-8")
+    assert "Fraunces" in credits and "Nunito" in credits and "Fredoka" not in credits
 
 
 # -- the controller picks the kind ------------------------------------------------------------
