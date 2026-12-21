@@ -33,6 +33,7 @@ from moyena.app import (
     MEMORY_UNAVAILABLE,
     POLICY_VERSION,
     RECALL_VIEW_DEADLINE_S,
+    SEED_NOT_READ,
     MoyenaApp,
     _memory_days,
     create_qt_app,
@@ -52,11 +53,16 @@ from moyena.dialogue.feedback_store import FeedbackStore
 from moyena.memory.contract import (
     AnswerRecorded,
     AppUsageQuery,
+    Category,
     DaySummaryQuery,
     ForgetApp,
+    ForgetCategory,
     ForgetDay,
     ForgetEverything,
     ForgetLegacyCounts,
+    ForgetRange,
+    ForgetRecentChoices,
+    ForgetRecord,
     ForgetScope,
     MemoryEvent,
     MemoryQuery,
@@ -69,10 +75,12 @@ from moyena.memory.contract import (
     RecallQuery,
     RecentAnswersQuery,
     SettingChanged,
+    TablePageQuery,
 )
 from moyena.memory.vocab import TOPICS
 from moyena.state.activity import ActivitySample
-from moyena.state.schema import Topic
+from moyena.state.policy import WEIGHT_STEP
+from moyena.state.schema import MOMENT_TOPICS, Topic
 from moyena.ui.knows_panel import (
     CLEAR,
     CLEARED,
@@ -109,6 +117,10 @@ from moyena.ui.tray import (
 CANARY_ID = "com.zzcanary.app"
 CANARY_NAME = "ZZCANARY App"
 OTHER_ID = "org.example.editor"
+
+# What the policy's learned ordering is read from, once memory can be read:
+# the answers of each moment topic, and the reply counts brought along.
+SEED_QUERIES: list[type] = [RecentAnswersQuery] * len(MOMENT_TOPICS) + [TablePageQuery]
 
 Call = tuple[object, ...]
 
@@ -474,6 +486,7 @@ banned = (
     "sqlite3", "_sqlite3", "moyena.memory.service", "moyena.memory.store",
     "moyena.memory.writer", "moyena.memory.answers", "moyena.memory.activity",
     "moyena.memory.recall", "moyena.memory.retrieval", "moyena.memory.legacy",
+    "moyena.memory.seeding",
     "moyena.ui.memory_bridge", "moyena.ui.memory_consent", "moyena.ui.memory_window",
 )
 out = {
@@ -718,10 +731,11 @@ def test_launch_with_memory_on_starts_the_service_and_sweeps_the_private_list_on
         a._refresh_menu()
         assert memory_switch(a).isChecked()
         assert memory_status(a) == MEMORY_STATUS[MemoryState.ON]
-        # The recall snapshot is asked for once, when the preferences are in.
+        # The recall snapshot and what earlier answers taught the policy are
+        # asked for once, when the preferences are in.
         a.state.tick()
         a.state.tick()
-        assert [type(q) for q in service.queries] == [RecallQuery]
+        assert [type(q) for q in service.queries] == [RecallQuery, *SEED_QUERIES]
     finally:
         a.lifecycle.stop()
 
@@ -744,7 +758,7 @@ def test_recall_waits_for_the_stated_preferences(tmp_path: Path, sensor: FakeSen
         assert gate.blocks(Topic.CHAT_PLAIN, time.monotonic())
         service.preferences_loaded = True
         a.state.tick()
-        assert [type(q) for q in service.queries] == [RecallQuery]
+        assert [type(q) for q in service.queries] == [RecallQuery, *SEED_QUERIES]
         assert not gate.blocks(Topic.CHAT_PLAIN, time.monotonic())
     finally:
         a.lifecycle.stop()
@@ -1708,6 +1722,7 @@ def test_a_panel_opened_while_the_file_is_still_being_read_gets_its_lines_when_i
         app.state.tick()
         assert [type(query) for query in service.queries] == [
             RecallQuery,
+            *SEED_QUERIES,
             RecentAnswersQuery,
             DaySummaryQuery,
             DaySummaryQuery,
@@ -1860,3 +1875,401 @@ def test_no_app_and_no_stored_value_reaches_the_log(
     for secret in (CANARY_ID, CANARY_NAME, OTHER_ID, "Editor", MEMORY_FILENAME, "no room for"):
         assert secret not in text
     assert str(cfg.memory_dir(app.config_path)) not in text
+
+
+# -- what earlier answers taught the policy -----------------------------------------------
+
+RETURN = Topic.MOMENT_RETURN
+PAUSE = Topic.MOMENT_PAUSE
+FIRST = Topic.MOMENT_FIRST
+LEGACY_TABLE = "legacy_reply_count"
+TOOK_UP_THREE_TIMES = ("sure", "remind_in_a_bit", "looking_for")  # accepted, snoozed, accepted
+
+Rows = Callable[[MemoryQuery], Sequence[Mapping[str, object]]]
+Launch = Callable[..., tuple[MoyenaApp, FakeService]]
+
+
+def learned(
+    answers: Mapping[Topic, Sequence[str]], counts: Sequence[tuple[str, str, int]] = ()
+) -> Rows:
+    """The memory file as the seed's queries find it: the replies clicked
+    under each topic, and the reply counts that were brought along."""
+    _today, yesterday = _memory_days()
+    stored: dict[str, list[Mapping[str, object]]] = {}
+    row_id = 0
+    for topic, replies in answers.items():
+        for reply in replies:
+            row_id += 1
+            stored.setdefault(topic.value, []).append(
+                {
+                    "interaction_id": row_id,
+                    "day": yesterday,
+                    "at": round(time.time()) - 86400,
+                    "kind": "context",
+                    "topic": topic.value,
+                    "reply": reply,
+                    "started_by": "moyena",
+                    "mode": "balanced",
+                }
+            )
+
+    def rows(query: MemoryQuery) -> Sequence[Mapping[str, object]]:
+        if isinstance(query, RecentAnswersQuery) and query.topic is not None:
+            return stored.get(query.topic, [])
+        if isinstance(query, TablePageQuery) and query.table == LEGACY_TABLE:
+            return [
+                {"topic": topic, "outcome": outcome, "count": count, "imported_at": 0}
+                for topic, outcome, count in counts
+            ]
+        return []
+
+    return rows
+
+
+def weight(app: MoyenaApp, topic: Topic) -> float:
+    return app.state.policy.preference_weight(topic)
+
+
+def taken_up(times: int) -> object:
+    """The weight of a topic that was accepted or put off ``times`` times."""
+    return pytest.approx(1.0 + WEIGHT_STEP * times)
+
+
+def reply_counts_of(tmp_path: Path, topic: Topic, accepted: int) -> Path:
+    """feedback.json with ``accepted`` accepted offers on ``topic``."""
+    path = tmp_path / FEEDBACK_FILENAME
+    store = FeedbackStore(path, enabled=True)
+    for _ in range(accepted):
+        store.record_outcome(topic, Outcome.ACCEPTED)
+    assert path.is_file()
+    return path
+
+
+@pytest.fixture
+def launch(tmp_path: Path, sensor: FakeSensor) -> Iterator[Launch]:
+    """A launch with memory on from before (the file holds the consent), up
+    to the first second: the recall snapshot and the seed are asked for."""
+    apps: list[MoyenaApp] = []
+
+    def build(*, reply_counts: bool = False, memory: bool = True) -> tuple[MoyenaApp, FakeService]:
+        config = replace(cfg.Config(), memory=MemorySettings(enabled=memory))
+        awareness = replace(config.awareness, feedback_store=reply_counts)
+        cfg.save(replace(config, awareness=awareness), tmp_path / "config.toml")
+        if not memory:  # turned off before, with "keep what is stored"
+            folder = cfg.memory_dir(tmp_path / "config.toml")
+            folder.mkdir()
+            (folder / MEMORY_FILENAME).write_bytes(b"")
+        factory = Factory(consented=True)
+        a = MoyenaApp(
+            create_qt_app([]),
+            tmp_path / "config.toml",
+            app_sensor=sensor,
+            activity_source=FakeActivity(),
+            memory_factory=factory,
+        )
+        a.tell_memory = lambda _text: None
+        a.start()
+        apps.append(a)
+        a.state.tick()
+        return a, factory.service
+
+    yield build
+    for a in apps:
+        a.lifecycle.stop()
+
+
+def seed_queries(service: FakeService) -> list[MemoryQuery]:
+    return [
+        q
+        for q in service.queries
+        if (isinstance(q, RecentAnswersQuery) and q.topic is not None)
+        or (isinstance(q, TablePageQuery) and q.table == LEGACY_TABLE)
+    ]
+
+
+def test_a_launch_with_memory_on_seeds_the_policy_from_the_stored_answers_and_counts(
+    launch: Launch,
+) -> None:
+    app, service = launch()
+    assert len(seed_queries(service)) == len(SEED_QUERIES)
+    assert weight(app, RETURN) == 1.0  # nothing is known until memory has answered
+    service.answer_waiting(
+        learned(
+            {RETURN: (*TOOK_UP_THREE_TIMES, "not_now"), PAUSE: ("keep_going", "quiet_here")},
+            counts=[
+                (FIRST.value, "accepted", 1),
+                (FIRST.value, "snoozed", 1),
+                (FIRST.value, "declined", 9),
+                (RETURN.value, "accepted", 2),
+                ("break", "accepted", 5),  # a name two topics share: nobody's
+                ("check_in_active", "accepted", 5),  # not a moment: orders nothing
+            ],
+        )
+    )
+    assert weight(app, RETURN) == taken_up(3 + 2)
+    assert weight(app, FIRST) == taken_up(2)
+    assert weight(app, PAUSE) == 1.0  # a no, and an answer that is no outcome
+    for other in set(Topic) - {RETURN, FIRST}:
+        assert weight(app, other) == 1.0
+    # Asked once: no second read follows by itself.
+    for _ in range(3):
+        app.state.tick()
+    assert len(seed_queries(service)) == len(SEED_QUERIES)
+
+
+def test_the_seed_never_shortens_a_wait_and_never_exceeds_the_policys_cap(launch: Launch) -> None:
+    app, service = launch()
+    service.answer_waiting(learned({}, counts=[(RETURN.value, "accepted", 10_000)]))
+    assert weight(app, RETURN) == app.state.policy.preference_weight(RETURN) == taken_up(10)
+    assert app.state.policy.topic_held(RETURN, time.monotonic()) == 0
+
+
+def test_a_read_that_failed_seeds_nothing_and_says_so_in_one_fixed_line(
+    launch: Launch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    app, service = launch()
+    service.answer_waiting(ok=False)
+    assert weight(app, RETURN) == 1.0
+    for _ in range(3):
+        app.state.tick()
+    assert len(seed_queries(service)) == len(SEED_QUERIES)  # not asked again in this run
+    assert [r.getMessage() for r in caplog.records if "earlier answers" in r.getMessage()] == [
+        SEED_NOT_READ
+    ]
+
+
+def test_a_read_that_failed_or_was_cut_short_in_one_part_seeds_nothing(launch: Launch) -> None:
+    rows = learned({RETURN: TOOK_UP_THREE_TIMES, PAUSE: TOOK_UP_THREE_TIMES})
+    for spoiled in (
+        QueryResult(generation=1, ok=False),
+        QueryResult(
+            generation=1, rows=tuple(rows(RecentAnswersQuery(0, PAUSE.value))), complete=False
+        ),
+        QueryResult(generation=0, rows=tuple(rows(RecentAnswersQuery(0, PAUSE.value)))),
+    ):
+        app, service = launch()
+        waiting, service.waiting = service.waiting, []
+        for query, on_result, _deadline_s in waiting:
+            if isinstance(query, RecentAnswersQuery) and query.topic == PAUSE.value:
+                on_result(spoiled)
+            else:
+                on_result(QueryResult(generation=service.generation, rows=tuple(rows(query))))
+        assert weight(app, RETURN) == 1.0 and weight(app, PAUSE) == 1.0
+        app.lifecycle.stop()
+
+
+def test_reply_counts_still_in_their_file_are_added_to_what_memory_holds(
+    launch: Launch, tmp_path: Path
+) -> None:
+    """Counts that were not brought along are other answers than memory's."""
+    path = reply_counts_of(tmp_path, RETURN, 2)
+    before = path.read_bytes()
+    app, service = launch(reply_counts=True)
+    assert weight(app, RETURN) == taken_up(2)  # as without memory, before memory answers
+    service.answer_waiting(learned({RETURN: ("sure",), PAUSE: ("sure",)}))
+    assert weight(app, RETURN) == taken_up(2 + 1) and weight(app, PAUSE) == taken_up(1)
+    assert path.read_bytes() == before
+
+
+FORGETS_THAT_CAN_TAKE_AN_ANSWER: list[ForgetScope] = [
+    ForgetDay("2026-12-15"),
+    ForgetRange(0, 10),
+    ForgetCategory(Category.ANSWERS),
+    ForgetRecentChoices(),
+    ForgetRecord("interaction", 7),
+    ForgetLegacyCounts(),
+]
+
+
+@pytest.mark.parametrize("scope", FORGETS_THAT_CAN_TAKE_AN_ANSWER, ids=lambda s: type(s).__name__)
+def test_a_forget_that_can_take_an_answer_empties_the_seed_at_once_and_it_is_read_after_the_answer(
+    launch: Launch, scope: ForgetScope
+) -> None:
+    app, service = launch()
+    service.answer_waiting(learned({RETURN: TOOK_UP_THREE_TIMES}))
+    assert weight(app, RETURN) == taken_up(3)
+    asked = len(seed_queries(service))
+
+    done: list[bool] = []
+    app.memory.forget(scope, done.append)
+    assert weight(app, RETURN) == 1.0  # before the delete is confirmed
+    app.state.tick()
+    assert len(seed_queries(service)) == asked and done == []
+    service.finish_forget(True)
+    assert done == [True]
+    assert len(seed_queries(service)) == asked + len(SEED_QUERIES)
+    assert weight(app, RETURN) == 1.0
+    service.answer_waiting(learned({RETURN: ("sure",)}))  # what is left
+    assert weight(app, RETURN) == taken_up(1)
+
+    # A forget nobody else waits for is waited for all the same.
+    app.memory.forget(scope)
+    assert weight(app, RETURN) == 1.0
+    assert len(seed_queries(service)) == asked + len(SEED_QUERIES)
+    service.finish_forget(False)  # not confirmed: what is left is read all the same
+    assert len(seed_queries(service)) == asked + 2 * len(SEED_QUERIES)
+    service.answer_waiting(learned({}))
+    assert weight(app, RETURN) == 1.0
+
+
+def test_what_was_read_before_a_forget_never_seeds(launch: Launch) -> None:
+    app, service = launch()
+    before = learned({RETURN: TOOK_UP_THREE_TIMES})
+    app.memory.forget(ForgetDay(_memory_days()[1]), lambda _ok: None)
+    # The fake answers as if nothing had happened: full rows, the same generation.
+    service.answer_waiting(before)
+    assert weight(app, RETURN) == 1.0
+    asked = len(seed_queries(service))
+
+    # Two forgets on their way: read again only after the second answer.
+    app.memory.forget(ForgetLegacyCounts(), lambda _ok: None)
+    service.finish_forget(True)
+    assert len(seed_queries(service)) == asked
+    service.finish_forget(True)
+    assert len(seed_queries(service)) == asked + len(SEED_QUERIES)
+    on_its_way, service.waiting = service.waiting, []
+
+    # A third forget overtakes that read: its answer is void, the next one counts.
+    app.memory.forget(ForgetDay(_memory_days()[0]), lambda _ok: None)
+    service.waiting = on_its_way
+    service.answer_waiting(before)
+    assert weight(app, RETURN) == 1.0
+    service.finish_forget(True)
+    service.answer_waiting(learned({RETURN: ("sure", "sure")}))
+    assert weight(app, RETURN) == taken_up(2)
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        ForgetApp(CANARY_ID),
+        ForgetCategory(Category.APPS),
+        ForgetCategory(Category.ACTIVITY),
+        ForgetRecord("sitting", 3),
+    ],
+    ids=lambda s: type(s).__name__,
+)
+def test_a_forget_that_takes_no_answer_leaves_the_seed(launch: Launch, scope: ForgetScope) -> None:
+    app, service = launch()
+    service.answer_waiting(learned({RETURN: TOOK_UP_THREE_TIMES}))
+    asked = len(seed_queries(service))
+    app.memory.forget(scope, lambda _ok: None)
+    assert weight(app, RETURN) == taken_up(3)
+    service.finish_forget(True)
+    assert weight(app, RETURN) == taken_up(3) and len(seed_queries(service)) == asked
+
+
+def test_turning_memory_off_drops_the_seed_and_seeds_as_without_memory(
+    launch: Launch, tmp_path: Path
+) -> None:
+    reply_counts_of(tmp_path, PAUSE, 2)
+    app, service = launch(reply_counts=True)
+    service.answer_waiting(learned({RETURN: TOOK_UP_THREE_TIMES, PAUSE: ("sure",)}))
+    assert weight(app, RETURN) == taken_up(3) and weight(app, PAUSE) == taken_up(2 + 1)
+    asked = len(service.queries)
+    app._apply_memory_settings(replace(app.config.memory, enabled=False), "memory_window")
+    assert service.state is MemoryState.PAUSED
+    assert weight(app, RETURN) == 1.0
+    assert weight(app, PAUSE) == taken_up(2)  # the reply counts, as without memory
+    # Kept and off: a delete in the kept file is nothing to the policy.
+    app.memory.forget(ForgetDay(_memory_days()[1]), lambda _ok: None)
+    service.finish_forget(True)
+    assert weight(app, PAUSE) == taken_up(2) and len(service.queries) == asked
+
+
+def test_turned_off_without_reply_counts_nothing_is_seeded_and_a_late_answer_seeds_nothing(
+    launch: Launch,
+) -> None:
+    app, service = launch()
+    app._apply_memory_settings(replace(app.config.memory, enabled=False), "memory_window")
+    service.answer_waiting(learned({RETURN: TOOK_UP_THREE_TIMES}))  # asked while it was on
+    assert weight(app, RETURN) == 1.0
+    for _ in range(3):
+        app.state.tick()
+    assert len(seed_queries(service)) == len(SEED_QUERIES)
+
+
+def test_deleting_everything_drops_the_seed_at_once_and_nothing_is_read_afterwards(
+    launch: Launch, tmp_path: Path
+) -> None:
+    reply_counts_of(tmp_path, PAUSE, 2)
+    app, service = launch(reply_counts=True)
+    service.answer_waiting(learned({RETURN: TOOK_UP_THREE_TIMES}))
+    asked = len(service.queries)
+    done: list[bool] = []
+    app.memory.forget(ForgetEverything(), done.append)
+    assert weight(app, RETURN) == 1.0 and weight(app, PAUSE) == 1.0
+    service.finish_forget(True)
+    assert done == [True] and not app.config.memory.enabled
+    assert weight(app, RETURN) == 1.0
+    assert weight(app, PAUSE) == taken_up(2)  # memory is off: the reply counts, as without it
+    assert len(service.queries) == asked
+
+
+def test_with_memory_off_the_reply_counts_seed_the_policy_as_before_and_nothing_else_happens(
+    launch: Launch, tmp_path: Path
+) -> None:
+    path = reply_counts_of(tmp_path, RETURN, 2)
+    before = path.read_bytes()
+    app, service = launch(reply_counts=True, memory=False)  # a file is kept; memory is off
+    assert service.state is MemoryState.PAUSED
+    for _ in range(3):
+        app.state.tick()
+    assert service.queries == []
+    assert weight(app, RETURN) == taken_up(2)
+    app.memory.forget(ForgetDay(_memory_days()[1]), lambda _ok: None)
+    app.memory.forget(ForgetLegacyCounts())
+    assert service.forget_done[1] is None  # nobody waits: handed on as it was
+    service.finish_forget(True)
+    assert weight(app, RETURN) == taken_up(2) and service.queries == []
+    assert path.read_bytes() == before
+    assert app.state.policy.feedback_sink is not app.feedback_store  # the tee, as before
+
+
+def test_with_no_service_at_all_the_policy_is_seeded_exactly_as_in_milestone_1(
+    make_app: Build, factory: Factory, tmp_path: Path
+) -> None:
+    path = reply_counts_of(tmp_path, RETURN, 2)
+    cfg.save(
+        replace(cfg.Config(), awareness=replace(cfg.Config().awareness, feedback_store=True)),
+        tmp_path / "config.toml",
+    )
+    before = path.read_bytes()
+    app = make_app()
+    for _ in range(3):
+        app.state.tick()
+    assert factory.built == [] and app.memory_service is None
+    assert weight(app, RETURN) == taken_up(2)
+    assert app.state.policy.feedback_sink is app.feedback_store
+    done: list[bool] = []
+    app.memory.forget(ForgetDay(_memory_days()[1]), done.append)  # there is nothing to forget
+    assert done == [True] and weight(app, RETURN) == taken_up(2)
+    assert path.read_bytes() == before
+    app.delete_reply_counts()  # the Milestone 1 rule: the counts go, and what they seeded
+    assert weight(app, RETURN) == 1.0 and not path.exists()
+
+
+def test_nothing_of_the_seed_reaches_the_log(
+    launch: Launch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    app, service = launch()
+    rows = learned(
+        {RETURN: TOOK_UP_THREE_TIMES, PAUSE: ("keep_going",)},
+        counts=[(FIRST.value, "accepted", 7)],
+    )
+    service.answer_waiting(rows)
+    app.memory.forget(ForgetDay(_memory_days()[1]), lambda _ok: None)
+    service.finish_forget(True)
+    service.answer_waiting(ok=False)
+    app.memory.forget(ForgetLegacyCounts(), lambda _ok: None)
+    service.finish_forget(True)
+    service.answer_waiting(rows)
+    app._apply_memory_settings(replace(app.config.memory, enabled=False), "memory_window")
+    app.lifecycle.stop()
+    text = caplog.text.lower()
+    assert SEED_NOT_READ.lower() in text
+    words = {t.value for t in MOMENT_TOPICS} | {*TOOK_UP_THREE_TIMES, "keep_going"}
+    for secret in (*words, *(w.replace("_", " ") for w in words), LEGACY_TABLE, "accepted"):
+        assert secret not in text, secret

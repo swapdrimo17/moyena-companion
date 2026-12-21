@@ -53,6 +53,7 @@ from moyena.awareness.model import (
     AwarenessSettings,
     ForegroundObservation,
     ForegroundSource,
+    Moment,
 )
 from moyena.awareness.webapps import (
     browser_name,
@@ -60,6 +61,7 @@ from moyena.awareness.webapps import (
     covered_by_private,
     is_web_app,
 )
+from moyena.character.interactions import InteractionKind, InteractionOutcome
 from moyena.character.state import CharacterModel
 from moyena.character.state_reactions import StateReactions
 from moyena.dialogue.feedback import Outcome, Reply
@@ -96,8 +98,9 @@ from moyena.memory.vocab import storable_topic
 from moyena.perception.schema import CameraState
 from moyena.state.activity import ActivitySample, SleepDetector
 from moyena.state.events import BehaviourDecided
-from moyena.state.policy import PolicyConfig
+from moyena.state.policy import WEIGHT_STEP, PolicyConfig
 from moyena.state.schema import COMPANION_TOPICS, Topic
+from moyena.ui.knows_panel import DELETED as REPLY_COUNTS_DELETED
 from moyena.ui.knows_panel import (
     RECALL_FAILED,
     RECALL_NONE,
@@ -2705,6 +2708,200 @@ def test_reply_counts_not_brought_along_stay_where_they_are(desk: Desk) -> None:
     desk.use(app, 3)
     desk.settle(app)
     assert path.read_bytes() == before and older_counts(desk) == []
+
+
+# -- What her answers taught her, across a restart -------------------------------------
+
+
+def a_moment_bubble(app: MoyenaApp, topic: Topic, moment: Moment) -> int:
+    """A bubble of her own about a moment, on screen: the request as the
+    policy issues it for one, accepted and shown by the character."""
+    policy = app.state.policy
+    now = time.monotonic()
+    request = policy.interactions.issue(
+        InteractionKind.CONTEXT,
+        "a natural moment to talk",
+        (f"moment:{moment.value}", now),
+        now,
+        60.0,
+        topic=topic.value,
+    )
+    assert policy.acknowledge(request.id, InteractionOutcome.ACCEPTED, now)
+    assert policy.acknowledge(request.id, InteractionOutcome.DISPLAYED, now)
+    return request.id
+
+
+def answer_a_moment(app: MoyenaApp, topic: Topic, moment: Moment, reply: Reply) -> None:
+    """The user clicks ``reply`` on a moment's bubble: the policy's own path
+    for an answer, which learns from it and hands it to its feedback sink."""
+    request_id = a_moment_bubble(app, topic, moment)
+    policy = app.state.policy
+    now = time.monotonic()
+    assert policy.acknowledge(request_id, InteractionOutcome.ANSWERED, now)
+    assert policy.feedback(request_id, reply, now)
+
+
+def close_a_moment(app: MoyenaApp, topic: Topic, moment: Moment) -> None:
+    """The user closes a moment's bubble with a click on its words."""
+    request_id = a_moment_bubble(app, topic, moment)
+    assert app.state.policy.acknowledge(request_id, InteractionOutcome.DISMISSED, time.monotonic())
+
+
+def weight(app: MoyenaApp, topic: Topic) -> float:
+    return app.state.policy.preference_weight(topic)
+
+
+def taken_up(times: int) -> object:
+    return pytest.approx(1.0 + WEIGHT_STEP * times)
+
+
+def the_next_launch(desk: Desk, app: MoyenaApp, *, hours: int = 0) -> MoyenaApp:
+    """A quit and the launch after it, up to the first seconds: memory has
+    been read and has answered what the launch asked of it."""
+    desk.quit(app)
+    if hours:
+        desk.clock.sleep(hours * HOUR_S)
+    app = desk.launch()
+    # Nothing is known before memory has answered: no guess is seeded.
+    assert all(weight(app, topic) == 1.0 for topic in Topic)
+    desk.settle(app)
+    desk.use(app, 2)
+    desk.settle(app)
+    return app
+
+
+def test_what_her_answers_taught_her_is_there_after_a_restart_until_that_day_is_deleted(
+    desk: Desk,
+) -> None:
+    """Day one: a return to an app taken up three times, a switching moment
+    closed unanswered. With memory on none of it goes to feedback.json, so
+    memory is the only place the next launch can learn it from."""
+    back, switching = Topic.MOMENT_RETURN, Topic.MOMENT_SWITCHING
+    app = desk.launch()
+    desk.turn_on(app)
+    desk.use(app, 5)
+    for reply in (Reply.SURE, Reply.LOOKING_FOR, Reply.REMIND_IN_A_BIT):
+        answer_a_moment(app, back, Moment.RETURN_TO_APP, reply)
+        desk.use(app, 2)
+    close_a_moment(app, switching, Moment.FREQUENT_SWITCHING)
+    desk.settle(app)
+    # In the run itself she learns as she always did.
+    assert weight(app, back) == taken_up(3) and weight(app, switching) == 1.0
+    stored = rows(desk.file, "SELECT topic, reply FROM interaction ORDER BY interaction_id")
+    assert stored == [(back.value, r) for r in ("sure", "looking_for", "remind_in_a_bit")]
+    assert not (desk.folder / FEEDBACK_FILENAME).exists()
+
+    app = the_next_launch(desk, app, hours=20)
+    assert desk.clock.day() == NEXT_DAY
+    assert weight(app, back) == taken_up(3)
+    assert weight(app, back) > 1.0
+    assert weight(app, switching) == 1.0  # closed, not answered: stored and counted nowhere
+    for other in set(Topic) - {back}:
+        assert weight(app, other) == 1.0
+
+    # Day one is deleted in the Memory window.
+    app.show_memory_window()
+    window = app.memory_window
+    assert window is not None
+    desk.settle(app)
+    window._delete_day_of("day_summary", {"day": DAY})
+    assert weight(app, back) == 1.0  # at once, before the delete is confirmed
+    assert window.status.text() == DELETING
+    desk.settle(app)
+    assert window.status.text() == DELETED
+    assert count(desk.file, "interaction") == 0
+    assert weight(app, back) == 1.0  # read again from what is left: nothing
+    window.close()
+
+    app = the_next_launch(desk, app)
+    assert weight(app, back) == 1.0
+    desk.quit(app)
+
+
+def test_an_answer_of_today_survives_the_deletion_of_another_day(desk: Desk) -> None:
+    """What is read again after a forget is what is left, not nothing."""
+    back = Topic.MOMENT_RETURN
+    app = desk.launch()
+    desk.turn_on(app)
+    desk.use(app, 5)
+    answer_a_moment(app, back, Moment.RETURN_TO_APP, Reply.SURE)
+    answer_a_moment(app, back, Moment.RETURN_TO_APP, Reply.SURE)
+    desk.settle(app)
+    app = the_next_launch(desk, app, hours=20)
+    answer_a_moment(app, back, Moment.RETURN_TO_APP, Reply.SURE)
+    desk.settle(app)
+    assert weight(app, back) == taken_up(3)
+
+    assert desk.forget(app, ForgetDay(DAY))
+    assert weight(app, back) == taken_up(1)
+    app = the_next_launch(desk, app)
+    assert weight(app, back) == taken_up(1)
+    desk.quit(app)
+
+
+def test_reply_counts_brought_along_seed_her_after_a_restart_until_they_are_deleted(
+    desk: Desk,
+) -> None:
+    back, switching = Topic.MOMENT_RETURN, Topic.MOMENT_SWITCHING
+    path = desk.folder / FEEDBACK_FILENAME
+    store = FeedbackStore(path, enabled=True)
+    for outcome, times in ((Outcome.ACCEPTED, 2), (Outcome.SNOOZED, 1)):
+        for _ in range(times):
+            store.record_outcome(back, outcome)
+    for outcome in (Outcome.DECLINED, Outcome.DISMISSED, Outcome.IGNORED, Outcome.IGNORED):
+        store.record_outcome(switching, outcome)
+
+    app = desk.launch()
+    app._set_awareness("reply counts", feedback_store=True)
+    assert weight(app, back) == taken_up(3)  # Milestone 1: seeded from the file
+    desk.turn_on(app, import_counts=True)
+    assert not path.exists()
+    desk.use(app, 2)
+    desk.settle(app)
+    assert weight(app, back) == taken_up(3)  # counted once, wherever it is kept
+
+    app = the_next_launch(desk, app, hours=20)
+    assert weight(app, back) == taken_up(3)
+    assert weight(app, switching) == 1.0
+
+    # "Delete reply counts" in What Moyena knows.
+    panel = open_panel(app)
+    panel.delete_button.click()
+    assert weight(app, back) == 1.0  # at once
+    desk.settle(app)
+    assert panel.status.text() == REPLY_COUNTS_DELETED
+    assert older_counts(desk) == []
+    assert weight(app, back) == 1.0
+    panel.close()
+
+    app = the_next_launch(desk, app)
+    assert weight(app, back) == 1.0
+    desk.quit(app)
+
+
+def test_turned_off_and_kept_she_no_longer_orders_by_what_memory_holds(desk: Desk) -> None:
+    back = Topic.MOMENT_RETURN
+    app = desk.launch()
+    app.ask_memory_turn_off = lambda: False  # "keep what is stored"
+    desk.turn_on(app)
+    desk.use(app, 5)
+    answer_a_moment(app, back, Moment.RETURN_TO_APP, Reply.SURE)
+    desk.settle(app)
+    app = the_next_launch(desk, app, hours=20)
+    app.ask_memory_turn_off = lambda: False
+    assert weight(app, back) == taken_up(1)
+
+    switch = app.menu.memory_action
+    assert switch is not None
+    switch.trigger()
+    desk.settle(app)
+    assert app.memory.state is MemoryState.PAUSED and not app.config.memory.enabled
+    assert weight(app, back) == 1.0
+    assert count(desk.file, "interaction") == 1  # kept, and not used
+
+    app = the_next_launch(desk, app)
+    assert weight(app, back) == 1.0
+    desk.quit(app)
 
 
 # -- The demonstration for the completion report ----------------------------------------
