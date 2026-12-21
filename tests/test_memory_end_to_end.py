@@ -23,12 +23,14 @@ import ast
 import datetime as dt
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -89,7 +91,7 @@ from moyena.perception.schema import CameraState
 from moyena.state.activity import ActivitySample, SleepDetector
 from moyena.state.events import BehaviourDecided
 from moyena.state.policy import PolicyConfig
-from moyena.state.schema import Topic
+from moyena.state.schema import COMPANION_TOPICS, Topic
 from moyena.ui.memory_consent import DECLINED, ConsentResult
 from moyena.ui.memory_window import DELETED, DELETING
 from moyena.ui.speech import SpeechController
@@ -1928,3 +1930,131 @@ def test_in_the_app_memory_works_with_the_camera_off_and_no_model_file(desk: Des
     assert any(reply.replace("_", " ") in line for line in lines), lines
     assert any("Yesterday" in line and "active" in line for line in lines), lines
     assert not any(name.split(".")[0] in LANGUAGE_MODEL_CODE for name in sys.modules)
+
+
+# -- 10. The file cannot be read at launch ----------------------------------------------
+
+
+@contextmanager
+def the_file_held_by_another_process(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, *, never_for: Topic | None
+) -> Iterator[MoyenaApp]:
+    """Day one: memory on, App Awareness on with the canary private (both in
+    config.toml), and "never" stated to memory, for one topic or for
+    everything. The next morning Moyena is launched while another process
+    holds the file, so that it cannot be read; the app is handed over as
+    launched, and the file is let go at the end. The service tries again on
+    its own clock, which is the real one: its first retry is brought forward
+    from five seconds so that the test sees retries fail, and one succeed."""
+    from moyena.memory import service as sv  # noqa: PLC0415
+    from moyena.memory import store as st  # noqa: PLC0415
+
+    desk.she_speaks_soon()
+    app = desk.launch()
+    app.toggle_awareness()
+    app._add_listed_app("private", CANARY)
+    desk.turn_on(app)
+    recorder = app._preference_recorder
+    assert recorder is not None
+    if never_for is None:
+        assert recorder.state("global", "frequency", "never", "menu")
+    else:
+        assert recorder.state("topic", "frequency", "never", "menu", topic=never_for)
+    desk.quit(app)
+
+    monkeypatch.setattr(st, "BUSY_TIMEOUT_MS", 50)
+    monkeypatch.setattr(sv, "RETRY_FIRST_S", 0.05)
+    holder = sqlite3.connect(desk.file)
+    holder.execute("BEGIN EXCLUSIVE")
+    desk.clock.sleep(20 * HOUR_S)
+    try:
+        app = desk.launch()  # it starts all the same
+        desk.settle(app)
+        yield app
+    finally:
+        holder.rollback()
+        holder.close()
+
+
+def test_a_file_that_cannot_be_read_at_launch_keeps_her_back_and_the_window_says_so(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from moyena.memory import service as sv  # noqa: PLC0415
+
+    with the_file_held_by_another_process(desk, monkeypatch, never_for=Topic.COMPANION_CHAT) as app:
+        service, gate = app.memory_service, app._recall_gate
+        assert service is not None and gate is not None
+        assert not service.preferences_loaded and service.state is MemoryState.PAUSED
+        assert dict(service.stated_preferences) == {}  # unknown, which is not "none"
+
+        # What config.toml says is in force as on any day.
+        assert app.config.companion.check_in_minutes == 5
+        assert app.config.memory.enabled and app.config.awareness.enabled
+        assert app.state.awareness_active
+        desk.switch(app, CANARY_APP)
+        desk.use(app, 3)
+        assert "zzcanary" not in held_in_ram(app, desk.clock.mono)
+        desk.switch(app, EDITOR_APP)
+
+        # Every topic a stated preference governs is held, for as long as it takes.
+        policy = app.state.policy
+        assert policy._proactive_gate == gate.blocks
+        desk.use(app, 900)
+        desk.settle(app)
+        tries = [r for r in caplog.records if "could not be opened" in r.getMessage()]
+        assert len(tries) >= 2  # it was tried again, and failed again
+        assert not service.preferences_loaded
+        later = desk.clock.mono + 10 * HOUR_S
+        for topic in COMPANION_TOPICS:
+            assert gate.blocks(topic, later) and policy._stated_hold(topic, later)
+        assert not any(topic in COMPANION_TOPICS for topic in desk.decided)
+        # What only config.toml governs goes on: the check-in set there to five minutes.
+        assert Topic.CHECK_IN_ACTIVE in desk.decided
+
+        # She still answers when spoken to, and a setting still changes and is saved.
+        until_quiet(desk, app)
+        click_an_answer(app)
+        app.toggle_quiet()
+        assert cfg.load(desk.config_path).companion.quiet_mode is True
+        app.toggle_quiet()
+
+        # The Memory window says what is wrong, in its fixed words.
+        app.show_memory_window()
+        window = app.memory_window
+        assert window is not None
+        desk.settle(app)
+        shown_notices = window.notices_label.text()
+        assert sv.NOTICE_UNAVAILABLE in shown_notices
+        assert sv.NOTICE_PREFERENCES_UNKNOWN in shown_notices
+        window.close()
+
+    # The file can be read again: the next retry loads what was stated, and it holds.
+    deadline = time.perf_counter() + WAIT_S
+    while not service.preferences_loaded:
+        desk.use(app, 1)
+        desk.settle(app)
+        assert time.perf_counter() < deadline, "the file was never tried again"
+    assert service.preferences_loaded and service.state is MemoryState.ON
+    assert dict(service.stated_preferences) == {
+        PreferenceKey("topic", "frequency", "companion_chat"): "never"
+    }
+    assert gate.forbids(Topic.COMPANION_CHAT) and not gate.forbids(Topic.COMPANION_PLAY)
+    assert sv.NOTICE_UNAVAILABLE not in app._memory_notices()
+    assert count(desk.file, "preference") == 1  # nothing was lost or replaced
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="recall.py: a stated 'never' for everything holds only the companion topics "
+    "while the file cannot be read, so she still checks in",
+)
+def test_never_for_everything_holds_every_bubble_of_her_own_while_the_file_cannot_be_read(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with the_file_held_by_another_process(desk, monkeypatch, never_for=None) as app:
+        service = app.memory_service
+        assert service is not None and not service.preferences_loaded
+        desk.use(app, 900)
+        assert not service.preferences_loaded
+        # Read, the preference forbids every topic; unread, it must not forbid fewer.
+        assert desk.decided == []
