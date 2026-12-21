@@ -37,6 +37,7 @@ from moyena.memory.contract import (
     ForgetCategory,
     ForgetDay,
     ForgetEverything,
+    ForgetLegacyCounts,
     ForgetRange,
     ForgetRecentChoices,
     ForgetRecord,
@@ -168,6 +169,8 @@ def order_for(  # noqa: PLR0911 (one return per scope)
     if isinstance(scope, ForgetRecentChoices):
         start = issued_at - max(scope.days, 0) * _DAY
         return Order(CHOICES, from_at=start, to_at=issued_at + 1, utc_offset_min=utc_offset_min)
+    if isinstance(scope, ForgetLegacyCounts):
+        return Order(LEGACY)
     if isinstance(scope, ForgetEverything):
         return Order(EVERYTHING)
     raise TypeError("not a forget scope")
@@ -368,6 +371,8 @@ def tombstone_for(  # noqa: PLR0911 (one return per scope)
     if isinstance(scope, ForgetRecentChoices):
         start = issued_at - max(scope.days, 0) * _DAY
         return Tombstone(seq, issued_at, CHOICES, from_at=start)
+    if isinstance(scope, ForgetLegacyCounts):
+        return Tombstone(seq, issued_at, LEGACY)  # stops an import that is still on its way
     return None
 
 
@@ -539,7 +544,7 @@ class Rules:
                 continue
             if tombstone.kind == CATEGORY and tombstone.category is not Category.APPS:
                 continue
-            if tombstone.kind == CHOICES:
+            if tombstone.kind in (CHOICES, LEGACY):
                 continue
             low, high = tombstone.bounds(seq, totals.utc_offset_min)
             for day, hour in list(totals.hours):
@@ -553,6 +558,18 @@ class Rules:
             if not totals.hours:
                 return None, ()
         return totals, ()
+
+    def forgot_legacy(self, seq: int) -> bool:
+        """Whether the older reply counts were deleted after number ``seq``:
+        an import asked for before that delete may not bring them back."""
+        return any(
+            tombstone.seq > seq
+            and (
+                tombstone.kind in (EVERYTHING, LEGACY)
+                or (tombstone.kind == CATEGORY and tombstone.category is Category.ANSWERS)
+            )
+            for tombstone in self._tombstones
+        )
 
     def _apply_private(self, event: MemoryEvent) -> Verdict:
         bundle_id = getattr(event, "bundle_id", None)
@@ -577,8 +594,8 @@ def _time_of_totals(totals: AppTotals) -> AppTime:
 def _concerns(tombstone: Tombstone, event: MemoryEvent) -> bool:
     """Whether a rule is about this kind of event at all."""
     kind = tombstone.kind
-    if kind in (EVERYTHING, DAY, RANGE):
-        return True
+    if kind in (EVERYTHING, DAY, RANGE, LEGACY):
+        return kind != LEGACY  # the older counts are no event: see ``Rules.forgot_legacy``
     if kind == CHOICES:
         return isinstance(event, _MOMENTS)
     bundle_id = getattr(event, "bundle_id", None)

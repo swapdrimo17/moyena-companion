@@ -245,6 +245,12 @@ class ForgetRecentChoices:
     days: int = 7
 
 
+@dataclass(frozen=True, slots=True)
+class ForgetLegacyCounts:
+    """The reply counts that were brought along from the older
+    feedback.json ("Delete reply counts"). Nothing else."""
+
+
 ForgetScope = (
     ForgetEverything
     | ForgetDay
@@ -253,6 +259,7 @@ ForgetScope = (
     | ForgetApp
     | ForgetRecord
     | ForgetRecentChoices
+    | ForgetLegacyCounts
 )
 
 

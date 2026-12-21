@@ -52,6 +52,7 @@ from moyena.memory.contract import (
     ForgetApp,
     ForgetDay,
     ForgetEverything,
+    ForgetLegacyCounts,
     ForgetScope,
     MemoryEvent,
     MemoryQuery,
@@ -67,6 +68,7 @@ from moyena.memory.vocab import TOPICS
 from moyena.state.activity import ActivitySample
 from moyena.state.schema import Topic
 from moyena.ui.knows_panel import CLEAR, CLEARED, FOOTNOTE
+from moyena.ui.knows_panel import DELETED as REPLY_COUNTS_DELETED
 from moyena.ui.memory_consent import DECLINED, ConsentResult
 from moyena.ui.memory_window import (
     AWARENESS_EXPLANATION_MEMORY,
@@ -1195,6 +1197,31 @@ def test_clearing_with_memory_on_also_deletes_today_and_says_so_only_when_confir
     app._apply_memory_settings(replace(app.config.memory, enabled=False), "memory_window")
     assert panel.footnote.text() == FOOTNOTE
     assert panel.clear_button.text() == CLEAR
+
+
+def test_deleting_reply_counts_with_memory_says_deleted_only_when_memory_confirms(
+    app: MoyenaApp, factory: Factory
+) -> None:
+    """The counts that were brought along live in the memory file: the
+    button must reach them, and its line may not run ahead of the delete."""
+    service = turn_memory_on(app, factory)
+    del service.calls[:]
+    app.show_knows_panel()
+    panel = app.knows_panel
+    assert panel is not None
+    panel.delete_button.click()
+    assert [type(scope) for scope in service.forgets()] == [ForgetLegacyCounts]
+    assert "deleted" not in panel.status.text()
+    QApplication.processEvents()
+    assert panel.status.text() == MoyenaApp.REPLY_COUNTS_DELETING
+    service.finish_forget(True)
+    assert panel.status.text() == REPLY_COUNTS_DELETED
+
+    panel.delete_button.click()
+    service.finish_forget(False)
+    assert panel.status.text() == MoyenaApp.REPLY_COUNTS_NOT_CONFIRMED
+    QApplication.processEvents()  # the line that says "under way" comes too late to be said
+    assert panel.status.text() == MoyenaApp.REPLY_COUNTS_NOT_CONFIRMED
 
 
 # -- the menu's words -----------------------------------------------------------------------

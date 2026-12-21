@@ -147,8 +147,12 @@ class Consent:
 
 @dataclass(slots=True)
 class Legacy:
+    """The older reply counts, to be brought in once. ``seq`` orders the
+    request among the forgets."""
+
     rows: tuple[tuple[str, str, int], ...]
     ticket: int
+    seq: int = 0
 
 
 @dataclass(slots=True)
@@ -1282,7 +1286,8 @@ class Writer(threading.Thread):
     # -- The older reply counts ---------------------------------------------------------
 
     def _import_legacy(self, command: Legacy) -> None:
-        store = self._ensure_store()
+        # Counts the user deleted since this was asked for do not come back.
+        store = None if self._rules.forgot_legacy(command.seq) else self._ensure_store()
         if store is None:
             self._report(Imported(command.ticket, False))
             return

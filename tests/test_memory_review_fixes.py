@@ -23,12 +23,18 @@ from moyena.awareness.model import (
 from moyena.awareness.tracker import AppTracker
 from moyena.awareness.webapps import canonical_bundle_id
 from moyena.memory import forgetting as fg
+from moyena.memory import writer as wr
 from moyena.memory.activity import SittingRecorder, StintRecorder
 from moyena.memory.clock import WallAnchor
 from moyena.memory.contract import (
     Category,
+    ForgetCategory,
     ForgetDay,
+    ForgetEverything,
+    ForgetLegacyCounts,
+    ForgetScope,
     MemorySettings,
+    NullMemory,
     PrivateTime,
 )
 from moyena.memory.gate import MemoryGate
@@ -281,3 +287,128 @@ def test_private_time_is_not_taken_out_of_what_a_delete_already_removed() -> Non
     answers = fg.Rules()
     answers.add(fg.Tombstone(5, NOON + 600, fg.CATEGORY, category=Category.ANSWERS))
     assert answers.apply(stretch, 4).event == stretch
+
+
+# -- 2. "Delete reply counts" reaches the counts that were brought along ---------------
+
+COUNTS = (("break", "accepted", 3), ("chat", "declined", 2))
+
+
+def _bring_counts_along(rig: Rig) -> None:
+    done: list[bool] = []
+    rig.service.import_legacy_counts(COUNTS, done.append)
+    rig.poster.until(lambda: bool(done))
+    assert done == [True]
+    assert mr.count(rig.file, "legacy_reply_count") == 2
+
+
+def test_forgetting_the_legacy_counts_removes_them_and_nothing_else(tmp_path: Path) -> None:
+    with running(tmp_path) as rig:
+        _bring_counts_along(rig)
+        rig.service.submit(mr.answer())
+        rig.service.submit(mr.preference())
+        rig.settle()
+        assert rig.forget(ForgetLegacyCounts()) is True
+        assert mr.table(rig.file, "legacy_reply_count") == []
+        assert mr.count(rig.file, "interaction") == 1
+        assert mr.count(rig.file, "preference") == 1
+        assert len(rig.service.stated_preferences) == 1
+        assert not (tmp_path / fg.MARKER_NAME).exists()
+        # They do not come back: the import happens once.
+        again: list[bool] = []
+        rig.service.import_legacy_counts(COUNTS, again.append)
+        rig.poster.until(lambda: bool(again))
+        assert mr.table(rig.file, "legacy_reply_count") == []
+
+
+@pytest.mark.parametrize(
+    "scope", [ForgetEverything(), ForgetCategory(Category.ANSWERS)], ids=["everything", "answers"]
+)
+def test_the_wider_deletes_remove_the_legacy_counts_too(tmp_path: Path, scope: ForgetScope) -> None:
+    with running(tmp_path) as rig:
+        _bring_counts_along(rig)
+        assert rig.forget(scope) is True
+        if rig.file.exists():
+            assert mr.table(rig.file, "legacy_reply_count") == []
+        else:
+            assert isinstance(scope, ForgetEverything)
+
+
+def test_the_legacy_counts_of_a_kept_file_are_deleted_while_memory_is_off(tmp_path: Path) -> None:
+    with running(tmp_path) as rig:
+        _bring_counts_along(rig)
+    with running(tmp_path, MemorySettings(enabled=False)) as rig:
+        assert rig.forget(ForgetLegacyCounts()) is True
+        rig.settle()
+        assert rig.service._writer is None  # started for the delete, then gone
+        assert mr.table(rig.file, "legacy_reply_count") == []
+
+
+def test_an_import_asked_for_before_the_delete_cannot_bring_the_counts_back(
+    tmp_path: Path,
+) -> None:
+    with running(tmp_path) as rig:
+        service = rig.service
+        writer = service._writer
+        assert writer is not None
+        asked_at = service._seq  # an import that was asked for now...
+        assert rig.forget(ForgetLegacyCounts()) is True
+        # ...and reaches the writer only after the delete.
+        writer.lanes.put_control(wr.Legacy(COUNTS, 0, asked_at), always=True)
+        rig.settle()
+        assert mr.table(rig.file, "legacy_reply_count") == []
+        assert mr.rows(rig.file, "SELECT COUNT(*) FROM meta WHERE key = 'legacy_import'") == [(0,)]
+
+
+def test_the_rule_for_the_legacy_counts_touches_no_event() -> None:
+    rules = fg.Rules()
+    tombstone = fg.tombstone_for(ForgetLegacyCounts(), 5, NOON)
+    assert tombstone is not None and tombstone.kind == fg.LEGACY
+    rules.add(tombstone)
+    assert rules.forgot_legacy(4) and not rules.forgot_legacy(5) and not rules.forgot_legacy(6)
+    for event in (mr.answer(), mr.preference(), mr.setting(), mr.sitting(1), mr.stint()):
+        assert rules.apply(event, 4) == fg.Verdict(event)
+    totals = fg.totals_of(mr.stint())
+    assert rules.apply_totals(totals, 4) == (totals, ())
+    for wider in (
+        fg.Tombstone(5, NOON, fg.EVERYTHING),
+        fg.Tombstone(5, NOON, fg.CATEGORY, category=Category.ANSWERS),
+    ):
+        other = fg.Rules()
+        other.add(wider)
+        assert other.forgot_legacy(4)
+    apps = fg.Rules()
+    apps.add(fg.Tombstone(5, NOON, fg.CATEGORY, category=Category.APPS))
+    assert not apps.forgot_legacy(4)
+
+
+def test_the_order_for_the_legacy_counts_survives_the_marker(tmp_path: Path) -> None:
+    order = fg.order_for(ForgetLegacyCounts(), NOON, OFFSET)
+    assert order == fg.Order(fg.LEGACY)
+    marker = fg.Marker(tmp_path)
+    marker.add(order)
+    assert fg.Marker(tmp_path).pending() == (order,)
+
+
+def test_a_delete_of_the_legacy_counts_cut_short_by_a_kill_is_finished_at_the_next_open(
+    tmp_path: Path,
+) -> None:
+    hook = Hook()
+    rig = Rig(tmp_path, step=hook).start().consent()
+    _bring_counts_along(rig)
+    hook.kill_at = "marker_written"
+    done: list[bool] = []
+    rig.service.forget(ForgetLegacyCounts(), done.append)
+    rig.settle()
+    rig.close()
+    assert done in ([], [False])  # never confirmed
+    assert mr.count(rig.file, "legacy_reply_count") == 2
+    with running(tmp_path) as again:
+        again.settle()
+        assert mr.table(again.file, "legacy_reply_count") == []
+
+
+def test_memory_that_is_off_has_no_legacy_counts_to_forget() -> None:
+    done: list[bool] = []
+    NullMemory().forget(ForgetLegacyCounts(), done.append)
+    assert done == [True]

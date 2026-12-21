@@ -788,7 +788,8 @@ class MemoryService:
                 self._answer(on_done, False)
                 return
             ticket = self._wait(_Waiting(_LEGACY, writer, done=on_done))
-            writer.lanes.put_control(wr.Legacy(kept, ticket), always=True)
+            self._seq += 1
+            writer.lanes.put_control(wr.Legacy(kept, ticket, self._seq), always=True)
 
     def import_export(self, path: Path, on_done: OnDone) -> None:
         """Build the memory file from an export. For the round-trip test: the

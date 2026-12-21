@@ -1300,11 +1300,54 @@ class MoyenaApp:
         self._menu_app = None
         self.menu.forget_current_app()
 
+    REPLY_COUNTS_DELETING = "Deleting the reply counts…"
+    REPLY_COUNTS_NOT_CONFIRMED = (
+        "Deleting the reply counts could not be confirmed. It may not have happened: "
+        "look in the Memory window, then try once more."
+    )
+
     def delete_reply_counts(self) -> bool:
-        """Delete the reply counts file. False if it is still there."""
+        """Delete the reply counts: the file and, when there is a memory
+        service, the counts that were brought along into the memory file.
+        True only when all of it is known to be gone. Memory deletes off
+        this thread, so with a service this answers False and the panel's
+        line follows: "deleted" only once memory has confirmed it."""
         gone = self.feedback_store.clear()
-        log.info("Reply counts %s", "deleted" if gone else "could not be deleted")
-        return gone
+        if self.memory_service is None:
+            log.info("Reply counts %s", "deleted" if gone else "could not be deleted")
+            return gone
+        self._delete_brought_counts(gone)
+        return False
+
+    def _delete_brought_counts(self, file_gone: bool) -> None:
+        """The counts in the memory file go too. The panel's line says so
+        when memory answers, and until then that the delete is under way."""
+        from moyena.memory.contract import ForgetLegacyCounts  # noqa: PLC0415
+        from moyena.ui.knows_panel import DELETE_FAILED, DELETED  # noqa: PLC0415
+
+        answered: list[bool] = []
+
+        def say(text: str) -> None:
+            panel = self.knows_panel
+            if panel is not None:
+                panel.status.setText(text)
+
+        def under_way() -> None:
+            if not answered:
+                say(self.REPLY_COUNTS_DELETING)
+
+        def done(ok: bool) -> None:
+            answered.append(ok is True)
+            log.info("Reply counts %s", "deleted" if ok is True and file_gone else "not confirmed")
+            if ok is not True:
+                say(self.REPLY_COUNTS_NOT_CONFIRMED)
+            else:
+                say(DELETED if file_gone else DELETE_FAILED)
+            self._refresh_knows_panel()
+
+        self._memory_forget(ForgetLegacyCounts(), done)
+        # The panel writes its own line when this call returns: ours follows it.
+        QTimer.singleShot(0, under_way)
 
     def _reply_counts(self) -> tuple[FeedbackRow, ...] | None:
         return self.feedback_store.summary() if self.feedback_store.enabled else None
