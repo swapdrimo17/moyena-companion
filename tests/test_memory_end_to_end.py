@@ -19,6 +19,7 @@ is the app that gets marked private or deleted; it must never reach a log.
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import json
 import os
@@ -84,6 +85,7 @@ from moyena.memory.retrieval import (
     render_lines,
 )
 from moyena.memory.vocab import storable_topic
+from moyena.perception.schema import CameraState
 from moyena.state.activity import ActivitySample, SleepDetector
 from moyena.state.events import BehaviourDecided
 from moyena.state.policy import PolicyConfig
@@ -1744,3 +1746,185 @@ def test_no_sitting_and_no_stint_while_app_awareness_is_off_or_paused(desk: Desk
     assert after["app_stint"] == paused["app_stint"]  # Mail's unfinished 80 s were dropped
     assert rows(desk.file, "SELECT bundle_id FROM app") == [(EDITOR,)]
     assert count(desk.file, "sitting", "ended_at > ?", (NOON + 300 + 170 + 300 + 81,)) == 0
+
+
+# -- 9. Without the camera and without a language model ---------------------------------
+
+MEMORY_PACKAGE = Path(__file__).resolve().parents[1] / "src" / "moyena" / "memory"
+# What ``moyena.memory`` may import besides the standard library and itself:
+# value types and enums, and the string rules for web apps (no imports of
+# their own beyond the standard library).
+MEMORY_MAY_IMPORT = frozenset(
+    {
+        "moyena.awareness.model",
+        "moyena.awareness.webapps",
+        "moyena.dialogue.feedback",
+        "moyena.state.schema",
+    }
+)
+NOT_FOR_MEMORY = (
+    "moyena.perception",
+    "moyena.interpretation",
+    "moyena.ui",
+    "moyena.app",
+    "moyena.appearance",
+    "PySide6",
+    "shiboken6",
+    "cv2",
+    "mediapipe",
+    "numpy",
+    "mlx",
+    "llama",
+    "torch",
+    "transformers",
+)
+
+
+LANGUAGE_MODEL_CODE = frozenset({"mlx", "mlx_lm", "llama_cpp", "torch", "transformers", "ollama"})
+
+
+def imports_of(path: Path) -> set[str]:
+    """Every module a source file imports, at any depth of nesting."""
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "memory imports by full name"
+            module = node.module or ""
+            found.add(module)
+            # ``from moyena.awareness import webapps`` names a module too.
+            found.update(
+                f"{module}.{alias.name}" for alias in node.names if module == "moyena.awareness"
+            )
+    return found
+
+
+def test_nothing_under_memory_imports_perception_camera_model_code_or_qt() -> None:
+    files = sorted(MEMORY_PACKAGE.glob("*.py"))
+    assert len(files) >= 14
+    sqlite_in = []
+    for path in files:
+        for module in imports_of(path):
+            top = module.split(".")[0]
+            if top == "sqlite3":
+                sqlite_in.append(path.name)
+            if module in ("moyena.awareness", "moyena.memory") or module.startswith(
+                "moyena.memory."
+            ):
+                continue
+            assert top in sys.stdlib_module_names or module in MEMORY_MAY_IMPORT, (
+                path.name,
+                module,
+            )
+            assert not module.startswith(NOT_FOR_MEMORY), (path.name, module)
+    assert sqlite_in == ["store.py"]
+
+
+_ALONE_SCRIPT = """
+import importlib, json, pkgutil, sys, time
+from pathlib import Path
+import moyena.memory
+from moyena.memory.clock import Span, memory_day
+from moyena.memory.contract import AnswerRecorded, MemorySettings, MemoryState, RecallQuery
+from moyena.memory.retrieval import Purpose, RetrievalQuery, StructuredRetriever, render_lines
+from moyena.memory.service import MemoryService
+import datetime as dt
+
+for found in pkgutil.iter_modules(moyena.memory.__path__):
+    importlib.import_module("moyena.memory." + found.name)
+
+posted = []
+service = MemoryService(
+    Path(sys.argv[1]) / "memory",
+    settings=MemorySettings(enabled=True, answers=True, activity=True, apps=True),
+    post=posted.append,
+)
+
+def until(done):
+    deadline = time.monotonic() + 20
+    while not done():
+        while posted:
+            posted.pop(0)()
+        assert time.monotonic() < deadline
+        time.sleep(0.002)
+
+service.start()
+until(lambda: service.needs_consent)
+agreed = []
+service.grant_consent(answers=True, activity=True, apps=True, on_done=agreed.append)
+until(lambda: agreed)
+now = int(time.time())
+offset = -300
+service.submit(AnswerRecorded(
+    Span(now, now, offset, memory_day(now, offset)), thread_id=7, kind="suggest_break",
+    topic="break", started_by="moyena", reply="take_break", mode="balanced", policy_version=1,
+))
+service.flush()
+got = []
+retriever = StructuredRetriever(service, now=time.monotonic, utc_offset_min=lambda: offset)
+when = dt.datetime.fromtimestamp(now, dt.timezone(dt.timedelta(minutes=offset)))
+until(lambda: service.stats()["commits"] >= 2)
+asked = RetrievalQuery(Purpose.CHAT, None, when)
+retriever.context_for(asked, deadline_s=5.0, on_context=got.append)
+until(lambda: got)
+lines = render_lines(got[0])
+service.close()
+unwanted = %r
+print("RESULT " + json.dumps({
+    "state": agreed,
+    "lines": list(lines),
+    "unwanted": sorted(name for name in sys.modules if name.startswith(unwanted)),
+    "moyena": sorted(name for name in sys.modules if name.startswith("moyena.")
+                     and not name.startswith("moyena.memory")),
+}))
+"""
+
+
+def test_memory_alone_records_and_recalls_with_no_camera_model_or_qt_code_loaded(
+    tmp_path: Path,
+) -> None:
+    """The whole package in a process of its own: turned on, an answer
+    stored and handed back by the retriever, and nothing of perception, the
+    camera, a model or Qt was ever imported to do it."""
+    done = subprocess.run(
+        [sys.executable, "-c", _ALONE_SCRIPT % (NOT_FOR_MEMORY,), str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    line = next(x for x in done.stdout.splitlines() if x.startswith("RESULT "))
+    out = json.loads(line.removeprefix("RESULT "))
+    assert out["state"] == [True]
+    assert any("take break" in text for text in out["lines"]), out["lines"]
+    assert out["unwanted"] == []
+
+
+def test_in_the_app_memory_works_with_the_camera_off_and_no_model_file(desk: Desk) -> None:
+    # No model for the camera either: the settings point at a file that is not there.
+    defaults = cfg.Config()
+    nowhere = replace(defaults.perception, model_path=str(desk.folder / "no-such-model.task"))
+    cfg.save(replace(defaults, perception=nowhere), desk.config_path)
+    app = desk.launch()
+    assert not app.perception.enabled and not app.perception.running
+    assert app.perception.camera_state is CameraState.DISABLED
+    assert not cfg.model_path(app.config.perception).exists()
+    assert not any(name.split(".")[0] in LANGUAGE_MODEL_CODE for name in sys.modules)
+    app.toggle_awareness()
+    desk.turn_on(app, apps=True)
+    desk.switch(app, EDITOR_APP)
+    desk.use(app, 120)
+    reply = click_an_answer(app)
+    desk.quit(app)
+    desk.clock.sleep(20 * HOUR_S)
+    app = desk.launch()
+    desk.settle(app)
+    desk.use(app, 2)
+    desk.settle(app)
+    assert app.perception.camera_state is CameraState.DISABLED
+    lines = render_lines(context_now(desk, app))
+    assert any(reply.replace("_", " ") in line for line in lines), lines
+    assert any("Yesterday" in line and "active" in line for line in lines), lines
+    assert not any(name.split(".")[0] in LANGUAGE_MODEL_CODE for name in sys.modules)
