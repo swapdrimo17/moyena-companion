@@ -29,10 +29,11 @@ from moyena.character.interactions import InteractionKind
 from moyena.dialogue.catalogue import CATALOGUE
 from moyena.dialogue.feedback import REPLIES_FOR, FeedbackRecord, Reply
 from moyena.memory import forgetting as fg
+from moyena.memory import service as sv
 from moyena.memory import vocab
 from moyena.memory import writer as wr
 from moyena.memory.activity import SittingRecorder, StintRecorder
-from moyena.memory.answers import AnswerRecorder
+from moyena.memory.answers import AnswerRecorder, PreferenceRecorder
 from moyena.memory.clock import WallAnchor
 from moyena.memory.contract import (
     AnswerRecorded,
@@ -51,6 +52,7 @@ from moyena.memory.contract import (
     MemorySettings,
     MemoryState,
     NullMemory,
+    PreferenceKey,
     PrivateTime,
     QueryResult,
 )
@@ -898,3 +900,66 @@ def test_a_preference_stated_before_the_recent_choices_were_forgotten_is_not_wri
         assert len(service.stated_preferences) == 1
         service.forget(ForgetRecentChoices(7))
         assert len(service.stated_preferences) == 0
+
+
+# -- 7. A preference stated while the file is failing is kept -----------------------------
+
+
+def _preference_recorder(rig: Rig) -> PreferenceRecorder:
+    return PreferenceRecorder(rig.service, lambda: float(NOON + 30), lambda: OFFSET)
+
+
+def test_a_preference_stated_through_the_recorder_while_the_file_fails_is_kept(
+    tmp_path: Path,
+) -> None:
+    hook = Hook()
+    with running(tmp_path, step=hook) as rig:
+        service = rig.service
+        prefs = _preference_recorder(rig)
+        hook.kill_at = "group_before_commit"
+        service.submit(mr.answer(NOON))  # the memory thread dies on it
+        rig.settle()
+        rig.poster.until(lambda: _memory_threads() == 0)
+        rig.poster.pump()
+        assert service.state is MemoryState.PAUSED and service.keeps_preferences
+
+        assert prefs.state("topic", "frequency", "never", "reply", topic=Topic.CHAT_PLAIN) is True
+        key = PreferenceKey("topic", "frequency", "chat")
+        assert service.stated_preferences == {key: "never"}  # in force at once, from RAM
+        assert mr.count(rig.file, "preference") == 0
+
+        service.tick(float(NOON), time.monotonic() + sv.RETRY_MAX_S + 1)  # tried again
+        rig.settle()
+        assert rows(rig.file, "SELECT topic, value FROM preference") == [("chat", "never")]
+        assert service.stated_preferences == {key: "never"} and prefs.refused == 0
+
+
+@pytest.mark.parametrize("how", ["off", "answers_off", "not_agreed", "never_on"])
+def test_a_preference_stated_while_memory_is_off_by_choice_is_still_not_kept(
+    tmp_path: Path, how: str
+) -> None:
+    if how == "never_on":
+        rig = Rig(tmp_path, OFF).start()
+    elif how == "not_agreed":
+        rig = Rig(tmp_path, ALL_ON).start()
+    else:
+        with running(tmp_path) as first:  # a file is kept: the state is PAUSED, by choice
+            first.service.submit(mr.answer(NOON))
+            first.settle()
+        rig = Rig(tmp_path, ALL_ON).start()
+        rig.settle()
+        rig.service.set_settings(OFF if how == "off" else replace(ALL_ON, answers=False))
+        rig.settle()
+    try:
+        service = rig.service
+        assert not service.keeps_preferences
+        prefs = _preference_recorder(rig)
+        assert prefs.state("topic", "frequency", "never", "reply", topic=Topic.CHAT_PLAIN) is False
+        assert prefs.state("global", "frequency", "less", "menu") is False
+        assert len(service.stated_preferences) == 0 and prefs.refused == 0
+        rig.settle()
+        if rig.file.exists():
+            assert mr.count(rig.file, "preference") == 0
+            assert mr.count(rig.file, "preference_event") == 0
+    finally:
+        rig.close()

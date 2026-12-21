@@ -272,6 +272,20 @@ class MemoryService:
         return self._prefs_view
 
     @property
+    def keeps_preferences(self) -> bool:
+        """True while a preference stated now is kept: memory is on by the
+        user's choice, with consent and with Answers on. A file that is
+        failing does not make it False: the preference is in force from RAM
+        and is written when the file takes it."""
+        settings = self._settings
+        return (
+            not self._closed
+            and settings.enabled
+            and self._gate.consented
+            and settings.allows(Category.ANSWERS)
+        )
+
+    @property
     def needs_consent(self) -> bool:
         return (
             self._settings.enabled

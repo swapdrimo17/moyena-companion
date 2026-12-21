@@ -440,7 +440,10 @@ class PreferenceRecorder:
 
     ``state`` is for a preference config.toml has no key for (how often she
     may bring a topic up); ``settings_changed`` is for the history of the
-    keys it has. With memory off or paused both do nothing.
+    keys it has. With memory off or paused by the user's choice both do
+    nothing. A file that is failing is not that choice: a preference stated
+    then is still handed on, so that it is in force from the service's RAM
+    and written when the file takes it again.
     """
 
     def __init__(
@@ -471,7 +474,7 @@ class PreferenceRecorder:
         ``subject_kind`` 'global' takes neither a topic nor an app, 'topic'
         a topic (a camera-derived one counts as the plain topic of its
         kind), 'app' a bundle id. Anything else is refused and counted."""
-        if self._port.state is not MemoryState.ON:
+        if not self._keeps_preferences():
             return False
         subject = _subject(subject_kind, topic, bundle_id)
         allowed = PREFERENCE_VALUES.get(attribute) if isinstance(attribute, str) else None
@@ -506,6 +509,15 @@ class PreferenceRecorder:
                 )
             )
         return True
+
+    def _keeps_preferences(self) -> bool:
+        """Whether a preference stated now is kept. The service says so
+        itself (``keeps_preferences``: on by the user's choice, whatever the
+        file is doing); a port that does not is asked for its state."""
+        keeps = getattr(self._port, "keeps_preferences", None)
+        if isinstance(keeps, bool):
+            return keeps
+        return self._port.state is MemoryState.ON
 
     def settings_changed(self, old_config: object, new_config: object, source: str) -> int:
         """The config changed from ``old_config`` to ``new_config`` (two
