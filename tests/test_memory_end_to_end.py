@@ -34,6 +34,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -2162,3 +2163,201 @@ def test_never_for_everything_holds_every_bubble_of_her_own_while_the_file_canno
         assert not service.preferences_loaded
         # Read, the preference forbids every topic; unread, it must not forbid fewer.
         assert desk.decided == []
+
+
+# -- 12. The budget in the app ----------------------------------------------------------
+
+
+class SqliteWatch:
+    """Notes the thread of every SQLite connection opened, and of every
+    statement run or row fetched on one, while ``on``."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.on = True
+        self.opened: list[tuple[int, str, bool]] = []
+        self.ran: set[int] = set()
+        self.statements = 0
+        watch = self
+        real = sqlite3.connect
+
+        class Cursor(sqlite3.Cursor):
+            def execute(self, *args: Any, **more: Any) -> Any:
+                watch.note()
+                return super().execute(*args, **more)
+
+            def executemany(self, *args: Any, **more: Any) -> Any:
+                watch.note()
+                return super().executemany(*args, **more)
+
+            def executescript(self, *args: Any, **more: Any) -> Any:
+                watch.note()
+                return super().executescript(*args, **more)
+
+            def fetchone(self) -> Any:
+                watch.note()
+                return super().fetchone()
+
+            def fetchmany(self, *args: Any, **more: Any) -> Any:
+                watch.note()
+                return super().fetchmany(*args, **more)
+
+            def fetchall(self) -> Any:
+                watch.note()
+                return super().fetchall()
+
+        class Connection(sqlite3.Connection):
+            def cursor(self, *args: Any, **more: Any) -> Any:
+                watch.note()
+                return super().cursor(Cursor)
+
+            # The shortcuts make their cursor in C, past ``cursor`` above.
+            def execute(self, *args: Any, **more: Any) -> Any:
+                return self.cursor().execute(*args, **more)
+
+            def executemany(self, *args: Any, **more: Any) -> Any:
+                return self.cursor().executemany(*args, **more)
+
+            def executescript(self, *args: Any, **more: Any) -> Any:
+                return self.cursor().executescript(*args, **more)
+
+            def commit(self) -> None:
+                watch.note()
+                super().commit()
+
+            def close(self) -> None:
+                watch.note()
+                super().close()
+
+        def connect(*args: Any, **more: Any) -> Any:
+            if not watch.on:
+                return real(*args, **more)
+            thread = threading.current_thread()
+            watch.opened.append(
+                (thread.ident or 0, thread.name, bool(more.get("check_same_thread", True)))
+            )
+            more.setdefault("factory", Connection)
+            return real(*args, **more)
+
+        monkeypatch.setattr(sqlite3, "connect", connect)
+
+    def note(self) -> None:
+        if self.on:
+            self.statements += 1
+            self.ran.add(threading.get_ident())
+
+
+def test_with_memory_on_no_sqlite_call_is_made_on_the_ui_thread(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A whole life of the file under the app, with every connection and
+    statement watched: consent, activity, answers, a preference, the Memory
+    window reading its pages, a delete, an app made private, an export, a
+    quit, and a launch that recalls."""
+    watch = SqliteWatch(monkeypatch)
+    ui = threading.get_ident()
+
+    app = desk.launch()
+    app.toggle_awareness()
+    desk.turn_on(app, apps=True)
+    for seen, seconds in ((EDITOR_APP, 100), (CANARY_APP, 90), (MAIL_APP, 70), (EDITOR_APP, 30)):
+        desk.switch(app, seen)
+        desk.use(app, seconds)
+    click_an_answer(app)
+    recorder = app._preference_recorder
+    assert recorder is not None
+    assert recorder.state("topic", "frequency", "less", "menu", topic=Topic.COMPANION_CHAT)
+    desk.use(app, 320)  # past the five minutes that bring a flush by themselves
+    desk.settle(app)
+    app.show_memory_window()
+    window = app.memory_window
+    assert window is not None
+    for tab in range(window.tabs.count()):
+        window.tabs.setCurrentIndex(tab)
+        desk.settle(app)
+    window.delete_today()
+    desk.settle(app)
+    assert window.status.text() == DELETED
+    window.close()
+    desk.switch(app, MAIL_APP)
+    desk.use(app, 80)
+    desk.switch(app, EDITOR_APP)
+    app._add_listed_app("private", MAIL)
+    desk.settle(app)
+    assert shown(desk, app)
+    export = desk.folder / "watched.json"
+    exported: list[bool] = []
+    app.memory.export(export, exported.append)
+    desk.settle(app)
+    assert exported == [True]
+    desk.quit(app)
+    desk.clock.sleep(20 * HOUR_S)
+    app = desk.launch()
+    desk.settle(app)
+    desk.use(app, 5)
+    desk.settle(app)
+    assert context_now(desk, app).facts
+    desk.quit(app)
+    watch.on = False
+
+    assert len(watch.opened) >= 2 and watch.statements > 100  # the watch saw the work
+    assert {name for _, name, _ in watch.opened} == {"moyena-memory"}
+    assert all(same_thread for _, _, same_thread in watch.opened)  # and SQLite enforces it
+    assert ui not in {ident for ident, _, _ in watch.opened}
+    assert ui not in watch.ran
+    assert watch.ran <= {ident for ident, _, _ in watch.opened}
+    assert count(desk.file, "sitting") >= 1  # the file the work went to
+
+
+TICKS = 300
+
+
+def median_tick_seconds(desk: Desk, app: MoyenaApp) -> float:
+    """The controller's tick, timed on the real clock over ``TICKS`` scripted
+    seconds of the same use: the editor in front, input all the time, and an
+    app switch every twenty seconds."""
+    took: list[float] = []
+    apps = (EDITOR_APP, MAIL_APP)
+    for n in range(50 + TICKS):
+        if n % 20 == 0:
+            desk.switch(app, apps[(n // 20) % 2])
+        desk.clock.advance(1.0)
+        started = time.perf_counter()
+        app.state.tick()
+        ended = time.perf_counter()
+        app.overlay.sync()
+        if n >= 50:  # the first fifty warm the caches
+            took.append(ended - started)
+    return sorted(took)[len(took) // 2]
+
+
+def test_a_tick_with_memory_on_costs_within_a_millisecond_of_one_with_memory_off(
+    tmp_path: Path, clock: ScriptedClock
+) -> None:
+    def launched(folder: Path, *, memory: bool) -> tuple[Desk, MoyenaApp]:
+        folder.mkdir()
+        desk = Desk(folder, clock, Sensor())
+        app = desk.launch()
+        app.toggle_awareness()
+        if memory:
+            desk.turn_on(app, apps=True)
+        return desk, app
+
+    off_desk, off = launched(tmp_path / "off", memory=False)
+    on_desk, on = launched(tmp_path / "on", memory=True)
+    try:
+        assert off.memory_service is None and on.memory.state is MemoryState.ON
+        # Three rounds each, turn and turn about; the quietest of each is compared.
+        offs, ons = [], []
+        for _ in range(3):
+            offs.append(median_tick_seconds(off_desk, off))
+            ons.append(median_tick_seconds(on_desk, on))
+        added = min(ons) - min(offs)
+        assert added < 0.001, f"memory adds {added * 1e6:.0f} µs to the median tick"
+        # Memory did record through it: sittings, and the stints of the switching.
+        on_desk.flush(on)
+        assert count(on_desk.file, "sitting") >= 1
+        assert rows(on_desk.file, "SELECT SUM(stints) >= 40 FROM day_app") == [(1,)]
+        assert not (tmp_path / "off" / "memory").exists()
+    finally:
+        off_desk.quit(off)
+        on_desk.quit(on)
