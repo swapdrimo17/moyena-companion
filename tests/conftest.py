@@ -24,6 +24,30 @@ class Recorder:
             bus.subscribe(t, self.events.append)
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers", "real_sync: run with the shipped commit durability (slow on a Mac's disk)"
+    )
+
+
+@pytest.fixture(autouse=True)
+def _commits_without_the_disk_flush(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Memory's commits wait for the disk to confirm them, and on macOS for
+    its cache to be flushed: about 15 ms each, hours over the whole suite. No
+    test here cuts the power, so every test runs without that wait, except
+    the ones marked ``real_sync``, which check the shipped settings. The
+    module patched imports nothing, so memory stays unloaded where a test
+    says it must be."""
+    if request.node.get_closest_marker("real_sync") is not None:
+        return
+    from moyena.memory import durability  # noqa: PLC0415
+
+    monkeypatch.setattr(durability, "SYNCHRONOUS", "OFF")
+    monkeypatch.setattr(durability, "FULLFSYNC", False)
+
+
 @pytest.fixture
 def bus() -> EventBus:
     return EventBus()

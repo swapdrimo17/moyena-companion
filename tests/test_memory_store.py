@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from moyena.memory import durability
 from moyena.memory import forgetting as fg
 from moyena.memory import store as st
 from moyena.memory.contract import (
@@ -294,6 +295,7 @@ def test_the_folder_is_the_users_alone_and_so_is_the_file(store: st.Store) -> No
     assert stat.S_IMODE(file_of(store).stat().st_mode) == 0o600
 
 
+@pytest.mark.real_sync
 def test_the_settings_of_every_open_are_the_designed_ones(store: st.Store) -> None:
     def pragma(name: str) -> object:
         return store._x(f"PRAGMA {name}").fetchone()[0]
@@ -309,6 +311,18 @@ def test_the_settings_of_every_open_are_the_designed_ones(store: st.Store) -> No
     assert pragma("busy_timeout") == 2000
     assert pragma("hard_heap_limit") == 8 * 1024 * 1024
     assert not store._conn.in_transaction  # explicit transactions only
+
+
+@pytest.mark.real_sync
+def test_the_shipped_durability_is_a_confirmed_and_flushed_commit() -> None:
+    assert durability.SYNCHRONOUS == "EXTRA" and durability.FULLFSYNC is True
+
+
+def test_the_other_tests_run_without_the_disk_flush(store: st.Store) -> None:
+    # Only the speed of the suite: see ``conftest``. The shipped values are
+    # checked by the two tests above.
+    assert store._x("PRAGMA synchronous").fetchone()[0] == 0
+    assert store._x("PRAGMA fullfsync").fetchone()[0] == 0
 
 
 def test_the_settings_hold_again_after_the_file_is_opened_a_second_time(tmp_path: Path) -> None:

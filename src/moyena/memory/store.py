@@ -33,8 +33,8 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from moyena.memory import durability, vocab
 from moyena.memory import forgetting as fg
-from moyena.memory import vocab
 from moyena.memory.clock import Span, memory_day
 from moyena.memory.contract import (
     AnswerRecorded,
@@ -2016,8 +2016,8 @@ def _configure(conn: sqlite3.Connection) -> None:
     conn.execute(f"PRAGMA hard_heap_limit = {HEAP_LIMIT_BYTES}")
     conn.execute("PRAGMA trusted_schema = OFF")
     conn.execute("PRAGMA journal_mode = DELETE").fetchall()
-    conn.execute("PRAGMA synchronous = EXTRA")
-    conn.execute("PRAGMA fullfsync = ON")
+    conn.execute(f"PRAGMA synchronous = {durability.SYNCHRONOUS}")
+    conn.execute(f"PRAGMA fullfsync = {'ON' if durability.FULLFSYNC else 'OFF'}")
     conn.execute("PRAGMA secure_delete = ON").fetchall()
     conn.execute("PRAGMA foreign_keys = ON")
     held = (
