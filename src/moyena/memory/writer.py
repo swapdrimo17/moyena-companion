@@ -104,6 +104,8 @@ class Forget:
     order: fg.Order | None
     tombstone: fg.Tombstone | None
     ticket: int | None
+    seq: int = 0  # where it stands among the submits, and when it was issued:
+    issued_at: int = 0  # for the rule of a delete only the file can name
 
 
 @dataclass(slots=True)
@@ -219,6 +221,7 @@ class Forgot:
     ok: bool
     preferences: tuple[PreferenceKey, ...] = field(default=(), repr=False)
     file: bool = True
+    app: str | None = field(default=None, repr=False)  # the app a record of ``app`` was
 
 
 @dataclass(frozen=True, slots=True)
@@ -1016,9 +1019,14 @@ class Writer(threading.Thread):
 
     def _forget(self, command: Forget) -> None:
         self._cancel_export()
-        if command.tombstone is not None:
-            self._rules.add(command.tombstone)
-        order = command.order
+        order, tombstone = command.order, command.tombstone
+        app = self._app_of_record(order)
+        if app is not None:
+            # A record of the app table is the app: what is still on its way
+            # for it is dropped as after ``ForgetApp``, or it would come back.
+            tombstone = fg.Tombstone(command.seq, command.issued_at, fg.APP, bundle_id=app)
+        if tombstone is not None:
+            self._rules.add(tombstone)
         ok, deleted = True, None
         if order is not None and order.kind == fg.EVERYTHING:
             ok = self._wipe()
@@ -1026,7 +1034,18 @@ class Writer(threading.Thread):
             ok, deleted = self._carry_out(order)
         if command.ticket is not None:
             preferences = deleted.preferences if deleted is not None else ()
-            self._report(Forgot(command.ticket, ok, preferences, self._file_exists()))
+            self._report(Forgot(command.ticket, ok, preferences, self._file_exists(), app))
+
+    def _app_of_record(self, order: fg.Order | None) -> str | None:
+        """The app a delete of one record of the ``app`` table names."""
+        store = self._store
+        if store is None or order is None or order.kind != fg.RECORD or order.table != "app":
+            return None
+        try:
+            return store.bundle_of(order.row_id) if order.row_id is not None else None
+        except Exception as error:
+            log.warning("memory: an app's record could not be read (%s)", self._trouble(error))
+            return None
 
     def _carry_out(self, order: fg.Order) -> tuple[bool, Deleted | None]:
         """One delete: named in the marker, carried out in one transaction,

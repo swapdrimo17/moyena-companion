@@ -754,6 +754,13 @@ class Race:
         if any(covers(scope, sent) for scope in self.live):
             sent.forgotten = True  # stopped by a forget of this run
             return
+        if sent.app is not None and any(
+            isinstance(s, ForgetRecord) and s.table == "app" for s in self.live
+        ):
+            # An app forgotten by its record is forgotten like one forgotten
+            # by its name: what is dated before the forget is stopped too.
+            # Which app that record was, only the file knew: no claim is made.
+            sent.unsure = True
         self.empty_days.discard(day)
         for category, names in CATEGORY_TABLES.items():
             if sent.table in names:

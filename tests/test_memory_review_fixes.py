@@ -963,3 +963,71 @@ def test_a_preference_stated_while_memory_is_off_by_choice_is_still_not_kept(
             assert mr.count(rig.file, "preference_event") == 0
     finally:
         rig.close()
+
+
+# -- 8. Forgetting an app by its record leaves a rule behind, as by its name --------------
+
+
+def _app_id(rig: Rig, bundle_id: str) -> int:
+    found = rows(rig.file, "SELECT app_id FROM app WHERE bundle_id = ?", (bundle_id,))[0][0]
+    assert isinstance(found, int)
+    return found
+
+
+def test_a_stint_on_its_way_does_not_bring_back_an_app_forgotten_by_its_record(
+    tmp_path: Path,
+) -> None:
+    with running(tmp_path) as rig, running(tmp_path / "by_name") as named:
+        for one in (rig, named):
+            one.service.submit(mr.sitting(1, NOON - 3600, 1800))
+            one.service.submit(mr.stint(mr.X, NOON - 3600, 300))
+            one.service.submit(mr.stint(mr.Y, NOON - 3000, 200))
+            one.flush()
+            one.service.submit(mr.stint(mr.X, NOON - 2000, 400))  # waits for the next flush
+            one.service.submit(mr.stint(mr.Y, NOON - 1500, 100))
+        assert rig.forget(ForgetRecord("app", _app_id(rig, mr.X))) is True
+        assert named.forget(ForgetApp(mr.X)) is True
+        for one in (rig, named):
+            one.flush()
+        assert rows(rig.file, "SELECT bundle_id FROM app") == [(mr.Y,)]
+        assert mr.X.encode() not in mr.profile_bytes(rig.folder)
+        # Every total is what forgetting the app by its name leaves.
+        assert mr.everything(rig.file, without=("meta",)) == mr.everything(
+            named.file, without=("meta",)
+        )
+        # A stint after the forget is a new use of the app, and is kept.
+        rig.service.submit(mr.stint(mr.X, NOON + 60, 30))
+        rig.flush()
+        assert rows(rig.file, "SELECT bundle_id FROM app ORDER BY 1") == [(mr.Y,), (mr.X,)]
+
+
+def test_a_preference_not_yet_saved_goes_with_an_app_forgotten_by_its_record(
+    tmp_path: Path,
+) -> None:
+    hook = Hook()
+    with running(tmp_path, step=hook) as rig:
+        service = rig.service
+        service.submit(mr.stint(mr.X, NOON - 3600, 300))
+        rig.flush()
+        hook.fail["group_before_commit"] = 1  # the preference stays in RAM, unsaved
+        service.submit(mr.preference(NOON, topic=None, bundle_id=mr.X))
+        rig.settle()
+        assert len(service.stated_preferences) == 1 and mr.count(rig.file, "preference") == 0
+        assert rig.forget(ForgetRecord("app", _app_id(rig, mr.X))) is True
+        assert len(service.stated_preferences) == 0
+        service.tick(float(NOON), time.monotonic() + sv.RETRY_MAX_S + 1)  # nothing to try again
+        rig.settle()
+        assert mr.count(rig.file, "preference") == 0 and mr.count(rig.file, "app") == 0
+
+
+def test_a_record_of_another_table_or_of_no_app_leaves_no_rule(tmp_path: Path) -> None:
+    with running(tmp_path) as rig:
+        rig.service.submit(mr.stint(mr.X, NOON - 3600, 300))
+        rig.flush()
+        (stint_id,) = rows(rig.file, "SELECT stint_id FROM app_stint")[0]
+        assert isinstance(stint_id, int)
+        rig.service.submit(mr.stint(mr.X, NOON - 2000, 400))
+        assert rig.forget(ForgetRecord("app_stint", stint_id)) is True
+        assert rig.forget(ForgetRecord("app", 999)) is True  # no such app: nothing to forget
+        rig.flush()
+        assert rows(rig.file, "SELECT active_s FROM app_stint") == [(400,)]

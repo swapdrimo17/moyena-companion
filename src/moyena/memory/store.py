@@ -1512,6 +1512,11 @@ class Store:
             self._x("DELETE FROM app")
         self._after_delete()
 
+    def bundle_of(self, app_id: int) -> str | None:
+        """The identifier of the app with this record number, if there is one."""
+        found = self._one("SELECT bundle_id FROM app WHERE app_id = ?", (app_id,))
+        return found if isinstance(found, str) else None
+
     def delete_app(self, bundle_id: str) -> bool:
         """One app, and every second of it in every total."""
         self._writing()

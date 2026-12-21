@@ -548,7 +548,8 @@ class MemoryService:
                 order = fg.order_for(scope, issued, self._offset())
                 tombstone = fg.tombstone_for(scope, self._seq, issued)
             ticket = self._wait(_Waiting(_FORGET, writer, done=on_done))
-            writer.lanes.put_control(wr.Forget(order, tombstone, ticket), always=True)
+            command = wr.Forget(order, tombstone, ticket, self._seq, issued)
+            writer.lanes.put_control(command, always=True)
             if isinstance(scope, ForgetRecentChoices):
                 # What is in force follows the file: a preference stated in
                 # the range is gone, one stated before it stands again.
@@ -1109,6 +1110,8 @@ class MemoryService:
         waiting = self._take(report.ticket)
         for key in report.preferences:
             self._drop_preference(key)
+        if report.app is not None:  # a record of the app table: as ``ForgetApp``
+            self._forget_in_ram(ForgetApp(report.app))
         if waiting is None:
             return
         if waiting.writer is self._writer or self._writer is None:
