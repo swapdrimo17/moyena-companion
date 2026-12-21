@@ -30,6 +30,7 @@ from moyena.memory.contract import (
     RecallQuery,
 )
 from moyena.memory.recall import (
+    COMPANION_GOVERNED,
     MAX_RECALLS_PER_DAY,
     PREFERENCE_GOVERNED,
     RECALL_HOLD_S,
@@ -42,6 +43,7 @@ from moyena.memory.recall import (
     unseen,
 )
 from moyena.memory.retrieval import DayFigures, FactKind, MemoryContext
+from moyena.memory.vocab import storable_topic
 from moyena.state.schema import COMPANION_TOPICS, Topic
 from tests.test_memory_retrieval import (
     CANARY_BUNDLE,
@@ -277,7 +279,7 @@ def test_the_gate_holds_everything_from_launch_until_the_preferences_are_loaded(
 
 def test_what_no_preference_governs_waits_two_seconds_at_most() -> None:
     port = a_port_still_loading()
-    gate = RecallGate(port, launched_at=10.0)
+    gate = RecallGate(port, launched_at=10.0, governed=COMPANION_GOVERNED)
     assert RECALL_HOLD_S == 2.0
     assert gate.hold_proactive(11.99)
     assert gate.hold_proactive(11.99, Topic.BREAK_SESSION)
@@ -292,14 +294,16 @@ def test_a_preference_governed_topic_is_never_released_without_the_preferences()
     "there are no preferences"."""
     port = a_port_still_loading()
     gate = RecallGate(port, launched_at=10.0)
-    assert {topic.value for topic in COMPANION_TOPICS} == PREFERENCE_GOVERNED
+    # A "never" for everything forbids every topic, so every topic waits.
+    assert {storable_topic(topic) for topic in Topic} == PREFERENCE_GOVERNED
+    assert {topic.value for topic in COMPANION_TOPICS} == COMPANION_GOVERNED
     for now in (10.0, 12.0, 13.0, 3600.0, 30 * 86400.0):
-        for topic in COMPANION_TOPICS:
+        for topic in Topic:
             assert gate.hold_proactive(now, topic)
             assert gate.hold_proactive(now, topic.value)
             assert gate.forbids(topic)  # not knowing is not "no preference"
             assert gate.blocks(topic, now)
-    assert not gate.blocks(Topic.BREAK_SESSION, 3600.0)  # config.toml still rules those
+    assert gate.blocks(Topic.BREAK_SESSION, 3600.0)  # a "never" for everything could cover it
 
     port.stated_preferences = {FREQUENCY_OF_NUDGES: "never"}
     port.preferences_loaded = True

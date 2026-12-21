@@ -44,9 +44,12 @@ RECALL_HOLD_S = 2.0  # her own bubbles wait this long for the recall, at most
 MAX_RECALLS_PER_DAY = 2  # bubbles that bring up a record, a day
 RECALL_LOG_CAPACITY = 256
 
-# The topics a stated preference can forbid: her companionship. Until the
-# preferences are loaded these wait, however long loading takes.
-PREFERENCE_GOVERNED: frozenset[str] = frozenset(storable_topic(t) for t in COMPANION_TOPICS)
+# The topics a stated preference can forbid. A "never" stated for everything
+# forbids every topic, so until the preferences are loaded every bubble of her
+# own waits, however long loading takes: not knowing is not "no preference".
+PREFERENCE_GOVERNED: frozenset[str] = frozenset(storable_topic(t) for t in Topic)
+# Her companionship: what a preference about one topic is usually about.
+COMPANION_GOVERNED: frozenset[str] = frozenset(storable_topic(t) for t in COMPANION_TOPICS)
 
 
 def _no_preferences() -> Mapping[PreferenceKey, str]:
@@ -160,7 +163,8 @@ class RecallGate:
 
     ``launched_at`` and every ``now`` are the policy's clock, in seconds.
     ``governed`` is the set of topics (as they are stored) that a stated
-    preference could forbid; it defaults to the companion topics.
+    preference could forbid; it defaults to every topic, since a "never"
+    for everything forbids them all.
 
     The gate caches no preference: ``forbids`` reads the port's copy each
     time. What it holds is the recall snapshot, and it lets go of it when
@@ -265,8 +269,15 @@ class RecallGate:
         self._snapshot = None  # whatever was forgotten, the figures may hold it
 
 
+_STORED_NAME: Mapping[str, str] = MappingProxyType({t.value: storable_topic(t) for t in Topic})
+
+
 def _stored(topic: Topic | str) -> str:
-    return storable_topic(topic) if isinstance(topic, Topic) else topic
+    """The name a topic is stored under, also for a topic given by its own
+    name: asked either way, the answer is the same."""
+    if isinstance(topic, Topic):
+        return storable_topic(topic)
+    return _STORED_NAME.get(topic, topic)
 
 
 class RecallLog(Protocol):

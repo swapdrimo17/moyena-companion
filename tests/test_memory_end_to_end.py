@@ -1282,10 +1282,6 @@ def active_seconds(file: Path) -> dict[str, list[tuple[object, ...]]]:
     }
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="review finding 1: an app made private while its stint is open keeps that time",
-)
 def test_an_app_marked_private_while_in_front_leaves_the_totals_of_a_run_that_never_saw_it(
     tmp_path: Path, clock: ScriptedClock
 ) -> None:
@@ -1497,10 +1493,6 @@ def test_today_cleared_with_a_morning_queued_keeps_yesterday_and_nothing_of_the_
     assert "earlier today" not in facts_now(desk, app)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="review finding 6: after a day is deleted, app.last_day still names it",
-)
 def test_a_cleared_day_is_named_by_no_row(desk: Desk) -> None:
     app = a_day_on_disk_and_a_morning_still_queued(desk)
     assert desk.forget(app, ForgetDay(NEXT_DAY))
@@ -2104,7 +2096,8 @@ def test_a_file_that_cannot_be_read_at_launch_keeps_her_back_and_the_window_says
         assert "zzcanary" not in held_in_ram(app, desk.clock.mono)
         desk.switch(app, EDITOR_APP)
 
-        # Every topic a stated preference governs is held, for as long as it takes.
+        # Every topic is held, for as long as it takes: a "never" for everything
+        # may be in the file, and not knowing is not "no preference".
         policy = app.state.policy
         assert policy._proactive_gate == gate.blocks
         desk.use(app, 900)
@@ -2113,11 +2106,12 @@ def test_a_file_that_cannot_be_read_at_launch_keeps_her_back_and_the_window_says
         assert len(tries) >= 2  # it was tried again, and failed again
         assert not service.preferences_loaded
         later = desk.clock.mono + 10 * HOUR_S
+        for topic in Topic:
+            assert gate.blocks(topic, later)
         for topic in COMPANION_TOPICS:
-            assert gate.blocks(topic, later) and policy._stated_hold(topic, later)
+            assert policy._stated_hold(topic, later)
         assert not any(topic in COMPANION_TOPICS for topic in desk.decided)
-        # What only config.toml governs goes on: the check-in set there to five minutes.
-        assert Topic.CHECK_IN_ACTIVE in desk.decided
+        assert Topic.CHECK_IN_ACTIVE not in desk.decided  # nothing of her own, while unknown
 
         # She still answers when spoken to, and a setting still changes and is saved.
         until_quiet(desk, app)
@@ -2151,11 +2145,6 @@ def test_a_file_that_cannot_be_read_at_launch_keeps_her_back_and_the_window_says
     assert count(desk.file, "preference") == 1  # nothing was lost or replaced
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="recall.py: a stated 'never' for everything holds only the companion topics "
-    "while the file cannot be read, so she still checks in",
-)
 def test_never_for_everything_holds_every_bubble_of_her_own_while_the_file_cannot_be_read(
     desk: Desk, monkeypatch: pytest.MonkeyPatch
 ) -> None:

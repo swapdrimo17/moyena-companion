@@ -112,7 +112,8 @@ class KnowsPanel(QWidget):
     """See the module docstring. ``snapshot``: the working memory's snapshot
     now. ``reply_counts``: the store's rows, or None when the store is off.
     ``on_clear``: clear what Moyena knows. ``on_delete_counts``: delete the
-    counts; False if the file could not be deleted. ``counts_saved``: with
+    counts; False if the file could not be deleted, None when the answer
+    follows later (the caller then writes the status line itself). ``counts_saved``: with
     the store off, whether counts saved before are still on disk.
     ``memory_settings``: the ``[memory]`` settings memory runs with now
     (``enabled`` False while memory is off); None when there is no memory.
@@ -125,7 +126,7 @@ class KnowsPanel(QWidget):
         snapshot: Callable[[], ContextSnapshot],
         reply_counts: Callable[[], tuple[FeedbackRow, ...] | None],
         on_clear: Callable[[], None],
-        on_delete_counts: Callable[[], bool],
+        on_delete_counts: Callable[[], bool | None],
         counts_saved: Callable[[], bool] = lambda: False,
         memory_settings: Callable[[], MemorySettings] | None = None,
         forget_today: Callable[[Callable[[bool], None]], None] | None = None,
@@ -266,7 +267,8 @@ class KnowsPanel(QWidget):
 
     def delete_counts(self) -> None:
         ok = self._on_delete_counts()
-        self.status.setText(DELETED if ok else DELETE_FAILED)
+        if ok is not None:  # None: the answer follows, and its line with it
+            self.status.setText(DELETED if ok else DELETE_FAILED)
         self.refresh()
 
     # -- open and closed -----------------------------------------------------------

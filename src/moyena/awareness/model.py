@@ -422,8 +422,11 @@ StintForget = ForgetUnfinished | ForgetStintsOfApp | ForgetAllStints
 
 class StintSink(Protocol):
     """Milestone 2 (episodic memory, habits): receives finished, non-private
-    stints, and is told what to forget. A sink that raises must never break
-    tracking, and nothing about the app may be logged for it."""
+    stints, and is told what to forget. Once, as a stint of ``PRIVATE_APP``,
+    it also receives the stretch in progress of an app just made private, so
+    that its seconds can be taken out of every total; that stint names no
+    app. A sink that raises must never break tracking, and nothing about the
+    app may be logged for it."""
 
     def record_stint(self, stint: AppStint) -> None: ...
 

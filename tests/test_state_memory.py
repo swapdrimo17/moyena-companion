@@ -56,7 +56,7 @@ from moyena.memory.contract import (
     SittingUpdate,
     StintFinished,
 )
-from moyena.memory.recall import RECALL_HOLD_S, RecallGate
+from moyena.memory.recall import COMPANION_GOVERNED, RECALL_HOLD_S, RecallGate
 from moyena.state.activity import ActivitySample, SleepDetector
 from moyena.state.events import BehaviourDecided
 from moyena.state.policy import (
@@ -1090,7 +1090,8 @@ def test_until_then_other_topics_wait_only_for_the_gate_s_short_cap() -> None:
     port = Port()
     port.loaded = False
     cfg = config(check_in_after=1.0)
-    pol = BehaviourPolicy(cfg, proactive_gate=RecallGate(port, launched_at=0.0).blocks)
+    gate = RecallGate(port, launched_at=0.0, governed=COMPANION_GOVERNED)
+    pol = BehaviourPolicy(cfg, proactive_gate=gate.blocks)
     s = Script(pol, curious=False)
     shown = s.run(0.0, 60.0)
     assert [topic for _, _, topic in shown] == [Topic.CHECK_IN_ACTIVE]
