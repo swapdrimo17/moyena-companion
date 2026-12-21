@@ -1,0 +1,283 @@
+"""What the independent deletion and privacy review found, each as a rule.
+
+The service, the writer thread, the tracker and the recorders are the real
+ones; the file lives in the test's ``tmp_path``.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from moyena.awareness.model import (
+    PRIVATE_APP,
+    AppCategory,
+    AppIdentity,
+    AppStint,
+    AwarenessSettings,
+    ForegroundObservation,
+    ForegroundSource,
+    StintForget,
+)
+from moyena.awareness.tracker import AppTracker
+from moyena.awareness.webapps import canonical_bundle_id
+from moyena.memory import forgetting as fg
+from moyena.memory.activity import SittingRecorder, StintRecorder
+from moyena.memory.clock import WallAnchor
+from moyena.memory.contract import (
+    Category,
+    ForgetDay,
+    MemorySettings,
+    PrivateTime,
+)
+from moyena.memory.gate import MemoryGate
+from tests import memory_rig as mr
+from tests.memory_rig import ALL_ON, DAY, NOON, OFFSET, Hook, Rig, at, rows, running
+
+SECRET = AppIdentity.create("com.example.Xcanary", "Secret", AppCategory.OTHER)
+EDITOR = AppIdentity.create("com.example.editor", "Editor", AppCategory.CODE)
+SECRET_ID = "com.example.xcanary"
+APPS_OFF = MemorySettings(enabled=True, answers=True, activity=True, apps=False)
+
+
+# -- 1. An app made private while its stint is open ------------------------------------
+
+
+class Desk:
+    """A Mac at work: the real tracker and recorders on a real service, fed
+    one sample a second on clocks the test moves."""
+
+    def __init__(self, rig: Rig, *, apps: bool = True, private: frozenset[str] = frozenset()):
+        self.rig = rig
+        self.service = rig.service
+        self.t = 0
+        anchor = WallAnchor()
+        self.sitting = SittingRecorder(self.service, anchor, utc_offset_min=lambda: OFFSET)
+        self.service.add_forget_listener(self.sitting.on_forget)
+        self.stints = StintRecorder(
+            self.service,
+            anchor,
+            utc_offset_min=lambda: OFFSET,
+            apps_on=lambda: apps,
+            sitting=self.sitting.open_sitting,
+            canonical=canonical_bundle_id,
+            forget_sitting=self.sitting.forget,
+            sitting_at=self.sitting.sitting_key_at,
+        )
+        self.tracker = AppTracker(
+            AwarenessSettings(enabled=True, private_apps=private), sink=self.stints
+        )
+
+    def front(self, app: AppIdentity) -> None:
+        self.tracker.observe(ForegroundObservation(1000.0 + self.t, app, ForegroundSource.SWITCH))
+
+    def work(self, seconds: int) -> None:
+        for _ in range(seconds):
+            self.t += 1
+            mono, wall = 1000.0 + self.t, float(NOON + self.t)
+            self.rig.clock.now = wall
+            self.tracker.sample(mono, 1.0, False)
+            front = self.tracker.activity(mono).current
+            self.sitting.sample(
+                mono,
+                wall,
+                idle_seconds=1.0,
+                locked=False,
+                awake_event=None,
+                private_in_front=front is None or front.is_private,
+                awareness_on=True,
+                activity_on=True,
+            )
+            if self.t % 300 == 0:
+                self.flush()
+
+    def flush(self) -> None:
+        self.sitting.flush()
+        self.service.flush()
+
+    def make_private(self) -> None:
+        """As the app does it: memory first, then the tracker."""
+        listed = frozenset({SECRET.bundle_id})
+        self.service.sync_private_apps(tuple(listed))
+        self.tracker.set_settings(AwarenessSettings(enabled=True, private_apps=listed))
+
+    def quit(self) -> None:
+        self.sitting.suspend("quit")
+        self.tracker.suspend(1000.0 + self.t)
+        self.rig.flush()
+
+
+def _totals(file: Path) -> dict[str, object]:
+    """Every stored figure that holds time, and every app the file names."""
+    return {
+        "sittings": rows(file, "SELECT active_s FROM sitting ORDER BY started_at"),
+        "hours": rows(file, "SELECT day, hour, active_s FROM day_hour ORDER BY 1, 2"),
+        "days": rows(file, "SELECT day, active_s FROM day_summary ORDER BY 1"),
+        "apps": rows(file, "SELECT bundle_id FROM app ORDER BY 1"),
+        "app_hours": rows(file, "SELECT day, hour, active_s FROM hour_app ORDER BY 1, 2"),
+        "app_sittings": rows(file, "SELECT active_s, stints FROM sitting_app ORDER BY 1"),
+        "app_days": rows(file, "SELECT day, active_s, stints FROM day_app ORDER BY 1"),
+        "stints": rows(file, "SELECT active_s FROM app_stint ORDER BY started_at"),
+    }
+
+
+def _private_from_the_start(folder: Path, settings: MemorySettings) -> dict[str, object]:
+    """Ten minutes in the editor, twenty-five in an app that was private all
+    along, then the editor again."""
+    with running(folder, settings) as rig:
+        desk = Desk(rig, apps=settings.apps, private=frozenset({SECRET.bundle_id}))
+        desk.front(EDITOR)
+        desk.work(600)
+        desk.front(SECRET)
+        desk.work(1510)
+        desk.front(EDITOR)
+        desk.work(290)
+        desk.quit()
+        return _totals(rig.file)
+
+
+def _made_private_while_in_front(folder: Path, settings: MemorySettings) -> dict[str, object]:
+    with running(folder, settings) as rig:
+        desk = Desk(rig, apps=settings.apps)
+        desk.front(EDITOR)
+        desk.work(600)
+        desk.front(SECRET)
+        desk.work(1500)  # one stint, still open
+        desk.make_private()
+        desk.front(PRIVATE_APP)  # what the sensor reports for it from now on
+        desk.work(10)
+        desk.front(EDITOR)
+        desk.work(290)
+        desk.quit()
+        totals = _totals(rig.file)
+    assert SECRET_ID.encode() not in mr.profile_bytes(folder)
+    return totals
+
+
+@pytest.mark.parametrize("settings", [ALL_ON, APPS_OFF], ids=["apps_on", "apps_off"])
+def test_an_app_made_private_while_in_front_leaves_what_a_private_period_would(
+    tmp_path: Path, settings: MemorySettings
+) -> None:
+    reference = _private_from_the_start(tmp_path / "a", settings)
+    assert reference["sittings"] == [(599,), (289,)]
+    assert _made_private_while_in_front(tmp_path / "b", settings) == reference
+
+
+@pytest.mark.parametrize("where", ["queued", "mid_flush", "stored"])
+def test_an_app_made_private_after_its_stint_ended_leaves_none_of_its_time(
+    tmp_path: Path, where: str
+) -> None:
+    """Wherever the finished stint is when the app is made private (waiting
+    in the queue, in a batch the writer holds, or in the file), every total
+    is what the editor's time alone adds up to."""
+    hook = Hook()
+    with running(tmp_path, ALL_ON, step=hook) as rig:
+        desk = Desk(rig)
+        desk.front(EDITOR)
+        desk.work(600)
+        desk.front(SECRET)
+        desk.work(1500)
+        desk.front(EDITOR)  # the stint ends and is handed over
+        desk.work(5)
+        if where == "stored":
+            desk.flush()
+            rig.settle()
+            assert mr.count(rig.file, "app", "bundle_id = ?", (SECRET_ID,)) == 1
+        elif where == "mid_flush":
+            hook.hold("batch_held")
+            desk.flush()
+            assert hook.held.wait(mr.WAIT_S)
+        else:
+            writer = rig.service._writer
+            assert writer is not None and writer.lanes.observation_count() >= 1
+        desk.make_private()
+        hook.release()
+        desk.work(295)
+        desk.quit()
+        totals = _totals(rig.file)
+    assert totals["apps"] == [("com.example.editor",)]
+    assert totals["sittings"] == [(899,)]  # 2,399 seconds counted, 1,500 of them the app's
+    assert totals["hours"] == [(DAY, 12, 899)]
+    assert totals["app_hours"] == [(DAY, 12, 899)]  # the editor's
+    assert totals["app_sittings"] == [(899, 2)]
+    assert SECRET_ID.encode() not in mr.profile_bytes(tmp_path)
+
+
+def test_the_tracker_hands_over_the_open_stint_of_a_newly_private_app_without_the_app() -> None:
+    seen: list[AppStint] = []
+
+    class Sink:
+        def record_stint(self, stint: AppStint) -> None:
+            seen.append(stint)
+
+        def forget(self, scope: StintForget) -> None:
+            return None
+
+    tracker = AppTracker(AwarenessSettings(enabled=True), sink=Sink())
+    tracker.observe(ForegroundObservation(10.0, SECRET, ForegroundSource.SWITCH))
+    for second in range(10, 71):
+        tracker.sample(float(second), 1.0, False)
+    tracker.set_settings(
+        AwarenessSettings(enabled=True, private_apps=frozenset({SECRET.bundle_id}))
+    )
+    assert seen == [AppStint(app=PRIVATE_APP, started=10.0, ended=70.0, active_seconds=60.0)]
+    activity = tracker.activity(70.0)
+    assert activity.current is PRIVATE_APP and activity.recent == ()
+    assert activity.current_active_seconds == 0.0
+    # Said once: the same list again hands nothing over.
+    tracker.set_settings(
+        AwarenessSettings(enabled=True, private_apps=frozenset({SECRET.bundle_id}))
+    )
+    assert len(seen) == 1
+
+
+def test_a_private_app_that_was_never_timed_hands_nothing_over() -> None:
+    seen: list[AppStint] = []
+
+    class Sink:
+        def record_stint(self, stint: AppStint) -> None:
+            seen.append(stint)
+
+        def forget(self, scope: StintForget) -> None:
+            return None
+
+    listed = AwarenessSettings(enabled=True, private_apps=frozenset({SECRET.bundle_id}))
+    tracker = AppTracker(listed, sink=Sink())
+    tracker.observe(ForegroundObservation(10.0, SECRET, ForegroundSource.SWITCH))
+    for second in range(10, 71):
+        tracker.sample(float(second), 1.0, False)
+    tracker.set_settings(listed)
+    tracker.observe(ForegroundObservation(71.0, EDITOR, ForegroundSource.SWITCH))
+    assert seen == []
+
+
+def test_private_time_names_no_app_and_passes_a_full_file_but_not_activity_turned_off() -> None:
+    event = PrivateTime(at(NOON, 300), 250, 1)
+    assert not hasattr(event, "bundle_id")
+    gate = MemoryGate(ALL_ON)
+    gate.consented = True
+    gate.full = True  # no more observations: time that must leave still does
+    assert gate.admit(event) == event
+    assert gate.admit(mr.sitting(1)) is None
+    off = MemoryGate(MemorySettings(enabled=True, activity=False, apps=True))
+    off.consented = True
+    assert off.admit(event) is None  # no sitting and no hour holds that time
+
+
+def test_private_time_is_not_taken_out_of_what_a_delete_already_removed() -> None:
+    """A delete that came first removed the totals of its range: only the
+    part of the stretch outside it is still there to be taken out."""
+    rules = fg.Rules()
+    tombstone = fg.tombstone_for(ForgetDay(DAY), 5, NOON + 600)
+    assert tombstone is not None
+    rules.add(tombstone)
+    stretch = PrivateTime(at(NOON, 900), 900, 1)
+    assert rules.apply(stretch, 4).event is None  # submitted before the delete
+    assert rules.apply(stretch, 6).event == PrivateTime(at(NOON + 600, 300), 300, 1)
+    off = fg.Rules()
+    off.add(fg.Tombstone(5, NOON + 600, fg.CATEGORY, category=Category.ACTIVITY))
+    assert off.apply(stretch, 4).event is None
+    answers = fg.Rules()
+    answers.add(fg.Tombstone(5, NOON + 600, fg.CATEGORY, category=Category.ANSWERS))
+    assert answers.apply(stretch, 4).event == stretch

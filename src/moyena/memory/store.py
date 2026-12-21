@@ -44,6 +44,7 @@ from moyena.memory.contract import (
     MemorySettings,
     PreferenceKey,
     PreferenceStated,
+    PrivateTime,
     SettingChanged,
     SittingUpdate,
     StintFinished,
@@ -886,6 +887,10 @@ class Store:
             self._put_answer(event)
         elif isinstance(event, SittingUpdate):
             self._put_sitting(event)
+        elif isinstance(event, PrivateTime):
+            # No row: the seconds leave the sitting, hours and day they sat in.
+            shares = fg.hour_shares(event.span, event.active_s)
+            self.remove_app_time(fg.AppTime(event.sitting_key, event.active_s, shares))
         else:
             self._put_stint(event)
 

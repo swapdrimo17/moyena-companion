@@ -56,6 +56,7 @@ from moyena.memory.contract import (
     OnResult,
     PreferenceKey,
     PreferenceStated,
+    PrivateTime,
     QueryResult,
     SittingUpdate,
     StintFinished,
@@ -445,7 +446,10 @@ class MemoryService:
             self._refused += 1
             return
         item = wr.Write(admitted, self._seq, self._generation, self._epoch)
-        if isinstance(admitted, SittingUpdate | StintFinished):
+        if isinstance(admitted, PrivateTime):
+            # Never refused and never behind a flush: it takes time out.
+            writer.lanes.put_control(item, always=True)
+        elif isinstance(admitted, SittingUpdate | StintFinished):
             if writer.lanes.put_observation(item):
                 self._since_flush += 1
         elif writer.lanes.put_control(item) != wr.PUT_OK:

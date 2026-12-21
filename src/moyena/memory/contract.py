@@ -168,14 +168,29 @@ class StintFinished:
     sitting_key: int | None = None
 
 
-MemoryEvent = PreferenceStated | SettingChanged | AnswerRecorded | SittingUpdate | StintFinished
+@dataclass(frozen=True, slots=True)
+class PrivateTime:
+    """Active time that was counted and may not stay: the stretch in
+    progress in an app the user has just made private. It names no app and
+    leaves no row. Its seconds are taken out of the sitting, the hours and
+    the day they were counted in, as if that stretch had been a private
+    period from its start."""
+
+    span: Span
+    active_s: int
+    sitting_key: int | None = None
+
+
+MemoryEvent = (
+    PreferenceStated | SettingChanged | AnswerRecorded | SittingUpdate | StintFinished | PrivateTime
+)
 
 
 def category_of(event: MemoryEvent) -> Category:
     """Which of the user's choices an event falls under."""
     if isinstance(event, StintFinished):
         return Category.APPS
-    if isinstance(event, SittingUpdate):
+    if isinstance(event, SittingUpdate | PrivateTime):
         return Category.ACTIVITY
     return Category.ANSWERS
 

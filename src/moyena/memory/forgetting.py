@@ -44,6 +44,7 @@ from moyena.memory.contract import (
     HourDelta,
     MemoryEvent,
     PreferenceStated,
+    PrivateTime,
     SettingChanged,
     SittingUpdate,
     StintFinished,
@@ -586,7 +587,7 @@ def _concerns(tombstone: Tombstone, event: MemoryEvent) -> bool:
     if tombstone.category is Category.ANSWERS:
         return isinstance(event, _MOMENTS)
     if tombstone.category is Category.ACTIVITY:
-        return isinstance(event, SittingUpdate)
+        return isinstance(event, SittingUpdate | PrivateTime)
     return isinstance(event, StintFinished) or bundle_id is not None
 
 
@@ -601,9 +602,10 @@ def _apply_one(tombstone: Tombstone, verdict: Verdict, seq: int) -> Verdict:
         return _apply_to_sitting(event, verdict, low, high)
     if isinstance(event, StintFinished):
         return _apply_to_stint(tombstone, event, verdict, low, high)
-    if not low <= event.span.from_at < high:
-        return verdict
-    return _apply_to_moment(tombstone, event, verdict)
+    if isinstance(event, PrivateTime):
+        return _apply_to_private_time(event, verdict, low, high)
+    inside = low <= event.span.from_at < high
+    return _apply_to_moment(tombstone, event, verdict) if inside else verdict
 
 
 def _apply_to_moment(
@@ -657,6 +659,22 @@ def _apply_to_stint(
         removed += (_time_of_stint(event, event.active_s - kept, _respan(event.span, cut)),)
     clipped = replace(event, span=_respan(event.span, part), active_s=kept)
     return replace(verdict, event=clipped, removed=removed)
+
+
+def _apply_to_private_time(event: PrivateTime, verdict: Verdict, low: int, high: int) -> Verdict:
+    """Time to take out of totals a delete has already removed is not taken
+    out a second time: only the part outside the deleted range is."""
+    part = _clip(event.span, low, high)
+    if part is None:
+        return replace(verdict, event=None)
+    if part == (event.span.from_at, event.span.to_at):
+        return verdict
+    clipped = replace(
+        event,
+        span=_respan(event.span, part),
+        active_s=_scaled(event.active_s, event.span, part),
+    )
+    return replace(verdict, event=clipped)
 
 
 Step = Callable[[str], None]

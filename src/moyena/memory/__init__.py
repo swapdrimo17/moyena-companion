@@ -12,7 +12,9 @@ The public surface, by module:
   paused); ``MemorySettings`` and ``Category`` (answers, activity, apps, and
   the retention of each kind in days); the events ``PreferenceStated``,
   ``SettingChanged``, ``AnswerRecorded``, ``SittingUpdate`` (open, extend,
-  close) and ``StintFinished``, each with its observed ``Span``; the forget
+  close) and ``StintFinished``, each with its observed ``Span``, and
+  ``PrivateTime`` (counted time of an app made private while in front: it
+  names no app and is only ever taken out of totals); the forget
   scopes ``ForgetEverything``, ``ForgetDay``, ``ForgetRange``,
   ``ForgetCategory``, ``ForgetApp``, ``ForgetRecord`` and
   ``ForgetRecentChoices``; the named queries ``DaySummaryQuery``,

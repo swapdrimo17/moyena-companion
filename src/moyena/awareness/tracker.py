@@ -44,6 +44,12 @@ Rules:
 * A private app is never timed, listed in ``recent`` or sent to the sink.
   Making an app private later scrubs it from ``recent``, from ``current`` and
   from the memory of which app came before.
+* An app made private while it is in front was being timed until that
+  moment, and a sink may hold that time inside a total (a sitting, an hour).
+  Before the scrub its stint in progress is therefore handed to the sink
+  once, as a stint of ``PRIVATE_APP``: its times and active seconds and no
+  app. A sink takes exactly that time out of what it holds. It is not kept
+  in ``recent``, and nothing else is ever sent for a private app.
 * Disabling App Awareness, or ``clear()``, drops all app data at once.
 * Why reading stops decides what becomes of the stint in progress
   (Milestone 2). Lock and sleep end it and it goes to the sink. So does
@@ -164,6 +170,7 @@ class AppTracker:
         # An app made private now is scrubbed from what is already known, and
         # the sink is told to forget it. This runs with App Awareness off or
         # suspended too: the sink may hold stints from before.
+        self._hand_over_private()
         self._scrub_private()
         for bundle_id in sorted(self._private - known):
             if bundle_id:
@@ -328,6 +335,25 @@ class AppTracker:
         if key in self._private:
             return PRIVATE_APP
         return app
+
+    def _hand_over_private(self) -> None:
+        """The app in front is on the private list now and was timed until
+        this moment: the sink gets its stint in progress without the app, so
+        that it can take that time out of any total it went into."""
+        current, since = self._current, self._since
+        if current is None or since is None or current.is_private:
+            return
+        if _key(current) not in self._private or self._active <= 0.0:
+            return
+        last = self._last_sample
+        ended = since if last is None else max(last, since)
+        if ended <= since:
+            return
+        stint = AppStint(app=PRIVATE_APP, started=since, ended=ended, active_seconds=self._active)
+        try:
+            self._sink.record_stint(stint)
+        except Exception as exc:
+            log.warning("The stint sink failed (%s)", type(exc).__name__)
 
     def _scrub_private(self) -> None:
         """Take every app on the private list out of what is already known."""
