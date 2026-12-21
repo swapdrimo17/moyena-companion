@@ -24,6 +24,7 @@ import datetime as dt
 import json
 import logging
 import os
+import re
 import sqlite3
 import stat
 import subprocess
@@ -2527,3 +2528,38 @@ def test_reply_counts_not_brought_along_stay_where_they_are(desk: Desk) -> None:
     desk.use(app, 3)
     desk.settle(app)
     assert path.read_bytes() == before and older_counts(desk) == []
+
+
+# -- The demonstration for the completion report ----------------------------------------
+
+
+def test_the_demo_runs_from_off_by_default_to_no_file_left() -> None:
+    script = Path(__file__).resolve().parents[1] / "scripts" / "memory_demo.py"
+    done = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    said = done.stdout
+    for expected in (
+        "state: off; memory folder: does not exist;",
+        "memory thread: none; sqlite3 loaded: no",
+        "state: on; file mode 600, folder mode",
+        "3 answers, 3 apps",
+        "Yesterday: about 4",  # 48 minutes, give or take a bubble she closed first
+        "its identifier in the file's bytes: 0 times",
+        "confirmed by memory: yes",
+        'the Memory window says: "Deleted."',
+        "memory file: does not exist; left in the memory folder: nothing",
+        "after 30 s more and a quit, memory file: does not exist",
+        "longest unit on the memory thread",
+    ):
+        assert expected in said, (expected, said[-3000:])
+    taken_out = re.search(r"\((\d+) s taken out\)", said)
+    assert taken_out is not None and int(taken_out.group(1)) >= 600  # the ten minutes in Notes
+    # Synthetic apps only, and nothing of the folder it ran in.
+    assert "com.example.notes" in said and "/tmp" not in said and str(Path.home()) not in said
