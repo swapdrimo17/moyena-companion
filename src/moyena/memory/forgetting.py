@@ -52,6 +52,7 @@ from moyena.memory.contract import (
 )
 
 MARKER_NAME = "forget.pending"
+WITHDRAWN_NAME = "consent.withdrawn"  # see ``note_withdrawal``
 FOREVER = 2**62
 _HOUR = 3600
 _DAY = 86400
@@ -320,6 +321,37 @@ class Marker:
             os.close(fd)
         os.replace(tmp, self._path)
         _sync_folder(self._folder)
+
+
+# -- The end of the agreement ---------------------------------------------------------
+#
+# The user's agreement is stored in the memory file and ends when memory is
+# turned off. A file that cannot be opened just then cannot be told, so an
+# empty note beside it says that the agreement has ended; whoever opens the
+# file next ends it there and removes the note. A file of its own, not an
+# order in the marker: an older Moyena takes an order it does not know for
+# "delete everything".
+
+
+def note_withdrawal(folder: Path) -> None:
+    """The agreement has ended and the file could not be told. ``OSError``."""
+    fd = os.open(folder / WITHDRAWN_NAME, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _sync_folder(folder)
+
+
+def withdrawal_noted(folder: Path) -> bool:
+    return (folder / WITHDRAWN_NAME).exists()
+
+
+def drop_withdrawal(folder: Path) -> None:
+    """The file has been told, or is gone."""
+    with contextlib.suppress(FileNotFoundError):
+        (folder / WITHDRAWN_NAME).unlink()
+        _sync_folder(folder)
 
 
 # -- Tombstones ---------------------------------------------------------------------

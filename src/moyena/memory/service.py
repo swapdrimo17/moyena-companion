@@ -1005,7 +1005,9 @@ class MemoryService:
         grant, self._grant = self._grant, None
         if grant is not None:
             self._answer(grant[0], False)
-        writer = self._live_writer()
+        # No thread runs when the file could not be opened: one is started, so
+        # that the agreement ends all the same (``Writer._withdraw``).
+        writer = self._file_writer()
         if writer is None:
             return
         writer.generation = writer.wiped_generation = self._generation

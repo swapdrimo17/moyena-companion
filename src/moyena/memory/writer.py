@@ -663,6 +663,11 @@ class Writer(threading.Thread):
         except BaseException as error:
             crashed = True
             log.warning("memory: the last flush failed (%s)", type(error).__name__)
+        for command in left:
+            # Turned off, and this thread ended before it took the news.
+            if isinstance(command, Configure) and not command.settings.enabled:
+                self._settings = command.settings
+                self._withdraw()
         self._cancel_export()
         self._close_store()
         file = False
@@ -705,7 +710,8 @@ class Writer(threading.Thread):
             for order in pending:
                 self._carry_out(order)
             self._sweep()
-            self._withdraw()
+        self._end_noted_agreement()
+        self._withdraw()
         self._report(self._opened(failure))
         if failure is not None:
             self._broken = True
@@ -810,13 +816,41 @@ class Writer(threading.Thread):
 
     def _withdraw(self) -> None:
         """Memory is off, so the agreement kept in the file ends with it. The
-        consent screen gives a new one; an edited config.toml does not."""
-        store = self._store
-        if store is None or self._settings.enabled or not store.consent_version():
+        consent screen gives a new one; an edited config.toml does not. A
+        file that cannot be written now is told when it is next opened."""
+        if self._settings.enabled:
             return
         self._consent = 0
-        with store.write(self._now()):
-            store.set_consent(0, self._now())
+        store = self._store
+        if store is not None and not store.consent_version():
+            return
+        try:
+            if store is None:
+                if self._file_exists():
+                    fg.note_withdrawal(self._folder)
+                return
+            with store.write(self._now()):
+                store.set_consent(0, self._now())
+        except Exception:
+            if store is not None:
+                with contextlib.suppress(OSError):
+                    fg.note_withdrawal(self._folder)
+            log.warning("memory: the end of the agreement could not be written to the file")
+
+    def _end_noted_agreement(self) -> None:
+        """Memory was turned off while the file could not be told. It can be
+        now, before anything in it is taken to be agreed to."""
+        if not fg.withdrawal_noted(self._folder):
+            return
+        store = self._store
+        if store is not None:
+            if store.consent_version():
+                with store.write(self._now()):
+                    store.set_consent(0, self._now())
+        elif self._file_exists():
+            return  # still not open: the note stays
+        with contextlib.suppress(OSError):
+            fg.drop_withdrawal(self._folder)
 
     def _failed(self, command: Command, error: BaseException) -> None:
         """A command raised. Whoever waits for it is told, and a failing disk
@@ -1139,6 +1173,8 @@ class Writer(threading.Thread):
         assert self._module is not None
         self._module.destroy_files(self._folder, self._step)
         forget_note(self._folder)
+        with contextlib.suppress(OSError):
+            fg.drop_withdrawal(self._folder)
         self._marker.clear()
         self._step("marker_removed")
         if not self._may_create():
