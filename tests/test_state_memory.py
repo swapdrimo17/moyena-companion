@@ -945,9 +945,11 @@ def test_a_moment_the_gate_holds_waits_and_another_is_said_in_its_place() -> Non
 
 def test_a_companion_topic_the_gate_holds_is_passed_over_for_the_next() -> None:
     free = Script(BehaviourPolicy(config()))
-    assert free.tick(0.0).topic is COMPANION_ORDER[0]  # the control: the first in turn
-    s = Script(BehaviourPolicy(config(), proactive_gate=Gate({COMPANION_ORDER[0]})))
-    assert s.tick(0.0).topic is COMPANION_ORDER[1]
+    assert (
+        free.tick(0.0).topic is COMPANION_ORDER[1]
+    )  # the control: the first in turn without memory
+    s = Script(BehaviourPolicy(config(), proactive_gate=Gate({COMPANION_ORDER[1]})))
+    assert s.tick(0.0).topic is COMPANION_ORDER[2]
 
 
 def test_with_every_companion_topic_held_the_curiosity_moment_is_held_for_that_reason() -> None:

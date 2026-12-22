@@ -858,7 +858,7 @@ def test_what_an_answer_means_is_fixed_for_a_version() -> None:
     assert vocab.OUTCOME_MAP_VERSION == 1
     declined = {"skip", "not_now", "keep_going"}
     snoozed = {"remind_later", "remind_in_a_bit"}
-    none = {"dont_disturb", "quiet_here", "just_saying_hi", "what_do_you_know"}
+    none = {"dont_disturb", "quiet_here", "just_saying_hi", "what_do_you_know", "no_recall"}
     for reply, outcome in vocab.OUTCOME_OF_REPLY.items():
         expected = (
             "declined"

@@ -165,6 +165,9 @@ holds: the mode's gap and cap and every silence rule apply unchanged on top.
   (``_companion_topic``). The least recently shown comes first, never the
   same one twice in a row, and a held one is skipped. ``CURIOSITY_APP``
   needs a named app in front that is neither private nor quiet.
+  ``COMPANION_RECALL`` (Milestone 3A) needs memory to have something to
+  bring up (``set_recall_source``), asked again just before it shows; what
+  that is, how often and how far apart is decided there.
   ``COMPANION_NUDGE`` is break-themed: only ``NUDGE_AFTER_SESSION`` into a
   session and while a break may be mentioned (never with break reminders
   off, after a "not now" to breaks, soon after a break offer, or within
@@ -235,6 +238,7 @@ import math
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from typing import Protocol
 
 from moyena.awareness.model import (
     MODE_LIMITS,
@@ -374,6 +378,7 @@ NUDGE_BEFORE_BREAK = 20 * 60.0
 # The order the companion topics are tried in while none has been shown yet;
 # after that the least recently shown comes first (``_companion_topic``).
 COMPANION_ORDER: tuple[Topic, ...] = (
+    Topic.COMPANION_RECALL,  # first, while memory has something to bring up
     Topic.CURIOSITY_APP,
     Topic.COMPANION_CHAT,
     Topic.COMPANION_PLAY,
@@ -405,6 +410,7 @@ _STATED = "held for stated preferences"
 # What the policy asks before a bubble of her own: (topic, now) -> True when
 # it must not start now. ``now`` is the policy's clock (``HumanState.timestamp``).
 ProactiveGate = Callable[[Topic, float], bool]
+_NO_RECALL = "nothing to recall"  # what was to be brought up is gone, or was forgotten
 
 # Moments said during a pause: the long one while the computer is idle, the
 # short one whether or not it has turned idle yet.
@@ -435,6 +441,18 @@ _MOST_REPLIES = 3
 _MOST_IN_CONVERSATION = 4
 _MOST_IN_CONTEXT = 4
 _FOLLOW_UP = "follow_up"  # episode kind of a requested follow-up
+
+
+class RecallSource(Protocol):
+    """Milestone 3A: memory, as the policy sees it for a recollection
+    (``Topic.COMPANION_RECALL``). It says only whether there is something to
+    bring up now, never what."""
+
+    def ready(self) -> bool: ...
+
+    def can_stop(self) -> bool:
+        """Whether "No look-backs" can be kept: the reply is offered only then."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -645,6 +663,8 @@ class BehaviourPolicy:
         # often asking it failed.
         self._proactive_gate = proactive_gate
         self.gate_faults = 0
+        self._recall_source: RecallSource | None = None  # ``set_recall_source``
+        self.recall_faults = 0
         # Called when what ``pacing`` returns has changed (an unsolicited
         # bubble shown, Don't disturb set or ended): the app saves it then.
         self.on_pacing_change: Callable[[], None] | None = None
@@ -961,6 +981,31 @@ class BehaviourPolicy:
         docstring), or None: memory is off and nothing is asked."""
         self._proactive_gate = gate
 
+    def set_recall_source(self, source: RecallSource | None) -> None:
+        """Milestone 3A: where recollections come from, or None (no memory)."""
+        self._recall_source = source
+
+    def _recall_ready(self) -> bool:
+        source = self._recall_source
+        try:
+            return source is not None and bool(source.ready())
+        except Exception as exc:
+            self._recall_fault(exc)
+            return False
+
+    def _recall_can_stop(self) -> bool:
+        source = self._recall_source
+        try:
+            return source is not None and bool(source.can_stop())
+        except Exception as exc:
+            self._recall_fault(exc)
+            return False
+
+    def _recall_fault(self, exc: Exception) -> None:
+        self.recall_faults += 1
+        if self.recall_faults == 1:
+            log.warning("Recollections failed (%s): none is said", type(exc).__name__)
+
     def _stated_hold(self, topic: Topic | None, now: float) -> bool:
         """Whether the recall gate keeps a bubble of her own on ``topic``
         from starting now: held until the stated preferences are loaded, or
@@ -1040,6 +1085,8 @@ class BehaviourPolicy:
                     and not front.is_private
                     and _key(front) == _key(c.app)
                 )
+            if topic is Topic.COMPANION_RECALL:
+                return self._recall_ready()
             if topic is Topic.COMPANION_NUDGE:
                 state = self._last_state
                 return (
@@ -2404,7 +2451,7 @@ class BehaviourPolicy:
         why = self._invalid(req, now)
         if why is not None:
             outcome = InteractionOutcome.EXPIRED if why == "too late" else _CANCELLED
-            back = why in (_AWAY, _LIMIT, _STATED)
+            back = why in (_AWAY, _LIMIT, _STATED, _NO_RECALL)
             self._close(req, outcome, now, f"revalidated: {why}", given_back=back)
             if back:
                 self._release(req)  # not the user's answer: given back
@@ -2467,6 +2514,8 @@ class BehaviourPolicy:
             return False
         if reply is Reply.QUIET_HERE and self.quiet_app_for(request_id) is None:
             return False
+        if reply is Reply.NO_RECALL and not self._recall_can_stop():
+            return False
         return reply in REPLIES_FOR.get(req.kind, frozenset())
 
     def follow_ups_left(self, request_id: int) -> int:
@@ -2502,6 +2551,8 @@ class BehaviourPolicy:
             if r is Reply.DONT_DISTURB and silenced:
                 continue
             if r is Reply.QUIET_HERE and self.quiet_app_for(request_id) is None:
+                continue
+            if r is Reply.NO_RECALL and not self._recall_can_stop():
                 continue
             if r in SILENCERS:
                 way_out = way_out or r
@@ -3009,6 +3060,8 @@ class BehaviourPolicy:
             return _NOT_DUE  # the mode changed: it applies at once
         if topic is Topic.COMPANION_NUDGE and not self.break_mention_allowed(now):
             return "a break was mentioned since"
+        if topic is Topic.COMPANION_RECALL and not self._recall_ready():
+            return _NO_RECALL
         front = self._front_app
         if ctx.app is not None and (front is None or _key(front) != _key(ctx.app)):
             return "app changed"

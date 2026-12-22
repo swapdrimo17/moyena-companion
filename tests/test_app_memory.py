@@ -2221,7 +2221,9 @@ def test_with_memory_off_the_reply_counts_seed_the_policy_as_before_and_nothing_
     assert weight(app, RETURN) == taken_up(2)
     app.memory.forget(ForgetDay(_memory_days()[1]), lambda _ok: None)
     app.memory.forget(ForgetLegacyCounts())
-    assert service.forget_done[1] is None  # nobody waits: handed on as it was
+    # Every delete is waited for (Milestone 3A): one that fails with memory off
+    # must still keep her from bringing up what it was to remove.
+    assert service.forget_done[1] is not None
     service.finish_forget(True)
     assert weight(app, RETURN) == taken_up(2) and service.queries == []
     assert path.read_bytes() == before

@@ -86,6 +86,7 @@ from moyena.dialogue.feedback import (
     FeedbackRecord,
     Outcome,
     QuietAppRequested,
+    RecallStopRequested,
     TransparencyRequested,
 )
 from moyena.dialogue.feedback_store import FILENAME as FEEDBACK_FILENAME
@@ -159,6 +160,7 @@ from moyena.ui.tray import (
 )
 
 if TYPE_CHECKING:
+    from moyena.dialogue.recall_talk import RecallTalk
     from moyena.memory.activity import SittingRecorder, StintRecorder
     from moyena.memory.answers import AnswerRecorder, PreferenceRecorder
     from moyena.memory.recall import RecallGate, RecallSnapshot
@@ -314,7 +316,8 @@ class _MemorySwitch:
     and ``on_forget_answered`` are called around every forget that will be
     answered, one for one: before it is handed on, and after its ``on_done``
     (or when it could not be handed on at all). ``answer_wanted`` says of a
-    forget nobody else waits for whether the app itself needs its answer."""
+    forget nobody else waits for whether the app itself needs its answer, and
+    ``on_forget_failed`` is called when a delete could not be confirmed."""
 
     def __init__(
         self,
@@ -322,6 +325,7 @@ class _MemorySwitch:
         on_forget_asked: Callable[[], None] = lambda: None,
         on_forget_answered: Callable[[], None] = lambda: None,
         answer_wanted: Callable[[ForgetScope], bool] = lambda _scope: False,
+        on_forget_failed: Callable[[], None] = lambda: None,
     ) -> None:
         self._port: MemoryPort = NullMemory()
         self._listeners: list[Callable[[ForgetScope], None]] = []
@@ -329,6 +333,7 @@ class _MemorySwitch:
         self._on_forget_asked = on_forget_asked
         self._on_forget_answered = on_forget_answered
         self._answer_wanted = answer_wanted
+        self._on_forget_failed = on_forget_failed
 
     def attach(self, port: MemoryPort) -> None:
         self._port = port
@@ -367,6 +372,8 @@ class _MemorySwitch:
                 self._on_forget_answered()
 
         def answered(ok: bool) -> None:
+            if not ok:
+                self._on_forget_failed()
             try:
                 if on_done is not None:
                     on_done(ok)
@@ -379,6 +386,7 @@ class _MemorySwitch:
         try:
             self._port.forget(scope, answered)
         except Exception:
+            self._on_forget_failed()
             settled()  # it was not taken: no answer will follow
             raise
 
@@ -732,6 +740,7 @@ class MoyenaApp:
         self.state.set_quiet(prefs.quiet_mode)
         self._attach_awareness()
         self.state_reactions, self.speech = self._attach_proactive(prefs)
+        self._attach_recall_talk()
         # After the user's preferences: Don't disturb comes back capped at
         # their own setting, not the default.
         self._restore_pacing()
@@ -829,6 +838,7 @@ class MoyenaApp:
         self._attach_recorders()
         self.bus.subscribe(QuietAppRequested, self._on_quiet_app_requested)
         self.bus.subscribe(TransparencyRequested, lambda _e: self.show_knows_panel())
+        self.bus.subscribe(RecallStopRequested, self._on_recall_stop_requested)
 
     def _restore_pacing(self) -> None:
         """Don't disturb and the mode's pacing hold across a restart. Called
@@ -1656,7 +1666,11 @@ class MoyenaApp:
         memory off that is all: no service, no recorder, no import of either."""
         self._memory_factory: MemoryFactory = factory or _real_memory_service
         self.memory = _MemorySwitch(
-            self._memory_emptied, self._forget_asked, self._forget_answered, self._seed_at_stake
+            self._memory_emptied,
+            self._forget_asked,
+            self._forget_answered,
+            self._answer_needed,
+            self._forget_failed,
         )
         # The policy's learned ordering, seeded from memory's answers while
         # memory is on (see ``_seed_from_memory``).
@@ -1673,6 +1687,7 @@ class MoyenaApp:
         self._stint_switch = _StintSwitch()
         self._answer_recorder: AnswerRecorder | None = None
         self._preference_recorder: PreferenceRecorder | None = None
+        self._recall_talk: RecallTalk | None = None  # Milestone 3A
         self._sitting_recorder: SittingRecorder | None = None
         self._stint_recorder: StintRecorder | None = None
         self._recall_gate: RecallGate | None = None
@@ -1781,6 +1796,7 @@ class MoyenaApp:
     def _ensure_memory_service(self) -> MemoryServiceLike | None:
         if self.memory_service is None and self._start_memory_service() is not None:
             self._attach_recorders()
+            self._attach_recall_talk()
             self._sync_state_memory()
         return self.memory_service
 
@@ -1848,6 +1864,59 @@ class MoyenaApp:
         )
         self._stint_switch.target = stints
         self._tell_state_memory_choices()
+
+    def _attach_recall_talk(self) -> None:
+        """Milestone 3A: what she may bring up from earlier days. Built with
+        the recorders, so never while there is no memory; with memory turned
+        off it has nothing to say, and she speaks as she does without it."""
+        if self.memory_service is None or self._recall_talk is not None:
+            return
+        from moyena.dialogue.recall_talk import RecallTalk  # noqa: PLC0415 (only with memory)
+
+        talk = RecallTalk(
+            self.memory,
+            now=time.monotonic,
+            wall=time.time,
+            utc_offset_min=_utc_offset_min,
+            enabled=self._may_recall,
+            allowed=lambda category: self._memory_settings_shown().allows(category),
+            deleting=lambda: self._forgets_unanswered > 0,
+            keeps_preferences=lambda: bool(
+                getattr(self.memory_service, "keeps_preferences", False)
+            ),
+        )
+        self._recall_talk = talk
+        self.speech.recollect = talk.take
+        self.state.policy.set_recall_source(talk)
+        # After the talk's own listener: what is on screen goes with the rest.
+        self.memory.add_forget_listener(lambda _scope: self._take_back_recollection())
+
+    def _take_back_recollection(self) -> None:
+        """A recollection on screen when something is deleted, or memory is
+        turned off, goes at once. It ends CANCELLED: not the user's answer."""
+        spoken = self.speech.spoken
+        if spoken is None or spoken.topic is not Topic.COMPANION_RECALL:
+            return
+        if self.model.withdraw_suggestion():
+            self.overlay.sync()
+        self.speech.hide("memory changed")
+
+    def _may_recall(self) -> bool:
+        return self._memory_enabled() and not self._consent_pending
+
+    def _on_recall_stop_requested(self, _event: RecallStopRequested) -> None:
+        """ "No look-backs": a stated "never" for that topic, in force at once
+        and kept in memory, where the Memory window can delete it again."""
+        recorder = self._preference_recorder
+        kept = False
+        try:
+            kept = recorder is not None and recorder.state(
+                "topic", "frequency", "never", "reply", topic=Topic.COMPANION_RECALL
+            )
+        except Exception as exc:
+            self._memory_fault(exc)
+        if not kept and self._recall_talk is not None:
+            self._recall_talk.stop()  # it could not be kept: it holds for this run
 
     def _close_memory(self) -> None:
         """At quit, after the human state stopped: the recorders go, the
@@ -2146,6 +2215,7 @@ class MoyenaApp:
                 self._memory_fault(exc)
             self._record_settings_change(before, self.config, source)
         if before.memory.enabled and not settings.enabled:
+            self._take_back_recollection()
             log.info("Memory turned off")
         self._memory_changed()
 
@@ -2256,6 +2326,14 @@ class MoyenaApp:
 
     def _seed_at_stake(self, scope: ForgetScope) -> bool:
         return self._seeds_from_memory and _takes_answers(scope)
+
+    def _answer_needed(self, scope: ForgetScope) -> bool:
+        """Recollections wait for the answer to every delete."""
+        return self._recall_talk is not None or self._seed_at_stake(scope)
+
+    def _forget_failed(self) -> None:
+        if self._recall_talk is not None:
+            self._recall_talk.delete_failed()
 
     def _seed_forgotten(self, scope: ForgetScope) -> None:
         """Called inside a forget, before it is queued. What an answer that
@@ -2508,6 +2586,11 @@ class MoyenaApp:
             self.overlay.sync()
         if self._recall_wanted:
             self._request_recall()
+        if self._recall_talk is not None:
+            try:
+                self._recall_talk.tick()
+            except Exception as exc:
+                self._memory_fault(exc)
 
     def _on_click(self) -> None:
         """M1: a click on the character opens the one conversation, at once:

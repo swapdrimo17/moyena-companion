@@ -154,6 +154,9 @@ class Topic(Enum):
     COMPANION_PLAY = "companion_play"  # playful: offers a joke or a tiny game
     COMPANION_CHEER = "companion_cheer"  # a warm remark that asks nothing
     COMPANION_NUDGE = "companion_nudge"  # the gentle nag (water, eyes, shoulders)
+    # Milestone 3A: something from an earlier day, as memory holds it. Only
+    # with memory on, and only while there is a fact to bring up.
+    COMPANION_RECALL = "companion_recall"
 
 
 MOMENT_TOPICS: frozenset[Topic] = frozenset(
@@ -186,6 +189,7 @@ COMPANION_TOPICS: frozenset[Topic] = frozenset(
         Topic.COMPANION_PLAY,
         Topic.COMPANION_CHEER,
         Topic.COMPANION_NUDGE,
+        Topic.COMPANION_RECALL,
     }
 )
 # The pauses: an unanswered bubble then is weak evidence (nobody may be

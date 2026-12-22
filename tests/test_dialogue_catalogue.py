@@ -84,6 +84,9 @@ KIND_OF = {
     # Milestone 1.1: the curiosity moment's topics are context bubbles.
     **{t: InteractionKind.CONTEXT for t in COMPANION_TOPICS},
 }
+# Her own companion topics: a recollection's lines state a fact of the user's and
+# have rules of their own (``tests/test_recollections.py``).
+WRITTEN = COMPANION_TOPICS - {Topic.COMPANION_RECALL}
 
 # Milestone 1.1: the one topic made of statements. A cheer asks nothing, so
 # the rules about questions and replies do not apply to it (each test that
@@ -205,7 +208,7 @@ def _opening(text: str) -> tuple[str, ...]:
 
 
 def test_every_topic_and_reply_has_varied_lines() -> None:
-    assert set(CATALOGUE) == set(Topic)
+    assert set(CATALOGUE) == set(Topic) - {Topic.COMPANION_RECALL}  # tests/test_recollections.py
     assert set(ACKNOWLEDGEMENTS) == set(Reply) == set(REPLY_LABELS)
     for key, lines in GROUPS:
         # Every topic has ten or so; every reply at least six acknowledgements.
@@ -445,7 +448,7 @@ def test_duration_phrases() -> None:
 
 def test_no_line_is_said_twice_in_a_row() -> None:
     chooser = LineChooser(seed=7)
-    for topic in Topic:
+    for topic in CATALOGUE:
         last = None
         for _ in range(200):
             line = chooser.choose(topic)
@@ -494,13 +497,13 @@ def test_the_default_feedback_sink_keeps_nothing() -> None:
 # Every topic whose lines are questions: the moments, the conversations, the
 # follow-up and (Milestone 1.1) the companionship topics, all but the cheer.
 ASKING: frozenset[Topic] = (
-    MOMENT_TOPICS | CHAT_TOPICS | {Topic.FOLLOW_UP} | (COMPANION_TOPICS - ASKS_NOTHING)
+    MOMENT_TOPICS | CHAT_TOPICS | {Topic.FOLLOW_UP} | (WRITTEN - ASKS_NOTHING)
 )
 # The topics whose lines can be snoozed ("Ask me in a bit" on a moment): the
 # only ones that may come back with a nudge.
 SNOOZABLE: frozenset[Topic] = frozenset(
     t
-    for t in MOMENT_TOPICS | COMPANION_TOPICS | {Topic.FOLLOW_UP}
+    for t in MOMENT_TOPICS | WRITTEN | {Topic.FOLLOW_UP}
     if any(Reply.REMIND_IN_A_BIT in x.replies for x in CATALOGUE[t])
 )
 # Milestone 1.1: the gentle nag is nothing but nudges. The policy paces that
@@ -803,7 +806,7 @@ def test_every_line_offers_one_of_the_reply_sets_and_asks_its_question() -> None
 def test_every_reply_set_offers_answers_and_at_most_one_way_to_silence_her() -> None:
     # "Not now" silences nothing (Milestone 1.1), and it is no answer either.
     assert SILENCERS | {Reply.NOT_NOW} == WAYS_OUT and Reply.NOT_NOW not in SILENCERS
-    assert frozenset({Reply.SKIP, Reply.DONT_DISTURB, Reply.QUIET_HERE}) == SILENCERS
+    assert {Reply.SKIP, Reply.DONT_DISTURB, Reply.QUIET_HERE, Reply.NO_RECALL} == SILENCERS
     for name, replies in REPLY_SETS.items():
         answers = [r for r in replies if r not in WAYS_OUT]
         assert len(answers) >= 1, name
@@ -851,7 +854,7 @@ def test_moment_and_conversation_bubbles_show_answers_and_one_way_out() -> None:
                 # the one silencer.
                 if Reply.NOT_NOW in shown:
                     assert shown.index(Reply.NOT_NOW) == len(shown) - 1 - len(ways_out)
-                if topic not in COMPANION_TOPICS:
+                if topic not in WRITTEN:
                     _same_as_in_milestone_1(pol, rid, line, shown)
 
 
@@ -1025,7 +1028,7 @@ def test_follow_ups_never_claim_when_they_come() -> None:
 # * The nudge rule is different for ``COMPANION_NUDGE`` (``ALL_NUDGES``): the
 #   topic is nothing but nudges, and the policy paces it.
 
-COMPANION = sorted(COMPANION_TOPICS, key=lambda t: t.value)
+COMPANION = sorted(WRITTEN, key=lambda t: t.value)
 COMPANION_LINES = [(t, x) for t in COMPANION for x in CATALOGUE[t]]
 NEW_REPLIES = (
     Reply.SOMETHING_NEW,
@@ -1126,7 +1129,7 @@ def test_every_companion_topic_and_answer_has_enough_variety() -> None:
     for reply in NEW_REPLIES:
         assert 6 <= len(ACKNOWLEDGEMENTS[reply]) <= 9, reply
     # Only the app question may name the app; the rest are about no app.
-    assert {Topic.CURIOSITY_APP} == APP_TOPICS & COMPANION_TOPICS
+    assert {Topic.CURIOSITY_APP} == APP_TOPICS & WRITTEN
 
 
 def test_every_new_answer_is_offered_answers_a_question_and_changes_nothing() -> None:
@@ -1278,7 +1281,7 @@ def test_the_gentle_nag_offers_and_never_orders() -> None:
     late = [chooser.choose(Topic.COMPANION_NUDGE, break_mentions=False) for _ in range(20)]
     assert all(x.break_themed for x in late)
     # Every other topic keeps the rule: no break-themed line without leave.
-    for topic in set(Topic) - {Topic.COMPANION_NUDGE}:
+    for topic in set(CATALOGUE) - {Topic.COMPANION_NUDGE}:
         for category in (None, AppCategory.CODE):
             picks = [chooser.choose(topic, break_mentions=False, category=category)]
             assert not any(x.break_themed for x in picks), topic
@@ -1353,7 +1356,7 @@ def test_without_a_kind_of_app_only_lines_that_fit_every_app_are_said() -> None:
 
 
 @pytest.mark.parametrize(
-    "topic", [Topic(v) for v in sorted(t.value for t in set(Topic) - CATEGORY_TOPICS)]
+    "topic", [Topic(v) for v in sorted(t.value for t in set(CATALOGUE) - CATEGORY_TOPICS)]
 )
 def test_topics_without_tagged_lines_are_chosen_as_before(topic: Topic) -> None:
     """A kind of app changes nothing for a topic with no lines for one: the

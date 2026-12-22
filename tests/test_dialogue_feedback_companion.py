@@ -72,9 +72,11 @@ EDITOR = AppIdentity("com.example.editor", "Editor", AppCategory.CODE)
 PLAYER = AppIdentity("com.example.player", "Player", AppCategory.MEDIA)
 FINDER = AppIdentity("com.example.finder", "Finder", AppCategory.SYSTEM)
 
+# A recollection's lines are in tests/test_recollections.py.
+WRITTEN = COMPANION_TOPICS - {Topic.COMPANION_RECALL}
 COMPANION_REPLIES = frozenset(
     r
-    for topic in COMPANION_TOPICS
+    for topic in WRITTEN
     for line in CATALOGUE[topic]
     for r in line.replies
     # Her questions' answers: not the ways out (Milestone 1.1 review: "Quiet
@@ -84,7 +86,7 @@ COMPANION_REPLIES = frozenset(
 # Every companionship line that asks something (a cheer asks nothing).
 ASKING_LINES = [
     (topic, line)
-    for topic in sorted(COMPANION_TOPICS, key=lambda t: t.value)
+    for topic in sorted(WRITTEN, key=lambda t: t.value)
     for line in CATALOGUE[topic]
     if line.replies
 ]
@@ -166,7 +168,7 @@ def test_every_companion_line_shows_its_answers_not_now_and_one_silencer_at_most
             pol, rid, _kept = context_bubble(front)
             if quiet:
                 pol.set_quiet(True, 1.0)
-            for topic in COMPANION_TOPICS:
+            for topic in WRITTEN:
                 for line in CATALOGUE[topic]:
                     shown = pol.offerable(rid, line.replies)
                     if not line.replies:
@@ -296,7 +298,7 @@ def test_quiet_time_on_her_own_bubble_silences_her_at_once(name: str) -> None:
     pol = BehaviourPolicy(config(C, session_reminder=name == "nudge"), feedback=kept)
     desk = Desk(pol)
     d = one(pol, 0.0, [moment(0.0)])
-    assert d.kind is DecisionKind.CONTEXT and d.topic in COMPANION_TOPICS
+    assert d.kind is DecisionKind.CONTEXT and d.topic in WRITTEN
     rid = show(pol, d, 0.0)
     replies = REPLY_SETS[name]
     assert pol.offerable(rid, replies) == replies and replies[-1] is Reply.DONT_DISTURB

@@ -235,6 +235,12 @@ REPLY_LABELS: dict[Reply, str] = {
     R.GOOD_IDEA: "Good idea",
     R.JUST_DID: "Just did",
     R.KIND_WORD: "A kind word",
+    # Milestone 3A: answers to a recollection.
+    R.SAME_AGAIN: "Same again",
+    R.DIFFERENT: "Different today",
+    R.SOUNDS_RIGHT: "Sounds right",
+    R.NOT_QUITE: "Not quite",
+    R.NO_RECALL: "No look-backs",
 }
 
 _CHECK = (R.STILL_WORKING, R.JUST_BROWSING, R.DONT_DISTURB)
@@ -1200,6 +1206,48 @@ ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
         Line("Being here with you is my favourite part.", E.EXCITED),
         Line("My day is better for the company.", E.HAPPY),
     ),
+    # Milestone 3A: after a recollection. "Not quite" corrects an estimate:
+    # she says that it is one, and promises no better count.
+    R.SAME_AGAIN: (
+        Line("A repeat, then. Lovely.", E.HAPPY),
+        Line("A matching pair. Thanks.", E.PLAYFUL),
+        Line("Nice to know. Thank you.", E.HAPPY),
+        Line("Then I guessed well.", E.EXCITED),
+        Line("Some answers have staying power.", E.THINKING),
+        Line("Okay, the same it is.", E.NEUTRAL),
+    ),
+    R.DIFFERENT: (
+        Line("New day, new answer.", E.HAPPY),
+        Line("Oh, a change. Thanks for telling me.", E.SURPRISED, lead="Oh,"),
+        Line("Fair. Days differ.", E.NEUTRAL),
+        Line("Plot twist. I like those.", E.PLAYFUL),
+        Line("Fresh page, then.", E.HAPPY),
+        Line("Good to know. That was then.", E.THINKING),
+    ),
+    R.SOUNDS_RIGHT: (
+        Line("Phew. Counting without fingers is hard.", E.PLAYFUL, lead="Phew."),
+        Line("Nice. My sums held up.", E.HAPPY),
+        Line("Good. Thanks for checking.", E.HAPPY),
+        Line("Glad that matches.", E.NEUTRAL),
+        Line("Close enough for a small companion.", E.PLAYFUL),
+        Line("Lovely. Thank you.", E.EXCITED),
+    ),
+    R.NOT_QUITE: (
+        Line("Fair. It's only a rough count.", E.NEUTRAL),
+        Line("Thanks. I only see part of it.", E.THINKING),
+        Line("Oops. My counting is approximate.", E.SURPRISED, lead="Oops."),
+        Line("You'd know best.", E.HAPPY),
+        Line("Right. I can miss things.", E.CONCERNED),
+        Line("Good to know. Estimates wobble.", E.PLAYFUL),
+    ),
+    R.NO_RECALL: (
+        Line("Okay. No more looking back.", E.NEUTRAL),
+        Line("Got it. I'll stick to today.", E.HAPPY),
+        Line("Sure. I'll leave the past be.", E.HAPPY),
+        Line("Understood. No more of those.", E.NEUTRAL),
+        Line("Done. Only today from here.", E.HAPPY),
+        Line("Of course. I won't bring it up.", E.CONCERNED),
+    ),
 }
 
 # The jokes Moyena knows: the acknowledgement of "Tell me a joke".
@@ -1481,6 +1529,12 @@ class LineChooser:
             return self._pick(topic, nudges)
         plain = tuple(x for x in lines if x.tone is not Tone.NUDGE) or lines
         return self._pick(topic, plain, tuple(x for x in plain if x.categories))
+
+    def pick(self, key: object, lines: tuple[Line, ...]) -> Line:
+        """One of ``lines``, which are kept elsewhere (the recollections), by
+        the same rules: not the last one, and not one said today while
+        another is left."""
+        return self._pick(key, lines)
 
     def acknowledgement(self, reply: Reply) -> Line:
         return self._pick(reply, self._acks[reply])

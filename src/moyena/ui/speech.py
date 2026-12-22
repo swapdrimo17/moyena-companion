@@ -77,7 +77,13 @@ from moyena.dialogue.catalogue import (
     leave_out_for,
     render,
 )
-from moyena.dialogue.feedback import QuietAppRequested, Reply, TransparencyRequested
+from moyena.dialogue.feedback import (
+    QuietAppRequested,
+    RecallStopRequested,
+    Reply,
+    TransparencyRequested,
+)
+from moyena.dialogue.recollections import RECOLLECTIONS, Recollection, render_recollection
 from moyena.state.policy import BehaviourPolicy
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
 from moyena.ui import overlay as overlay_module
@@ -192,6 +198,9 @@ class SpeechController(QObject):
         # kept current by the app).
         self._calm = calm
         self._reduce_motion = reduce_motion
+        # Milestone 3A: hands over the fact a recollection is about, once, as
+        # it is said. None: no memory, or nothing left to bring up.
+        self.recollect: Callable[[], Recollection | None] | None = None
         self.spoken: Spoken | None = None
         self.said = 0  # lines shown since start (diagnostics, demo)
         self._unsubscribe: list[Callable[[], None]] = []
@@ -266,13 +275,23 @@ class SpeechController(QObject):
         # Milestone 1.1: an app that may be named also says what kind of app
         # it is, for the topics with lines for one kind (``category_for``).
         category = self.app_category(rid, topic) if app else None
-        if category is None:
+        said = self._recollection() if topic is Topic.COMPANION_RECALL else None
+        if said is not None:
+            line = self.chooser.pick(said.shape, RECOLLECTIONS[said.shape])
+        elif topic is Topic.COMPANION_RECALL:
+            # The policy asked a moment ago, so this is a fault: small talk,
+            # rather than a claim about a day nobody can vouch for.
+            line = self.chooser.choose(Topic.COMPANION_CHAT, break_mentions=breaks)
+        elif category is None:
             line = self.chooser.choose(topic, leave_out, break_mentions=breaks)
         else:
             line = self.chooser.choose(topic, leave_out, break_mentions=breaks, category=category)
         if line.break_themed and rid is not None:
             self._policy.note_break_mention(rid)
-        text = render(line, self.durations(elapsed), app)
+        if said is not None:
+            text = render_recollection(line, said)
+        else:
+            text = render(line, self.durations(elapsed), app)
         lead = lead_in(line, text)
         replies = () if rid is None else self._policy.offerable(rid, line.replies)
         if decision.kind is DecisionKind.GREET:
@@ -290,6 +309,13 @@ class SpeechController(QObject):
         # DEBUG only, and never how it ends: the log file must not become a
         # history of the user's interactions.
         log.debug("Bubble #%s shown: %s", rid, topic.value)
+
+    def _recollection(self) -> Recollection | None:
+        try:
+            return self.recollect() if self.recollect is not None else None
+        except Exception as exc:
+            log.warning("A recollection could not be read (%s)", type(exc).__name__)
+            return None
 
     def app_words(self, request_id: int | None) -> str:
         """How this request's line names the app ("" when it must not)."""
@@ -394,6 +420,8 @@ class SpeechController(QObject):
             self._bus.publish(QuietAppRequested(app=quiet_app))
         if accepted and reply is Reply.WHAT_DO_YOU_KNOW:
             self._bus.publish(TransparencyRequested())
+        if accepted and reply is Reply.NO_RECALL:
+            self._bus.publish(RecallStopRequested())
         ack = self.chooser.acknowledgement(reply)
         text = render(ack, self.durations())
         self._show(

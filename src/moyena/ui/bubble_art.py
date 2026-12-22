@@ -968,6 +968,12 @@ _ICONS: dict[Reply, Callable[[QPainterPath], None]] = {
     Reply.GOOD_IDEA: _ink_tick,
     Reply.JUST_DID: _ink_tick,
     Reply.KIND_WORD: _ink_heart,
+    # Milestone 3A: a recollection's answers, in drawings that are there.
+    Reply.SAME_AGAIN: _ink_tick,
+    Reply.DIFFERENT: _ink_leaf,
+    Reply.SOUNDS_RIGHT: _ink_tick,
+    Reply.NOT_QUITE: _ink_wave,
+    Reply.NO_RECALL: _ink_hushed_bubble,
 }
 """Each answer's drawing. Kept to one ink line like the chapter-head pictures."""
 

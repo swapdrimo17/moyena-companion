@@ -104,6 +104,12 @@ class Reply(Enum):
     GOOD_IDEA = "good_idea"  # yes to a gentle nag (a sip of water, a blink, a shoulder roll)
     JUST_DID = "just_did"  # a gentle nag that was not needed
     KIND_WORD = "kind_word"  # a kind word: the acknowledgement is one
+    # Milestone 3A: answers to a recollection (``dialogue.recollections``).
+    SAME_AGAIN = "same_again"  # an earlier answer: the same today
+    DIFFERENT = "different_today"  # an earlier answer: another one today
+    SOUNDS_RIGHT = "sounds_right"  # her count of an earlier day is about right
+    NOT_QUITE = "not_quite"  # her count of an earlier day is off
+    NO_RECALL = "no_recall"  # "No look-backs": a stated "never" for this topic, kept in memory
 
 
 # Which replies make sense for which kind of request. The policy refuses any
@@ -150,6 +156,12 @@ REPLIES_FOR: dict[InteractionKind, frozenset[Reply]] = {
             Reply.HARE,
             Reply.GOOD_IDEA,
             Reply.JUST_DID,
+            # Milestone 3A: a recollection is a companion bubble too.
+            Reply.SAME_AGAIN,
+            Reply.DIFFERENT,
+            Reply.SOUNDS_RIGHT,
+            Reply.NOT_QUITE,
+            Reply.NO_RECALL,
         }
     ),
     InteractionKind.CONVERSATION: frozenset(
@@ -172,13 +184,16 @@ REPLIES_FOR: dict[InteractionKind, frozenset[Reply]] = {
 # The ways to quieten Moyena. A bubble offers at most one of them
 # (``BehaviourPolicy.offerable``): the first the line lists that the policy
 # can keep, always last. "Skip" holds break offers for a while; "Quiet time"
-# and "Not in this app" hold everything, for a time or in an app.
+# and "Not in this app" hold everything, for a time or in an app. "No
+# look-backs" ends one topic, until the user takes it back.
 #
 # "Not now" is not one of them (Milestone 1.1): it turns one question down and
 # holds nothing beyond that topic's own wait, so a line may show it next to a
 # silencer. Then the light refusal is always there, and the lasting one is
 # never the only way to say no.
-SILENCERS: frozenset[Reply] = frozenset({Reply.SKIP, Reply.DONT_DISTURB, Reply.QUIET_HERE})
+SILENCERS: frozenset[Reply] = frozenset(
+    {Reply.SKIP, Reply.DONT_DISTURB, Reply.QUIET_HERE, Reply.NO_RECALL}
+)
 # Every reply that is not an answer to the line's question: the silencers and
 # "Not now".
 WAYS_OUT: frozenset[Reply] = SILENCERS | {Reply.NOT_NOW}
@@ -195,7 +210,7 @@ class Outcome(Enum):
 
 
 # The outcome a reply stands for. Replies that state an explicit preference
-# (Don't disturb, Not in this app) or ask for nothing are not outcomes. An
+# (Don't disturb, Not in this app, No look-backs) or ask for nothing are not outcomes. An
 # answer to a line's question is an accepted offer: the user took it up.
 OUTCOME_OF: dict[Reply, Outcome] = {
     Reply.STILL_WORKING: Outcome.ACCEPTED,
@@ -227,6 +242,10 @@ OUTCOME_OF: dict[Reply, Outcome] = {
     Reply.HARE: Outcome.ACCEPTED,
     Reply.GOOD_IDEA: Outcome.ACCEPTED,
     Reply.JUST_DID: Outcome.ACCEPTED,
+    Reply.SAME_AGAIN: Outcome.ACCEPTED,
+    Reply.DIFFERENT: Outcome.ACCEPTED,
+    Reply.SOUNDS_RIGHT: Outcome.ACCEPTED,
+    Reply.NOT_QUITE: Outcome.ACCEPTED,  # it corrects her count, and is no "no"
     Reply.REMIND_LATER: Outcome.SNOOZED,
     Reply.REMIND_IN_A_BIT: Outcome.SNOOZED,
     Reply.SKIP: Outcome.DECLINED,
@@ -283,3 +302,9 @@ class QuietAppRequested(Event):
 @dataclass(frozen=True, slots=True)
 class TransparencyRequested(Event):
     """The user asked "What do you know?": open the transparency panel."""
+
+
+@dataclass(frozen=True, slots=True)
+class RecallStopRequested(Event):
+    """Milestone 3A: the user answered "No look-backs". The app states it as
+    a "never" for ``Topic.COMPANION_RECALL``, which memory keeps."""

@@ -64,7 +64,7 @@ from moyena.state.schema import (
 OC = InteractionOutcome
 Q, B, C = InteractionMode.QUIET, InteractionMode.BALANCED, InteractionMode.COMPANION
 HOUR = 3600.0
-APP, CHAT, PLAY, CHEER, NUDGE = COMPANION_ORDER
+RECALL, APP, CHAT, PLAY, CHEER, NUDGE = COMPANION_ORDER  # RECALL: only with memory
 
 EDITOR = AppIdentity("com.example.editor", "Editor", AppCategory.CODE)
 BROWSER = AppIdentity("com.example.browser", "Browser", AppCategory.BROWSER)
