@@ -16,8 +16,10 @@ from moyena.dialogue.recall_talk import (
 from moyena.dialogue.recollections import Recollection, Shape
 from moyena.memory.contract import (
     Category,
+    ForgetCategory,
     ForgetDay,
     ForgetEverything,
+    ForgetScope,
     MemoryState,
     PreferenceKey,
     RecentAnswersQuery,
@@ -123,7 +125,7 @@ def test_the_same_answer_on_several_days_is_brought_up_as_a_count(world: World) 
         said = world.take()
         shapes.add(said.shape)
         world.wait(APART_S)
-    assert shapes in ({Shape.ANSWER}, {Shape.REPEATED})  # one of them, never the same thing twice
+    assert shapes in ({Shape.ANSWER}, {Shape.REPEATED})  # one of them, never both
 
 
 @pytest.mark.parametrize(
@@ -190,7 +192,6 @@ def test_a_kind_of_app_that_would_be_a_remark_is_never_named_nor_the_next_one_in
 def test_no_app_is_ever_named(world: World) -> None:
     figures(world.port)
     world.port.usage = [used(YESTERDAY, CANARY_BUNDLE, "code", 3 * HOUR)]
-    world.port.answers = [picked(1, 1, "fixing_up", topic="curiosity_app", app_id=1)]
     assert world.ready()
     heard = []
     for _ in range(12):
@@ -311,14 +312,109 @@ def test_the_same_answer_of_another_day_waits_its_days(world: World) -> None:
     assert world.talk.ready()
 
 
+RECALL = {"topic": "companion_recall"}
+
+
 def test_one_answered_today_before_a_restart_is_this_days_share(world: World) -> None:
     figures(world.port)
-    world.port.answers = [picked(5, 0, "sounds_right", topic="companion_recall")]
+    world.port.answers = [picked(5, 0, "same_again", **RECALL)]
     assert not world.ready()
+
+
+@pytest.mark.parametrize(
+    ("reply", "left"),
+    [
+        ("same_again", {Shape.ACTIVE, Shape.LONGEST}),
+        ("different_today", {Shape.ACTIVE, Shape.LONGEST}),
+        ("sounds_right", {Shape.ANSWER}),
+        ("not_quite", {Shape.ANSWER}),
+        ("not_now", set()),
+        ("no_recall", {Shape.ANSWER, Shape.ACTIVE, Shape.LONGEST}),
+    ],
+)
+def test_the_kind_answered_in_an_earlier_run_waits_its_days(
+    world: World, reply: str, left: set[Shape]
+) -> None:
+    figures(world.port)
+    world.port.answers = [picked(1, 1, "sunny"), picked(5, 1, reply, **RECALL)]
+    heard = set()
+    if world.ready():
+        heard.add(world.take().shape)
+        world.wait(APART_S)
+    if (more := world.talk.take()) is not None:
+        heard.add(more.shape)
+    assert heard <= left and bool(heard) == bool(left)
     world = World()
     figures(world.port)
-    world.port.answers = [picked(5, 1, "sounds_right", topic="companion_recall")]
-    assert world.ready()  # yesterday's share does not count
+    world.port.answers = [picked(1, 1, "sunny"), picked(5, 3, reply, **RECALL)]
+    assert world.ready()  # the days have gone by
+
+
+def test_an_answer_she_may_have_brought_up_already_does_not_come_back_with_every_launch(
+    world: World,
+) -> None:
+    """Picked once, brought up and answered the day after, and a new run
+    each morning: it is never asked about again."""
+    world.port.answers = [picked(1, 0, "sunny")]
+    heard = 0
+    for day in range(1, 8):
+        world.at = day * DAY
+        world.new_run()
+        if world.ready():
+            world.take()
+            heard += 1
+            world.port.answers.append(picked(100 + day, -day, "same_again", **RECALL))
+    assert heard == 1
+
+
+@pytest.mark.parametrize(
+    "scope", [ForgetDay("2026-01-01"), ForgetCategory(Category.ACTIVITY)], ids=["day", "category"]
+)
+def test_an_unrelated_delete_does_not_make_her_say_it_again(
+    world: World, scope: ForgetScope
+) -> None:
+    world.port.answers = [picked(1, 1, "sunny")]
+    assert world.ready()
+    world.take()
+    world.port.forget(scope)
+    for _ in range(4):
+        world.wait(APART_S)
+        assert not world.talk.ready()
+
+
+def test_an_answer_given_in_two_ways_is_never_said_as_one_count(world: World) -> None:
+    ways = [("context", 2), ("conversation", 3)]
+    world.port.answers = [
+        answered(10 * n + i, NOON_UTC - i * DAY - n, "going_well", kind=kind, topic="chat")
+        for n, (kind, times) in enumerate(ways)
+        for i in range(1, times + 1)
+    ]
+    assert not world.ready()
+
+
+def test_only_the_newest_answer_of_a_day_is_that_days_answer(world: World) -> None:
+    world.port.answers = [picked(1, 1, "sunny"), picked(2, 1, "stormy")]
+    world.port.answers[1]["at"] = NOON_UTC - DAY + 60
+    assert world.ready()
+    assert world.take().values["said"] == "Stormy"
+    world.wait(APART_S)
+    assert not world.talk.ready()  # the question has been brought up
+
+
+def test_what_an_app_was_open_for_is_never_brought_up(world: World) -> None:
+    """The answer outlives an app the user makes private later."""
+    world.port.answers = [picked(1, 1, "fixing_up", topic="curiosity_app", app_id=None)]
+    assert not world.ready()
+
+
+def test_an_answer_just_given_is_known_before_anything_is_brought_up(world: World) -> None:
+    world.port.answers = [picked(1, 1, "sunny")]
+    assert world.ready()
+    world.port.answers.append(picked(2, 0, "stormy"))
+    world.talk.answered()
+    assert not world.talk.ready()
+    world.wait(SETTLE_S)
+    assert not world.talk.ready()
 
 
 def test_until_memory_has_said_what_was_answered_today_nothing_is_said(world: World) -> None:

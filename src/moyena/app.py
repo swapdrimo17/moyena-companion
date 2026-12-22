@@ -597,8 +597,13 @@ class _FeedbackTee:
     that fails never costs the policy its answer."""
 
     def __init__(
-        self, store: FeedbackStore, recorder: AnswerRecorder, memory_on: Callable[[], bool]
+        self,
+        store: FeedbackStore,
+        recorder: AnswerRecorder,
+        memory_on: Callable[[], bool],
+        on_answer: Callable[[], None],
     ) -> None:
+        self._on_answer = on_answer  # memory is about to hold another answer
         self._store = store
         self._recorder = recorder
         self._memory_on = memory_on
@@ -609,6 +614,7 @@ class _FeedbackTee:
             self._store.record(feedback)
         try:
             self._recorder.record(feedback)  # does nothing unless memory is on
+            self._on_answer()
         except Exception as exc:
             self.faults += 1
             if self.faults == 1:  # the kind of error only: never what it was about
@@ -1860,7 +1866,10 @@ class MoyenaApp:
         # The store stays the policy's constructor argument (its clear
         # listener is registered there); from here on the tee is the sink.
         policy.feedback_sink = _FeedbackTee(
-            self.feedback_store, answers, lambda: service.state is MemoryState.ON
+            self.feedback_store,
+            answers,
+            lambda: service.state is MemoryState.ON,
+            self._answer_kept,
         )
         self._stint_switch.target = stints
         self._tell_state_memory_choices()
@@ -1884,19 +1893,23 @@ class MoyenaApp:
             keeps_preferences=lambda: bool(
                 getattr(self.memory_service, "keeps_preferences", False)
             ),
+            on_drop=self._take_back_recollection,
         )
         self._recall_talk = talk
         self.speech.recollect = talk.take
         self.state.policy.set_recall_source(talk)
-        # After the talk's own listener: what is on screen goes with the rest.
-        self.memory.add_forget_listener(lambda _scope: self._take_back_recollection())
+
+    def _answer_kept(self) -> None:
+        if self._recall_talk is not None:
+            self._recall_talk.answered()
 
     def _take_back_recollection(self) -> None:
-        """A recollection on screen when something is deleted, or memory is
-        turned off, goes at once. It ends CANCELLED: not the user's answer."""
+        """A recollection on screen goes at once when something is deleted,
+        memory or a kind of record is turned off, or its "yesterday" is over.
+        It ends CANCELLED: not the user's answer."""
         spoken = self.speech.spoken
-        if spoken is None or spoken.topic is not Topic.COMPANION_RECALL:
-            return
+        if spoken is None or spoken.topic is not Topic.COMPANION_RECALL or not spoken.replies:
+            return  # nothing of the kind, or her thanks for an answer to it
         if self.model.withdraw_suggestion():
             self.overlay.sync()
         self.speech.hide("memory changed")
@@ -2214,8 +2227,9 @@ class MoyenaApp:
             except Exception as exc:
                 self._memory_fault(exc)
             self._record_settings_change(before, self.config, source)
-        if before.memory.enabled and not settings.enabled:
+        if any(before.memory.allows(c) and not settings.allows(c) for c in Category):
             self._take_back_recollection()
+        if before.memory.enabled and not settings.enabled:
             log.info("Memory turned off")
         self._memory_changed()
 

@@ -9,9 +9,10 @@ hourly caps are the policy's, and apply unchanged.
 
 What may be brought up
 * An answer the user clicked, from an earlier day of the last seven: how the
-  day was, the day as weather or pace, what an app was open for. Never one
-  from today, never an answer that was a no, and none whose question has
-  been answered again today.
+  day was, the day as weather or pace. Only the newest answer to a question,
+  and none once it has been answered again today; never one from today, and
+  never a no. What an app was open for is left out: the answer outlives an
+  app the user makes private later.
 * Yesterday's figures: active time, the longest session, the kind of app in
   front most (making, reading and writing only: naming games or messages would
   be a remark on them). They are estimates, and the phrases say "about".
@@ -26,11 +27,15 @@ When not
 * More than ``MAX_RECALLS_PER_DAY`` a day, or two within ``APART_S``.
 
 Nothing twice
-* A fact that was said is not said again in this run, and neither is the same
-  answer or figure within ``SUBJECT_REST_DAYS`` days.
-* A shown bubble leaves no record, by design, so a new run cannot know what
-  an unanswered one said. It does know that one was *answered* today; then
-  this day has had its share.
+* A fact that was said is not said again in this run, and neither is another
+  answer to the same question, or the same figure, within
+  ``SUBJECT_REST_DAYS`` days.
+* From earlier runs memory knows the recollections that were *answered*. A
+  fact from before the newest of them may have been that one, so it is left
+  alone, and the same kind of recollection (an answer, a figure) waits its
+  days. One answered today is this day's share.
+* A bubble the user ignored or closed leaves no record, by design, so after a
+  restart what it said may be brought up once more.
 
 Nothing forgotten
 * Any forget drops the whole context before the delete is even queued. It is
@@ -55,6 +60,7 @@ from moyena.dialogue.recollections import Recollection, Shape
 from moyena.memory.clock import DAY_STARTS_AT_HOUR, local_hour, memory_day
 from moyena.memory.contract import (
     Category,
+    ForgetEverything,
     ForgetScope,
     MemoryPort,
     MemoryState,
@@ -62,7 +68,7 @@ from moyena.memory.contract import (
     QueryResult,
     RecentAnswersQuery,
 )
-from moyena.memory.recall import MAX_RECALLS_PER_DAY, RamRecallLog
+from moyena.memory.recall import MAX_RECALLS_PER_DAY
 from moyena.memory.retrieval import (
     ANSWERS_ASKED,
     FactKind,
@@ -82,11 +88,26 @@ SETTLE_S = 5.0  # after a forget
 RETRY_S = 60.0  # after a read that failed
 DEADLINE_S = 5.0  # nobody waits for it, and a late answer would cost ten minutes
 APART_S = 3 * 3600.0  # between two recollections
-SUBJECT_REST_DAYS = 3  # before the same answer or figure is brought up again
+SUBJECT_REST_DAYS = 3  # before the same question or figure is brought up again
+LOOK_BACK_DAYS = 8  # how far back an answered recollection can matter
 MOST_FACTS = ANSWERS_ASKED + 16
 CHAR_BUDGET = 100 * MOST_FACTS  # the facts are picked here, not cut to a prompt's size
 
 TOPIC = storable_topic(Topic.COMPANION_RECALL)
+
+# The two kinds of recollection, and the replies that say which one it was.
+_ANSWER, _FIGURE = "answer", "figure"
+_WAS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        Reply.SAME_AGAIN.value: (_ANSWER,),
+        Reply.DIFFERENT.value: (_ANSWER,),
+        Reply.SOUNDS_RIGHT.value: (_FIGURE,),
+        Reply.NOT_QUITE.value: (_FIGURE,),
+        # A stated "never", in force until the user takes it back; then it
+        # says nothing about what to bring up.
+        Reply.NO_RECALL.value: (),
+    }
+)
 
 # The answers worth coming back to, by the question they answer. An answer is
 # brought up only while its question has not been answered again today.
@@ -94,7 +115,6 @@ _QUESTIONS: tuple[frozenset[Reply], ...] = (
     frozenset({Reply.SUNNY, Reply.CLOUDY, Reply.STORMY}),
     frozenset({Reply.TORTOISE, Reply.HARE}),
     frozenset({Reply.GOING_WELL, Reply.SO_SO, Reply.BIT_TIRING}),
-    frozenset({Reply.SOMETHING_NEW, Reply.FIXING_UP, Reply.EXPLORING}),
 )
 _QUESTION_OF: Mapping[str, int] = MappingProxyType(
     {reply.value: i for i, replies in enumerate(_QUESTIONS) for reply in replies}
@@ -117,17 +137,20 @@ _APPS: Mapping[str, str] = MappingProxyType(
         AppCategory.BROWSER.value: "browsers",
     }
 )
+_LAST = 2**63  # after every answer of its day: a count does not say when in the day
 _WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 
 @dataclass(frozen=True, slots=True, repr=False)
 class Candidate:
-    """A fact that may be said, and what it is about: ``subject`` is the same
-    for the same answer or figure of another day."""
+    """A fact that may be said, the day it is from, and what it is about:
+    ``subject`` is the same for another answer to the same question, or the
+    same figure of another day."""
 
     fact: MemoryFact
     recollection: Recollection
     subject: str
+    day: str
 
     def __repr__(self) -> str:
         return f"Candidate({self.recollection.shape.value})"
@@ -162,23 +185,41 @@ def _when(period: str, today: str) -> str | None:
     return f"on {_WEEKDAYS[day.weekday()]}"
 
 
-def _newest_day(fact: MemoryFact) -> str:
-    """The day of the newest answer behind a count: its id says it."""
-    return fact.fact_id.split(":")[1]
+def _day_of(fact: MemoryFact, today: str) -> str:
+    """The memory day a fact is from: of a count, the day of its newest."""
+    if fact.kind is FactKind.OBSERVATION:
+        return fact.fact_id.split(":")[1]
+    if fact.period in ("today", "yesterday"):
+        back = dt.timedelta(days=fact.period == "yesterday")
+        return (dt.date.fromisoformat(today) - back).isoformat()
+    return fact.period
 
 
-def _answered_today(facts: tuple[MemoryFact, ...], today: str) -> set[int]:
-    """The questions that have been answered today."""
-    found: set[int] = set()
+@dataclass(slots=True)
+class _Answers:
+    """What the context says about one question: the newest answer to it, and
+    the answers it has counts of. An answer she was given in two ways (in a
+    bubble of her own and in a conversation) has two counts, and neither is
+    the number of times it was picked."""
+
+    newest: tuple[str, int] = ("", 0)
+    replies: list[str] = field(default_factory=list)
+
+
+def _answers(facts: tuple[MemoryFact, ...], today: str) -> dict[int, _Answers]:
+    found: dict[int, _Answers] = {}
     for fact in facts:
-        if fact.kind is FactKind.OUTCOME and fact.period == "today":
-            question = _QUESTION_OF.get(str(fact.value))
-        elif fact.kind is FactKind.OBSERVATION and _newest_day(fact) == today:
-            question = _QUESTION_OF.get(fact.entity)
+        if fact.kind is FactKind.OUTCOME:
+            reply, at = str(fact.value), int(fact.fact_id.split(":")[1])
+        elif fact.kind is FactKind.OBSERVATION:
+            reply, at = fact.entity, _LAST
         else:
             continue
+        question = _QUESTION_OF.get(reply)
         if question is not None:
-            found.add(question)
+            known = found.setdefault(question, _Answers())
+            known.newest = max(known.newest, (_day_of(fact, today), at))
+            known.replies.append(reply)
     return found
 
 
@@ -186,41 +227,46 @@ Allowed = Callable[[Category], bool]
 
 
 def candidate(
-    fact: MemoryFact, today: str, answered: set[int], allowed: Allowed
+    fact: MemoryFact, today: str, answers: Mapping[int, _Answers], allowed: Allowed
 ) -> Candidate | None:
     """``fact`` as something to say, or None when it is not to be brought up."""
     if about_app(fact):
         return None
     if fact.knowledge is Knowledge.OBSERVED and allowed(Category.ANSWERS):
         if fact.kind is FactKind.OUTCOME:
-            return _answer(fact, today, answered)
+            return _answer(fact, today, answers)
         if fact.kind is FactKind.OBSERVATION:
-            return _repeated(fact, answered)
+            return _repeated(fact, today, answers)
     if fact.knowledge is Knowledge.ESTIMATED and fact.kind is FactKind.SUMMARY:
-        return _figure(fact, allowed)
+        return _figure(fact, today, allowed)
     return None
 
 
-def _answer(fact: MemoryFact, today: str, answered: set[int]) -> Candidate | None:
+def _answer(fact: MemoryFact, today: str, answers: Mapping[int, _Answers]) -> Candidate | None:
     reply, when = str(fact.value), _when(fact.period, today)
     question = _QUESTION_OF.get(reply)
-    if question is None or question in answered or when is None:
+    if question is None or when is None:
         return None
+    day = _day_of(fact, today)
+    if answers[question].newest != (day, int(fact.fact_id.split(":")[1])):
+        return None  # answered again since, today or on that day
     values = {"said": REPLY_LABELS[Reply(reply)], "when": when}
-    return Candidate(fact, Recollection(Shape.ANSWER, values), f"answer:{reply}")
+    return Candidate(fact, Recollection(Shape.ANSWER, values), f"{_ANSWER}:{question}", day)
 
 
-def _repeated(fact: MemoryFact, answered: set[int]) -> Candidate | None:
+def _repeated(fact: MemoryFact, today: str, answers: Mapping[int, _Answers]) -> Candidate | None:
     question, times = _QUESTION_OF.get(fact.entity), fact.value
-    if question is None or question in answered or type(times) is not int:
+    if question is None or type(times) is not int or times < 2 or (fact.distinct_days or 0) < 2:
         return None
-    if times < 2 or (fact.distinct_days or 0) < 2:
+    known = answers[question]
+    if known.newest[0] == today or known.replies.count(fact.entity) > 1:
         return None
     values = {"said": REPLY_LABELS[Reply(fact.entity)], "times": f"{times} times"}
-    return Candidate(fact, Recollection(Shape.REPEATED, values), f"answer:{fact.entity}")
+    subject, day = f"{_ANSWER}:{question}", _day_of(fact, today)
+    return Candidate(fact, Recollection(Shape.REPEATED, values), subject, day)
 
 
-def _figure(fact: MemoryFact, allowed: Allowed) -> Candidate | None:
+def _figure(fact: MemoryFact, today: str, allowed: Allowed) -> Candidate | None:
     shape, minutes = _FIGURE_SHAPE.get(fact.metric), fact.value
     if shape is None or fact.period != "yesterday" or type(minutes) is not int:
         return None
@@ -233,26 +279,40 @@ def _figure(fact: MemoryFact, allowed: Allowed) -> Candidate | None:
         if apps is None:
             return None
         values["apps"] = apps
-    return Candidate(fact, Recollection(shape, values), f"figure:{shape.value}")
+    subject, day = f"{_FIGURE}:{shape.value}", _day_of(fact, today)
+    return Candidate(fact, Recollection(shape, values), subject, day)
 
 
 @dataclass(slots=True)
 class _Said:
-    """What was said in this run, apart from the log of facts: how often on
-    the latest day, when last, in what shape, and when each subject was."""
+    """What was said in this run: how often on the latest day, when last, in
+    what shape, and which facts and subjects. Those are kept as hashes, which
+    this run alone can compare: they outlive a delete, so that it does not
+    make her say the same thing again, and hold nothing of what was deleted."""
 
     day: str = ""
     count: int = 0
     at: float | None = None
     shape: Shape | None = None
-    subjects: dict[str, str] = field(default_factory=dict)
+    facts: set[int] = field(default_factory=set)
+    subjects: dict[int, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class _Before:
+    """The recollections answered in earlier runs: the day of the newest,
+    and of the newest of each kind."""
+
+    newest: str = ""
+    kinds: Mapping[str, str] = field(default_factory=dict)
 
 
 class RecallTalk:
     """See the module's docstring. ``now`` is the policy's clock and ``wall``
     the time of day. ``allowed`` says whether the user keeps a category on,
     ``enabled`` whether memory is on by their choice, and ``deleting``
-    whether a delete is still unanswered."""
+    whether a delete is still unanswered. ``on_drop`` takes a recollection
+    off the screen: what it was read from no longer holds."""
 
     def __init__(
         self,
@@ -265,6 +325,7 @@ class RecallTalk:
         allowed: Allowed,
         deleting: Callable[[], bool] = lambda: False,
         keeps_preferences: Callable[[], bool] = lambda: False,
+        on_drop: Callable[[], None] = lambda: None,
     ) -> None:
         self._port = port
         self._now = now
@@ -274,18 +335,16 @@ class RecallTalk:
         self._allowed = allowed
         self._deleting = deleting
         self._keeps_preferences = keeps_preferences
+        self._on_drop = on_drop
         self._retriever = StructuredRetriever(
             port, now=now, utc_offset_min=utc_offset_min, app_facts=False, char_budget=CHAR_BUDGET
         )
-        self._log = RamRecallLog()
         self._said = _Said()
         self._context: MemoryContext | None = None
         self._day = ""  # the memory day the context was read on
         self._ask_at: float | None = None  # None until memory can be read
         self._serial = 0  # the request whose answer is still wanted
-        # The day a recollection was answered on, as memory says at the first
-        # read of this run; None until it has said.
-        self._share_day: str | None = None
+        self._before: _Before | None = None  # None until memory has said
         self._stopped = False
         port.add_forget_listener(self._on_forget)
 
@@ -314,8 +373,8 @@ class RecallTalk:
         self._ask_at = now + REFRESH_S
         self._serial += 1
         serial = self._serial
-        if self._share_day is None:
-            self._ask_share(serial, today)
+        if self._before is None:
+            self._ask_before(serial)
         zone = dt.timezone(dt.timedelta(minutes=self._utc_offset_min()))
         query = RetrievalQuery(
             Purpose.PROACTIVE, None, dt.datetime.fromtimestamp(self._wall(), zone), MOST_FACTS
@@ -324,18 +383,24 @@ class RecallTalk:
             query, deadline_s=DEADLINE_S, on_context=lambda c: self._take(serial, c)
         )
 
-    def _ask_share(self, serial: int, today: str) -> None:
+    def _ask_before(self, serial: int) -> None:
         def take(result: QueryResult) -> None:
             if serial != self._serial:
                 return  # asked again with the next read
             if not result.ok:
                 self._ask_at = self._now() + RETRY_S
                 return
-            days = {row.get("day") for row in result.rows}
-            self._share_day = today if today in days else ""
+            newest, kinds = "", dict[str, str]()
+            for row in result.rows:
+                day, reply = str(row.get("day")), str(row.get("reply"))
+                newest = max(newest, day)
+                for kind in _WAS.get(reply, (_ANSWER, _FIGURE)):
+                    kinds[kind] = max(kinds.get(kind, ""), day)
+            self._before = _Before(newest, kinds)
 
-        since = int(self._wall()) - 86400
-        self._port.query(RecentAnswersQuery(since, TOPIC, 5), take, deadline_s=DEADLINE_S)
+        since = int(self._wall()) - LOOK_BACK_DAYS * 86400
+        most = LOOK_BACK_DAYS * MAX_RECALLS_PER_DAY
+        self._port.query(RecentAnswersQuery(since, TOPIC, most), take, deadline_s=DEADLINE_S)
 
     def _take(self, serial: int, context: MemoryContext) -> None:
         if serial != self._serial or not self._retriever.is_current(context):
@@ -343,14 +408,25 @@ class RecallTalk:
         self._context = context
 
     def _drop(self) -> None:
+        """What was read is void, and what is on screen from it goes too."""
         self._serial += 1
         self._context = None
+        self._on_drop()
+
+    def answered(self) -> None:
+        """The user answered something: what was read no longer has the newest
+        answer to every question, so it is read again."""
+        self._serial += 1
+        self._context = None
+        if self._ask_at is not None:
+            self._ask_at = self._now() + SETTLE_S
 
     def _on_forget(self, scope: ForgetScope) -> None:
         self._drop()
         self._ask_at = self._now() + SETTLE_S
-        self._log.forget(scope)
-        self._said.subjects.clear()
+        if isinstance(scope, ForgetEverything):
+            self._said.facts.clear()
+            self._said.subjects.clear()
 
     def delete_failed(self) -> None:
         """A delete was asked for and could not be confirmed: what it was to
@@ -377,10 +453,10 @@ class RecallTalk:
         if found is None:
             return None
         said, today = self._said, self._today()
-        self._log.note(found.fact.fact_id, today)
+        said.facts.add(hash(found.fact.fact_id))
         said.count = said.count + 1 if said.day == today else 1
         said.day, said.at, said.shape = today, self._now(), found.recollection.shape
-        said.subjects[found.subject] = today
+        said.subjects[hash(found.subject)] = today
         return found.recollection
 
     # -- Choosing -----------------------------------------------------------------------
@@ -407,7 +483,7 @@ class RecallTalk:
         return {stated[key] for key in keys if key in stated}
 
     def _share_left(self, today: str) -> bool:
-        if self._share_day is None or self._share_day == today:
+        if self._before is None or self._before.newest == today:
             return False
         stated = self._frequency()
         if "never" in stated:
@@ -429,13 +505,12 @@ class RecallTalk:
             return None
         if not self._share_left(today):
             return None
-        answered = _answered_today(context.facts, today)
+        answers = _answers(context.facts, today)
         found = [
             c
             for fact in context.facts
-            if (c := candidate(fact, today, answered, self._allowed)) is not None
-            and not self._log.seen(fact.fact_id)
-            and self._rested(c.subject, today)
+            if (c := candidate(fact, today, answers, self._allowed)) is not None
+            and self._rested(c, today)
         ]
         if not found:
             return None
@@ -443,9 +518,14 @@ class RecallTalk:
         # she brought up last while there is another.
         return min(found, key=lambda c: c.recollection.shape is self._said.shape)
 
-    def _rested(self, subject: str, today: str) -> bool:
-        said_on = self._said.subjects.get(subject)
-        if said_on is None:
-            return True
-        apart = dt.date.fromisoformat(today) - dt.date.fromisoformat(said_on)
-        return apart.days >= SUBJECT_REST_DAYS
+    def _rested(self, found: Candidate, today: str) -> bool:
+        said, before = self._said, self._before
+        if before is None or hash(found.fact.fact_id) in said.facts or found.day < before.newest:
+            return False
+        kind = found.subject.partition(":")[0]
+        for said_on in (said.subjects.get(hash(found.subject)), before.kinds.get(kind)):
+            if said_on is not None:
+                apart = dt.date.fromisoformat(today) - dt.date.fromisoformat(said_on)
+                if apart.days < SUBJECT_REST_DAYS:
+                    return False
+        return True

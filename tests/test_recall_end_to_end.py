@@ -5,23 +5,29 @@ a scripted clock, and the bubble the user would see. The parts are those of
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 
 import pytest
 
 from moyena.app import MoyenaApp
 from moyena.awareness.model import Moment
 from moyena.dialogue.feedback import Reply
-from moyena.memory.contract import ForgetDay, ForgetEverything, MemoryState, PreferenceKey
+from moyena.memory.contract import (
+    ForgetDay,
+    ForgetEverything,
+    ForgetRecord,
+    MemoryState,
+    PreferenceKey,
+)
 from moyena.state.policy import PolicyConfig
 from moyena.state.schema import Topic
-from tests.memory_rig import rows
+from tests.memory_rig import count, rows
 from tests.test_memory_end_to_end import (
     DAY,
     HOUR_S,
     Desk,
     answer_a_moment,
     clock,  # noqa: F401 (a fixture)
-    count,
     desk,  # noqa: F401 (a fixture)
     sensor,  # noqa: F401 (a fixture)
 )
@@ -156,8 +162,6 @@ def test_no_look_backs_is_kept_across_restarts_until_it_is_taken_back(
     # Taken back where every stated preference can be: in the Memory window.
     pref_id = rows(desk.file, "SELECT pref_id FROM preference")[0][0]
     assert isinstance(pref_id, int)
-    from moyena.memory.contract import ForgetRecord  # noqa: PLC0415
-
     assert desk.forget(app, ForgetRecord("preference", pref_id))
     assert NEVER not in app.memory.stated_preferences
     assert until_she_recalls(desk, app)
@@ -179,11 +183,36 @@ def test_turning_memory_off_takes_it_off_the_screen_and_ends_them(
 
 def test_answers_turned_off_takes_yesterdays_answer_with_it(desk: Desk) -> None:  # noqa: F811
     app = the_next_morning(desk, a_first_day(desk))
-    from dataclasses import replace  # noqa: PLC0415
-
     app._apply_memory_settings(replace(app.config.memory, answers=False), "memory_window")
     desk.settle(app)
     assert not until_she_recalls(desk, app)
+    desk.quit(app)
+
+
+def test_a_kind_of_record_turned_off_takes_its_fact_off_the_screen(desk: Desk) -> None:  # noqa: F811
+    app = the_next_morning(desk, a_first_day(desk))
+    assert until_she_recalls(desk, app)
+    app._apply_memory_settings(replace(app.config.memory, answers=False), "memory_window")
+    assert app.speech.spoken is None
+    desk.quit(app)
+
+
+def test_yesterday_does_not_outlive_the_night_on_the_screen(desk: Desk) -> None:  # noqa: F811
+    app = the_next_morning(desk, a_first_day(desk))
+    assert until_she_recalls(desk, app)
+    desk.clock.sleep(20 * HOUR_S)
+    desk.use(app, 1)
+    assert app.speech.spoken is None
+    desk.quit(app)
+
+
+def test_her_question_is_not_asked_again_every_morning(desk: Desk) -> None:  # noqa: F811
+    app = the_next_morning(desk, a_first_day(desk))
+    assert until_she_recalls(desk, app)
+    app.speech.bubble.replied.emit(Reply.SAME_AGAIN)
+    desk.flush(app)
+    app = the_next_morning(desk, app)
+    assert not until_she_recalls(desk, app, limit=3600)
     desk.quit(app)
 
 
