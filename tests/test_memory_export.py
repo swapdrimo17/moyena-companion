@@ -103,6 +103,18 @@ def stepping(monkeypatch: pytest.MonkeyPatch) -> Callable[[int], tuple[threading
 # -- What comes out is what went in ---------------------------------------------------------
 
 
+_AGREEMENT = ("consent_version", "consent_at", "revision")
+
+
+def _but_the_agreement(path: Path) -> object:
+    """An export without the user's agreement, which ends in a file opened
+    while memory is off, and without the count of changes that ending it adds to."""
+    document = json.loads(path.read_text(encoding="utf-8"))
+    meta = document["tables"]["meta"]
+    meta["rows"] = [row for row in meta["rows"] if row[0] not in _AGREEMENT]
+    return document
+
+
 def test_a_file_built_from_the_export_equals_the_file_it_came_from(
     full: Rig, tmp_path: Path
 ) -> None:
@@ -125,7 +137,7 @@ def test_a_file_built_from_the_export_equals_the_file_it_came_from(
         # The rebuilt file is a memory file like any other: it exports the same again.
         second = tmp_path / "second.json"
         assert export(again, second)
-        assert second.read_bytes() == out.read_bytes()
+        assert _but_the_agreement(second) == _but_the_agreement(out)
         again.service.import_export(out, done.append)  # a file is there: not a second time
         again.poster.until(lambda: len(done) == 2)
         assert done == [True, False]

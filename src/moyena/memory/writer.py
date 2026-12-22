@@ -705,6 +705,7 @@ class Writer(threading.Thread):
             for order in pending:
                 self._carry_out(order)
             self._sweep()
+            self._withdraw()
         self._report(self._opened(failure))
         if failure is not None:
             self._broken = True
@@ -791,6 +792,7 @@ class Writer(threading.Thread):
             self._start_maintenance(command)
         elif isinstance(command, Configure):
             self._settings = command.settings
+            self._withdraw()
         elif isinstance(command, Consent):
             self._consented(command)
         elif isinstance(command, Legacy):
@@ -805,6 +807,16 @@ class Writer(threading.Thread):
         elif isinstance(command, Stop):
             self._stop_when_idle = self._stop_when_idle or command.when_idle
             self._closing = not command.when_idle
+
+    def _withdraw(self) -> None:
+        """Memory is off, so the agreement kept in the file ends with it. The
+        consent screen gives a new one; an edited config.toml does not."""
+        store = self._store
+        if store is None or self._settings.enabled or not store.consent_version():
+            return
+        self._consent = 0
+        with store.write(self._now()):
+            store.set_consent(0, self._now())
 
     def _failed(self, command: Command, error: BaseException) -> None:
         """A command raised. Whoever waits for it is told, and a failing disk
@@ -1033,6 +1045,11 @@ class Writer(threading.Thread):
             ok = self._wipe()
         elif order is not None:
             ok, deleted = self._carry_out(order)
+        elif self._store is not None:
+            # An app that is private already: the sweep has it, unless the
+            # sweep failed. "Deleted" is said only when nothing is left.
+            self._sweep()
+            ok = not self._store.has_private(self._rules.private)
         if command.ticket is not None:
             preferences = deleted.preferences if deleted is not None else ()
             self._report(Forgot(command.ticket, ok, preferences, self._file_exists(), app))
@@ -1058,8 +1075,10 @@ class Writer(threading.Thread):
         module = self._module
         assert module is not None
         started = self._monotonic()
-        with contextlib.suppress(OSError):
+        try:
             self._marker.add(order)
+        except OSError:
+            log.warning("memory: a delete could not be made durable first")
         self._step("marker_written")
         deleted: Deleted | None = None
         for attempt in range(2):

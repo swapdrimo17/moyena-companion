@@ -34,7 +34,7 @@ from moyena.memory import vocab
 from moyena.memory import writer as wr
 from moyena.memory.activity import SittingRecorder, StintRecorder
 from moyena.memory.answers import AnswerRecorder, PreferenceRecorder
-from moyena.memory.clock import WallAnchor
+from moyena.memory.clock import WallAnchor, memory_day
 from moyena.memory.contract import (
     AnswerRecorded,
     AppUsageQuery,
@@ -48,6 +48,7 @@ from moyena.memory.contract import (
     ForgetRecentChoices,
     ForgetRecord,
     ForgetScope,
+    HourDelta,
     MemoryEvent,
     MemorySettings,
     MemoryState,
@@ -1031,3 +1032,98 @@ def test_a_record_of_another_table_or_of_no_app_leaves_no_rule(tmp_path: Path) -
         assert rig.forget(ForgetRecord("app", 999)) is True  # no such app: nothing to forget
         rig.flush()
         assert rows(rig.file, "SELECT active_s FROM app_stint") == [(400,)]
+
+
+# -- The second review: hours from before a sitting, withdrawn consent, cut app time ----
+
+
+def test_a_deleted_day_does_not_return_with_the_next_days_sitting(tmp_path: Path) -> None:
+    """A sitting that opens on the next day carries the seconds observed
+    before it. Its update is still queued when the day is deleted."""
+    start = fg.day_start(DAY, OFFSET) + mr.DAY_S + 600
+    late = HourDelta(DAY, 3, 0, 900)
+    update = mr.sitting(1, start, 1200, hours=(late, *mr.hours_of(start, 1200, 1200)))
+    with running(tmp_path / "m", ALL_ON, clock=mr.Clock(start + 1200)) as rig:
+        rig.service.submit(update)
+        assert rig.forget(ForgetDay(DAY))
+        rig.flush()
+        assert mr.count(rig.file, "day_hour", "day = ?", (DAY,)) == 0
+        assert mr.count(rig.file, "day_summary", "day = ?", (DAY,)) == 0
+        assert rows(rig.file, "SELECT SUM(active_s) FROM day_hour") == [(1200,)]
+        assert rows(rig.file, "SELECT active_s FROM sitting") == [(1200,)]
+
+
+@pytest.mark.parametrize("whole_day", [True, False])
+def test_the_open_sitting_drops_waiting_hours_of_a_day_it_does_not_touch(whole_day: bool) -> None:
+    class Port(NullMemory):
+        @property
+        def state(self) -> MemoryState:
+            return MemoryState.ON
+
+    recorder = SittingRecorder(Port(), WallAnchor(), utc_offset_min=lambda: OFFSET)
+    start = fg.day_start(DAY, OFFSET) + mr.DAY_S + 600
+    recorder._open = True
+    recorder._from_at, recorder._from_offset = start, OFFSET
+    recorder._from_day = memory_day(start, OFFSET)
+    recorder._offset = OFFSET
+    recorder._pending = {(DAY, 3): [0, 900], (recorder._from_day, 4): [60, 60]}
+    low = fg.day_start(DAY, OFFSET)
+    scope = ForgetDay(DAY) if whole_day else ForgetRange(low, low + mr.DAY_S - 1)
+    recorder.on_forget(scope)
+    assert recorder._open
+    assert list(recorder._pending) == [(recorder._from_day, 4)]
+
+
+def test_an_edited_config_does_not_bring_back_an_agreement_that_ended(tmp_path: Path) -> None:
+    folder = tmp_path / "m"
+    with running(folder) as rig:
+        rig.service.set_settings(MemorySettings())
+        rig.settle()
+    edited = Rig(folder, ALL_ON).start()  # enabled = true, written by hand
+    try:
+        assert edited.service.needs_consent and edited.service.state is not MemoryState.ON
+        edited.service.submit(mr.answer(NOON))
+        edited.settle()
+        assert mr.count(edited.file, "interaction") == 0
+    finally:
+        edited.close()
+
+
+def test_an_agreement_left_by_a_kill_ends_at_the_next_launch_with_memory_off(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "m"
+    with running(folder):
+        pass  # quit with memory on; the setting was turned off, then a kill
+    Rig(folder, MemorySettings()).start().close()
+    edited = Rig(folder, ALL_ON).start()
+    try:
+        assert edited.service.needs_consent
+    finally:
+        edited.close()
+
+
+def test_cutting_a_sitting_at_a_deleted_day_cuts_its_app_time_too(tmp_path: Path) -> None:
+    midnight = fg.day_start(DAY, OFFSET) + mr.DAY_S  # where the next memory day starts
+    start = midnight - 1200
+    with running(tmp_path / "m", ALL_ON, clock=mr.Clock(midnight + 1200)) as rig:
+        rig.service.submit(mr.sitting(1, start, 2400))
+        rig.service.submit(mr.stint(EDITOR.bundle_id, start, 2400, sitting_key=1))
+        rig.flush()
+        assert rows(rig.file, "SELECT active_s FROM sitting_app") == [(2400,)]
+        assert rig.forget(ForgetDay(memory_day(midnight, OFFSET)))
+        assert rows(rig.file, "SELECT active_s FROM sitting") == [(1200,)]
+        assert rows(rig.file, "SELECT active_s FROM sitting_app") == [(1200,)]
+
+
+def test_deleting_a_private_app_says_done_only_when_the_sweep_worked(tmp_path: Path) -> None:
+    hook = Hook()
+    with running(tmp_path / "m", step=hook) as rig:
+        rig.service.submit(mr.stint(SECRET_ID, NOON, 600))
+        rig.flush()
+        hook.fail["delete_executed"] = 9
+        rig.service.sync_private_apps((SECRET_ID,))
+        assert not rig.forget(ForgetApp(SECRET_ID))
+        hook.fail.clear()
+        assert rig.forget(ForgetApp(SECRET_ID))
+        assert mr.count(rig.file, "app") == 0

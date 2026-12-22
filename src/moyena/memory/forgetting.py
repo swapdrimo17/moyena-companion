@@ -648,13 +648,18 @@ def _apply_to_sitting(event: SittingUpdate, verdict: Verdict, low: int, high: in
     part = _clip(event.span, low, high)
     if part is None:
         return replace(verdict, event=None)
+    # Its hours can reach back before the sitting itself: seconds observed with
+    # no sitting open travel with it. They are held to the range on their own.
+    hours = _clip_hours(event, low, high)
     if part == (event.span.from_at, event.span.to_at):
-        return verdict
+        return (
+            verdict if hours == event.hours else replace(verdict, event=replace(event, hours=hours))
+        )
     clipped = replace(
         event,
         span=_respan(event.span, part),
         active_s=_scaled(event.active_s, event.span, part),
-        hours=_clip_hours(event, low, high),
+        hours=hours,
     )
     return replace(verdict, event=clipped)
 

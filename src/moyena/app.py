@@ -2025,6 +2025,10 @@ class MoyenaApp:
             self.config = self.config.with_memory(enabled=False)
             self._save_config_now("memory")
             log.warning("Memory was not turned on: the consent could not be stored")
+            try:
+                service.set_settings(self.config.memory)
+            except Exception as exc:
+                self._memory_fault(exc)
             self._memory_changed()
             return
         try:

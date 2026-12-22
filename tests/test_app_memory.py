@@ -633,7 +633,8 @@ def test_a_consent_that_could_not_be_stored_leaves_memory_off(
     service.finish_consent(False)
     assert not app.config.memory.enabled
     assert saved(tmp_path)["enabled"] is False
-    assert service.named("set_settings") == []
+    ((_, told),) = service.named("set_settings")  # the service is told it is off again
+    assert isinstance(told, MemorySettings) and not told.enabled
     assert service.submitted == []
     assert not memory_switch(app).isChecked()
 

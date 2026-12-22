@@ -1387,6 +1387,11 @@ class Store:
         ):
             self._x(f"DELETE FROM {table} WHERE day = ?", (day,))
         start = _DAY_START.format(day="?1", offset="utc_offset_min")
+        self._scale_apps(
+            f"{start} - started_at",
+            f"day < ?1 AND day >= ?2 AND ended_at > {start} AND started_at < {start}",
+            (day, _shift(day, -3)),
+        )
         for table in ("sitting", "app_stint"):
             self._x(
                 f"UPDATE {table} SET active_s = active_s * ({start} - started_at) "
@@ -1437,22 +1442,39 @@ class Store:
             del self._ram.debt[key]
         self._after_delete()
 
+    def _scale_apps(self, part: str, where: str, params: tuple[object, ...]) -> None:
+        """The app time of each sitting about to be cut, scaled as the
+        sitting is: ``part`` is the length of it that stays."""
+        self._x(
+            "UPDATE sitting_app SET active_s = sitting_app.active_s * x.part / x.whole FROM "
+            f"(SELECT sitting_id, {part} AS part, ended_at - started_at AS whole FROM sitting "
+            f"WHERE {where}) x WHERE x.sitting_id = sitting_app.sitting_id",
+            params,
+        )
+
     def _cut_range(self, table: str, from_at: int, to_at: int, days: tuple[str, str]) -> None:
         between = "day BETWEEN ?3 AND ?4"
         params = (from_at, to_at, *days)
         self._x(
             f"DELETE FROM {table} WHERE started_at >= ?1 AND ended_at <= ?2 AND {between}", params
         )
+        head = (
+            "started_at < ?1 AND ended_at > ?1 "
+            f"AND (ended_at <= ?2 OR (?1 - started_at) > (ended_at - ?2)) AND {between}"
+        )
+        tail = f"ended_at > ?2 AND started_at < ?2 AND {between}"
+        if table == "sitting":
+            self._scale_apps("?1 - started_at", head, params)
         self._x(
             f"UPDATE {table} SET active_s = active_s * (?1 - started_at) / (ended_at - started_at),"
-            " ended_at = ?1 WHERE started_at < ?1 AND ended_at > ?1 "
-            f"AND (ended_at <= ?2 OR (?1 - started_at) > (ended_at - ?2)) AND {between}",
+            f" ended_at = ?1 WHERE {head}",
             params,
         )
+        if table == "sitting":
+            self._scale_apps("ended_at - ?2", tail, params)
         self._x(
             f"UPDATE {table} SET active_s = active_s * (ended_at - ?2) / (ended_at - started_at), "
-            f"started_at = ?2, day = {_DAY_OF.format(at='?2')} "
-            f"WHERE ended_at > ?2 AND started_at < ?2 AND {between}",
+            f"started_at = ?2, day = {_DAY_OF.format(at='?2')} WHERE {tail}",
             params,
         )
 

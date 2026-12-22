@@ -284,7 +284,7 @@ def test_agreement_lives_in_the_file_so_the_settings_alone_cannot_give_it(tmp_pa
         rig.close()
 
 
-def test_turning_memory_off_keeps_the_file_and_on_again_needs_no_second_yes(
+def test_turning_memory_off_keeps_the_file_and_ends_the_agreement(
     tmp_path: Path,
 ) -> None:
     with running(tmp_path / "memory") as rig:
@@ -301,10 +301,15 @@ def test_turning_memory_off_keeps_the_file_and_on_again_needs_no_second_yes(
         rig.settle()
         assert count(rig.file, "interaction") == 1 and not memory_threads()
 
-        rig.service.set_settings(ALL_ON)
-        assert not rig.service.preferences_loaded and not rig.service.needs_consent
+        rig.service.set_settings(ALL_ON)  # as an edited config.toml would
         rig.settle()
-        assert rig.service.state is MemoryState.ON and rig.service.preferences_loaded
+        assert rig.service.state is not MemoryState.ON and rig.service.needs_consent
+        assert not rig.service.stated_preferences
+        rig.service.submit(answer(NOON + 90, thread_id=9))
+        rig.settle()
+        assert count(rig.file, "interaction") == 1
+        rig.consent()  # as the menu does
+        assert rig.service.preferences_loaded
         assert rig.service.stated_preferences == {BREAK: "never"}
 
 
@@ -538,7 +543,7 @@ def test_a_fault_of_the_memory_thread_costs_no_preference(tmp_path: Path) -> Non
         assert sv.NOTICE_PREFERENCES_UNSAVED not in service.notices()
 
         service.set_settings(OFF)
-        service.set_settings(ALL_ON)  # turned off and on again: one more try
+        rig.consent()  # turned off and on again: one more try
         rig.settle()
         assert service.state is MemoryState.ON and service.stated_preferences == both
         assert service.notices() == ()

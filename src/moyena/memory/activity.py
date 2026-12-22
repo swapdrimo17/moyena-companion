@@ -297,7 +297,9 @@ class SittingRecorder:
         category, and a day or a range that the open sitting touches drop
         the sitting. A day or a range with no sitting open drops the
         observed seconds still waiting, so that none can be written into a
-        day that was just deleted. Other scopes hold nothing here."""
+        day that was just deleted; with one open that it does not touch, it
+        drops the waiting hours it does touch, which are from before the
+        sitting. Other scopes hold nothing here."""
         if isinstance(scope, ForgetEverything):
             self._drop()
         elif isinstance(scope, ForgetCategory):
@@ -309,6 +311,9 @@ class SittingRecorder:
                 self._carry = 0.0
             elif self._touches(scope):
                 self._drop()
+            else:
+                for day, hour in [h for h in self._pending if self._hour_in(scope, *h)]:
+                    del self._pending[(day, hour)]
 
     # -- outputs ---------------------------------------------------------------
 
@@ -462,10 +467,27 @@ class SittingRecorder:
             del self._pending[next(iter(self._pending))]
             self.hours_dropped += 1
 
+    def _hour_in(self, scope: ForgetDay | ForgetRange, day: str, hour: int) -> bool:
+        """Whether a local hour lies in a forgotten day or touches a range."""
+        if isinstance(scope, ForgetDay):
+            return day == scope.day
+        now_at = self._now_at()  # no waiting hour is later, and a range may end in the far future
+        if scope.from_at > now_at:
+            return False
+        first, last = (
+            (memory_day(at, self._offset), (local_hour(at, self._offset) - 4) % 24)
+            for at in (scope.from_at, min(scope.to_at, now_at))
+        )
+        return first <= (day, (hour - 4) % 24) <= last  # a memory day starts at 04:00
+
+    def _now_at(self) -> int:
+        """The wall-clock second of the last sample, never before the sitting began."""
+        now_wall = None if self._last is None else self._anchor.wall(self._last)
+        return self._from_at if now_wall is None else max(self._from_at, round(now_wall))
+
     def _touches(self, scope: ForgetDay | ForgetRange) -> bool:
         """Whether a forgotten day or range overlaps the open sitting."""
-        now_wall = None if self._last is None else self._anchor.wall(self._last)
-        now_at = self._from_at if now_wall is None else max(self._from_at, round(now_wall))
+        now_at = self._now_at()
         if isinstance(scope, ForgetDay):
             # ISO dates sort as text.
             return self._from_day <= scope.day <= memory_day(now_at, self._offset)
