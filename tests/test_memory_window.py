@@ -803,6 +803,7 @@ def test_each_button_on_the_data_tab_forgets_exactly_its_scope(rig: Rig) -> None
     assert window.recent_button.text() == "Forget my recent choices (7 days)"
     window.everything_button.click()
     assert rig.fake.forgets[1:] == [ForgetEverything()]
+    assert "memory turns off until you turn it on again" in rig.questions[1]
     for at, category in enumerate(Category):
         window.category_box.setCurrentIndex(at)
         window.category_button.click()

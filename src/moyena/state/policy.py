@@ -246,6 +246,7 @@ from moyena.awareness.model import (
     Moment,
     MomentCandidate,
 )
+from moyena.awareness.webapps import canonical_bundle_id
 from moyena.character.interactions import (
     CHARACTER_OUTCOMES,
     InteractionKind,
@@ -782,7 +783,10 @@ class BehaviourPolicy:
         at = now if now is not None else self._now_or_zero()
         self.set_mode(settings.mode)
         self.generic_names = settings.generic_names
-        self._quiet_apps = _keys(settings.quiet_apps)
+        # The front app is known as its browser when it is a web app. A web app
+        # marked quiet before that was so still asks for silence: its browser
+        # is quiet, which is more silence than asked for and never less.
+        self._quiet_apps = _keys(map(canonical_bundle_id, settings.quiet_apps))
         self._session_quiet -= self._quiet_apps
         if not settings.enabled:
             return self.forget_app_context(at)

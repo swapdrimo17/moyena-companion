@@ -555,6 +555,25 @@ def test_nothing_unless_at_a_break_point() -> None:
     assert one(pol, 1.0, [moment(1.0)]).kind is DecisionKind.CONTEXT
 
 
+@pytest.mark.parametrize(
+    ("listed", "silent"),
+    [
+        ("com.google.Chrome.app.abcdef", True),  # marked when a web app had its own id
+        ("com.google.Chrome", True),
+        ("com.apple.Safari.WebApp.0F", False),  # another browser's
+    ],
+)
+def test_a_web_app_marked_quiet_before_it_counted_as_its_browser_stays_quiet(
+    listed: str, silent: bool
+) -> None:
+    pol = BehaviourPolicy(config(C))
+    pol.apply_awareness(AwarenessSettings(mode=C, quiet_apps=frozenset({listed})))
+    browser = AppIdentity.create("com.google.chrome", "Google Chrome", AppCategory.BROWSER)
+    d = one(pol, 0.0, [moment(0.0, Moment.LONG_STRETCH, None)], browser)
+    assert d.proactive is not silent
+    assert any("in front" in x for x in d.suppressed) is silent
+
+
 @pytest.mark.parametrize("front", ["meeting", "quiet", "private", "session-quiet"])
 def test_silent_with_a_meeting_quiet_or_private_app_in_front(front: str) -> None:
     pol = BehaviourPolicy(config(C))

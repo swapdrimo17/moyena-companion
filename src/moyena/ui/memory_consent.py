@@ -122,7 +122,9 @@ DELETION_LIMIT = (
 )
 GAP_LIMIT = (
     "Time with a private app in front is left out, so the record shows a gap, "
-    "which cannot be told apart from a pause or from Moyena being hidden."
+    "which cannot be told apart from a pause or from Moyena being hidden. If you "
+    "make an app private later with Apps off, its earlier time stays in the day's "
+    "total, which names no app."
 )
 
 WIDTH = 820

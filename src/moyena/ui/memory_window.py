@@ -190,8 +190,8 @@ Q_RECENT = (
     + Q_UNDONE
 )
 Q_EVERYTHING = (
-    "Delete everything Moyena has stored, the whole memory file? If memory is on it "
-    "stays on and starts again empty." + Q_UNDONE
+    "Delete everything Moyena has stored, the whole memory file? Your agreement is in "
+    "it, so memory turns off until you turn it on again." + Q_UNDONE
 )
 Q_RETENTION = (
     "Keeping records for fewer days deletes what is older than the new limit, now." + Q_UNDONE
