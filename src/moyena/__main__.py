@@ -82,17 +82,35 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument(
         "--self-check",
         action="store_true",
-        help="load the face model, run one inference on a blank image, print the result, exit",
+        help="try memory in a temporary folder and the face model on a blank image, then exit",
     )
     p.add_argument("--version", action="version", version=f"moyena {__version__}")
     return p.parse_args(argv)
 
 
 def self_check() -> int:
-    """Checks that a packaged build can run perception, without a camera: the
-    worker must start network-isolated, pass its self-check, load the model and
-    answer one blank image. Prints only versions, paths, probe outcomes and
-    timings."""
+    """Checks that a packaged build can do what is only loaded on demand:
+    memory, then perception. Both always run; the first failure is returned."""
+    frozen = getattr(sys, "frozen", False)
+    print(f"moyena {__version__}; python {sys.version.split()[0]}; frozen={frozen}")
+    memory, perception = _check_memory(), _check_perception()
+    return memory or perception
+
+
+def _check_memory() -> int:
+    """Turns memory on in a temporary folder, through the app's own loader."""
+    from moyena import memory_check  # noqa: PLC0415
+    from moyena.app import _real_memory_service  # noqa: PLC0415
+
+    ok, line = memory_check.run(_real_memory_service)
+    print(f"memory: {line}")
+    return 0 if ok else 5
+
+
+def _check_perception() -> int:
+    """Perception without a camera: the worker must start network-isolated,
+    pass its self-check, load the model and answer one blank image. Prints
+    only versions, paths, probe outcomes and timings."""
     import numpy as np  # noqa: PLC0415
 
     from moyena.config import PerceptionSettings, model_path  # noqa: PLC0415
@@ -103,8 +121,6 @@ def self_check() -> int:
     )
 
     path = model_path(PerceptionSettings())
-    frozen = getattr(sys, "frozen", False)
-    print(f"moyena {__version__}; python {sys.version.split()[0]}; frozen={frozen}")
     print(f"model: {path} ({'present' if path.is_file() else 'MISSING'})")
     if not path.is_file():
         return 2

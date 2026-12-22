@@ -31,7 +31,7 @@ The core, awareness, state, dialogue, perception and character logic are kept se
 
 App Awareness is independent of camera perception. With permission, the tracker observes the foreground application and measures time in front separately from estimated active use. Session observations are kept in working memory; private apps are excluded from tracking. The context and policy layers use this information to decide whether to offer a break, ask a question or wait. Explicit user requests and interaction modes control pacing. The current conversation path selects predefined lines rather than relying on a language model. See [`awareness/`](../src/moyena/awareness/) and [`dialogue/`](../src/moyena/dialogue/).
 
-Persistent memory and structured retrieval are not part of this implementation yet. The [local LLM spike](../spike/llm/) remains a separate experimental environment.
+Persistent memory is opt-in: recorders hand events to a gate and a bounded queue, and one background thread owns the SQLite file, so the interface thread never touches the database. Forgetting is checked inside every write, so a queued event cannot bring back what was deleted. A structured retriever returns dated facts with their evidence level for later reasoning. See [`memory/`](../src/moyena/memory/). The [local LLM spike](../spike/llm/) remains a separate experimental environment.
 
 ## Event flow
 
@@ -238,7 +238,9 @@ show, only when the user turns the camera off and on again, and nothing falls
 back to MediaPipe in the app process: `MediaPipeFaceLandmarker` refuses to
 start outside the worker. The rest of the companion runs as with the camera
 off. `moyena --self-check` runs the whole sequence and prints each probe's
-outcome.
+outcome. It also turns memory on in a temporary folder, stores one answer,
+reads it back after a reopen and deletes it, so a build that left part of
+memory out fails there.
 
 On macOS the packaged app contains MediaPipe only inside
 `Contents/Helpers/MoyenaPerception.app`, whose single entitlement is the sandbox.

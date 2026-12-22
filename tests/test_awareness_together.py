@@ -25,6 +25,7 @@ from moyena.awareness.model import (
     Knowledge,
     Moment,
     MomentCandidate,
+    StintForget,
 )
 from moyena.awareness.tracker import AppTracker
 from moyena.state.activity import SystemEventKind
@@ -47,18 +48,25 @@ def private(*ids: str) -> AwarenessSettings:
 class ListSink:
     def __init__(self) -> None:
         self.stints: list[AppStint] = []
+        self.forgotten: list[StintForget] = []
 
     def record_stint(self, stint: AppStint) -> None:
         self.stints.append(stint)
 
+    def forget(self, scope: StintForget) -> None:
+        self.forgotten.append(scope)
+
 
 class BrokenSink:
     def __init__(self) -> None:
-        self.calls = 0
+        self.calls = 0  # stints handed over
 
     def record_stint(self, stint: AppStint) -> None:
         self.calls += 1
         raise RuntimeError(f"cannot keep {stint.app.bundle_id} {stint.app.display_name}")
+
+    def forget(self, scope: StintForget) -> None:
+        raise RuntimeError(f"cannot forget {scope!r}")
 
 
 @dataclass
@@ -200,7 +208,11 @@ def test_an_app_marked_private_while_in_front_is_never_named_again(memory_first:
     no_canary(m)
     m.use(2 * MIN)  # the next updates: not a switch, not recorded, not sunk
     no_canary(m)
-    assert len(m.sunk()) == sunk_before
+    # The stretch in progress is handed over once, as time of no app, so that
+    # a sink that had counted it can take it out of its totals.
+    handed = m.sunk()[sunk_before:]
+    assert [(s.app, s.active_seconds) for s in handed] == [(PRIVATE_APP, 33.0 * MIN)]
+    assert "zzcanary" not in repr(handed).casefold()
     assert "left_app" not in m.panel() and m.panel()["switches"][1].endswith(": 0")
     m.idle(4 * MIN)
     assert m.now() == []  # nothing while a private app is in front

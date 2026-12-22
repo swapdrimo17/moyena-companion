@@ -35,6 +35,43 @@ tracker, the memory and the policy in one call, and any bubble on screen
 that may name an app is withdrawn (``OfferWithdrawn``) in that same call.
 No app name or bundle id is ever logged here.
 
+Milestone 2, the stint sink. Why reading stops decides what becomes of the
+stint in progress, and the controller tells the tracker which it is. Moyena
+quitting, being hidden or being paused is a suspension (``tracker.suspend``):
+the stint was observed with consent, so it is ended and handed to the sink.
+The user's own withdrawal (App Awareness turned off, "Pause App Awareness
+for an Hour", "Clear what Moyena knows") drops it and tells the sink to
+forget what is unfinished. A change to the private list reaches the tracker
+whether or not anything is being read. With no sink given nothing is kept
+anywhere, as in Milestone 1.
+
+Milestone 2, persistent memory. With memory on the controller is given three
+parts and is their only clock; with memory off all three are None and
+nothing below happens at all.
+
+* The port is told the time once a tick: ``time.time()`` and
+  ``time.monotonic()``, read together.
+* The sitting recorder gets one sample a tick, after the front app was read:
+  the idle time and the lock from the activity sample, whether the Mac just
+  woke, App Awareness as it is running now, the user's Activity choice
+  (``set_memory_choices``), and whether a private app is in front. An app
+  that could not be read counts as private: it might be one. A private or
+  unreadable app seen between two samples is passed on at once
+  (``private_seen``). The sample is timed on the controller's own clock, the
+  one the tracker's stints are timed on, so that one ``WallAnchor`` dates
+  both. Every ``SITTING_FLUSH_SECONDS`` the open sitting is sent as it stands.
+* The recorder hears why reading stops, as the tracker does and right after
+  it: paused, hidden and quit end the sitting and hand it over
+  (``suspend``); the user's own withdrawal (App Awareness off, the pause
+  hour, "Clear what Moyena knows") drops what is unfinished (``forget``).
+  At quit the recorder and the port are flushed, so the last sitting is
+  with memory before the app closes it.
+* The recall gate becomes the policy's ``proactive_gate``: asked, on the
+  controller's clock, before she starts a bubble of her own.
+
+Memory never breaks the tick: a call that raises is counted
+(``memory_faults``) and logged once, by the kind of error only.
+
 Milestone 1.1. What the policy noticed, started and held back is counted by
 the policy itself (``engagement``: kinds, reason kinds and numbers only),
 shown by the diagnostics panel and logged once at quit; the controller only
@@ -50,12 +87,20 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, QTimer
 
 from moyena.awareness.apps import AppSensor, create_app_sensor
 from moyena.awareness.context import WorkingMemory
-from moyena.awareness.model import AwarenessSettings, ForegroundSource
+from moyena.awareness.model import (
+    AppActivity,
+    AppIdentity,
+    AwarenessSettings,
+    ForegroundObservation,
+    ForegroundSource,
+    StintSink,
+)
 from moyena.awareness.tracker import AppTracker
 from moyena.core.event_bus import EventBus
 from moyena.core.events import PausedChanged, VisibilityChanged
@@ -75,12 +120,28 @@ from moyena.state.engine import CAMERA_OFF, EngineOutput, HumanStateEngine
 from moyena.state.events import BehaviourDecided, HumanStateUpdated, OfferWithdrawn
 from moyena.state.policy import MOMENT_TOPIC, BehaviourPolicy, PolicyConfig
 
+if TYPE_CHECKING:
+    from moyena.memory.activity import SittingRecorder
+    from moyena.memory.contract import MemoryPort
+    from moyena.memory.recall import RecallGate
+
 log = logging.getLogger(__name__)
 
 Clock = Callable[[], float]
 
 APP_POLL_SECONDS = 30.0  # a reconciliation read of the front app while awareness is on
 SWITCH_TIMES_KEPT = 4096  # switch-handler timings kept for the summary at quit
+# Reasons for ``suspend_awareness`` that are the user's own withdrawal: the
+# stint in progress is dropped and the sink is told to forget what is
+# unfinished. Any other reason ("paused", "hidden", "quit") ends the stint and
+# hands it to the sink.
+WITHDRAWAL_REASONS = frozenset({"pause_hour"})
+# Milestone 2: how often the open sitting is sent to memory as it stands, so
+# that a crash loses at most this much of it.
+SITTING_FLUSH_SECONDS = 300.0
+# ``moyena.memory.activity.WOKE``, repeated here so that nothing of memory is
+# imported while it is off; a test holds the two together.
+_WOKE = "woke"
 
 
 class StateController(QObject):
@@ -98,14 +159,35 @@ class StateController(QObject):
         feedback: FeedbackSink | None = None,
         camera_present: Callable[[], bool | None] = lambda: None,
         today: Callable[[], date] = date.today,
+        stint_sink: StintSink | None = None,
+        memory_port: MemoryPort | None = None,
+        sitting: SittingRecorder | None = None,
+        recall_gate: RecallGate | None = None,
     ) -> None:
         """``absence_confirmed``: the presence logic's verdict that nobody is
         in view (``PresenceTracker.absence_confirmed``). ``app_sensor``: the
         front-app sensor (``create_app_sensor()`` by default; constructing it
         reads nothing). ``feedback``: the policy's feedback sink (the opt-in
         ``FeedbackStore``). ``camera_present``: a face in view (True), none
-        (False), or None when the camera is off or unsure."""
+        (False), or None when the camera is off or unsure. ``stint_sink``:
+        where the tracker hands finished stints and what to forget (Milestone
+        2; nothing is kept anywhere without one). ``memory_port``: persistent
+        memory, told the time once a tick. ``sitting``: the recorder that
+        turns activity samples into sittings. ``recall_gate``: what the
+        policy asks before she says something of her own. All three are None
+        when memory is off, and then nothing here touches memory. Its
+        ``launched_at`` and this controller's ``clock`` must be one clock."""
         super().__init__()
+        self._memory_port = memory_port
+        self._sitting = sitting
+        self._recall_gate = recall_gate
+        self._memory_activity = False  # the user's Activity choice, until told
+        self._memory_apps = False  # and the Apps choice
+        self._sitting_flush_at: float | None = None
+        # What the sitting recorder was last told about why nothing is read.
+        self._sitting_withdrawn = True  # App Awareness starts off
+        self._sitting_reasons: frozenset[str] = frozenset()
+        self.memory_faults = 0  # calls into memory that raised
         self._bus = bus
         self._clock = clock
         self._today = today
@@ -115,7 +197,7 @@ class StateController(QObject):
         self._sleep = sleep_detector or SleepDetector()
         # Milestone 1: App Awareness, off until ``set_awareness`` says otherwise.
         self.sensor: AppSensor = app_sensor if app_sensor is not None else create_app_sensor()
-        self.tracker = AppTracker()
+        self.tracker = AppTracker(sink=stint_sink)
         self.memory = WorkingMemory()
         self._awareness = AwarenessSettings()  # the user's settings
         self._applied = AwarenessSettings()  # what the parts run with (off while suspended)
@@ -133,7 +215,10 @@ class StateController(QObject):
         self._slowest_parts: tuple[float, float, float] | None = None  # of the slowest switch
         self.engine = HumanStateEngine(
             policy=BehaviourPolicy(
-                policy_config, feedback=feedback, mark_offered=self.memory.mark_offered
+                policy_config,
+                feedback=feedback,
+                mark_offered=self.memory.mark_offered,
+                proactive_gate=None if recall_gate is None else recall_gate.blocks,
             ),
             activity_available=self.source.idle_available,
             lock_available=self.source.lock_available,
@@ -168,9 +253,12 @@ class StateController(QObject):
         self._unsubscribe = []
         now = self._clock()
         self.engine.forget_camera_data(now)  # nothing biometric outlives the session
+        # Quit is a suspension, not a request to forget: the stint in progress
+        # is ended and handed to the sink here, and stays handed over. So the
+        # tracker is not cleared after it (``clear`` is the user's "forget").
         self._suspended.add("quit")
         self._apply(now)  # no app is read or kept after quit
-        self.tracker.clear()
+        self._flush_memory()  # the last sitting is with memory before the app closes it
         self.memory.clear(now)
         self.last = None
         closer = getattr(self.source, "close", None)
@@ -228,8 +316,12 @@ class StateController(QObject):
         return self._apply(self._clock())
 
     def suspend_awareness(self, reason: str, suspended: bool) -> list[int]:
-        """Hold App Awareness off for ``reason`` ("hidden", "pause_hour", ...)
-        without changing the user's setting; resuming starts from nothing."""
+        """Hold App Awareness off for ``reason`` without changing the user's
+        setting; resuming starts from nothing. The reason says what becomes
+        of the stint in progress: "paused", "hidden" and "quit" end it and
+        hand it to the stint sink; "pause_hour" (``WITHDRAWAL_REASONS``) is
+        the user's withdrawal, so it is dropped and the sink is told to
+        forget what is unfinished."""
         if suspended == (reason in self._suspended):
             return []
         if suspended:
@@ -240,9 +332,11 @@ class StateController(QObject):
 
     def clear_awareness(self) -> list[int]:
         """ "Clear what Moyena knows": every app record in the tracker, the
-        memory and the policy goes now; settings stay."""
+        memory and the policy goes now, and the tracker tells the stint sink
+        to forget what is unfinished; settings stay."""
         now = self._clock()
         self.tracker.clear()
+        self._forget_sitting()
         self.memory.clear(now)
         log.info("App Awareness data cleared")
         return self._forget(now, "app context cleared")
@@ -255,7 +349,18 @@ class StateController(QObject):
         # The order matters: nothing may be read for an app made private
         # before the sensor knows, and the policy last, once the memory is right.
         self.sensor.set_settings(new)
-        self.tracker.set_settings(new)
+        # The tracker is told why nothing is read. Off for it means the user
+        # withdrew (the setting, or "pause for an hour"): the stint in
+        # progress is dropped and the sink forgets what is unfinished. Any
+        # other reason only suspends it: the stint is ended and handed over.
+        # The private list reaches it either way.
+        user_paused = bool(self._suspended & WITHDRAWAL_REASONS)
+        self.tracker.set_settings(replace(user, enabled=user.enabled and not user_paused))
+        if self._suspended - WITHDRAWAL_REASONS:
+            self.tracker.suspend(now)
+        else:
+            self.tracker.resume()
+        self._tell_sitting()  # after the tracker: the stint it ended belongs to the sitting
         self.memory.set_settings(new, now)
         # The policy drops its own app context, pending requests and any open
         # bubble naming an app that is now private or no longer read (it calls
@@ -282,6 +387,151 @@ class StateController(QObject):
             self._bus.publish(OfferWithdrawn(request_id, reason))
         return ids
 
+    # -- Milestone 2: persistent memory ------------------------------------------
+
+    @property
+    def memory_activity_on(self) -> bool:
+        """The user's Activity choice for memory, as last given."""
+        return self._memory_activity
+
+    @property
+    def memory_apps_on(self) -> bool:
+        """The user's Apps choice for memory, as last given."""
+        return self._memory_apps
+
+    def set_memory_choices(self, activity: bool, apps: bool) -> None:
+        """The user's Activity and Apps choices for memory: at start, when
+        consent is given and at every change. Both are off until this is
+        called, so no sitting is recorded before the app has said so.
+        ``activity`` goes to the sitting recorder with every sample;
+        ``apps`` is kept for whoever asks (``memory_apps_on``)."""
+        self._memory_activity = bool(activity)
+        self._memory_apps = bool(apps)
+
+    def set_memory(
+        self,
+        *,
+        memory_port: MemoryPort | None = None,
+        sitting: SittingRecorder | None = None,
+        recall_gate: RecallGate | None = None,
+    ) -> None:
+        """Memory was turned on or off while Moyena runs: the parts the
+        constructor takes, replaced together (all None: off). A recorder
+        that is replaced forgets what it had not finished. The stint sink
+        is the tracker's and stays the one given at the start."""
+        old = self._sitting
+        if old is not None and old is not sitting:
+            self._forget_sitting()
+        self._memory_port = memory_port
+        self._sitting = sitting
+        self._recall_gate = recall_gate
+        self._sitting_flush_at = None
+        self.engine.policy.set_proactive_gate(None if recall_gate is None else recall_gate.blocks)
+
+    def _memory_fault(self, exc: Exception) -> None:
+        """Memory raised. Counted, and logged once by the kind of error
+        only: a message could carry a value, and a broken part fails on
+        every tick."""
+        self.memory_faults += 1
+        if self.memory_faults == 1:
+            log.warning("Memory failed in the state controller (%s)", type(exc).__name__)
+
+    def _observe(self, obs: ForegroundObservation) -> None:
+        """A reading of the front app goes to the tracker. With memory on, a
+        private app, or one that could not be read and so might be private,
+        is passed to the sitting recorder at once: it may be gone again
+        before the next sample."""
+        self.tracker.observe(obs)
+        sitting = self._sitting
+        if sitting is None:
+            return
+        front = self.tracker.activity(obs.at).current  # as the tracker took it
+        if front is None or front.is_private:
+            try:
+                sitting.private_seen()
+            except Exception as exc:
+                self._memory_fault(exc)
+
+    def _tell_sitting(self) -> None:
+        """The sitting recorder hears why nothing is read, as the tracker
+        just did: the user's withdrawal drops what is unfinished, any other
+        new reason ends the sitting and hands it over. Each is said once."""
+        user = self._awareness
+        withdrawn = not user.enabled or bool(self._suspended & WITHDRAWAL_REASONS)
+        reasons = frozenset(self._suspended - WITHDRAWAL_REASONS)
+        newly_withdrawn = withdrawn and not self._sitting_withdrawn
+        added = reasons - self._sitting_reasons
+        self._sitting_withdrawn, self._sitting_reasons = withdrawn, reasons
+        sitting = self._sitting
+        if sitting is None:
+            return
+        try:
+            if newly_withdrawn:
+                sitting.forget()
+            for reason in sorted(added):
+                sitting.suspend(reason)
+        except Exception as exc:
+            self._memory_fault(exc)
+
+    def _forget_sitting(self) -> None:
+        sitting = self._sitting
+        if sitting is None:
+            return
+        try:
+            sitting.forget()
+        except Exception as exc:
+            self._memory_fault(exc)
+
+    def _flush_memory(self) -> None:
+        """Quit: what the recorder still holds goes to the port, and the
+        port is asked to write what is waiting."""
+        sitting, port = self._sitting, self._memory_port
+        try:
+            if sitting is not None:
+                sitting.flush()
+        except Exception as exc:
+            self._memory_fault(exc)
+        try:
+            if port is not None:
+                port.flush()
+        except Exception as exc:
+            self._memory_fault(exc)
+
+    def _feed_memory(
+        self, now: float, sample: ActivitySample, woke: bool, front: AppIdentity | None
+    ) -> None:
+        """One tick for memory: a sample for the sitting recorder, then the
+        time for the port. ``front`` is the front app as the tracker has it
+        after this tick's readings: None when it is not known."""
+        sitting, port = self._sitting, self._memory_port
+        if sitting is None and port is None:
+            return  # memory is off: not even a clock is read
+        wall, monotonic = time.time(), time.monotonic()
+        if sitting is not None:
+            try:
+                sitting.sample(
+                    now,
+                    wall,
+                    idle_seconds=sample.idle_seconds,
+                    locked=sample.screen_locked is True,
+                    awake_event=_WOKE if woke else None,
+                    private_in_front=front is None or front.is_private,
+                    awareness_on=self._applied.enabled,
+                    activity_on=self._memory_activity,
+                )
+                if self._sitting_flush_at is None:
+                    self._sitting_flush_at = now + SITTING_FLUSH_SECONDS
+                elif now >= self._sitting_flush_at:
+                    self._sitting_flush_at = now + SITTING_FLUSH_SECONDS
+                    sitting.flush()
+            except Exception as exc:
+                self._memory_fault(exc)
+        if port is not None:
+            try:
+                port.tick(wall, monotonic)
+            except Exception as exc:
+                self._memory_fault(exc)
+
     def poll_app(self, now: float | None = None) -> None:
         """A reconciliation read of the front app (start, turn-on, wake,
         unlock, every ``APP_POLL_SECONDS``). Nothing is read while awareness
@@ -292,7 +542,7 @@ class StateController(QObject):
         self._next_poll = at + APP_POLL_SECONDS
         obs = self.sensor.read(at, ForegroundSource.POLL)
         if obs is not None:
-            self.tracker.observe(obs)
+            self._observe(obs)
 
     def on_app_switched(self) -> bool:
         """The switch watcher's callback: read the front app (SWITCH) and
@@ -305,7 +555,7 @@ class StateController(QObject):
         obs = self.sensor.read(self._clock(), ForegroundSource.SWITCH)
         read = pc()
         if obs is not None:
-            self.tracker.observe(obs)
+            self._observe(obs)
         # Where this switch's time went: a long read with little CPU time is
         # the UI thread waiting (on macOS, or for its turn), not work.
         self._switch_parts = (
@@ -367,8 +617,11 @@ class StateController(QObject):
             return None
         return value if isinstance(value, bool) else None
 
-    def _feed_awareness(self, now: float, sample: ActivitySample, woke: SystemEvent | None) -> None:
-        """Tracker, memory and policy context, before the policy decides."""
+    def _feed_awareness(
+        self, now: float, sample: ActivitySample, woke: SystemEvent | None
+    ) -> AppActivity:
+        """Tracker, memory and policy context, before the policy decides.
+        Returns what the tracker knows after this tick's readings."""
         tracker, memory = self.tracker, self.memory
         if woke is not None:
             tracker.system_event(SystemEventKind.WOKE, now, woke.seconds)
@@ -380,11 +633,13 @@ class StateController(QObject):
             self.poll_app(now)  # after a wake or an unlock the front app is unknown
         elif self._applied.enabled and (self._next_poll is None or now >= self._next_poll):
             self.poll_app(now)
-        memory.update(tracker.activity(now), today=today, camera_present=self._camera_face())
+        activity = tracker.activity(now)
+        memory.update(activity, today=today, camera_present=self._camera_face())
         # Only moments the policy has a topic for: a newer moment kind waits
         # for its dialogue rather than stopping the tick.
         moments = [m for m in memory.moments(now) if m.moment in MOMENT_TOPIC]
         self.engine.policy.set_context(now, moments, memory.front_app(now))
+        return activity
 
     # -- events --------------------------------------------------------------
 
@@ -430,7 +685,8 @@ class StateController(QObject):
         now = self._clock()
         self.engine.on_activity(sample)
         self.engine.on_camera_absence(self._absence_confirmed())
-        self._feed_awareness(now, sample, woke)
+        activity = self._feed_awareness(now, sample, woke)
+        self._feed_memory(now, sample, woke is not None, activity.current)
         out = self.engine.tick(now)
         t3 = pc()
         self.last = out

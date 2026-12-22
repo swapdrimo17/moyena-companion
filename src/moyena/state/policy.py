@@ -205,6 +205,27 @@ holds: the mode's gap and cap and every silence rule apply unchanged on top.
   missed, or is still open (``open_opportunities``). One that is no longer
   on offer counts as missed for the latest reason it was held back; if it
   comes back, that miss is taken back.
+
+Milestone 2, the recall gate. With persistent memory on, the policy asks one
+more question before it starts a bubble of her own (``proactive_gate``, a
+callable the state controller sets; nothing from ``moyena.memory`` is
+imported here): is this topic held until the stated preferences are loaded,
+or forbidden by a stated "never"? Either way it is not started now. It is
+asked for every unsolicited bubble (greetings, check-ins, break offers she
+starts, context moments and what the curiosity moment becomes), when one is
+issued, retried and revalidated, and after every other rule, so it can only
+remove or delay a bubble: the mode's gap and cap, the spacing between kinds
+and every silence rule apply unchanged. What it holds back is not spoken
+for: a break offer, a check-in after a long stretch or a moment may come
+once the gate lets it, one at a time under those same rules (a greeting,
+and a hello after a long quiet stretch, are used up like under any other
+hold). A companion topic that is held is passed over for the next one in
+turn. A moment's wait for a softer break point starts again while it is
+held, so the end of a hold is not taken for a break point. A bubble the user
+asked for (a break reminder, a follow-up) and a conversation the user opened
+are never asked about. A gate that fails holds: not knowing what the user
+stated is never taken for "nothing stated". Without a gate (memory off)
+nothing here is different.
 """
 
 from __future__ import annotations
@@ -225,6 +246,7 @@ from moyena.awareness.model import (
     Moment,
     MomentCandidate,
 )
+from moyena.awareness.webapps import canonical_bundle_id
 from moyena.character.interactions import (
     CHARACTER_OUTCOMES,
     InteractionKind,
@@ -377,6 +399,12 @@ _CLEARED = "context cleared"
 _PACED = "companion paced"
 _NO_COMPANION = "no companion talk in this mode"
 _NOT_DUE = "no longer due"
+# Milestone 2: the recall gate holds or forbids the topic (see the module
+# docstring). One fixed reason for both, naming neither a topic nor an app.
+_STATED = "held for stated preferences"
+# What the policy asks before a bubble of her own: (topic, now) -> True when
+# it must not start now. ``now`` is the policy's clock (``HumanState.timestamp``).
+ProactiveGate = Callable[[Topic, float], bool]
 
 # Moments said during a pause: the long one while the computer is idle, the
 # short one whether or not it has turned idle yet.
@@ -592,6 +620,7 @@ class BehaviourPolicy:
         *,
         feedback: FeedbackSink | None = None,
         mark_offered: Callable[[MomentCandidate], None] | None = None,
+        proactive_gate: ProactiveGate | None = None,
     ) -> None:
         self.config = config or PolicyConfig()
         if self.config.frequency not in FREQUENCIES:
@@ -612,6 +641,10 @@ class BehaviourPolicy:
         # bundle id ignoring case, as the sensor, tracker and memory do.
         self._quiet_apps: frozenset[str] = frozenset()
         self._positive: dict[Topic, int] = {}  # accepted or snoozed, per moment topic
+        # Milestone 2: the recall gate (None while memory is off), and how
+        # often asking it failed.
+        self._proactive_gate = proactive_gate
+        self.gate_faults = 0
         # Called when what ``pacing`` returns has changed (an unsolicited
         # bubble shown, Don't disturb set or ended): the app saves it then.
         self.on_pacing_change: Callable[[], None] | None = None
@@ -750,7 +783,10 @@ class BehaviourPolicy:
         at = now if now is not None else self._now_or_zero()
         self.set_mode(settings.mode)
         self.generic_names = settings.generic_names
-        self._quiet_apps = _keys(settings.quiet_apps)
+        # The front app is known as its browser when it is a web app. A web app
+        # marked quiet before that was so still asks for silence: its browser
+        # is quiet, which is more silence than asked for and never less.
+        self._quiet_apps = _keys(map(canonical_bundle_id, settings.quiet_apps))
         self._session_quiet -= self._quiet_apps
         if not settings.enabled:
             return self.forget_app_context(at)
@@ -807,7 +843,7 @@ class BehaviourPolicy:
         if front_app is None:
             self._switched_at = None
         elif old is not None and (
-            old.bundle_id != front_app.bundle_id or old.is_private != front_app.is_private
+            _key(old) != _key(front_app) or old.is_private != front_app.is_private
         ):
             # Only from a known app: the first reading after "unknown" (start,
             # awareness turned on, a failed read) is not a switch.
@@ -918,6 +954,29 @@ class BehaviourPolicy:
     def _gate_note(self, now: float) -> str:
         return f"{_LIMIT} ({self.config.mode.value}), {self.gate_wait(now):.0f} s left"
 
+    # -- Milestone 2: the recall gate -------------------------------------------------
+
+    def set_proactive_gate(self, gate: ProactiveGate | None) -> None:
+        """What to ask before a bubble of her own starts (see the module
+        docstring), or None: memory is off and nothing is asked."""
+        self._proactive_gate = gate
+
+    def _stated_hold(self, topic: Topic | None, now: float) -> bool:
+        """Whether the recall gate keeps a bubble of her own on ``topic``
+        from starting now: held until the stated preferences are loaded, or
+        forbidden by one. Never asked for a bubble the user asked for. A
+        gate that fails holds, and is counted."""
+        gate = self._proactive_gate
+        if gate is None or topic is None:
+            return False
+        try:
+            return bool(gate(topic, now))
+        except Exception as exc:
+            self.gate_faults += 1
+            if self.gate_faults == 1:  # once: a broken gate fails every time
+                log.warning("The recall gate failed (%s): held", type(exc).__name__)
+            return True
+
     # -- Milestone 1.1: the curiosity moment's pacing and topic ---------------------
 
     def curiosity_factor(self) -> float:
@@ -968,7 +1027,7 @@ class BehaviourPolicy:
         last = shown[-1] if shown else None
         front = self._front_app
 
-        def fits(topic: Topic) -> bool:
+        def suits(topic: Topic) -> bool:
             if topic is last or self.topic_held(topic, now) > 0:
                 return False
             if topic is Topic.CURIOSITY_APP:
@@ -979,7 +1038,7 @@ class BehaviourPolicy:
                     and not self._is_quiet_app(c.app)
                     and front is not None
                     and not front.is_private
-                    and front.bundle_id == c.app.bundle_id
+                    and _key(front) == _key(c.app)
                 )
             if topic is Topic.COMPANION_NUDGE:
                 state = self._last_state
@@ -990,6 +1049,10 @@ class BehaviourPolicy:
                     and not (state is not None and self._break_ahead(state, NUDGE_BEFORE_BREAK))
                 )
             return True
+
+        def fits(topic: Topic) -> bool:
+            # The recall gate last: a topic it holds is passed over.
+            return suits(topic) and not self._stated_hold(topic, now)
 
         free = [topic for topic in COMPANION_ORDER if fits(topic)]
         if not free:
@@ -1692,6 +1755,9 @@ class BehaviourPolicy:
         if state is not None and (why := self._held_for_others(kind, state)) is not None:
             suppressed.append(f"{name}: retry held, {why}")
             return None
+        if self._unsolicited(req) and self._stated_hold(_topic_of(req), now):
+            suppressed.append(f"{name}: retry held, {_STATED}")
+            return None
         return self.interactions.retry(req.id, now)
 
     # -- bookkeeping -------------------------------------------------------
@@ -1826,10 +1892,13 @@ class BehaviourPolicy:
             if not self._camera_away:
                 self._resumed = None  # one hello per return: the greeting covers it
             trigger, gap, episode = greet
+            topic = (
+                Topic.GREET_RETURN if trigger is GreetTrigger.VISUAL_RETURN else Topic.GREET_RESUMED
+            )
             self._opportunity("greet", ("greet", episode), now)
             if self._greeted_absence == episode:
                 suppressed.append("greet: already greeted for this return")
-            elif (why := self._greet_held(s, presence, blocked, cooldowns)) is not None:
+            elif (why := self._greet_held(s, presence, blocked, cooldowns, topic)) is not None:
                 suppressed.append(f"greet: {why}")
                 self._held("greet", ("greet", episode), why)
                 if not self._camera_away:
@@ -1844,11 +1913,6 @@ class BehaviourPolicy:
                     "away"
                     if trigger is GreetTrigger.VISUAL_RETURN
                     else "with the computer locked or asleep"
-                )
-                topic = (
-                    Topic.GREET_RETURN
-                    if trigger is GreetTrigger.VISUAL_RETURN
-                    else Topic.GREET_RESUMED
                 )
                 req = self.interactions.issue(
                     InteractionKind.GREET,
@@ -1949,11 +2013,14 @@ class BehaviourPolicy:
             elif self._gate(now):
                 # Delayed the same way.
                 suppressed.append(f"break: {self._gate_note(now)}")
+            elif self._stated_hold(_break_topic(episode_key), now):
+                # Milestone 2, and the same again: nothing is spoken for.
+                suppressed.append(f"break: {_STATED}")
             else:
                 before = self._offered_until.get(episode_key[0])
                 self._offered_until[episode_key[0]] = episode_key[1]  # spoken for
                 self._yield_to_break(now)
-                topic = Topic.BREAK_SESSION if episode_key[0] == "session" else Topic.BREAK_FATIGUE
+                topic = _break_topic(episode_key)
                 req = self.interactions.issue(
                     InteractionKind.SUGGEST_BREAK,
                     reason,
@@ -1991,8 +2058,13 @@ class BehaviourPolicy:
             why = "nothing to do"
         return self._out(DecisionKind.NONE, why, now, suppressed)
 
-    def _greet_held(
-        self, s: HumanState, presence: str, blocked: str | None, cooldowns: dict[str, float]
+    def _greet_held(  # noqa: PLR0911 (rule list)
+        self,
+        s: HumanState,
+        presence: str,
+        blocked: str | None,
+        cooldowns: dict[str, float],
+        topic: Topic,
     ) -> str | None:
         """Why a greeting that is warranted must not start now, or None."""
         now = s.timestamp
@@ -2004,6 +2076,8 @@ class BehaviourPolicy:
             return held
         if self._gate(now):
             return self._gate_note(now)
+        if self._stated_hold(topic, now):
+            return _STATED
         if self._check_in_first(s, presence, blocked, cooldowns):
             # One bubble on a return, the higher one: like a greeting before
             # a break offer, this one is skipped, not moved.
@@ -2182,7 +2256,10 @@ class BehaviourPolicy:
             return "computer not active"
         if (held := self._held_for_others(InteractionKind.CHECK_IN, s)) is not None:
             return held
-        return self._gate_note(s.timestamp) if self._gate(s.timestamp) else None
+        if self._gate(s.timestamp):
+            return self._gate_note(s.timestamp)
+        topic = Topic.CHECK_IN_ACTIVE if episode[0] == "check_in" else Topic.CHECK_IN_RESUMED
+        return _STATED if self._stated_hold(topic, s.timestamp) else None
 
     def _check_in_first(
         self, s: HumanState, presence: str, blocked: str | None, cooldowns: dict[str, float]
@@ -2327,7 +2404,7 @@ class BehaviourPolicy:
         why = self._invalid(req, now)
         if why is not None:
             outcome = InteractionOutcome.EXPIRED if why == "too late" else _CANCELLED
-            back = why in (_AWAY, _LIMIT)
+            back = why in (_AWAY, _LIMIT, _STATED)
             self._close(req, outcome, now, f"revalidated: {why}", given_back=back)
             if back:
                 self._release(req)  # not the user's answer: given back
@@ -2348,6 +2425,8 @@ class BehaviourPolicy:
             return "too late"
         if self._unsolicited(req) and self._gate(now):
             return _LIMIT
+        if self._unsolicited(req) and self._stated_hold(_topic_of(req), now):
+            return _STATED
         s = self._last_state
         if s is None:
             return None
@@ -2772,6 +2851,8 @@ class BehaviourPolicy:
                 ready.append(c)
                 continue
             self._note((c,), why)
+            if why == _STATED and (seen := self._seen.get((c.moment, c.episode))) is not None:
+                seen.ready_since = None  # a hold: its end is not a break point
             if why not in whys:
                 whys.append(why)
         ready.sort(
@@ -2801,11 +2882,17 @@ class BehaviourPolicy:
             if wait > 0:
                 return f"{_PACED}, {wait:.0f} s left"
             if self._companion_topic(c, now) is None:
+                if self._proactive_gate is not None and all(
+                    self._stated_hold(topic, now) for topic in COMPANION_ORDER
+                ):
+                    return _STATED
                 return "no companion topic free"
         elif self.topic_held(MOMENT_TOPIC[c.moment], now) > 0:
             return "topic on hold"
         if c.moment in _PAUSE_MOMENTS and not c.at_breakpoint:
             return _NO_BREAKPOINT
+        if c.moment is not Moment.CURIOSITY and self._stated_hold(MOMENT_TOPIC[c.moment], now):
+            return _STATED
         return None
 
     def _breakpoint(self, c: MomentCandidate, now: float) -> bool:
@@ -2876,7 +2963,7 @@ class BehaviourPolicy:
             suppressed.append(f"follow-up: held, {why}")
             return None
         front = self._front_app
-        same = fu.app is not None and front is not None and front.bundle_id == fu.app.bundle_id
+        same = fu.app is not None and front is not None and _key(front) == _key(fu.app)
         req = self.interactions.issue(
             InteractionKind.CONTEXT,
             "a follow-up the user asked for",
@@ -2923,7 +3010,7 @@ class BehaviourPolicy:
         if topic is Topic.COMPANION_NUDGE and not self.break_mention_allowed(now):
             return "a break was mentioned since"
         front = self._front_app
-        if ctx.app is not None and (front is None or front.bundle_id != ctx.app.bundle_id):
+        if ctx.app is not None and (front is None or _key(front) != _key(ctx.app)):
             return "app changed"
         if c.moment in _PAUSE_MOMENTS:
             if presence == PresenceState.ABSENT.value:
@@ -3003,6 +3090,11 @@ def _keys(bundle_ids: Iterable[str]) -> frozenset[str]:
 def _named(app: AppIdentity | None) -> bool:
     """An app Moyena may talk about: known, not private."""
     return app is not None and not app.is_private and bool(app.bundle_id)
+
+
+def _break_topic(episode: tuple[str, float]) -> Topic:
+    """The topic of a break offer she starts herself, by its episode."""
+    return Topic.BREAK_SESSION if episode[0] == "session" else Topic.BREAK_FATIGUE
 
 
 def _topic_of(req: InteractionRequest) -> Topic | None:

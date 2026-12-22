@@ -7,31 +7,66 @@ reach the sensor, tracker, working memory and policy through
 (``QuietAppRequested``), "What do you know?" (``TransparencyRequested``) and
 the "What Moyena knows" panel (``KnowsPanel``) are wired here. No app name or
 bundle id is logged.
+
+Milestone 2, persistent memory. Off by default, and off means nothing: no
+service, no recorder, no thread, no file, and none of the memory service, its
+store, ``sqlite3``, the recorders or the memory windows is imported. The
+service (``memory_factory``; the real one is imported only then) is built when
+the user turns memory on, or at launch when ``[memory] enabled`` is set or a
+memory file is kept from before. The recorders are built with it and never
+without it. Turning memory on always goes through the consent screen; the
+Memory window and the "What Moyena knows" panel talk to ``self.memory``, the
+one port the app has for its whole life (``NullMemory`` until a service
+exists). With memory on the panel also shows what she recalls from earlier
+days: ``_RecallView`` holds memory's retriever, built when the panel first
+asks and never with memory off, and lets go of its lines at any forget. The
+behaviour controller gets the service, the sitting recorder and
+the recall gate when it is built, if memory is on at launch, and through its
+``set_memory`` when memory is turned on or off later; the tracker takes its
+stint sink only once, so it is given ``_StintSwitch``, which does nothing
+until the stint recorder is attached. With memory on the older reply counts
+are no longer written, so the policy's learned ordering of moments is seeded
+from memory instead: read once when memory can first be read, dropped at once
+by a forget that could have removed an answer and read again after its
+answer, and dropped for the reply counts' own seed when memory is turned
+off. Logs say what happened in fixed words
+and counts: never a stored value, an app or a path inside the memory folder.
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import math
 import signal
 import socket
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from types import FrameType
-from typing import TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
-from PySide6.QtCore import QPoint, QSocketNotifier, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, QSocketNotifier, Qt, QTimer
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QWidget
 
 from moyena import config as config_mod
 from moyena.appearance.skins import skin_named
 from moyena.awareness.apps import AppSensor
-from moyena.awareness.model import PRIVATE_APP, AppIdentity, InteractionMode
+from moyena.awareness.model import (
+    PRIVATE_APP,
+    AppIdentity,
+    AppStint,
+    InteractionMode,
+    Knowledge,
+    StintForget,
+    StintSink,
+)
+from moyena.awareness.webapps import canonical_bundle_id, covered_by_private
 from moyena.character.interactions import InteractionKind
 from moyena.character.movement import Point
 from moyena.character.perception_reactions import PerceptionReactions
@@ -47,10 +82,38 @@ from moyena.core.events import (
     VisibilityChanged,
 )
 from moyena.core.lifecycle import Lifecycle
-from moyena.dialogue.feedback import QuietAppRequested, TransparencyRequested
+from moyena.dialogue.feedback import (
+    FeedbackRecord,
+    Outcome,
+    QuietAppRequested,
+    TransparencyRequested,
+)
 from moyena.dialogue.feedback_store import FILENAME as FEEDBACK_FILENAME
 from moyena.dialogue.feedback_store import FeedbackRow, FeedbackStore
 from moyena.interpretation.presence import Presence, PresenceTracker
+from moyena.memory.clock import memory_day
+from moyena.memory.contract import (
+    Category,
+    ForgetCategory,
+    ForgetDay,
+    ForgetEverything,
+    ForgetLegacyCounts,
+    ForgetRange,
+    ForgetRecentChoices,
+    ForgetRecord,
+    ForgetScope,
+    MemoryEvent,
+    MemoryPort,
+    MemoryQuery,
+    MemorySettings,
+    MemoryState,
+    NullMemory,
+    OnDone,
+    OnResult,
+    PreferenceKey,
+    QueryResult,
+    TablePageQuery,
+)
 from moyena.perception.isolation.errors import WORKER_LOST_HELP
 from moyena.perception.schema import CameraState
 from moyena.state.activity import ActivitySource
@@ -58,9 +121,9 @@ from moyena.state.events import BehaviourDecided, HumanStateUpdated, OfferWithdr
 from moyena.state.pacing import FILENAME as PACING_FILENAME
 from moyena.state.pacing import PacingStore
 from moyena.state.policy import PolicyConfig
-from moyena.state.schema import ActivityState, ComputerState
+from moyena.state.schema import MOMENT_TOPICS, ActivityState, ComputerState, Topic
 from moyena.ui.diagnostics import DiagnosticsPanel
-from moyena.ui.knows_panel import KnowsPanel
+from moyena.ui.knows_panel import MAX_RECALLED, KnowsPanel, Recalled
 from moyena.ui.macos import (
     IS_MACOS,
     DisplayOptionsWatcher,
@@ -80,16 +143,29 @@ from moyena.ui.renderer import CharacterRenderer
 from moyena.ui.speech import SpeechController
 from moyena.ui.state_controller import StateController
 from moyena.ui.tray import (
-    AWARENESS_EXPLANATION,
+    MEMORY_NOT_RECORDING_STATUS,
+    MEMORY_STATUS,
     PRIVATE_LIST_DAMAGED,
     PRIVATE_LIST_DAMAGED_STATUS,
     AwarenessActions,
     AwarenessMenuState,
     ControlMenu,
+    MemoryActions,
+    MemoryMenuState,
     Tray,
+    awareness_explanation,
     character_icon,
     list_full_message,
 )
+
+if TYPE_CHECKING:
+    from moyena.memory.activity import SittingRecorder, StintRecorder
+    from moyena.memory.answers import AnswerRecorder, PreferenceRecorder
+    from moyena.memory.recall import RecallGate, RecallSnapshot
+    from moyena.memory.retrieval import MemoryContext
+    from moyena.ui.memory_bridge import UiPoster
+    from moyena.ui.memory_consent import ConsentResult
+    from moyena.ui.memory_window import MemoryWindow
 
 log = logging.getLogger(__name__)
 
@@ -104,6 +180,457 @@ ARRIVAL_RETRY_MS = 40
 ARRIVAL_RETRY_FOR = 1.5
 ARRIVAL_NOT_SEEN = "ambient is not running"
 AWARENESS_PAUSE_SECONDS = 3600.0  # "Pause App Awareness for an Hour"
+
+# Milestone 2: persistent memory.
+POLICY_VERSION = 1
+"""Which rules the behaviour policy follows, as the row of an answer records
+it. Raise it when a change to the policy changes what an answer means."""
+MEMORY_FILENAME = "memory.sqlite3"  # in ``config.memory_dir``; the service owns it
+MEMORY_FORGET_MARKER = "forget.pending"  # a delete that was not finished before a kill
+MEMORY_CLOSE_SECONDS = 2.0  # how long quitting waits for memory, at most
+EXPORT_FILENAME = "moyena-memory.json"
+RECALL_VIEW_DEADLINE_S = 0.05  # memory's time to answer for "What Moyena knows"
+_ANSWER_TABLES = frozenset({"interaction", "legacy_reply_count"})
+SEED_NOT_READ = (
+    "Memory: earlier answers could not be read, so they order nothing until the next launch"
+)
+MEMORY_UNAVAILABLE = (
+    "Memory could not be turned on, so it stays off and nothing is recorded. "
+    "Try again from Moyena's menu."
+)
+
+
+def _utc_offset_min() -> int:
+    """Minutes this Mac's clock is ahead of UTC now."""
+    offset = dt.datetime.now().astimezone().utcoffset() or dt.timedelta()
+    return round(offset.total_seconds() / 60)
+
+
+def _takes_answers(scope: ForgetScope) -> bool:
+    """Whether a forget can remove an answer the user clicked or a reply count
+    that was brought along: what the policy's learned ordering is seeded
+    from. Forgetting an app does not: the answer stays, without its app."""
+    if isinstance(scope, ForgetCategory):
+        return scope.category is Category.ANSWERS
+    if isinstance(scope, ForgetRecord):
+        return scope.table in _ANSWER_TABLES
+    return isinstance(
+        scope,
+        ForgetEverything | ForgetDay | ForgetRange | ForgetRecentChoices | ForgetLegacyCounts,
+    )
+
+
+def _memory_days() -> tuple[str, str]:
+    """Today's memory day (it starts at 04:00) and the one before it."""
+    today = memory_day(round(time.time()), _utc_offset_min())
+    yesterday = dt.date.fromisoformat(today) - dt.timedelta(days=1)
+    return today, yesterday.isoformat()
+
+
+class MemoryServiceLike(MemoryPort, Protocol):
+    """What the app calls on the memory service beyond ``MemoryPort``
+    (``moyena.memory.service.MemoryService``; tests pass a small fake)."""
+
+    @property
+    def needs_consent(self) -> bool: ...
+
+    @property
+    def file_path(self) -> Path: ...
+
+    @property
+    def settings(self) -> MemorySettings: ...
+
+    def start(self) -> None: ...
+
+    def grant_consent(
+        self,
+        *,
+        answers: bool,
+        activity: bool,
+        apps: bool,
+        on_done: Callable[[bool], None] | None = None,
+    ) -> None: ...
+
+    def set_settings(self, settings: MemorySettings) -> None: ...
+
+    def hold_open(self) -> None: ...
+
+    def release(self) -> None: ...
+
+    def notices(self) -> tuple[str, ...]: ...
+
+    def import_legacy_counts(
+        self, rows: Sequence[tuple[str, str, int]], on_done: Callable[[bool], None]
+    ) -> None: ...
+
+
+class MemoryFactory(Protocol):
+    """Builds the memory service: the folder its file lives in, the
+    ``[memory]`` settings, the function that carries its results onto the UI
+    thread, and the private list as it stands."""
+
+    def __call__(
+        self,
+        folder: Path,
+        *,
+        settings: MemorySettings,
+        post: Callable[[Callable[[], None]], None],
+        private_apps: Collection[str],
+    ) -> MemoryServiceLike: ...
+
+
+def _real_memory_service(
+    folder: Path,
+    *,
+    settings: MemorySettings,
+    post: Callable[[Callable[[], None]], None],
+    private_apps: Collection[str],
+) -> MemoryServiceLike:
+    """The real service. Its module (and through it the store and
+    ``sqlite3``) is imported here and nowhere else in the app, so that with
+    memory off none of it is ever loaded. It is a plain import statement, not
+    a name in a string: the packaged app holds only the modules PyInstaller
+    can find by reading the imports."""
+    from moyena.memory.service import MemoryService  # noqa: PLC0415
+
+    return MemoryService(folder, settings=settings, post=post, private_apps=private_apps)
+
+
+def _why_not(exc: Exception) -> str:
+    """The kind of error only: its text could hold a path or a value. A
+    missing module is named, which is neither."""
+    missing = f": {exc.name}" if isinstance(exc, ModuleNotFoundError) else ""
+    return type(exc).__name__ + missing
+
+
+class _MemorySwitch:
+    """The app's one ``MemoryPort``: ``NullMemory`` until a service exists,
+    then the service. Whoever is built before memory is turned on (the
+    behaviour controller, the Memory window) holds this and needs no second
+    port later. Forget listeners added before the service exists reach it
+    when it is attached. ``on_emptied`` is called after a delete of
+    everything asked for through this port has been answered (and after its
+    own ``on_done``): the consent went with the file. ``on_forget_asked``
+    and ``on_forget_answered`` are called around every forget that will be
+    answered, one for one: before it is handed on, and after its ``on_done``
+    (or when it could not be handed on at all). ``answer_wanted`` says of a
+    forget nobody else waits for whether the app itself needs its answer."""
+
+    def __init__(
+        self,
+        on_emptied: Callable[[], None],
+        on_forget_asked: Callable[[], None] = lambda: None,
+        on_forget_answered: Callable[[], None] = lambda: None,
+        answer_wanted: Callable[[ForgetScope], bool] = lambda _scope: False,
+    ) -> None:
+        self._port: MemoryPort = NullMemory()
+        self._listeners: list[Callable[[ForgetScope], None]] = []
+        self._on_emptied = on_emptied
+        self._on_forget_asked = on_forget_asked
+        self._on_forget_answered = on_forget_answered
+        self._answer_wanted = answer_wanted
+
+    def attach(self, port: MemoryPort) -> None:
+        self._port = port
+        for listener in self._listeners:
+            port.add_forget_listener(listener)
+
+    @property
+    def state(self) -> MemoryState:
+        return self._port.state
+
+    @property
+    def generation(self) -> int:
+        return self._port.generation
+
+    @property
+    def preferences_loaded(self) -> bool:
+        return self._port.preferences_loaded
+
+    @property
+    def stated_preferences(self) -> Mapping[PreferenceKey, str]:
+        return self._port.stated_preferences
+
+    def submit(self, event: MemoryEvent) -> None:
+        self._port.submit(event)
+
+    def forget(self, scope: ForgetScope, on_done: OnDone | None = None) -> None:
+        everything = isinstance(scope, ForgetEverything)
+        if on_done is None and not everything and not self._answer_wanted(scope):
+            self._port.forget(scope)  # nobody waits for it, and no answer is asked for
+            return
+        open_ = [True]  # this forget has not been answered yet
+
+        def settled() -> None:
+            if open_[0]:
+                open_[0] = False
+                self._on_forget_answered()
+
+        def answered(ok: bool) -> None:
+            try:
+                if on_done is not None:
+                    on_done(ok)
+                if everything:
+                    self._on_emptied()
+            finally:
+                settled()
+
+        self._on_forget_asked()
+        try:
+            self._port.forget(scope, answered)
+        except Exception:
+            settled()  # it was not taken: no answer will follow
+            raise
+
+    def sync_private_apps(self, bundle_ids: Collection[str]) -> None:
+        self._port.sync_private_apps(bundle_ids)
+
+    def add_forget_listener(self, listener: Callable[[ForgetScope], None]) -> None:
+        self._listeners.append(listener)
+        self._port.add_forget_listener(listener)
+
+    def tick(self, wall: float, monotonic: float) -> None:
+        self._port.tick(wall, monotonic)
+
+    def flush(self) -> None:
+        self._port.flush()
+
+    def query(self, query: MemoryQuery, on_result: OnResult, *, deadline_s: float = 0.05) -> None:
+        self._port.query(query, on_result, deadline_s=deadline_s)
+
+    def export(self, path: Path, on_done: OnDone) -> None:
+        self._port.export(path, on_done)
+
+    def close(self, timeout_s: float = 2.0) -> None:
+        self._port.close(timeout_s)
+
+
+class _Tally:
+    """The queries of one request for the lines from earlier days: how many
+    were asked, and how many memory read and answered in time."""
+
+    __slots__ = ("asked", "due", "read")
+
+    def __init__(self, due: float) -> None:
+        self.asked = 0
+        self.read = 0
+        self.due = due
+
+
+class _CountedPort(_MemorySwitch):
+    """The port the recall view's retriever asks through: the app's port,
+    with the queries of each request counted. The retriever answers with what
+    it has when a query fails or is late; the count tells that answer from
+    one where memory was read in full. Nothing else differs."""
+
+    def __init__(self, port: MemoryPort, now: Callable[[], float]) -> None:
+        super().__init__(lambda: None)
+        self.attach(port)
+        self._now = now
+        self._tally = _Tally(0.0)
+
+    def count(self, due: float) -> _Tally:
+        """A new count, for the request that is asked next."""
+        self._tally = _Tally(due)
+        return self._tally
+
+    def query(self, query: MemoryQuery, on_result: OnResult, *, deadline_s: float = 0.05) -> None:
+        tally = self._tally
+        tally.asked += 1
+
+        def answered(result: QueryResult) -> None:
+            # Read, from the file as it is now, and in time.
+            if result.ok and result.generation == self.generation and self._now() <= tally.due:
+                tally.read += 1
+            on_result(result)
+
+        super().query(query, answered, deadline_s=deadline_s)
+
+
+class _RecallView:
+    """What the "What Moyena knows" panel shows from earlier days: memory's
+    retriever, asked without waiting for it, and the lines of its last answer.
+
+    It is built the first time the panel needs it with memory on, and never
+    before: with memory off there is no retriever, and its module is not
+    imported. The retriever is built with app facts off, whatever the user's
+    Apps choice is, so no app is named or counted in any line.
+
+    Nothing that may have been forgotten is shown. The lines go at once when
+    anything is forgotten (``emptied`` is then called, inside the forget, and
+    must ask nothing of memory), and whatever was asked before that is void.
+    A context whose generation is gone is dropped when it is looked at. An
+    answer where memory was not read in full is a failure, never "nothing".
+    ``changed`` is called when an answer has arrived. Nothing here is logged.
+    """
+
+    def __init__(
+        self,
+        port: MemoryPort,
+        *,
+        changed: Callable[[], None],
+        emptied: Callable[[], None],
+    ) -> None:
+        from moyena.memory.retrieval import StructuredRetriever  # noqa: PLC0415 (only with memory)
+
+        self._port = _CountedPort(port, self._now)
+        self._retriever = StructuredRetriever(
+            self._port, now=self._now, utc_offset_min=_utc_offset_min, app_facts=False
+        )
+        self._changed = changed
+        self._emptied = emptied
+        self._serial = 0  # the request whose answer is still wanted
+        self._context: MemoryContext | None = None  # what the lines were made from
+        self._lines: tuple[tuple[Knowledge, str], ...] = ()
+        self._answered = False
+        self._failed = False
+        self._looking = False
+        port.add_forget_listener(self._on_forget)
+
+    @staticmethod
+    def _now() -> float:
+        return time.monotonic()
+
+    def ask(self) -> None:
+        """Ask memory again. This returns at once: the answer comes through
+        memory's callbacks, and until it does the lines stay as they are."""
+        from moyena.memory.retrieval import Purpose, RetrievalQuery  # noqa: PLC0415
+
+        self._serial += 1
+        serial = self._serial
+        tally = self._port.count(self._now() + RECALL_VIEW_DEADLINE_S)
+        zone = dt.timezone(dt.timedelta(minutes=_utc_offset_min()))
+        query = RetrievalQuery(
+            Purpose.PROACTIVE, None, dt.datetime.fromtimestamp(time.time(), zone), MAX_RECALLED
+        )
+        try:
+            self._retriever.context_for(
+                query,
+                deadline_s=RECALL_VIEW_DEADLINE_S,
+                on_context=partial(self._take, serial, tally),
+            )
+        except Exception:
+            self._take(serial, tally, None)
+            raise
+
+    def _take(self, serial: int, tally: _Tally, context: MemoryContext | None) -> None:
+        if serial != self._serial:
+            return  # asked before a newer request, a forget or a close: not wanted
+        self._serial += 1  # one answer for one request
+        self._context, self._lines = None, ()
+        read = context is not None and tally.asked > 0 and tally.read == tally.asked
+        if context is not None and read and self._retriever.is_current(context):
+            from moyena.memory.retrieval import render_lines  # noqa: PLC0415
+
+            lines = render_lines(context)
+            self._context = context
+            # Today is what the panel's other groups show from working memory;
+            # this group is for what was kept from before.
+            self._lines = tuple(
+                (fact.knowledge, line)
+                for fact, line in zip(context.facts, lines, strict=True)
+                if fact.period != "today"
+            )
+        self._answered = True
+        self._failed = not read
+        if not self._looking:
+            self._changed()
+
+    def shown(self) -> Recalled:
+        """What to show now. Called about once a second while the panel is
+        open, so a request memory never answered ends here, as a failure."""
+        self._looking = True
+        try:
+            self._retriever.expire()
+        finally:
+            self._looking = False
+        context = self._context
+        if context is not None and not self._retriever.is_current(context):
+            self.empty()  # that generation was forgotten
+        elif self._answered and not self._failed and self._port.state is not MemoryState.ON:
+            self.empty()  # memory stopped: what it said is not kept on show
+            self._answered = self._failed = True
+        return Recalled(self._lines, self._answered, self._failed)
+
+    def empty(self) -> None:
+        """Hold no line, and take no answer to what was asked so far."""
+        self._serial += 1
+        self._context, self._lines = None, ()
+        self._answered = self._failed = False
+
+    def _on_forget(self, scope: ForgetScope) -> None:
+        self.empty()
+        self._emptied()
+
+
+class _StintSwitch:
+    """The tracker's ``StintSink`` for the app's whole life. The tracker takes
+    its sink once, when it is built; the stint recorder exists only while a
+    memory service does. Without one nothing is kept, as with no sink."""
+
+    def __init__(self) -> None:
+        self.target: StintSink | None = None
+
+    def record_stint(self, stint: AppStint) -> None:
+        if self.target is not None:
+            self.target.record_stint(stint)
+
+    def forget(self, scope: StintForget) -> None:
+        if self.target is not None:
+            self.target.forget(scope)
+
+
+class _FeedbackTee:
+    """The policy's feedback sink once a memory service exists. An answer
+    goes to the answer recorder, which hands it on only while memory is on.
+    The older reply counts (``FeedbackStore``) get it only while memory is
+    not on: with memory on, feedback.json is no longer written. A bubble
+    that ended without an answer never reaches memory at all. A recorder
+    that fails never costs the policy its answer."""
+
+    def __init__(
+        self, store: FeedbackStore, recorder: AnswerRecorder, memory_on: Callable[[], bool]
+    ) -> None:
+        self._store = store
+        self._recorder = recorder
+        self._memory_on = memory_on
+        self.faults = 0
+
+    def record(self, feedback: FeedbackRecord) -> None:
+        if not self._memory_on():
+            self._store.record(feedback)
+        try:
+            self._recorder.record(feedback)  # does nothing unless memory is on
+        except Exception as exc:
+            self.faults += 1
+            if self.faults == 1:  # the kind of error only: never what it was about
+                log.warning("An answer could not be handed to memory (%s)", type(exc).__name__)
+
+    def record_outcome(self, topic: Topic, outcome: Outcome) -> None:
+        if not self._memory_on():
+            self._store.record_outcome(topic, outcome)
+
+
+class _ShownWatch(QObject):
+    """Tells when a window is shown and when it is hidden or closed, before
+    the window itself hears of it."""
+
+    def __init__(
+        self, window: QWidget, on_shown: Callable[[], None], on_hidden: Callable[[], None]
+    ) -> None:
+        super().__init__(window)
+        self._on_shown = on_shown
+        self._on_hidden = on_hidden
+        window.installEventFilter(self)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802 (Qt override)
+        kind = event.type()
+        if kind == QEvent.Type.Show:
+            self._on_shown()
+        elif kind == QEvent.Type.Hide:
+            self._on_hidden()
+        return False
+
 
 _CAMERA_STATUS = {
     CameraState.DISABLED: "off",
@@ -133,11 +660,13 @@ class MoyenaApp:
         policy_config: PolicyConfig | None = None,
         app_sensor: AppSensor | None = None,
         feedback_path: Path | None = None,
+        memory_factory: MemoryFactory | None = None,
     ) -> None:
         """``app_sensor``: the front-app sensor (macOS by default; tests pass a
         fake). ``feedback_path``: where the opt-in reply counts live; by
         default the data directory for the default config, otherwise beside
-        ``config_path``."""
+        ``config_path``. ``memory_factory``: builds the memory service when
+        memory is turned on (the real one by default; tests pass a fake)."""
         self.qt = qt_app
         self.config_path = config_path
         self.config = config_mod.load(config_path)
@@ -182,6 +711,7 @@ class MoyenaApp:
         self.feedback_store = FeedbackStore(
             feedback_path, enabled=self.config.awareness.feedback_store
         )
+        self._prepare_memory(memory_factory)
         # Human state: works with or without the camera.
         self.state = StateController(
             self.bus,
@@ -191,6 +721,12 @@ class MoyenaApp:
             app_sensor=app_sensor,
             feedback=self.feedback_store,
             camera_present=self._camera_present,
+            stint_sink=self._stint_switch,
+            # All three None unless memory is on at launch; later changes
+            # reach the controller through ``_sync_state_memory``.
+            memory_port=self._state_parts[0],
+            sitting=self._state_parts[1],
+            recall_gate=self._state_parts[2],
         )
         prefs = self.config.companion
         self.state.set_quiet(prefs.quiet_mode)
@@ -230,8 +766,12 @@ class MoyenaApp:
         self.lifecycle.add_shutdown_hook("close speech bubble", self.speech.shutdown)
         self.lifecycle.add_shutdown_hook("save config", self._save_config)
         self.lifecycle.add_shutdown_hook("log switch timing", self._log_switch_timing)
+        # Hooks run newest first: memory closes after the human state stopped,
+        # so the stint and the sitting that end at quit are handed over first.
+        self.lifecycle.add_shutdown_hook("close memory", self._close_memory)
         self.lifecycle.add_shutdown_hook("stop human state", self.state.stop)
         self.lifecycle.add_shutdown_hook("close app awareness panel", self._close_knows_panel)
+        self.lifecycle.add_shutdown_hook("close memory window", self._close_memory_window)
         self.lifecycle.add_shutdown_hook("detach character context", self._context_unsubscribe)
         # Hooks run newest first: the camera is released before anything else.
         self.lifecycle.add_shutdown_hook("close diagnostics", self._close_diagnostics)
@@ -281,7 +821,12 @@ class MoyenaApp:
         self._awareness_pause_timer.timeout.connect(self.resume_awareness)
         self._awareness_paused_until: float | None = None
         self._menu_app: AppIdentity | None = None  # the app the menu offers to mark
+        # Milestone 2. Memory was handed the private list when it started,
+        # before the tracker hears of it here; the stint recorder is attached
+        # only after the tracker has named the whole list once, so that is
+        # not one delete for each app on it.
         self.state.set_awareness(self.config.awareness)
+        self._attach_recorders()
         self.bus.subscribe(QuietAppRequested, self._on_quiet_app_requested)
         self.bus.subscribe(TransparencyRequested, lambda _e: self.show_knows_panel())
 
@@ -379,6 +924,10 @@ class MoyenaApp:
                 on_remove_app=self.remove_listed_app,
                 on_toggle_feedback_store=self.toggle_feedback_store,
                 on_show_knows=self.show_knows_panel,
+            ),
+            memory=MemoryActions(  # Milestone 2
+                on_toggle=self.toggle_memory,
+                on_show=self.show_memory_window,
             ),
         )
         menu.refresh_quiet(prefs.quiet_mode)
@@ -642,8 +1191,10 @@ class MoyenaApp:
 
     def _save_preferences(self, **changes: object) -> None:
         """Persist a preference at once (not only at quit), so a crash keeps it."""
+        before = self.config
         self.config = self.config.with_companion(**changes)
         self._save_config_now("preferences")
+        self._record_settings_change(before, self.config, "menu")
 
     def _save_config_now(self, what: str) -> None:
         try:
@@ -674,6 +1225,7 @@ class MoyenaApp:
             do_not_disturb=policy.do_not_disturb_left(time.monotonic()) > 0,
         )
         self.menu.refresh_awareness(self._awareness_menu_state())
+        self.menu.refresh_memory(self._memory_menu_state())
 
     def _stop_perception(self) -> None:
         if not self.perception.shutdown():
@@ -789,12 +1341,19 @@ class MoyenaApp:
             return False
         return None
 
-    def _set_awareness(self, what: str, **changes: object) -> None:
+    def _set_awareness(self, what: str, source: str = "menu", /, **changes: object) -> None:
         """Change the App Awareness settings: applied at once (sensor,
         tracker, memory, then policy; an app context that must go is gone
-        before this returns) and saved at once."""
+        before this returns) and saved at once. ``source``: how the user
+        said it ("menu", or "reply" for an answer on a bubble), for the
+        history memory keeps of settings."""
+        before = self.config
         self.config = self.config.with_awareness(**changes)
         settings = self.config.awareness
+        if settings.private_apps != before.awareness.private_apps:
+            # First, so an app made private is out of the memory file before
+            # the tracker, which only then tells its sink, hears of it.
+            self._sync_private_apps()
         self.state.set_awareness(settings)
         if self.feedback_store.enabled != settings.feedback_store:
             self.feedback_store.set_enabled(settings.feedback_store)
@@ -806,6 +1365,7 @@ class MoyenaApp:
             self._forget_menu_app()
         self._refresh_knows_panel()  # a name it shows goes now, not at its next tick
         self._save_config_now(what)
+        self._record_settings_change(before, self.config, source)
         self._refresh_menu()
 
     def toggle_awareness(self) -> None:
@@ -821,7 +1381,7 @@ class MoyenaApp:
             return
         if enabled and not self.config.awareness_explained:
             self.focus_guard.user_acted()
-            if not self.confirm_awareness(AWARENESS_EXPLANATION):
+            if not self.confirm_awareness(awareness_explanation(self._memory_enabled())):
                 self._refresh_menu()  # the item unchecks again
                 return
             self.config = replace(self.config, awareness_explained=True)
@@ -838,9 +1398,9 @@ class MoyenaApp:
         box.exec()
         return box.clickedButton() is turn_on
 
-    def _show_message(self, text: str) -> None:
+    def _show_message(self, text: str, title: str = "App Awareness") -> None:
         box = QMessageBox()
-        box.setWindowTitle("App Awareness")
+        box.setWindowTitle(title)
         box.setIcon(QMessageBox.Icon.Information)
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.setText(text)
@@ -922,7 +1482,7 @@ class MoyenaApp:
             return
         self._add_listed_app(kind, app.bundle_id)
 
-    def _add_listed_app(self, kind: str, bundle_id: str) -> None:
+    def _add_listed_app(self, kind: str, bundle_id: str, source: str = "menu") -> None:
         if kind not in ("private", "quiet") or not config_mod.valid_bundle_id(bundle_id):
             log.warning("App not added to the %s list: not a storable identifier", kind)
             return
@@ -936,7 +1496,7 @@ class MoyenaApp:
             self.focus_guard.user_acted()
             self.tell_user(list_full_message(kind, config_mod.MAX_LISTED_APPS))
             return
-        self._set_awareness(f"{kind} apps", **{key: current | {bundle_id}})
+        self._set_awareness(f"{kind} apps", source, **{key: current | {bundle_id}})
         log.info("An app was added to the %s list", kind)
 
     def remove_listed_app(self, kind: str, bundle_id: str) -> None:
@@ -955,12 +1515,13 @@ class MoyenaApp:
         app = event.app
         if app.is_private:
             return
-        self._add_listed_app("quiet", app.bundle_id)
+        self._add_listed_app("quiet", app.bundle_id, "reply")
 
     def clear_awareness(self) -> None:
         """ "Clear what Moyena knows": every app record goes, before this returns."""
         self.state.clear_awareness()
         self._forget_menu_app()
+        self._empty_recalled()  # asked for again once today's delete is answered
         self._refresh_knows_panel()
 
     def _forget_menu_app(self) -> None:
@@ -970,11 +1531,45 @@ class MoyenaApp:
         self._menu_app = None
         self.menu.forget_current_app()
 
-    def delete_reply_counts(self) -> bool:
-        """Delete the reply counts file. False if it is still there."""
+    REPLY_COUNTS_DELETING = "Deleting the reply counts…"
+    REPLY_COUNTS_NOT_CONFIRMED = (
+        "Deleting the reply counts could not be confirmed. It may not have happened: "
+        "look in the Memory window, then try once more."
+    )
+
+    def delete_reply_counts(self) -> bool | None:
+        """Delete the reply counts: the file and, when there is a memory
+        service, the counts that were brought along into the memory file.
+        True only when all of it is known to be gone. Memory deletes off
+        this thread, so with a service this answers None and the panel's
+        line follows: "deleted" only once memory has confirmed it."""
         gone = self.feedback_store.clear()
-        log.info("Reply counts %s", "deleted" if gone else "could not be deleted")
-        return gone
+        if self.memory_service is None:
+            log.info("Reply counts %s", "deleted" if gone else "could not be deleted")
+            return bool(gone)
+        self._delete_brought_counts(gone)
+        return None
+
+    def _delete_brought_counts(self, file_gone: bool) -> None:
+        """The counts in the memory file go too. The panel's line says that
+        the delete is under way, and how it ended when memory answers."""
+        from moyena.ui.knows_panel import DELETE_FAILED, DELETED  # noqa: PLC0415
+
+        def say(text: str) -> None:
+            panel = self.knows_panel
+            if panel is not None:
+                panel.status.setText(text)
+
+        def done(ok: bool) -> None:
+            log.info("Reply counts %s", "deleted" if ok is True and file_gone else "not confirmed")
+            if ok is not True:
+                say(self.REPLY_COUNTS_NOT_CONFIRMED)
+            else:
+                say(DELETED if file_gone else DELETE_FAILED)
+            self._refresh_knows_panel()
+
+        say(self.REPLY_COUNTS_DELETING)  # before the request: an answer may come at once
+        self._memory_forget(ForgetLegacyCounts(), done)
 
     def _reply_counts(self) -> tuple[FeedbackRow, ...] | None:
         return self.feedback_store.summary() if self.feedback_store.enabled else None
@@ -995,6 +1590,11 @@ class MoyenaApp:
                 on_clear=self.clear_awareness,
                 on_delete_counts=self.delete_reply_counts,
                 counts_saved=self._reply_counts_saved,
+                memory_settings=self._memory_settings_shown,
+                forget_today=self._forget_today,
+                recalled=self._recalled_shown,
+                ask_recalled=self._ask_recalled,
+                recall_closed=self._drop_recalled,
             )
         self.knows_panel.show()
         self.knows_panel.raise_()
@@ -1048,6 +1648,820 @@ class MoyenaApp:
             quiet_apps=sorted(settings.quiet_apps, key=str.casefold),
         )
 
+    # -- Milestone 2: persistent memory ---------------------------------------
+
+    def _prepare_memory(self, factory: MemoryFactory | None) -> None:
+        """Before the behaviour controller is built: the app's port, the
+        tracker's sink and the questions tests may answer for the user. With
+        memory off that is all: no service, no recorder, no import of either."""
+        self._memory_factory: MemoryFactory = factory or _real_memory_service
+        self.memory = _MemorySwitch(
+            self._memory_emptied, self._forget_asked, self._forget_answered, self._seed_at_stake
+        )
+        # The policy's learned ordering, seeded from memory's answers while
+        # memory is on (see ``_seed_from_memory``).
+        self._seeds_from_memory = False  # a read was asked for: the seed is memory's to give
+        self._seed_serial = 0  # the read whose answer may still seed
+        self._seed_after_forget = False  # read again once every forget is answered
+        self.memory.add_forget_listener(self._seed_forgotten)
+        # The lines from earlier days in "What Moyena knows": built when the
+        # panel first asks with memory on (None: no retriever, no import).
+        self._recall_view: _RecallView | None = None
+        self._forgets_unanswered = 0  # forgets asked for whose answer is still to come
+        self.memory_service: MemoryServiceLike | None = None
+        self._memory_poster: UiPoster | None = None
+        self._stint_switch = _StintSwitch()
+        self._answer_recorder: AnswerRecorder | None = None
+        self._preference_recorder: PreferenceRecorder | None = None
+        self._sitting_recorder: SittingRecorder | None = None
+        self._stint_recorder: StintRecorder | None = None
+        self._recall_gate: RecallGate | None = None
+        # What the behaviour controller holds: the port, the sitting recorder
+        # and the recall gate (None: memory is off for it).
+        self._state_parts: tuple[
+            MemoryServiceLike | None, SittingRecorder | None, RecallGate | None
+        ] = (None, None, None)
+        self._consent_pending = False  # agreed on the screen; the file has not confirmed yet
+        self._recall_wanted = False
+        self._memory_held = False  # ``hold_open`` called and not yet ``release``
+        self._memory_window_open = False
+        self._memory_faults = 0
+        self.memory_window: MemoryWindow | None = None
+        self.ask_memory_consent: Callable[[], ConsentResult] = self._ask_memory_consent
+        self.choose_export_path: Callable[[], Path | None] = self._ask_export_path
+        self.tell_memory: Callable[[str], None] = lambda text: self._show_message(text, "Memory")
+        # The Memory window's own questions unless set (before it first opens).
+        self.confirm_memory_step: Callable[[str], bool] | None = None
+        self.ask_memory_turn_off: Callable[[], bool | None] | None = None
+        self._launch_memory()
+
+    def _memory_kept(self) -> bool:
+        """A memory file, or a delete that a kill cut short, is on disk from
+        before: two looks at the folder; nothing is opened or created."""
+        folder = config_mod.memory_dir(self.config_path)
+        try:
+            return (folder / MEMORY_FILENAME).is_file() or (folder / MEMORY_FORGET_MARKER).is_file()
+        except OSError:
+            return False
+
+    def _launch_memory(self) -> None:
+        """At launch: a service only if memory is set on or something is kept
+        from before (a kept file still gets its private-app sweep, and the
+        Memory window can show, export and delete it)."""
+        if self.config.memory.enabled or self._memory_kept():
+            self._start_memory_service()
+            self._recall_wanted = self.config.memory.enabled
+            self._state_parts = self._memory_parts()
+
+    def _start_memory_service(self) -> MemoryServiceLike | None:
+        """Build and start the service, and hand it the private list as it
+        stands. None if it could not be built: Moyena then runs without
+        memory, as if it were off."""
+        from moyena.ui.memory_bridge import UiPoster  # noqa: PLC0415 (only with memory)
+
+        poster = UiPoster()
+        private = tuple(self.config.awareness.private_apps)
+        try:
+            service = self._memory_factory(
+                config_mod.memory_dir(self.config_path),
+                settings=self.config.memory,
+                post=poster.post,
+                private_apps=private,
+            )
+            service.start()
+            service.sync_private_apps(private)
+        except Exception as exc:
+            poster.close()
+            log.error("Memory could not be started (%s)", _why_not(exc))
+            return None
+        self._memory_poster = poster
+        self.memory_service = service
+        self.memory.attach(service)
+        self._build_sitting_parts(service)
+        self._sync_memory_hold()
+        return service
+
+    def _build_sitting_parts(self, service: MemoryServiceLike) -> None:
+        """The sitting recorder and the recall gate: the two parts the
+        behaviour controller holds. Built with the service, never without."""
+        from moyena.memory.activity import SittingRecorder  # noqa: PLC0415 (only with memory)
+        from moyena.memory.clock import WallAnchor  # noqa: PLC0415
+        from moyena.memory.recall import RecallGate  # noqa: PLC0415
+
+        self._memory_anchor = WallAnchor()  # one for sittings and stints: dated alike
+        sitting = SittingRecorder(service, self._memory_anchor, utc_offset_min=_utc_offset_min)
+        service.add_forget_listener(sitting.on_forget)
+        self._sitting_recorder = sitting
+        # The controller runs on time.monotonic, which is the gate's clock too.
+        self._recall_gate = RecallGate(service, launched_at=time.monotonic())
+
+    def _memory_parts(
+        self,
+    ) -> tuple[MemoryServiceLike | None, SittingRecorder | None, RecallGate | None]:
+        """What the behaviour controller should hold now. The service is
+        ticked whenever there is one, also when memory is turned off and only
+        kept (a query of the Memory window needs its deadline). The recorder
+        and the gate only while the memory setting is on: turned off, nothing
+        is sampled, and Moyena speaks exactly as she does without memory."""
+        service = self.memory_service
+        if service is None or not self.config.memory.enabled:
+            return service, None, None
+        return service, self._sitting_recorder, self._recall_gate
+
+    def _sync_state_memory(self) -> None:
+        """Memory was turned on or off while Moyena runs: the controller gets
+        the parts as they now stand, and the user's Activity and Apps
+        choices."""
+        parts = self._memory_parts()
+        if parts != self._state_parts:
+            self._state_parts = parts
+            self.state.set_memory(memory_port=parts[0], sitting=parts[1], recall_gate=parts[2])
+        self._tell_state_memory_choices()
+
+    def _ensure_memory_service(self) -> MemoryServiceLike | None:
+        if self.memory_service is None and self._start_memory_service() is not None:
+            self._attach_recorders()
+            self._sync_state_memory()
+        return self.memory_service
+
+    def _attach_recorders(self) -> None:
+        """The recorders that need the behaviour policy: answers, settings
+        and stints. Built only once a service exists; each does nothing
+        while memory is not on."""
+        service, sitting = self.memory_service, self._sitting_recorder
+        if service is None or sitting is None or self._answer_recorder is not None:
+            return
+        from moyena.memory.activity import (  # noqa: PLC0415 (only with memory)
+            StintRecorder,
+            front_app_for_answers,
+        )
+        from moyena.memory.answers import AnswerRecorder, PreferenceRecorder  # noqa: PLC0415
+
+        policy = self.state.policy
+
+        def apps_on() -> bool:
+            return self.config.memory.allows(Category.APPS)
+
+        def episode(request_id: int) -> str | None:
+            request = policy.interactions.get(request_id)
+            return request.episode[0] if request is not None else None
+
+        def front_app() -> tuple[str, str] | None:
+            """The app in front at a click; None for no app and a private one."""
+            if not self.state.awareness_active:
+                return None
+            found = front_app_for_answers(
+                self.state.tracker.activity(time.monotonic()), canonical_bundle_id
+            )
+            if found is None or covered_by_private(found[0], self.config.awareness.private_apps):
+                return None
+            return found
+
+        stints = StintRecorder(
+            service,
+            self._memory_anchor,
+            utc_offset_min=_utc_offset_min,
+            apps_on=apps_on,
+            sitting=sitting.open_sitting,
+            canonical=canonical_bundle_id,
+            forget_sitting=sitting.forget,
+            sitting_at=sitting.sitting_key_at,
+        )
+        answers = AnswerRecorder(
+            service,
+            wall=time.time,
+            utc_offset_min=_utc_offset_min,
+            mode=lambda: self.config.awareness.mode.value,
+            apps_on=apps_on,
+            front_app=front_app,
+            sitting=sitting.open_sitting,
+            policy_version=POLICY_VERSION,
+            episode=episode,
+        )
+        self._answer_recorder = answers
+        self._preference_recorder = PreferenceRecorder(service, time.time, _utc_offset_min)
+        self._stint_recorder = stints
+        # The store stays the policy's constructor argument (its clear
+        # listener is registered there); from here on the tee is the sink.
+        policy.feedback_sink = _FeedbackTee(
+            self.feedback_store, answers, lambda: service.state is MemoryState.ON
+        )
+        self._stint_switch.target = stints
+        self._tell_state_memory_choices()
+
+    def _close_memory(self) -> None:
+        """At quit, after the human state stopped: the recorders go, the
+        service gets its two seconds, and then nothing it posts runs."""
+        service, self.memory_service = self.memory_service, None
+        if service is None:
+            return
+        self._recall_wanted = False
+        self._stint_switch.target = None
+        self.state.policy.feedback_sink = self.feedback_store
+        self.memory.attach(NullMemory())
+        try:
+            service.close(timeout_s=MEMORY_CLOSE_SECONDS)
+        except Exception as exc:
+            log.warning("Memory did not close cleanly (%s)", type(exc).__name__)
+        if self._memory_poster is not None:
+            self._memory_poster.close()
+
+    def _memory_fault(self, exc: Exception) -> None:
+        """Memory failed at something the app asked of it. Moyena carries on;
+        the kind of error is logged once, never what it was about."""
+        self._memory_faults += 1
+        if self._memory_faults == 1:
+            log.warning("Memory failed at a request (%s)", type(exc).__name__)
+
+    def _memory_enabled(self) -> bool:
+        """The user has memory on: the setting says so and the consent is in
+        the file (or was just given and is being stored). A setting edited by
+        hand without that consent is not on."""
+        service = self.memory_service
+        if service is None or not self.config.memory.enabled:
+            return False
+        return self._consent_pending or not service.needs_consent
+
+    def _memory_settings_shown(self) -> MemorySettings:
+        """The ``[memory]`` settings as memory runs with them now."""
+        memory = self.config.memory
+        if memory.enabled and not self._memory_enabled():
+            return replace(memory, enabled=False)
+        return memory
+
+    def _memory_menu_state(self) -> MemoryMenuState:
+        enabled = self._memory_enabled()
+        state = self.memory.state
+        if not enabled:
+            kept = state is MemoryState.PAUSED
+            status = MEMORY_STATUS[MemoryState.PAUSED if kept else MemoryState.OFF]
+        elif state is MemoryState.ON or self._consent_pending:
+            status = MEMORY_STATUS[MemoryState.ON]
+        else:
+            status = MEMORY_NOT_RECORDING_STATUS
+        return MemoryMenuState(enabled=enabled, status=status)
+
+    def _memory_changed(self) -> None:
+        """Memory was turned on or off, or a choice changed: everything that
+        shows it says so now."""
+        self._sync_state_memory()
+        self._seed_without_memory()
+        if self._memory_enabled():
+            self._ask_recalled_if_open()
+        else:
+            self._empty_recalled()  # off or paused: nothing recalled stays on show
+        self._refresh_knows_panel()
+        self._refresh_memory_window()
+        self._refresh_menu()
+
+    def _tell_state_memory_choices(self) -> None:
+        """The user's Activity and Apps choices as memory runs with them:
+        the controller passes the first to the sitting recorder with every
+        sample. Both are off for it until it is told."""
+        memory = self._memory_settings_shown()
+        self.state.set_memory_choices(
+            memory.allows(Category.ACTIVITY), memory.allows(Category.APPS)
+        )
+
+    def _sync_private_apps(self) -> None:
+        """The private list changed: memory removes every listed app from its
+        file. The whole list in one call, at every change."""
+        try:
+            self.memory.sync_private_apps(tuple(self.config.awareness.private_apps))
+        except Exception as exc:
+            self._memory_fault(exc)
+
+    def _record_settings_change(
+        self, before: config_mod.Config, after: config_mod.Config, source: str
+    ) -> None:
+        """A setting changed: its old and new value go into memory's history
+        (nothing while memory is not on, and never an app list's contents)."""
+        recorder = self._preference_recorder
+        if recorder is None:
+            return
+        try:
+            recorder.settings_changed(before, after, source)
+        except Exception as exc:
+            self._memory_fault(exc)
+
+    # Turning memory on and off.
+
+    def toggle_memory(self) -> None:
+        """The menu's Memory switch. On asks first (the consent screen); off
+        asks whether to keep or delete what is stored, in the Memory window,
+        which also says when a delete has really happened."""
+        self.focus_guard.user_acted()
+        if not self._memory_enabled():
+            self.turn_memory_on()
+            return
+        self.show_memory_window()
+        if self.memory_window is not None:
+            self.memory_window.turn_off()
+        self._refresh_menu()  # the item shows what is true, whatever was answered
+
+    def _ask_memory_consent(self) -> ConsentResult:
+        from moyena.ui.memory_consent import MemoryConsentDialog  # noqa: PLC0415
+
+        try:
+            counts_exist = self.feedback_store.path.is_file()
+        except OSError:
+            counts_exist = False
+        return MemoryConsentDialog(
+            file_path=config_mod.memory_dir(self.config_path) / MEMORY_FILENAME,
+            awareness_on=self.config.awareness.enabled,
+            reply_counts_exist=counts_exist,
+            settings=self.config.memory,
+        ).ask()
+
+    def turn_memory_on(self) -> None:
+        """Show the consent screen; only "Turn memory on" there turns it on,
+        with the three choices as ticked. Nothing is built, created or
+        recorded before that."""
+        result = self.ask_memory_consent()
+        if not result.accepted:
+            self._refresh_menu()  # the item unchecks again
+            return
+        service = self._ensure_memory_service()
+        if service is None:
+            self.tell_memory(MEMORY_UNAVAILABLE)
+            self._refresh_menu()
+            return
+        before = self.config
+        self.config = self.config.with_memory(
+            enabled=True, answers=result.answers, activity=result.activity, apps=result.apps
+        )
+        self._save_config_now("memory")
+        self._consent_pending = True
+        self._recall_wanted = True
+        if self._stint_recorder is not None:
+            # The stint in progress began before the user agreed: none of it is kept.
+            self._stint_recorder.start_after(time.monotonic())
+        import_counts = result.import_counts
+        try:
+            service.grant_consent(
+                answers=result.answers,
+                activity=result.activity,
+                apps=result.apps,
+                on_done=lambda ok: self._consent_stored(ok, before, import_counts),
+            )
+        except Exception as exc:
+            self._memory_fault(exc)
+            self._consent_stored(False, before, False)
+            return
+        self._memory_changed()
+
+    def _consent_stored(self, ok: bool, before: config_mod.Config, import_counts: bool) -> None:
+        """The service's answer to ``grant_consent``. Only now do the
+        settings reach it, the change go into the history and the older
+        reply counts come along."""
+        self._consent_pending = False
+        service = self.memory_service
+        if service is None:
+            return  # quitting
+        if not self.config.memory.enabled:
+            return  # turned off again while the file was being made
+        if ok is not True:
+            # Nothing was stored, so memory is not on, and the setting says so.
+            self.config = self.config.with_memory(enabled=False)
+            self._save_config_now("memory")
+            log.warning("Memory was not turned on: the consent could not be stored")
+            try:
+                service.set_settings(self.config.memory)
+            except Exception as exc:
+                self._memory_fault(exc)
+            self._memory_changed()
+            return
+        try:
+            service.set_settings(self.config.memory)
+        except Exception as exc:
+            self._memory_fault(exc)
+        self._record_settings_change(before, self.config, "menu")
+        log.info("Memory turned on")
+        if import_counts:
+            self._import_reply_counts(service)
+        self._memory_changed()
+
+    def _import_reply_counts(self, service: MemoryServiceLike) -> None:
+        """ "Bring my reply counts along": plan the import from feedback.json,
+        hand the rows to memory, and remove the file only once memory says
+        the copy is on disk."""
+        from moyena.memory.legacy import finish_import, legacy_rows  # noqa: PLC0415
+
+        path = self.feedback_store.path
+        plan = legacy_rows(path)
+        if not plan.importable:
+            log.info("Reply counts not brought along (%s)", plan.status)  # a fixed word
+            return
+        rows = tuple((row.topic, row.outcome, row.count) for row in plan.rows)
+
+        def imported(ok: bool) -> None:
+            if ok is not True:
+                log.warning("Reply counts not brought along: the copy was not confirmed")
+                return
+            self._reply_counts_moved(finish_import(path))
+            log.info("Reply counts brought along: %d rows", len(rows))
+
+        service.import_legacy_counts(rows, imported)
+
+    def _reply_counts_moved(self, gone: bool) -> None:
+        """The older reply counts are in memory and feedback.json was asked
+        to go (``gone``: it did)."""
+        store = self.feedback_store
+        if gone and store.enabled:
+            # The counts live in memory now. The store starts again from
+            # nothing, without its clear listeners: the user did not ask
+            # to forget, so what the counts seeded in the policy stays.
+            store.set_enabled(False)
+            store.set_enabled(True)
+        self._refresh_knows_panel()
+        self._refresh_memory_window()
+
+    def _finish_reply_counts_import(self, service: MemoryServiceLike) -> None:
+        """At launch, once memory is on: an import that was cut short between
+        memory's commit and the removal of feedback.json is finished, so the
+        same counts are not kept, shown and counted in two places.
+
+        The file goes only when memory says the import happened and holds
+        exactly the counts the file would bring. Any other file is not that
+        import's (never brought along, or written since) and is left alone.
+        Nothing is asked of memory when there is no file."""
+        path = self.feedback_store.path
+        try:
+            if not path.is_file():
+                return
+        except OSError:
+            return
+        from moyena.memory.legacy import finish_import, legacy_rows  # noqa: PLC0415
+
+        answers: dict[str, QueryResult] = {}
+
+        def answered(table: str, result: QueryResult) -> None:
+            answers[table] = result
+            if len(answers) < 2 or self.memory_service is not service:
+                return
+            marks, counts = answers["meta"], answers["legacy_reply_count"]
+            if not (marks.ok and marks.complete and counts.ok and counts.complete):
+                return  # not known: the file stays, and the next launch asks again
+            if not any(row.get("key") == "legacy_import" for row in marks.rows):
+                return
+            plan = legacy_rows(path)
+            in_file = {(row.topic, row.outcome): row.count for row in plan.rows}
+            in_memory = {
+                (row.get("topic"), row.get("outcome")): row.get("count") for row in counts.rows
+            }
+            if not plan.importable or in_file != in_memory:
+                return
+            self._reply_counts_moved(finish_import(path))
+            log.info("Reply counts: an import that was cut short is finished")
+
+        for table in ("meta", "legacy_reply_count"):
+            service.query(TablePageQuery(table), partial(answered, table), deadline_s=5.0)
+
+    def _apply_memory_settings(self, settings: MemorySettings, source: str) -> None:
+        """Every change to the ``[memory]`` settings after the consent: a
+        choice, a retention limit, turning memory off. Saved and in force at
+        once. It cannot turn memory on: only the consent screen does."""
+        before = self.config
+        if settings.enabled and not self._memory_enabled():
+            settings = replace(settings, enabled=False)
+        if settings == before.memory:
+            return
+        self.config = replace(before, memory=settings)
+        self._save_config_now("memory")
+        service = self.memory_service
+        if service is not None:
+            apps_turned_on = settings.allows(Category.APPS) and not before.memory.allows(
+                Category.APPS
+            )
+            if apps_turned_on and self._stint_recorder is not None:
+                # The stint in progress began before Apps was chosen.
+                self._stint_recorder.start_after(time.monotonic())
+            if before.memory.enabled and not settings.enabled:
+                self._recall_wanted = False
+                if self._sitting_recorder is not None:
+                    self._sitting_recorder.forget()  # the open sitting is dropped, not stored
+            try:
+                service.set_settings(settings)
+            except Exception as exc:
+                self._memory_fault(exc)
+            self._record_settings_change(before, self.config, source)
+        if before.memory.enabled and not settings.enabled:
+            log.info("Memory turned off")
+        self._memory_changed()
+
+    def _turn_memory_off(self, delete: bool) -> None:
+        """The Memory window's "turn memory off": recording stops first; then,
+        if asked, everything stored is deleted, and the window says so only
+        when memory confirms it."""
+        self._apply_memory_settings(replace(self.config.memory, enabled=False), "memory_window")
+        if delete:
+            window = self.memory_window
+            self._memory_forget(
+                ForgetEverything(), None if window is None else window.turn_off_done
+            )
+
+    def _memory_forget(self, scope: ForgetScope, on_done: OnDone | None) -> None:
+        """Ask memory to forget. A request it could not even take is answered
+        "not confirmed", so nothing ever says a delete happened when it did not."""
+        try:
+            self.memory.forget(scope, on_done)
+        except Exception as exc:
+            self._memory_fault(exc)
+            if on_done is not None:
+                on_done(False)
+
+    def _memory_emptied(self) -> None:
+        """A delete of everything was answered. The consent went with the
+        file, so memory is off until the user agrees again, and the setting
+        and the service are told so (after the delete, never across it)."""
+        if self.memory_service is None or not self.config.memory.enabled:
+            return
+        self._consent_pending = False
+        self._apply_memory_settings(replace(self.config.memory, enabled=False), "memory_window")
+
+    def _forget_today(self, on_done: Callable[[bool], None]) -> None:
+        """ "Clear what Moyena knows" with memory on: today's stored activity
+        goes too, or the next launch would recall what was just cleared."""
+        self._memory_forget(ForgetDay(_memory_days()[0]), on_done)
+
+    # Recall at launch.
+
+    def _request_recall(self) -> None:
+        """Once the stated preferences are in RAM, ask for the recall
+        snapshot. Asked from the once-a-second state event until then; it
+        costs a few comparisons and no timer."""
+        service = self.memory_service
+        if service is None or not self.config.memory.enabled:
+            self._recall_wanted = False
+            return
+        if service.state is not MemoryState.ON or not service.preferences_loaded:
+            return  # not yet (or never, without consent): the file decides, not a guess
+        self._recall_wanted = False
+        from moyena.memory.recall import request_recall  # noqa: PLC0415
+
+        try:
+            request_recall(service, self._recalled, yesterday=_memory_days()[1])
+            self._finish_reply_counts_import(service)
+        except Exception as exc:
+            self._memory_fault(exc)
+        self._seed_from_memory()  # after the import's questions: its answer comes first
+        self._ask_recalled_if_open()  # a panel opened before the file was read
+
+    def _recalled(self, snapshot: RecallSnapshot) -> None:
+        if self._recall_gate is not None:
+            self._recall_gate.accept(snapshot)  # refused if forgotten since it was read
+
+    # What the policy learned from earlier answers.
+
+    def _seed_from_memory(self) -> None:
+        """Ask memory for the accepted and snoozed answers per moment topic,
+        and for the reply counts that were brought along: with memory on the
+        older reply counts are no longer written, so this is where the
+        policy's learned ordering comes from after a restart. Asked once
+        when memory can first be read, and once after a forget that could
+        have removed an answer. It returns at once; ``_seed_read`` follows."""
+        service = self.memory_service
+        if service is None or not self._memory_enabled():
+            return
+        self._seeds_from_memory = True
+        self._seed_serial += 1
+        # A forget still on its way: what is read now may be about to go.
+        self._seed_after_forget = self._forgets_unanswered > 0
+        if self._seed_after_forget:
+            return
+        from moyena.memory.seeding import request_positive_counts  # noqa: PLC0415
+
+        try:
+            request_positive_counts(
+                service, MOMENT_TOPICS, partial(self._seed_read, self._seed_serial)
+            )
+        except Exception as exc:
+            self._memory_fault(exc)
+
+    def _seed_read(self, serial: int, counts: Mapping[Topic, int] | None) -> None:
+        """Memory's answer. One asked for before a forget, or before memory
+        was turned off, seeds nothing; nor does a read that failed, was late
+        or was cut short. The reply counts still kept in feedback.json are
+        other answers than memory's, so the two are added."""
+        if serial != self._seed_serial or not self._seeds_from_memory:
+            return
+        if counts is None:
+            log.warning(SEED_NOT_READ)  # fixed words: never what was or was not read
+            return
+        total = dict(counts)
+        if self.feedback_store.enabled:
+            for topic, count in self.feedback_store.positive_counts().items():
+                total[topic] = total.get(topic, 0) + count
+        self.state.policy.seed_preferences(total)
+
+    def _seed_at_stake(self, scope: ForgetScope) -> bool:
+        return self._seeds_from_memory and _takes_answers(scope)
+
+    def _seed_forgotten(self, scope: ForgetScope) -> None:
+        """Called inside a forget, before it is queued. What an answer that
+        may be going taught the policy goes now, not when the delete is
+        confirmed, and whatever was read before this seeds nothing. It is
+        read again, from what is left, once the forget is answered."""
+        if not self._seed_at_stake(scope):
+            return
+        self._seed_serial += 1
+        self._seed_after_forget = True
+        self.state.policy.forget_preferences()
+
+    def _seed_without_memory(self) -> None:
+        """Memory was turned off or paused after it seeded the policy: what
+        it gave goes, and the policy is seeded as it is without memory."""
+        if not self._seeds_from_memory or self._memory_enabled():
+            return
+        self._seeds_from_memory = False
+        self._seed_after_forget = False
+        self._seed_serial += 1
+        policy = self.state.policy
+        policy.forget_preferences()
+        if self.feedback_store.enabled:
+            policy.seed_preferences(self.feedback_store.positive_counts())
+
+    # From earlier days, in "What Moyena knows" (Milestone 2C).
+
+    def _recalled_shown(self) -> Recalled | None:
+        """What the panel's group from earlier days shows now. None, and so
+        no group, unless the user has memory on; what was held then goes."""
+        view = self._recall_view
+        if not self._memory_enabled():
+            if view is not None:
+                view.empty()
+            return None
+        return Recalled() if view is None else view.shown()
+
+    def _ask_recalled(self) -> None:
+        """Ask memory for the lines from earlier days: when the panel opens,
+        once a minute while it is open, after a memory change and after a
+        forget was answered. It returns at once and the lines follow. Not
+        while a forget is still unanswered, and not before the consent is in
+        the file: what would be read then is about to change."""
+        if not self._memory_enabled() or self._consent_pending or self._forgets_unanswered:
+            return
+        try:
+            if self._recall_view is None:
+                self._recall_view = _RecallView(
+                    self.memory, changed=self._recalled_arrived, emptied=self._recalled_emptied
+                )
+            self._recall_view.ask()
+        except Exception as exc:
+            self._memory_fault(exc)
+
+    def _ask_recalled_if_open(self) -> None:
+        if self.knows_panel is not None and self.knows_panel.isVisible():
+            self._ask_recalled()
+
+    def _recalled_arrived(self) -> None:
+        if self.knows_panel is not None:
+            self.knows_panel.show_recalled()
+
+    def _recalled_emptied(self) -> None:
+        """Called inside a forget, before it is even queued: the panel's
+        lines go, and nothing is asked of memory here."""
+        if self.knows_panel is not None:
+            self.knows_panel.empty_recalled()
+
+    def _empty_recalled(self) -> None:
+        """The lines from earlier days go now, from the holder and the panel."""
+        self._drop_recalled()
+        self._recalled_emptied()
+
+    def _drop_recalled(self) -> None:
+        if self._recall_view is not None:
+            self._recall_view.empty()
+
+    def _forget_asked(self) -> None:
+        self._forgets_unanswered += 1
+
+    def _forget_answered(self) -> None:
+        """A forget's ``on_done`` has run. Only now, and only when no other
+        forget is still on its way, are the lines asked for again."""
+        self._forgets_unanswered = max(0, self._forgets_unanswered - 1)
+        if not self._forgets_unanswered:
+            if self._seed_after_forget:
+                self._seed_from_memory()
+            self._ask_recalled_if_open()
+
+    # The Memory window.
+
+    def show_memory_window(self) -> None:
+        self.focus_guard.user_acted()  # the user asked for it
+        window = self.memory_window
+        if window is None:
+            window = self.memory_window = self._build_memory_window()
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def _build_memory_window(self) -> MemoryWindow:
+        from moyena.ui.memory_window import MemoryWindow  # noqa: PLC0415 (only when asked for)
+
+        questions: dict[str, Any] = {}
+        if self.confirm_memory_step is not None:
+            questions["confirm"] = self.confirm_memory_step
+        if self.ask_memory_turn_off is not None:
+            questions["ask_turn_off"] = self.ask_memory_turn_off
+        window = MemoryWindow(
+            port=self.memory,  # one port for the window's life: see ``_MemorySwitch``
+            settings=self._memory_settings_shown,
+            on_settings=lambda settings: self._apply_memory_settings(settings, "memory_window"),
+            on_turn_off=self._turn_memory_off,
+            app_name=self._memory_app_name,
+            awareness_on=lambda: self.config.awareness.enabled,
+            choose_export_path=self._choose_export_path,
+            notices=self._memory_notices,
+            on_confirm_clock=self._confirm_memory_clock,
+            **questions,
+        )
+        # The file is kept readable while the window shows, also when memory
+        # is turned off and only kept; it is let go when the window closes.
+        self._memory_window_watch = _ShownWatch(
+            window, lambda: self._memory_window_seen(True), lambda: self._memory_window_seen(False)
+        )
+        return window
+
+    def _memory_window_seen(self, showing: bool) -> None:
+        self._memory_window_open = showing
+        self._sync_memory_hold()
+
+    def _sync_memory_hold(self) -> None:
+        """``hold_open`` while the Memory window shows and ``release`` when it
+        no longer does: one for one, also for a service built while it shows."""
+        service = self.memory_service
+        if service is None or self._memory_window_open == self._memory_held:
+            return
+        self._memory_held = self._memory_window_open
+        try:
+            if self._memory_held:
+                service.hold_open()
+            else:
+                service.release()
+        except Exception as exc:
+            self._memory_fault(exc)
+
+    def _refresh_memory_window(self) -> None:
+        """An open Memory window shows what is true now, after a change made
+        elsewhere (the menu, the consent screen, an import)."""
+        if self.memory_window is not None and self.memory_window.isVisible():
+            self.memory_window.refresh()
+
+    def _close_memory_window(self) -> None:
+        if self.memory_window is not None:
+            self.memory_window.close()
+        self._memory_window_seen(False)
+
+    def _memory_notices(self) -> tuple[str, ...]:
+        service = self.memory_service
+        if service is None:
+            return ()
+        try:
+            return tuple(service.notices())
+        except Exception as exc:
+            self._memory_fault(exc)
+            return ()
+
+    def _confirm_memory_clock(self) -> None:
+        """The Memory window's "The date on this Mac is right": the purge
+        that waited for it may run."""
+        # ``confirm_clock`` is the service's own addition to its fixed
+        # surface (SERVICE_API, DEPARTURES), so it is asked for by name.
+        confirm = getattr(self.memory_service, "confirm_clock", None)
+        if not callable(confirm):
+            return
+        try:
+            confirm()
+        except Exception as exc:
+            self._memory_fault(exc)
+
+    def _memory_app_name(self, bundle_id: str) -> str:
+        """An app's name for the Memory window, looked up when a row is shown
+        and never stored: the name App Awareness has for it right now. "" for
+        an app it does not know, and for any app the private list covers."""
+        key = canonical_bundle_id(bundle_id)
+        if not key or covered_by_private(key, self.config.awareness.private_apps):
+            return ""
+        if not self.state.awareness_active:
+            return ""
+        activity = self.state.tracker.activity(time.monotonic())
+        for app in (activity.current, *(stint.app for stint in activity.recent)):
+            known = app is not None and not app.is_private
+            if app is not None and known and canonical_bundle_id(app.bundle_id) == key:
+                return app.display_name
+        return ""
+
+    def _choose_export_path(self) -> Path | None:
+        return self.choose_export_path()  # asked when it is needed: tests replace it
+
+    def _ask_export_path(self) -> Path | None:
+        """Where to write the export; None if the user cancelled."""
+        name, _kind = QFileDialog.getSaveFileName(
+            None, "Export Memory", str(Path.home() / EXPORT_FILENAME), "JSON (*.json)"
+        )
+        return Path(name) if name else None
+
     # -- Reduce Motion ---------------------------------------------------
 
     @property
@@ -1092,6 +2506,8 @@ class MoyenaApp:
         )
         if changed:
             self.overlay.sync()
+        if self._recall_wanted:
+            self._request_recall()
 
     def _on_click(self) -> None:
         """M1: a click on the character opens the one conversation, at once:

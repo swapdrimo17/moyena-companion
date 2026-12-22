@@ -62,9 +62,9 @@ The camera remains optional. Its detailed worker, landmark and temporal-processi
 
 ## Memory and local intelligence
 
-The current runtime maintains temporary working memory. The next stage adds persistent context so Moyena can remember preferences and patterns across sessions.
+The runtime maintains temporary working memory. Opt-in persistent memory keeps stated settings, clicked answers, activity summaries and, if chosen, app usage in one local SQLite file, with inspection, export, scoped deletion and retention limits. Structured retrieval over it exists; generation does not use it yet.
 
-**Proposed architecture — not part of the default runtime yet**
+**Target architecture — storage and structured retrieval are implemented; generation is not part of the default runtime yet**
 
 ```text
 OPT-IN DATA ──► SQLITE ──► RAG ──► QWEN
@@ -81,8 +81,10 @@ OPT-IN DATA ──► SQLITE ──► RAG ──► QWEN
 | --- | --- |
 | Desktop awareness, working memory and contextual dialogue | Implemented |
 | Local settings, pacing metadata and optional aggregate reply counts | Implemented |
-| Consent-based SQLite persistence and adaptive habit learning | In development |
-| Structured retrieval-augmented generation (RAG) over local memory | Planned |
+| Consent-based SQLite persistence with inspection, export and deletion | Implemented (off by default) |
+| Structured retrieval over local memory | Implemented |
+| Adaptive habit learning | Planned |
+| Retrieval-augmented generation (RAG) over local memory | Planned |
 | Qwen3.5-0.8B local inference | Experimental, separate benchmark harness |
 
 The current Qwen experiment uses CPU-only inference with four threads and prompt-state reuse. See [the LLM spike](spike/llm/) and the [CPU benchmark branch](https://github.com/swapdrimo17/moyena-companion/tree/feat/5c02-cpu/spike/llm). Unrestricted model-generated dialogue is not currently enabled; the deterministic policy remains the authority on when to speak.
@@ -118,7 +120,7 @@ To package the macOS prototype, run `bash scripts/build_macos_app.sh`. It produc
 
 ## Data and permissions
 
-App observations remain in session memory. Camera frames are not recorded or uploaded; the camera is off at launch. Private apps are excluded from tracking. Settings, limited pacing metadata and optional aggregate reply counts stay on disk locally.
+App observations remain in session memory unless you turn on Memory. Camera frames are not recorded or uploaded; the camera is off at launch. Private apps are excluded from tracking. Settings, limited pacing metadata and optional aggregate reply counts stay on disk locally.
 
 Read [privacy and local data](docs/privacy.md) for consent, storage and deletion behaviour, including the limitations of camera isolation.
 
