@@ -597,9 +597,10 @@ def test_a_delayed_break_offer_is_revalidated_when_the_gap_ends() -> None:
 
 @pytest.mark.parametrize("which", ["session", "reminder"])
 def test_a_break_offer_due_while_a_greeting_was_up_waits_for_the_gap(which: str) -> None:
-    """A greeting started early enough, but it stayed on screen past the
-    moment the break offer (the session's, or a "remind me later") came due.
-    The offer waits for the gap after the greeting closed, then is shown."""
+    """A greeting started early enough, but it stayed on screen until just
+    before the break offer came due. The session's offer waits for the gap
+    after the greeting closed, then is shown; a "remind me later", which the
+    user asked for, comes when it was promised."""
     pol = BehaviourPolicy(PolicyConfig(frequency="off", remind_later=20 * MIN))
     if which == "session":
         run(pol, 0.0, 50 * MIN)
@@ -621,14 +622,15 @@ def test_a_break_offer_due_while_a_greeting_was_up_waits_for_the_gap(which: str)
     closed = due - 2 * MIN  # still up when the offer came due
     run(pol, back + 10, closed, psince=back)
     assert pol.acknowledge(greet.request_id or 0, OC.COMPLETED, closed)
-    held = pol.decide(human(due + 30, psince=back))
-    assert any(
-        x.startswith(("break: spacing after another", "break: reminder held, spacing"))
-        for x in held.suppressed
-    )
+    if which == "session":
+        held = pol.decide(human(due + 30, psince=back))
+        assert any(x.startswith("break: spacing after another") for x in held.suppressed)
     found = run(pol, closed, closed + 10 * MIN, psince=back)
     assert [(d.kind, d.topic) for d in found] == [(DecisionKind.SUGGEST_BREAK, topic)]
-    assert found[0].timestamp == closed + 10 + GAP
+    if which == "session":
+        assert found[0].timestamp == closed + 10 + GAP
+    else:
+        assert 0.0 <= found[0].timestamp - due <= 10.0  # on the first tick at or after it
 
 
 def test_an_undelivered_check_in_gives_way_to_a_break_offer() -> None:

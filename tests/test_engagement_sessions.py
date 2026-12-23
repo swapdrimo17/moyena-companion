@@ -51,7 +51,7 @@ EXTRA = (
     ("lock", 1),
     ("lock", 2),
     ("later", 4),
-    ("later", 9),
+    ("later", 12),
 )
 EVERY_RUN = [(key, seed) for key in REQUIRED for seed in SEEDS] + list(EXTRA)
 CHECK_IN_OR_BREAK = frozenset({"check_in", "break"})
@@ -179,12 +179,12 @@ def test_the_audit_sees_a_bubble_in_a_protected_context() -> None:
         assert audited(bubble(600.0, protected=(context,))) == {"protected"}
 
 
-def test_the_audit_sees_a_gap_under_the_minimum_and_a_seventh_in_the_hour() -> None:
-    assert audited(bubble(600.0), bubble(899.0, Topic.COMPANION_PLAY)) == {"min gap"}
+def test_the_audit_sees_a_gap_under_the_minimum_and_a_ninth_in_the_hour() -> None:
+    assert audited(bubble(600.0), bubble(839.0, Topic.COMPANION_PLAY)) == {"min gap"}
     topics = (Topic.COMPANION_CHAT, Topic.COMPANION_PLAY)
-    seven = [bubble(300.0 + 400.0 * i, topics[i % 2]) for i in range(7)]
-    assert audited(*seven) == {"hour cap"}
-    assert audited(*seven[:6]) == set()
+    nine = [bubble(300.0 + 400.0 * i, topics[i % 2]) for i in range(9)]
+    assert audited(*nine) == {"hour cap"}
+    assert audited(*nine[:8]) == set()
 
 
 def test_the_audit_sees_two_bubbles_at_once() -> None:
@@ -315,31 +315,30 @@ ORDINARY = [(key, seed) for key in ("a", "c", "e") for seed in SEEDS]
 
 
 @pytest.mark.parametrize(("key", "seed"), ORDINARY)
-def test_companion_starts_four_to_six_conversations_an_hour(key: str, seed: int) -> None:
+def test_companion_starts_six_to_eight_conversations_an_hour(key: str, seed: int) -> None:
     found = run(key, seed)
     assert found.seconds >= 62 * MIN
-    assert 4 <= len(found.hour) <= 6, why_silent(found)
+    assert 6 <= len(found.hour) <= 8, why_silent(found)
 
 
 @pytest.mark.parametrize(("key", "seed"), ORDINARY)
-def test_companion_is_never_silent_for_over_eighteen_minutes(key: str, seed: int) -> None:
-    """Once the startup hold is over, no eighteen minutes pass without her:
-    ten of pacing, and the seven or so before the session break offer in
-    which context bubbles are held so that the offer is not gated. The offer
-    at 60:00 ends a silence like any bubble of hers, which is why these
-    sessions run past the hour."""
+def test_companion_is_never_silent_for_over_fifteen_minutes(key: str, seed: int) -> None:
+    """Once the startup hold is over, no fifteen minutes pass without her.
+    The longest wait is before the session break offer: the hour's last
+    place is kept for it, and the one before is used halfway to it. The
+    offer at 60:00 ends a silence like any bubble of hers, which is why
+    these sessions run past the hour."""
     found = run(key, seed)
     assert found.seconds >= 62 * MIN
-    assert found.longest_silence <= 18 * MIN, why_silent(found)
+    assert found.longest_silence <= 15 * MIN, why_silent(found)
 
 
 @pytest.mark.parametrize(("key", "seed"), ORDINARY)
-def test_companion_speaks_up_every_ten_minutes_or_so(key: str, seed: int) -> None:
-    """The median time between her bubbles is at most twelve minutes. Ten
-    is the pace six an hour allows (``CURIOSITY_AFTER``), so it cannot be
-    under ten for long; the two on top are for finding a gap in the typing."""
+def test_companion_speaks_up_every_nine_minutes_or_so(key: str, seed: int) -> None:
+    """The median time between her bubbles is at most nine minutes: six of
+    pacing (``CURIOSITY_AFTER``), and the rest for finding a gap in the typing."""
     found = run(key, seed)
-    assert statistics.median(found.gaps) <= 12 * MIN, why_silent(found)
+    assert statistics.median(found.gaps) <= 9 * MIN, why_silent(found)
 
 
 @pytest.mark.parametrize(("key", "seed"), ORDINARY)
@@ -363,9 +362,9 @@ def test_companion_has_more_than_one_thing_to_say(key: str, seed: int) -> None:
 
 
 @pytest.mark.parametrize("seed", SEEDS)
-def test_heavy_concentration_still_has_two_to_six(seed: int) -> None:
+def test_heavy_concentration_still_has_two_to_eight(seed: int) -> None:
     found = run("b", seed)
-    assert 2 <= len(found.own) <= 6, why_silent(found)
+    assert 2 <= len(found.own) <= 8, why_silent(found)
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -386,7 +385,7 @@ def test_clicks_are_always_answered_and_never_counted(seed: int) -> None:
     assert found.clicks >= 9
     assert len(found.conversations) == found.clicks  # every click got its conversation
     assert all(b.how == "answered" for b in found.conversations)
-    assert 3 <= len(found.own) <= 6, why_silent(found)
+    assert 5 <= len(found.own) <= 8, why_silent(found)
     # Together they are well over the cap, which only her own count against.
     assert len(found.shown) > MODE_LIMITS[InteractionMode.COMPANION].max_per_hour
     assert found.gate_count == len(found.own)
@@ -464,14 +463,17 @@ def test_an_ignored_companion_says_less_and_spaces_herself_out(seed: int) -> Non
 @pytest.mark.parametrize("seed", (1, 2))
 def test_a_user_who_answers_most_of_them_keeps_her_company(seed: int) -> None:
     found = run("mixed-replies", seed)
-    assert len(run("g", seed).own) <= len(found.own) <= 6
+    assert len(run("g", seed).own) <= len(found.own) <= 8
 
 
 # -- "Ask me in a bit", and the rest of the hour ------------------------------------------
 
 # The seeds in which the conversation opened at 33 minutes offers "Ask me in
 # a bit" (which line a click gets is the seed's choice).
-LATER = (4, 9, 12, 13, 19)
+LATER = (1, 3, 4, 12, 13, 20)
+# In seed 4 the typing leaves no pause in the two and a half minutes she had
+# for one of her own before the follow-up.
+WITH_A_PAUSE = tuple(seed for seed in LATER if seed != 4)
 REMIND = 10 * MIN  # ``PolicyConfig.remind_later``
 
 
@@ -485,7 +487,7 @@ def test_ask_me_in_a_bit_is_asked_again_ten_minutes_later(seed: int) -> None:
     assert again[0] not in found.own  # asked for: not one of her conversations
 
 
-@pytest.mark.parametrize("seed", LATER)
+@pytest.mark.parametrize("seed", WITH_A_PAUSE)
 def test_ask_me_in_a_bit_does_not_quieten_the_rest_of_the_hour(seed: int) -> None:
     """What the real desktop test of Milestone 1.1 showed: with a follow-up
     waiting she said nothing of her own for its ten minutes, and after it
@@ -498,7 +500,7 @@ def test_ask_me_in_a_bit_does_not_quieten_the_rest_of_the_hour(seed: int) -> Non
     again = next(b for b in found.shown if b.requested)
     assert found.own_between(asked, again.at), why_silent(found)
     assert found.own_between(again.at, HOUR - MIN), why_silent(found)
-    assert 4 <= len(found.hour) <= 6, why_silent(found)
+    assert 5 <= len(found.hour) <= 8, why_silent(found)
     assert found.longest_quiet <= 13 * MIN, why_silent(found)
     assert found.violations == []
 
@@ -507,9 +509,9 @@ def test_ask_me_in_a_bit_does_not_quieten_the_rest_of_the_hour(seed: int) -> Non
 
 
 @pytest.mark.parametrize("seed", SEEDS)
-def test_balanced_has_at_most_three(seed: int) -> None:
+def test_balanced_has_two_to_four(seed: int) -> None:
     found = run("h-balanced", seed)
-    assert 1 <= len(found.own) <= 3
+    assert 2 <= len(found.own) <= 4
 
 
 @pytest.mark.parametrize("seed", SEEDS)

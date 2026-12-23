@@ -72,6 +72,7 @@ from moyena.character.movement import Point
 from moyena.character.perception_reactions import PerceptionReactions
 from moyena.character.state import CharacterModel
 from moyena.character.state_reactions import StateReactions
+from moyena.character.utility import Surroundings
 from moyena.core.event_bus import EventBus
 from moyena.core.events import (
     AwarenessChanged,
@@ -118,6 +119,7 @@ from moyena.memory.contract import (
 from moyena.perception.isolation.errors import WORKER_LOST_HELP
 from moyena.perception.schema import CameraState
 from moyena.state.activity import ActivitySource
+from moyena.state.engine import EngineOutput
 from moyena.state.events import BehaviourDecided, HumanStateUpdated, OfferWithdrawn
 from moyena.state.pacing import FILENAME as PACING_FILENAME
 from moyena.state.pacing import PacingStore
@@ -181,6 +183,7 @@ SWITCH_STARTUP_GRACE = 2.0  # seconds after start when switches are not the user
 ARRIVAL_RETRY_MS = 40
 ARRIVAL_RETRY_FOR = 1.5
 ARRIVAL_NOT_SEEN = "ambient is not running"
+LONG_STRETCH_SECONDS = 45 * 60.0  # active this long without a break: ``Surroundings.long_stretch``
 AWARENESS_PAUSE_SECONDS = 3600.0  # "Pause App Awareness for an Hour"
 
 # Milestone 2: persistent memory.
@@ -2595,6 +2598,7 @@ class MoyenaApp:
             activity=_enum(ActivityState, s.activity.state, ActivityState.UNKNOWN),
             computer=_enum(ComputerState, computer, ComputerState.UNKNOWN),
             quiet=self.state.quiet,
+            surroundings=self._surroundings(event.output),
         )
         if changed:
             self.overlay.sync()
@@ -2605,6 +2609,16 @@ class MoyenaApp:
                 self._recall_talk.tick()
             except Exception as exc:
                 self._memory_fault(exc)
+
+    def _surroundings(self, out: EngineOutput) -> Surroundings:
+        """What the ambient character may know of its surroundings: a guess,
+        a kind of app, the hour and whether it has been a long stretch."""
+        return Surroundings(
+            watching=out.state.watching,
+            category=self.state.front_category,
+            hour=dt.datetime.now().hour,
+            long_stretch=out.session_seconds >= LONG_STRETCH_SECONDS,
+        )
 
     def _on_click(self) -> None:
         """M1: a click on the character opens the one conversation, at once:

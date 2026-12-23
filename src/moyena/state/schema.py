@@ -101,6 +101,15 @@ class HumanState:
     sensors: SensorReport
     timestamp: float
     computer: Estimate | None = None
+    # The screen is unlocked and being kept awake, with no input for a while
+    # and no microphone in use. A guess at a video, and only that: nothing
+    # may state it as one.
+    watching: bool = False
+    # When that stretch began; a touch of the trackpad does not end it. None:
+    # no such stretch (``WatchingEstimator``).
+    watching_since: float | None = None
+    mic_in_use: bool | None = None  # by any app; None: could not tell
+    display_asleep: bool | None = None  # nothing on the screen can be seen
 
 
 class DecisionKind(Enum):
@@ -157,6 +166,9 @@ class Topic(Enum):
     # Milestone 3A: something from an earlier day, as memory holds it. Only
     # with memory on, and only while there is a fact to bring up.
     COMPANION_RECALL = "companion_recall"
+    # Company while the screen is kept awake with no input (perhaps a video):
+    # not one of the curiosity moment's topics, it has a rule of its own.
+    COMPANION_WATCHING = "companion_watching"
 
 
 MOMENT_TOPICS: frozenset[Topic] = frozenset(

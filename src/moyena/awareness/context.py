@@ -1223,7 +1223,7 @@ class WorkingMemory:
             self._return_offered_at = candidate.at
         if candidate.moment is not Moment.CURIOSITY:
             # A short pause counts from here. Not from a curiosity bubble: in
-            # Companion one comes every ten minutes or so, and the question
+            # Companion one comes every six minutes or so, and the question
             # for a pause would then never be asked at all. The mode's gap
             # still keeps the two apart.
             self._offered_base = self._totals()

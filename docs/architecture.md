@@ -17,7 +17,7 @@ The desktop companion is made up of a Qt interface, a Qt-independent state and d
 | `config.py` | no | TOML load, validation and atomic save |
 | `perception/` | no | camera capture, MediaPipe face landmarks (in a network-isolated worker process), frame quality, reliability and temporal features (eyes, blinks, mouth, head pose) on two worker threads |
 | `interpretation/` | no | presence: here, away, just came back |
-| `state/` | no | computer activity (system idle time, lock, sleep), fatigue evidence, and policies governing breaks and proactive interactions |
+| `state/` | no | computer activity (system idle time, lock, sleep, display kept awake, microphone in use), fatigue evidence, and policies governing breaks and proactive interactions |
 | `awareness/` | no | opt-in foreground application observation, app stints, estimated active time, and transient session context |
 | `dialogue/` | no | contextual dialogue catalogue, selection, interaction feedback and pacing |
 | `character/` | no | behaviour state machine, personality and utility-based choice, ambient life, optional movement, reactions to state and presence |
@@ -30,6 +30,8 @@ The core, awareness, state, dialogue, perception and character logic are kept se
 ## Desktop awareness and engagement
 
 App Awareness is independent of camera perception. With permission, the tracker observes the foreground application and measures time in front separately from estimated active use. Session observations are kept in working memory; private apps are excluded from tracking. The context and policy layers use this information to decide whether to offer a break, ask a question or wait. Explicit user requests and interaction modes control pacing. The current conversation path selects predefined lines rather than relying on a language model. See [`awareness/`](../src/moyena/awareness/) and [`dialogue/`](../src/moyena/dialogue/).
+
+A bubble the user asked for ("Ask me in a bit", "Remind me later") is a promise, and the policy treats it apart from everything Moyena starts herself: it shows when it is due by the wall clock, time asleep included, without waiting for input, a face, a break point, spacing or room under the hourly cap. Quiet, meeting and private apps, a microphone in use, a pause, a locked screen or a dark display only delay it, for four hours at most. While the display is kept awake with no input, a guess at a video, she may also say one short thing about every twenty minutes in a media, browser or uncategorised app, inside the mode's limits and never in Quiet.
 
 Persistent memory is opt-in: recorders hand events to a gate and a bounded queue, and one background thread owns the SQLite file, so the interface thread never touches the database. Forgetting is checked inside every write, so a queued event cannot bring back what was deleted. A structured retriever returns dated facts with their evidence level.
 

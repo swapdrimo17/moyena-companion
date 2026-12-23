@@ -219,8 +219,8 @@ class ModeLimits:
 
 MODE_LIMITS: dict[InteractionMode, ModeLimits] = {
     InteractionMode.QUIET: ModeLimits(min_gap_seconds=25 * 60, max_per_hour=2),
-    InteractionMode.BALANCED: ModeLimits(min_gap_seconds=15 * 60, max_per_hour=3),
-    InteractionMode.COMPANION: ModeLimits(min_gap_seconds=5 * 60, max_per_hour=6),
+    InteractionMode.BALANCED: ModeLimits(min_gap_seconds=10 * 60, max_per_hour=4),
+    InteractionMode.COMPANION: ModeLimits(min_gap_seconds=4 * 60, max_per_hour=8),
 }
 """Hard ceilings. Learning may make Moyena quieter than her mode, never chattier."""
 

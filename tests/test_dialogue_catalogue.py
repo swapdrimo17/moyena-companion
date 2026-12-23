@@ -32,6 +32,7 @@ from moyena.dialogue.catalogue import (
     GENERIC_APP,
     JOKES,
     KIND_WORDS,
+    LATE_FOLLOW_UPS,
     MAX_LABEL,
     MAX_LINE,
     REPLY_LABELS,
@@ -83,6 +84,7 @@ KIND_OF = {
     **{t: InteractionKind.CONVERSATION for t in CHAT_TOPICS},
     # Milestone 1.1: the curiosity moment's topics are context bubbles.
     **{t: InteractionKind.CONTEXT for t in COMPANION_TOPICS},
+    Topic.COMPANION_WATCHING: InteractionKind.CONTEXT,
 }
 # Her own companion topics: a recollection's lines state a fact of the user's and
 # have rules of their own (``tests/test_recollections.py``).
@@ -213,6 +215,8 @@ def test_every_topic_and_reply_has_varied_lines() -> None:
     for key, lines in GROUPS:
         # Every topic has ten or so; every reply at least six acknowledgements.
         low = 5 if key in SMALL else 6 if isinstance(key, Reply) else 8
+        if key is Topic.COMPANION_WATCHING:
+            low = 3  # at most one in twenty minutes, and only while watching
         assert low <= len(lines) <= 12, (key, len(lines))
         assert len({x.text for x in lines}) == len(lines), key
     # Never the same words for two different topics or replies either.
@@ -770,6 +774,7 @@ QUESTION_OF: dict[str, str] = {
     "laugh": r"\b(?:laugh|giggles?)\b.*\b(?:yet|so far)\b",
     "treat": r"\b(?:joke|kind word)\b",
     "pace": r"\btortoise\b.*\bhare\b",
+    "company": r"\b(?:how\w*|going)\b",
     "nudge": r"\b(?:water|sip|blink|eyes|shoulders?|breath)\b",
 }
 
@@ -1531,3 +1536,21 @@ def test_companion_words_keep_nothing_have_no_voice_and_give_no_advice() -> None
             for sentence in _sentences(text):
                 assert not re.search(ADVICE, sentence), text
             assert not re.search(r", remember\b", text), text
+
+
+def test_a_late_follow_up_owns_up_and_answers_like_any_other() -> None:
+    """Said only when it really is late (``SpeechContext.late_seconds``)."""
+    assert len(LATE_FOLLOW_UPS) >= 3
+    for line in LATE_FOLLOW_UPS:
+        assert len(line.text) <= MAX_LINE and not placeholders(line.text)
+        assert line.replies == REPLY_SETS["follow"]
+        assert re.search(QUESTION_OF["follow"], line.text.lower()), line.text
+        assert re.search(r"\b(?:late|later|wait)\b", line.text.lower()), line.text
+        assert not any(re.search(claim, line.text.lower()) for claim in CLAIMS), line.text
+
+
+def test_company_while_watching_never_says_what_she_guesses() -> None:
+    for line in CATALOGUE[Topic.COMPANION_WATCHING]:
+        text = line.text.lower()
+        assert not re.search(r"watch\w*|video|film|movie|episode|show|screen", text), line.text
+        assert Reply.NOT_NOW in line.replies

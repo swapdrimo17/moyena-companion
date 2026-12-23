@@ -213,16 +213,16 @@ def test_restored_times_are_seeded_conservatively() -> None:
     wall = 5_000_000.0
     # A time ahead of the wall clock (the clock was set back) counts as now.
     pol.restore_pacing(Pacing(shown=(wall + 500.0,)), 100.0, wall)
-    assert pol.gate_wait(100.0) == pytest.approx(300.0)
+    assert pol.gate_wait(100.0) == pytest.approx(240.0)
     # Times older than an hour are gone.
     old = BehaviourPolicy(config(C))
     old.restore_pacing(Pacing(shown=(wall - 2 * HOUR,)), 0.0, wall)
     assert old.gate_wait(0.0) == 0
     # The pacing round trip carries times only.
     pol2 = BehaviourPolicy(config(C))
-    drive(pol2, 0.0, 301.0)
-    p = pol2.pacing(301.0, wall)
-    assert p.shown == (wall - 301.0, wall - 1.0) and p.quiet_until is None
+    drive(pol2, 0.0, 241.0)
+    p = pol2.pacing(241.0, wall)
+    assert p.shown == (wall - 241.0, wall - 1.0) and p.quiet_until is None
 
 
 def test_the_pacing_file_is_small_private_atomic_and_holds_times_only(tmp_path: Path) -> None:
@@ -292,7 +292,7 @@ def test_a_failing_save_never_stops_a_decision() -> None:
         raise OSError("disk full")
 
     pol.on_pacing_change = broken
-    assert drive(pol, 0.0, 301.0) == [0.0, 300.0]
+    assert drive(pol, 0.0, 241.0) == [0.0, 240.0]
 
 
 # -- review item 13: a follow-up starts the gap ----------------------------------------
@@ -314,10 +314,14 @@ def test_a_follow_up_starts_the_gap_for_the_next_unsolicited_bubble() -> None:
     assert drive(pol, due + gap, due + gap + 400)[0] == pytest.approx(due + gap, abs=1.0)
 
 
-# -- review item 16: long-overdue follow-ups are dropped -----------------------------
+# -- review item 16: only long-overdue follow-ups are dropped -----------------------------
 
 
-def test_a_follow_up_does_not_outlive_a_sleep_or_a_lock_or_half_an_hour() -> None:
+def test_a_follow_up_outlives_a_lock_and_a_short_sleep_but_not_four_hours() -> None:
+    """It was dropped by any lock or sleep, and half an hour after it was due:
+    the user asked for it and never heard of it again (tests/test_on_time.py
+    has it on time)."""
+
     def asked() -> tuple[BehaviourPolicy, float]:
         pol = BehaviourPolicy(config(C))
         talk = pol.start_conversation(0.0)
@@ -331,8 +335,12 @@ def test_a_follow_up_does_not_outlive_a_sleep_or_a_lock_or_half_an_hour() -> Non
     assert one(pol, due + 5, []).topic is not Topic.FOLLOW_UP
     assert "follow_up" not in pol.cooldowns(due + 5)
     pol, due = asked()
+    pol.note_sleep(100.0, 60.0)  # a minute the monotonic clock did not see
+    assert one(pol, due - 61, []).topic is not Topic.FOLLOW_UP
+    assert one(pol, due - 60, []).topic is Topic.FOLLOW_UP
+    pol, due = asked()
     pol.decide(human(200.0, computer="locked"))
-    assert one(pol, due + 5, []).topic is not Topic.FOLLOW_UP
+    assert one(pol, due + 5, []).topic is Topic.FOLLOW_UP
     pol, due = asked()
     late = due + pol.config.follow_up_window + 1
     assert one(pol, late, []).topic is not Topic.FOLLOW_UP

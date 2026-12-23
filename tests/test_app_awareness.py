@@ -710,7 +710,7 @@ def test_menu_escapes_app_names(app: MoyenaApp, sensor: FakeSensor) -> None:
 
 def test_menu_items(app: MoyenaApp) -> None:
     assert [a.text() for a in app.menu.mode_actions.values()] == list(MODE_LABELS.values())
-    assert "at most 3 an hour, 15 min apart" in MODE_LABELS[InteractionMode.BALANCED]
+    assert "at most 4 an hour, 10 min apart" in MODE_LABELS[InteractionMode.BALANCED]
     assert app.menu.mode_actions[InteractionMode.BALANCED].isChecked()
     app.menu.mode_actions[InteractionMode.QUIET].trigger()
     assert app.state.policy.mode is InteractionMode.QUIET

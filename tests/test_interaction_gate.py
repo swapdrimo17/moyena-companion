@@ -184,8 +184,8 @@ def allowed_at(pol: BehaviourPolicy, t: float) -> bool:
     ("mode", "expected"),
     [
         (Q, [0.0, 1500.0, 3600.0]),  # 1
-        (B, [0.0, 900.0, 1800.0, 3600.0]),  # 2
-        (C, [0.0, 300.0, 600.0, 900.0, 1200.0, 1500.0, 3600.0, 3900.0]),  # 3
+        (B, [0.0, 600.0, 1200.0, 1800.0, 3600.0]),  # 2
+        (C, [*(240.0 * i for i in range(8)), 3600.0, 3840.0]),  # 3
     ],
 )
 def test_scenarios_1_to_3_gap_and_rolling_hour_cap(
@@ -213,7 +213,7 @@ def test_scenario_2_balanced_blocked_times() -> None:
 
 def test_scenario_3_companion_blocked_until_the_oldest_leaves_the_hour() -> None:
     pol = BehaviourPolicy(config(C))
-    assert len(drive(pol, 0.0, 1501.0)) == MODE_LIMITS[C].max_per_hour
+    assert len(drive(pol, 0.0, 1681.0)) == MODE_LIMITS[C].max_per_hour
     assert not allowed_at(pol, 1800.0) and not allowed_at(pol, 3599.0)
     assert allowed_at(pol, 3600.0)
 
@@ -226,12 +226,12 @@ def test_scenario_5_no_opportunity_means_silence() -> None:
 
 def test_scenario_10_a_mode_change_to_quiet_applies_at_once() -> None:
     pol = BehaviourPolicy(config(C))
-    assert drive(pol, 0.0, 601.0) == [0.0, 300.0, 600.0]
+    assert drive(pol, 0.0, 481.0) == [0.0, 240.0, 480.0]
     pol.set_mode(Q)
     assert pol.mode is Q
-    assert pol.gate_wait(700.0) == pytest.approx(3200.0)  # until 3900
-    assert drive(pol, 700.0, 3900.0, step=10.0) == []
-    assert drive(pol, 3900.0, 3901.0) == [3900.0]
+    assert pol.gate_wait(700.0) == pytest.approx(3140.0)  # until 3840
+    assert drive(pol, 700.0, 3840.0, step=10.0) == []
+    assert drive(pol, 3840.0, 3841.0) == [3840.0]
 
 
 def test_scenario_11_a_mode_change_to_companion_applies_at_once() -> None:
@@ -239,9 +239,9 @@ def test_scenario_11_a_mode_change_to_companion_applies_at_once() -> None:
     assert drive(pol, 0.0, 1.0) == [0.0]
     pol.apply_awareness(AwarenessSettings(mode=C))
     assert pol.mode is C
-    assert drive(pol, 200.0, 300.0) == []
-    assert not allowed_at(pol, 299.0)
-    assert drive(pol, 300.0, 301.0) == [300.0]
+    assert drive(pol, 200.0, 240.0) == []
+    assert not allowed_at(pol, 239.0)
+    assert drive(pol, 240.0, 241.0) == [240.0]
 
 
 def test_every_unsolicited_kind_counts_in_the_one_gate() -> None:
@@ -253,8 +253,8 @@ def test_every_unsolicited_kind_counts_in_the_one_gate() -> None:
     check_at = shown[0]
     kinds = {e.kind for e in pol.interactions.log if e.outcome is OC.DISPLAYED}
     assert kinds == {InteractionKind.CHECK_IN}
-    assert drive(pol, check_at + 1, check_at + 900.0, step=5.0) == []
-    assert drive(pol, check_at + 900.0, check_at + 901.0) == [check_at + 900.0]
+    assert drive(pol, check_at + 1, check_at + 600.0, step=5.0) == []
+    assert drive(pol, check_at + 600.0, check_at + 601.0) == [check_at + 600.0]
 
 
 # -- scenario 4: spacing between kinds --------------------------------------------
@@ -305,7 +305,7 @@ def test_scenario_6_a_rejected_request_counts_when_finally_shown() -> None:
     assert retried is not None and t == 315.0 and retried.request_id == d.request_id
     show(pol, retried, 315.0)
     pol.acknowledge(d.request_id, OC.COMPLETED, 330.0)
-    assert not allowed_at(pol, 614.0) and allowed_at(pol, 615.0)
+    assert not allowed_at(pol, 554.0) and allowed_at(pol, 555.0)
 
 
 # -- scenarios 7, 8, 9, 22: restarts, sleep and lock ---------------------------------
@@ -314,35 +314,36 @@ def test_scenario_6_a_rejected_request_counts_when_finally_shown() -> None:
 def test_scenario_22_nothing_unsolicited_before_the_gap_after_a_start() -> None:
     pol = BehaviourPolicy(PolicyConfig(check_in_after=10 * HOUR, session_reminder=False))
     assert pol.mode is B and pol.config.startup_hold  # the shipped defaults
-    assert drive(pol, 60.0, 960.0, step=5.0) == []
-    assert drive(pol, 960.0, 961.0) == [960.0]
+    assert drive(pol, 60.0, 660.0, step=5.0) == []
+    assert drive(pol, 660.0, 661.0) == [660.0]
 
 
 def test_scenario_7_no_burst_after_a_long_sleep() -> None:
-    """Balanced, asleep from 600 for two hours: the monotonic clock did not
-    count the sleep, and the startup hold still runs to 900."""
+    """Balanced, asleep from 400 for two hours: the monotonic clock did not
+    count the sleep, and the startup hold still runs to 600."""
     pol = BehaviourPolicy(PolicyConfig(check_in_after=10 * HOUR, session_reminder=False))
-    assert drive(pol, 0.0, 600.0, step=5.0) == []
-    pol.note_sleep(600.0, 2 * HOUR)
-    assert drive(pol, 600.0, 900.0) == []
-    assert drive(pol, 900.0, 1799.0) == [900.0]  # one, then the gap
+    assert drive(pol, 0.0, 400.0, step=5.0) == []
+    pol.note_sleep(400.0, 2 * HOUR)
+    assert drive(pol, 400.0, 600.0) == []
+    assert drive(pol, 600.0, 1199.0) == [600.0]  # one, then the gap
 
 
 def test_scenario_8_nothing_while_locked_and_at_most_one_after() -> None:
     pol = BehaviourPolicy(PolicyConfig(check_in_after=10 * HOUR, session_reminder=False))
     assert drive(pol, 0.0, 600.0, step=5.0) == []
     assert drive(pol, 600.0, 1000.0, computer="locked") == []
-    after = drive(pol, 1000.0, 1899.0)
+    after = drive(pol, 1000.0, 1599.0)
     assert len(after) == 1
 
 
 def test_scenario_9_a_short_stall_keeps_the_gate_history() -> None:
     pol = BehaviourPolicy(config(C))
-    drive(pol, 0.0, 601.0)
-    before = pol.gate_wait(700.0)
-    pol.note_sleep(700.0, 11.0)  # an 11 s tick stall is read as a wake
-    assert pol.gate_wait(700.0) == before
-    assert drive(pol, 700.0, 900.0) == []
+    drive(pol, 0.0, 481.0)
+    before = pol.gate_wait(600.0)
+    assert before > 0
+    pol.note_sleep(600.0, 11.0)  # an 11 s tick stall is read as a wake
+    assert pol.gate_wait(600.0) == before
+    assert drive(pol, 600.0, 720.0) == []
 
 
 # -- scenarios 12, 13, 15, 17, 18, 20: the click conversation ---------------------------
@@ -356,17 +357,17 @@ def offered(pol: BehaviourPolicy, d: BehaviourDecision) -> tuple[Reply, ...]:
 
 def test_scenario_12_a_click_with_the_cap_reached_is_answered_and_not_counted() -> None:
     pol = BehaviourPolicy(config(C))
-    drive(pol, 0.0, 1501.0)
-    wait = pol.gate_wait(1600.0)
-    assert wait > 0
-    d = pol.start_conversation(1600.0)
+    drive(pol, 0.0, 1681.0)
+    wait = pol.gate_wait(1950.0)
+    assert wait > MODE_LIMITS[C].min_gap_seconds  # the cap, not the gap
+    d = pol.start_conversation(1950.0)
     assert d is not None and d.kind is DecisionKind.CONVERSATION
     assert d.topic in CHAT_TOPICS and not d.proactive and d.shows
-    rid = show(pol, d, 1600.0)
+    rid = show(pol, d, 1950.0)
     assert 2 <= len(offered(pol, d)) <= 4
-    assert pol.gate_wait(1600.0) == wait
-    answer(pol, rid, Reply.JUST_SAYING_HI, 1605.0)
-    assert pol.gate_wait(1600.0) == wait
+    assert pol.gate_wait(1950.0) == wait
+    answer(pol, rid, Reply.JUST_SAYING_HI, 1955.0)
+    assert pol.gate_wait(1950.0) == wait
 
 
 @pytest.mark.parametrize("silence", ["quiet", "dnd"])
@@ -626,23 +627,23 @@ def test_scenario_21_two_ignores_hold_a_topic_then_it_recovers_fully() -> None:
     pol = BehaviourPolicy(config(C))
     topic = MOMENT_TOPIC[Moment.SETTLED_IN]
     shown = drive(pol, 0.0, 400.0, reply=None, close_after=30.0)
-    assert shown == [0.0, 300.0]
+    assert shown == [0.0, 240.0]
     assert pol.topic_held(topic, 400.0) > 0
     hold = pol.config.topic_hold
     # A longer wait than the mode's gap, for this topic only.
-    assert drive(pol, 400.0, 330.0 + hold - 1, step=60.0, reply=None) == []
+    assert drive(pol, 400.0, 270.0 + hold - 1, step=60.0, reply=None) == []
     other = one(pol, 1000.0, [moment(1000.0, Moment.LONG_STRETCH)])
     assert other.kind is DecisionKind.CONTEXT
     pol.acknowledge(show(pol, other, 1000.0), OC.ANSWERED, 1001.0)
     # Then it recovers fully, without a restart.
-    assert pol.topic_held(topic, 330.0 + hold) == 0
-    assert drive(pol, 330.0 + hold, 331.0 + hold) == [330.0 + hold]
+    assert pol.topic_held(topic, 270.0 + hold) == 0
+    assert drive(pol, 270.0 + hold, 271.0 + hold) == [270.0 + hold]
 
 
 def test_positive_replies_never_shorten_a_wait() -> None:
     pol = BehaviourPolicy(config(B))
     pol.seed_preferences(dict.fromkeys(MOMENT_TOPIC.values(), 99))
-    assert drive(pol, 0.0, 1801.0, reply=Reply.SURE) == [0.0, 900.0, 1800.0]
+    assert drive(pol, 0.0, 1801.0, reply=Reply.SURE) == [0.0, 600.0, 1200.0, 1800.0]
 
 
 def test_dismissals_hold_a_topic_but_never_the_gate() -> None:
@@ -696,11 +697,11 @@ def test_the_outcome_sink_hears_dismissals_and_ignores() -> None:
 
 def test_remind_me_in_a_bit_is_exempt_from_the_gate_but_not_from_silence() -> None:
     pol = BehaviourPolicy(config(C))
-    drive(pol, 0.0, 1501.0)  # the cap is reached
-    pol.set_context(1505.0, (), None)  # no app to make quiet
-    talk = pol.start_conversation(1510.0)
+    drive(pol, 0.0, 1681.0)  # the cap is reached
+    pol.set_context(1685.0, (), None)  # no app to make quiet
+    talk = pol.start_conversation(1690.0)
     assert talk is not None
-    rid = show(pol, talk, 1510.0)
+    rid = show(pol, talk, 1690.0)
     how = next(x for x in CATALOGUE[Topic.CHAT_PRESENT] if Reply.REMIND_IN_A_BIT in x.replies)
     assert pol.offerable(rid, how.replies) == (
         Reply.GOING_WELL,
@@ -708,10 +709,10 @@ def test_remind_me_in_a_bit_is_exempt_from_the_gate_but_not_from_silence() -> No
         Reply.REMIND_IN_A_BIT,
         Reply.DONT_DISTURB,  # the one way to quieten her, last
     )
-    answer(pol, rid, Reply.REMIND_IN_A_BIT, 1511.0)
-    due = 1511.0 + pol.config.remind_later
+    answer(pol, rid, Reply.REMIND_IN_A_BIT, 1691.0)
+    due = 1691.0 + pol.config.remind_later
     assert pol.gate_wait(due) > 0
-    assert drive(pol, 1520.0, due, step=10.0, moments=False) == []
+    assert drive(pol, 1700.0, due, step=10.0, moments=False) == []
     follow = one(pol, due, [])
     assert follow.kind is DecisionKind.CONTEXT and follow.topic is Topic.FOLLOW_UP
     wait = pol.gate_wait(due)

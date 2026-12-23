@@ -77,6 +77,24 @@ def test_human_state_ticks_feed_the_character(make_app: Factory) -> None:
     assert (quiet, calm) == (False, False)
 
 
+def test_the_character_hears_of_its_surroundings_as_guesses_and_kinds(make_app: Factory) -> None:
+    """The guess at a video, the hour, and the kind of app only while App
+    Awareness is on; never which app."""
+
+    class Watching(FakeActivity):
+        def sample(self) -> ActivitySample:
+            return ActivitySample(time.monotonic(), 90.0, False, True, False, False)
+
+    app = make_app(activity_source=Watching())
+    app.state.tick()
+    snap = app.model.snapshot().ambient
+    assert snap is not None
+    assert snap.context.watching is True
+    assert snap.context.category is None  # App Awareness is off
+    assert snap.context.hour in range(24)
+    assert snap.context.long_stretch is False
+
+
 def test_camera_stays_off_while_the_character_lives(make_app: Factory) -> None:
     app = make_app(activity_source=FakeActivity())
     app.start()
