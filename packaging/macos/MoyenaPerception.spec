@@ -8,7 +8,7 @@ import sys
 from PyInstaller.utils.hooks import collect_all
 
 ROOT = os.path.abspath(os.path.join(SPECPATH, "..", ".."))
-VERSION = os.environ.get("MOYENA_VERSION", "0.1.0")
+VERSION = os.environ.get("MOYENA_VERSION", "0.2.1")
 NAME = "MoyenaPerception"
 
 mp_datas, mp_binaries, mp_hidden = collect_all("mediapipe")
