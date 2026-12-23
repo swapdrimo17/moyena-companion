@@ -39,6 +39,7 @@ from dataclasses import dataclass, replace
 from moyena.character.ambient import AmbientDirector, AmbientSnapshot, AmbientView
 from moyena.character.personality import Personality
 from moyena.character.transitions import MODE_OF, TABLE, TIMED, Mode, Rule, Trigger, resolve_target
+from moyena.character.utility import Surroundings
 from moyena.core.event_bus import EventBus
 from moyena.core.events import (
     Awareness,
@@ -290,6 +291,7 @@ class CharacterModel:
         computer: ComputerState | None = None,
         quiet: bool | None = None,
         calm: bool | None = None,
+        surroundings: Surroundings | None = None,
     ) -> bool:
         """Update what the ambient selector may consider; None keeps a value.
 
@@ -306,6 +308,14 @@ class CharacterModel:
             quiet=old.quiet if quiet is None else quiet,
             calm=old.calm if calm is None else calm,
         )
+        if surroundings is not None:
+            new = replace(
+                new,
+                watching=surroundings.watching,
+                category=surroundings.category,
+                hour=surroundings.hour,
+                long_stretch=surroundings.long_stretch,
+            )
         if new == old:
             return False
         changed = self._director.set_context(new, self._clock())

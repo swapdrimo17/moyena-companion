@@ -21,6 +21,7 @@ import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from moyena.awareness.model import AppCategory
 from moyena.character.behaviours import (
     FALLBACK,
     NO_RECENT_INPUT,
@@ -35,6 +36,16 @@ FRESH_BONUS = 0.5
 
 
 @dataclass(frozen=True, slots=True)
+class Surroundings:
+    """The context fields that are replaced together, unknowns included."""
+
+    watching: bool = False
+    category: AppCategory | None = None
+    hour: int | None = None
+    long_stretch: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Context:
     """What the character knows about its surroundings. Every field defaults to
     "not known", which the selector treats as neutral."""
@@ -43,6 +54,12 @@ class Context:
     computer: ComputerState = ComputerState.UNKNOWN
     quiet: bool = False
     calm: bool = False
+    # The screen is being kept awake with no input: perhaps a video. A guess.
+    watching: bool = False
+    # The kind of app in front, never which one; None when App Awareness is off.
+    category: AppCategory | None = None
+    hour: int | None = None  # local hour, 0-23
+    long_stretch: bool = False  # the user has been active for a long while
 
     @property
     def available(self) -> bool:
