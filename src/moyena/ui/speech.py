@@ -310,8 +310,8 @@ class SpeechController(QObject):
             self._show(
                 Spoken(rid, Showing.OFFER, topic, text, line.expression, replies, lead), timeout
             )
-        # DEBUG only, and never how it ends: the log file must not become a
-        # history of the user's interactions.
+        # DEBUG only: the policy logs the topic, the mode and a chosen reply
+        # (identifiers, for judging her timing), nothing logs the words.
         log.debug("Bubble #%s shown: %s", rid, topic.value)
 
     def _recollection(self) -> Recollection | None:
@@ -422,8 +422,8 @@ class SpeechController(QObject):
             return
         self._renderer.reactions.answered(reply)  # her hop, nod or settle
         accepted = self._policy.feedback(spoken.request_id, reply, self._clock())
-        # Which reply was chosen, or even that one was, is the user's own
-        # answer: nothing about it is logged. The file outlives the session.
+        # The policy logs the chosen reply's identifier; the words of the line
+        # and of the answer are logged nowhere. The file outlives the session.
         if accepted and spoken.topic is not None and reply in _SNOOZES:
             self.chooser.note_snoozed(spoken.topic)  # its next offer today may nudge
         if accepted and quiet_app is not None:

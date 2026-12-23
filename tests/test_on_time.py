@@ -419,6 +419,82 @@ def test_unanswered_while_nobody_looks_is_not_a_no() -> None:
     assert mac.policy.curiosity_factor() == 1.0
 
 
+# -- what the log keeps for judging her timing -------------------------------------
+
+
+def told(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The policy's own log lines so far."""
+    return [r.getMessage() for r in caplog.records if r.name == "moyena.state.policy"]
+
+
+def test_the_log_tells_a_follow_up_from_asked_to_shown(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("INFO")
+    mac = Mac()
+    mac.ask()
+    mac.run(TEN - 30.0)
+    mac.locked = True
+    mac.run(90.0)
+    mac.locked = False
+    mac.run(2.0)
+    follow = one_follow_up(mac)
+    assert mac.policy.feedback(follow.request_id, Reply.GOING_WELL, mac.mono)
+    lines = told(caplog)
+    assert lines[1:4] == [
+        "Reply chosen: remind_in_a_bit to chat_plain",
+        "Follow-up asked, due in 600 s",
+        "Follow-up due",
+    ]
+    assert lines[0] == "Bubble shown: chat_plain (balanced)"
+    assert "Bubble shown: follow_up (balanced)" in lines
+    [late] = [ln for ln in lines if ln.startswith("Follow-up shown, ")]
+    assert 60 <= int(late.split()[2]) <= 62
+    assert lines[-1] == "Reply chosen: going_well to follow_up"
+    assert lines.count("Follow-up due") == 1  # once, however long it is held
+
+
+@pytest.mark.parametrize("why", ["quiet mode", "don't disturb", "quit", "asked again"])
+def test_the_log_says_why_a_follow_up_was_dropped(
+    why: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO")
+    mac = Mac()
+    mac.ask()
+    if why == "quiet mode":
+        mac.sc.set_quiet(True)
+    elif why == "quit":
+        mac.sc.stop()
+    else:
+        mac.ask(Reply.DONT_DISTURB if why == "don't disturb" else Reply.REMIND_IN_A_BIT)
+    assert told(caplog).count(f"Follow-up dropped: {why}") == 1
+
+
+def test_the_log_says_a_follow_up_came_too_late(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("INFO")
+    mac = Mac()
+    mac.ask()
+    mac.run(5.0)
+    mac.sleep(TEN + 4 * HOUR + 60.0)
+    mac.run(5.0)
+    assert "Follow-up dropped: too late" in told(caplog)
+
+
+def test_the_log_names_no_app_and_not_what_holds_a_follow_up(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO")
+    mac = Mac()
+    mac.ask()
+    mac.switch(HUSH)
+    mac.run(TEN + 30.0)
+    mac.watch()
+    mac.run(12 * MIN)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "State watching: yes" in text and "Follow-up due" in text
+    for app in (EDITOR, HUSH, PLAYER):
+        assert app.bundle_id not in text and app.display_name not in text
+    assert "in front" not in text
+
+
 # -- the break offer's "Remind me later" -------------------------------------------
 
 

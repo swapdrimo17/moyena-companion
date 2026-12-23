@@ -523,7 +523,7 @@ def test_the_speech_bubble_logs_no_measurement_and_none_of_its_words(
     text = _file_text(log_file)
 
     for _make, topic, reason in DIALOGUE_DECISIONS:
-        assert topic.value not in text  # the bubble is logged at DEBUG only
+        assert f"Bubble shown: {topic.value} (balanced)" in text  # the kind, not the words
         assert f"({reason})" in text
     _no_interaction_history(text)
     assert "Character busy (" in text
@@ -604,10 +604,18 @@ def test_conversations_and_app_bubbles_log_no_app_and_none_of_their_words(
 
 
 def _no_interaction_history(text: str) -> None:
-    """Review item 10: each bubble is logged at DEBUG only (below the log
-    file's level), and never how it ended or what was answered: the log file
-    would otherwise be a history of the user's interactions, store or no
-    store."""
+    """What the log may say about a bubble is what the evaluation of her
+    timing needs, in the policy's own fixed lines: the topic and mode it was
+    shown with, and the identifier of the reply chosen. The speech bubble
+    itself logs nothing above DEBUG, and nothing says how one was closed."""
+    topics, replies = "|".join(t.value for t in Topic), "|".join(r.value for r in Reply)
+    for line in text.splitlines():
+        if "Bubble shown" in line:
+            assert re.search(rf"moyena.state.policy: Bubble shown: ({topics}) \(\w+\)$", line), line
+        if "Reply chosen" in line:
+            wanted = rf"moyena.state.policy: Reply chosen: ({replies}) to ({topics})$"
+            assert re.search(wanted, line), line
+    text = "\n".join(ln for ln in text.splitlines() if "Reply chosen: " not in ln)
     speech = [ln for ln in text.splitlines() if "moyena.ui.speech:" in ln]
     assert not [ln for ln in speech if "Bubble #" in ln], speech
     for line in text.splitlines():

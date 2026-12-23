@@ -437,6 +437,7 @@ WATCH_INPUT_WINDOW = 20.0
 WATCH_CATEGORIES = frozenset({AppCategory.MEDIA, AppCategory.BROWSER, AppCategory.OTHER})
 _WATCHING = "watching"  # its opportunity and episode kind
 _MIC = "microphone in use"
+_FOLLOW_UP_NAME, _REMINDER_NAME = "Follow-up", "Break reminder"  # in the log
 _BREAK_PLACE = "room kept for a break offer"
 _ON_SCREEN = "another bubble on screen"
 _NO_BREAKPOINT = "no moment at a break point"
@@ -634,6 +635,7 @@ class _FollowUp:
     due: float
     count: int  # follow-ups asked for in this chain, this one included
     app: AppIdentity | None = field(default=None, repr=False)
+    told: bool = False  # that it is due is in the log
 
 
 @dataclass(frozen=True, slots=True)
@@ -653,6 +655,7 @@ class _Reminder:
     episode: tuple[str, float]
     due: float
     count: int  # reminders asked for in this episode, this one included
+    told: bool = False  # that it is due is in the log
 
 
 @dataclass(frozen=True, slots=True)
@@ -842,8 +845,8 @@ class BehaviourPolicy:
     def drop_asked(self, why: str) -> None:
         """Forget the follow-up and the break reminder the user asked for:
         quiet mode or Don't disturb was chosen, or the app quits."""
-        self._follow_up = None
-        self._reminder = None
+        self._drop_follow_up(why)
+        self._drop_reminder(why)
 
     def follow_up_due_in(self, now: float) -> float | None:
         """Seconds until the next bubble the user asked for ("Ask me in a
@@ -1284,7 +1287,7 @@ class BehaviourPolicy:
         frequency or preference changes, and nothing is saved. A break
         reminder asked for before goes too: this is the later wish."""
         self._snoozed_until = now + self.config.dismiss_snooze
-        self._reminder = None
+        self._drop_reminder("not now")
 
     def set_frequency(self, level: str) -> None:
         """Phase 5C.1: "off", "fewer" or "normal" (see FREQUENCIES)."""
@@ -1391,7 +1394,7 @@ class BehaviourPolicy:
         self._absent_since, self._absence_credit = None, 0.0  # seen by the camera
         self._offered_until.pop("fatigue", None)
         if self._reminder is not None and self._reminder.episode[0] == "fatigue":
-            self._reminder = None
+            self._drop_reminder("camera off")
         if self._reminders_used is not None and self._reminders_used[0][0] == "fatigue":
             self._reminders_used = None
         for req in (*self.interactions.undelivered(), *self.interactions.displayed()):
@@ -1548,6 +1551,7 @@ class BehaviourPolicy:
     def _displayed(self, req: InteractionRequest, now: float) -> None:
         """Delivered: the cooldown starts now, at presentation, and an
         unsolicited bubble counts in the mode's gate."""
+        self._log_shown(req, now)
         before: float | None = None
         if req.kind is InteractionKind.GREET:
             before, self._last_greet = self._last_greet, now
@@ -1707,6 +1711,8 @@ class BehaviourPolicy:
             self._track_bubble(closed, outcome, now)
             if req.undelivered:
                 self._unshown(req, why, given_back=given_back)
+                if self._requested(req) and not given_back:
+                    log.info("%s dropped: %s", _asked_name(req.kind), why)
         if req.kind is InteractionKind.GREET:
             self._greet_trigger = None
 
@@ -2753,7 +2759,7 @@ class BehaviourPolicy:
                 )
             self._last_break_mention = req.displayed_at
 
-    def feedback(self, request_id: int, reply: Reply, now: float) -> bool:  # noqa: PLR0912 (one branch per reply)
+    def feedback(self, request_id: int, reply: Reply, now: float) -> bool:  # noqa: PLR0912, PLR0915 (one branch per reply)
         """The user clicked ``reply`` on a request's bubble. Applies its
         session-only effect and passes it to the feedback sink. Returns False
         (and does nothing) unless ``accepts`` holds."""
@@ -2762,6 +2768,7 @@ class BehaviourPolicy:
         req = self.interactions.get(request_id)
         assert req is not None
         self._answered.append(request_id)
+        log.info("Reply chosen: %s to %s", reply.value, req.topic or req.kind.value)
         c = self.config
         if self._breaky(req):
             self._break_ignored = False  # answered: no longer an ignored mention
@@ -2791,20 +2798,23 @@ class BehaviourPolicy:
                 topic = Topic.FOLLOW_UP
             if count <= c.max_reminders:
                 app = ctx.app if ctx is not None else None
+                self._drop_follow_up("asked again")
+                log.info("%s asked, due in %.0f s", _FOLLOW_UP_NAME, c.remind_later)
                 self._follow_up = _FollowUp(topic, now + c.remind_later, count, app)
         elif reply is Reply.REMIND_LATER:
             left = self.reminders_left(request_id)
             if left > 0:
                 count = c.max_reminders - left + 1
                 self._reminders_used = (req.episode, count)
+                self._drop_reminder("asked again")
+                log.info("%s asked, due in %.0f s", _REMINDER_NAME, c.remind_later)
                 self._reminder = _Reminder(req.episode, now + c.remind_later, count)
         elif reply is Reply.SKIP:
             # "Not now", exactly like closing the offer: the same snooze, and
             # no preference change (only the session's own state is touched).
-            self._reminder = None
             self.dismiss(now)
         elif reply is Reply.TAKE_BREAK:
-            self._reminder = None
+            self._drop_reminder("a break was taken")
         outcome = OUTCOME_OF.get(reply)
         topic = _topic_of(req) if req.kind is not InteractionKind.CONVERSATION else None
         if outcome is not None and topic is not None:
@@ -3146,8 +3156,35 @@ class BehaviourPolicy:
             return _AWAY  # nobody at the desk needs reminding of a break
         return None
 
+    def _drop_follow_up(self, why: str) -> None:
+        if self._follow_up is not None:
+            log.info("%s dropped: %s", _FOLLOW_UP_NAME, why)
+        self._follow_up = None
+
     def _drop_reminder(self, why: str) -> None:
+        if self._reminder is not None:
+            log.info("%s dropped: %s", _REMINDER_NAME, why)
         self._reminder = None
+
+    def _log_due(self, now: float) -> None:
+        """That one came due, once each: not what holds it, which could tell
+        what kind of app is in front."""
+        if (fu := self._follow_up) is not None and not fu.told and now >= fu.due:
+            log.info("%s due", _FOLLOW_UP_NAME)
+            self._follow_up = replace(fu, told=True)
+        if (rem := self._reminder) is not None and not rem.told and now >= rem.due:
+            log.info("%s due", _REMINDER_NAME)
+            self._reminder = replace(rem, told=True)
+
+    def _log_shown(self, req: InteractionRequest, now: float) -> None:
+        """For judging her timing from the log afterwards: which topic, in
+        which mode, and how late a promise was. Fixed identifiers only, never
+        an app and never her words."""
+        log.info("Bubble shown: %s (%s)", req.topic or req.kind.value, self.config.mode.value)
+        ctx = self._contexts.get(req.id)
+        if ctx is not None and ctx.due is not None:
+            late = max(0.0, now - ctx.due)
+            log.info("%s shown, %.0f s after it was due", _asked_name(req.kind), late)
 
     def _drop_overdue(self, now: float) -> None:
         """What was due too long ago to still be worth saying is dropped, and
@@ -3155,7 +3192,7 @@ class BehaviourPolicy:
         the desk is none)."""
         window = self.config.follow_up_window
         if self._follow_up is not None and now - self._follow_up.due > window:
-            self._follow_up = None
+            self._drop_follow_up("too late")
         if self._reminder is None:
             return
         idle_since = self._unwatched_since
@@ -3176,6 +3213,7 @@ class BehaviourPolicy:
                 suppressed.append(f"follow-up: request #{req.id} awaiting delivery")
                 return None
         self._drop_overdue(now)
+        self._log_due(now)
         fu, rem = self._follow_up, self._reminder
         if fu is not None and now < fu.due:
             suppressed.append(f"follow-up: due in {fu.due - now:.0f} s")
@@ -3453,6 +3491,11 @@ class BehaviourPolicy:
             attempt=0 if req is None else req.attempts,
             topic=Topic(req.topic) if req is not None and req.topic else None,
         )
+
+
+def _asked_name(kind: InteractionKind) -> str:
+    """What the log calls a bubble the user asked for."""
+    return _REMINDER_NAME if kind is InteractionKind.SUGGEST_BREAK else _FOLLOW_UP_NAME
 
 
 def _key(app: AppIdentity) -> str:
