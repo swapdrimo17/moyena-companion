@@ -2244,8 +2244,6 @@ class MoyenaApp:
         self.config = self.config.with_memory(
             enabled=True, answers=result.answers, activity=result.activity, apps=result.apps
         )
-        # They know the way now: she never offers it.
-        self.config = replace(self.config, memory_offer_chats=config_mod.MEMORY_OFFER_AT)
         self._save_config_now("memory")
         self._consent_pending = True
         self._recall_wanted = True
@@ -2793,6 +2791,7 @@ class MoyenaApp:
         return Surroundings(
             promise_pending=due_in is not None,
             watching=out.state.watching,
+            mic_in_use=out.state.mic_in_use is True,
             category=self.state.front_category,
             hour=dt.datetime.now().hour,
             long_stretch=out.session_seconds >= LONG_STRETCH_SECONDS,

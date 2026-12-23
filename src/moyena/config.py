@@ -188,8 +188,10 @@ class Config:
         return replace(self, awareness=replace(self.awareness, **changes))
 
     def with_memory(self, **changes: Any) -> Config:
-        """``ValueError`` for a retention outside 30 to 365 days."""
-        return replace(self, memory=replace(self.memory, **changes))
+        """``ValueError`` for a retention outside 30 to 365 days. Whoever has
+        turned memory on knows the way: she never offers it to them."""
+        new = replace(self, memory=replace(self.memory, **changes))
+        return replace(new, memory_offer_chats=MEMORY_OFFER_AT) if new.memory.enabled else new
 
 
 _LIMITS: dict[str, tuple[float, float]] = {
@@ -565,6 +567,8 @@ def _memory(table: dict[str, Any]) -> MemorySettings:
 def _offer_chats(table: dict[str, Any]) -> int:
     """A damaged count reads as "already offered": one offer too few is better
     than a second one."""
+    if table.get("enabled") is True:  # they know memory already
+        return MEMORY_OFFER_AT
     return int(_number({"offer_chats": 0} | table, "offer_chats", MEMORY_OFFER_AT, int))
 
 

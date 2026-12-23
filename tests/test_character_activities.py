@@ -263,8 +263,8 @@ def test_a_poor_fit_also_comes_back_later() -> None:
     assert cooldown_for(BY_ID["hop"], 0.3) == BY_ID["hop"].cooldown  # activities only
 
 
-def test_a_meeting_leaves_only_breathing_and_blinking() -> None:
-    meeting = Context(category=C.MEETING)
+@pytest.mark.parametrize("meeting", [Context(category=C.MEETING), Context(mic_in_use=True)])
+def test_a_meeting_or_a_call_leaves_only_breathing_and_blinking(meeting: Context) -> None:
     s = scores(inputs(context=meeting))
     assert {bid for bid, (v, _) in s.items() if v > 0} == {"breathe", "blink"}
     d = AmbientDirector(seed=1)
@@ -273,7 +273,7 @@ def test_a_meeting_leaves_only_breathing_and_blinking() -> None:
     assert d.set_context(meeting, 5.0)  # and the paper is put away at once
     view = d.view(5.0)
     assert view is not None and view.id in ("breathe", "blink")
-    assert "meeting" in str(d.play("arrive", 6.0))
+    assert "breathing and blinking only" in str(d.play("arrive", 6.0))
 
 
 @pytest.mark.parametrize("change", [Context(quiet=True), Context(calm=True)])

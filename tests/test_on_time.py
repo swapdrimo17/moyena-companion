@@ -427,7 +427,7 @@ def told(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.name == "moyena.state.policy"]
 
 
-def test_the_log_tells_a_follow_up_from_asked_to_shown(caplog: pytest.LogCaptureFixture) -> None:
+def test_the_log_tells_a_follow_up_from_due_to_shown(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level("INFO")
     mac = Mac()
     mac.ask()
@@ -439,11 +439,8 @@ def test_the_log_tells_a_follow_up_from_asked_to_shown(caplog: pytest.LogCapture
     follow = one_follow_up(mac)
     assert mac.policy.feedback(follow.request_id, Reply.GOING_WELL, mac.mono)
     lines = told(caplog)
-    assert lines[1:3] == [
-        "Follow-up asked, due in 600 s",
-        "Follow-up due",
-    ]
-    assert lines[0] == "Bubble shown: chat_plain (balanced)"
+    # Nothing at the click: that she was asked for it is the user's answer.
+    assert lines[:2] == ["Bubble shown: chat_plain (balanced)", "Follow-up due"]
     assert "Bubble shown: follow_up (balanced)" in lines
     [late] = [ln for ln in lines if ln.startswith("Follow-up shown, ")]
     assert 60 <= int(late.split()[2]) <= 62
@@ -452,9 +449,10 @@ def test_the_log_tells_a_follow_up_from_asked_to_shown(caplog: pytest.LogCapture
 
 
 @pytest.mark.parametrize("why", ["quiet mode", "don't disturb", "quit", "asked again"])
-def test_the_log_says_why_a_follow_up_was_dropped(
+def test_the_log_does_not_tell_when_the_user_ended_a_follow_up(
     why: str, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Only a quit: the rest would say which answer was clicked."""
     caplog.set_level("INFO")
     mac = Mac()
     mac.ask()
@@ -464,7 +462,8 @@ def test_the_log_says_why_a_follow_up_was_dropped(
         mac.sc.stop()
     else:
         mac.ask(Reply.DONT_DISTURB if why == "don't disturb" else Reply.REMIND_IN_A_BIT)
-    assert told(caplog).count(f"Follow-up dropped: {why}") == 1
+    dropped = [ln for ln in told(caplog) if "dropped" in ln]
+    assert dropped == (["Follow-up dropped: quit"] if why == "quit" else [])
 
 
 def test_the_log_says_a_follow_up_came_too_late(caplog: pytest.LogCaptureFixture) -> None:
@@ -534,15 +533,37 @@ def test_a_break_reminder_waits_for_a_short_lock_to_end() -> None:
     assert at - (due + 2 * MIN) <= 2.0
 
 
-@pytest.mark.parametrize("how", ["idle", "asleep"])
+def test_a_break_reminder_still_comes_when_there_is_only_no_input() -> None:
+    """Reading, perhaps: she said she would remind them, so she does."""
+    mac, due = offered_a_break()
+    mac.typing = False
+    mac.run(12 * MIN)
+    [at] = reminders(mac)
+    assert 0.0 <= at - due <= 1.0
+
+
+def test_a_follow_up_waiting_for_her_outlives_the_app_context() -> None:
+    """She is being dragged as it comes due, and App Awareness is cleared."""
+    mac = Mac()
+    due = mac.ask()
+    mac.busy = True
+    mac.run(TEN + 2.0)
+    assert mac.follow_ups() == []
+    mac.policy.forget_app_context(mac.mono)
+    mac.busy = False
+    mac.run(5.0)
+    assert one_follow_up(mac).at - due <= 10.0
+
+
+@pytest.mark.parametrize("how", ["locked", "dark", "asleep"])
 def test_a_break_that_was_taken_needs_no_reminder(how: str) -> None:
     mac, _due = offered_a_break()
     if how == "asleep":
         mac.sleep(6 * MIN)
     else:
-        mac.typing = False
-        mac.run(8 * MIN)  # idle is told after two minutes, and five of it are a break
-        mac.typing = True
+        mac.typing, mac.locked, mac.display_asleep = False, how == "locked", how == "dark"
+        mac.run(8 * MIN)  # five of them are a break
+        mac.typing, mac.locked, mac.display_asleep = True, False, False
     mac.run(15 * MIN)
     assert reminders(mac) == []
     assert mac.policy.follow_up_due_in(mac.mono) is None

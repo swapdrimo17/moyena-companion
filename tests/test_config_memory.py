@@ -496,3 +496,9 @@ def test_a_damaged_count_never_makes_her_ask(tmp_path: Path, value: str) -> None
     loaded = load_text(tmp_path, f"[memory]\noffer_chats = {value}\n")
     assert loaded.memory_offer_chats == cfg.MEMORY_OFFER_AT
     assert loaded.memory == MemorySettings()
+
+
+def test_who_has_memory_on_is_never_offered_it() -> None:
+    """Also when they turn it off later: an older file has no count."""
+    assert cfg.from_dict({"memory": {"enabled": True}}).memory_offer_chats == 3
+    assert cfg.from_dict({"memory": {"enabled": False}}).memory_offer_chats == 0

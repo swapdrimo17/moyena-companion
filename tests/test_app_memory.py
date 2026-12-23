@@ -2442,7 +2442,7 @@ def test_she_offers_to_remember_once_ever_in_the_third_conversation(
     app = make_app()  # the count outlives a quit
     text, replies = said_in_a_new_conversation(app)
     assert text == MEMORY_OFFER.text and replies == OFFERED
-    assert [REPLY_LABELS[r] for r in replies] == ["Show me how", "Not now", "Never mind that"]
+    assert [REPLY_LABELS[r] for r in replies] == ["Show me how", "Never mind that", "Not now"]
     for _ in range(3):
         assert said_in_a_new_conversation(app)[1] != OFFERED
     app.lifecycle.stop()

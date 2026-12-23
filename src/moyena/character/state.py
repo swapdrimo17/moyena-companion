@@ -313,6 +313,7 @@ class CharacterModel:
             new = replace(
                 new,
                 watching=surroundings.watching,
+                mic_in_use=surroundings.mic_in_use,
                 category=surroundings.category,
                 hour=surroundings.hour,
                 long_stretch=surroundings.long_stretch,

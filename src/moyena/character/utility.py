@@ -51,6 +51,7 @@ class Surroundings:
     """The context fields that are replaced together, unknowns included."""
 
     watching: bool = False
+    mic_in_use: bool = False  # by any app: perhaps a call
     category: AppCategory | None = None
     hour: int | None = None
     long_stretch: bool = False
@@ -68,6 +69,7 @@ class Context:
     calm: bool = False
     # The screen is being kept awake with no input: perhaps a video. A guess.
     watching: bool = False
+    mic_in_use: bool = False  # by any app: perhaps a call
     # The kind of app in front, never which one; None when App Awareness is off.
     category: AppCategory | None = None
     hour: int | None = None  # local hour, 0-23
@@ -127,6 +129,8 @@ def suppression(b: AmbientBehaviour, context: Context) -> str | None:
         # Quiet mode: breathing and blinking only, the arrival jump included.
         # Direct interaction (click, drag) is not ambient and is unaffected.
         return "quiet mode"
+    if b.flourish and context.mic_in_use:
+        return "a microphone is in use: breathing and blinking only"
     if b.flourish and context.category is AppCategory.MEETING:
         return "a meeting app is in front: breathing and blinking only"
     return _unmet(b, context)

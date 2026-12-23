@@ -828,7 +828,7 @@ CATALOGUE: dict[Topic, tuple[Line, ...]] = {
         ),
         Line("I've been sitting so nicely. How's it going?", E.CURIOUS, _COMPANY, tone=C),
         Line("I made popcorn, just in case. All good over there?", E.EXCITED, _COMPANY, tone=P),
-        Line("Hands off the keys, screen still on. All cosy?", E.CURIOUS, _COMPANY, tone=C),
+        Line("I'm being very quiet and very good. All cosy?", E.CURIOUS, _COMPANY, tone=C),
         Line("I've put my feet up too. In spirit. How's it going?", E.PLAYFUL, _COMPANY, tone=P),
         Line("It's nice and quiet. Everything good over there?", E.HAPPY, _COMPANY, tone=W),
         Line("My popcorn's gone. It was one piece. How's it going?", E.PLAYFUL, _COMPANY, tone=P),
