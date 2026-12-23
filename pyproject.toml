@@ -1,6 +1,6 @@
 [project]
 name = "moyena"
-version = "0.2.1"
+version = "0.2.0"
 description = "An expressive, privacy-first desktop companion for macOS that notices when you need a break, entirely on-device."
 readme = "README.md"
 requires-python = ">=3.11,<3.14"

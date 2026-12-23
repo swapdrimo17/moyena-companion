@@ -12,7 +12,7 @@ import os
 import sys
 
 ROOT = os.path.abspath(os.path.join(SPECPATH, "..", ".."))
-VERSION = os.environ.get("MOYENA_VERSION", "0.2.1")
+VERSION = os.environ.get("MOYENA_VERSION", "0.2.0")
 
 # The speech bubble's fonts (Fraunces for the message, Nunito for the answers;
 # both SIL Open Font License, each with its licence): the whole fonts folder.

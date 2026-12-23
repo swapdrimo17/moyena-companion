@@ -6,7 +6,7 @@
 [![Python 3.11](https://img.shields.io/badge/python-3.11-3776AB)](pyproject.toml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-555)](LICENSE)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-333333)](#run-locally)
-[![Package version: 0.2.1](https://img.shields.io/badge/version-0.2.1-276749)](pyproject.toml)
+[![Package version: 0.2.0](https://img.shields.io/badge/version-0.2.0-276749)](pyproject.toml)
 
 [Quick start](#run-locally) · [Architecture](#system-architecture) · [Memory & RAG](#memory-and-local-intelligence) · [Privacy](docs/privacy.md)
 
