@@ -23,12 +23,20 @@ proactive bubble and a reaction to each answer. They are composed after the
 pose blend and the expression blend, so a reaction moves exactly as timed.
 They stop by themselves and are never drawn during a drag or sleep. With no
 reaction playing, a frame is drawn exactly as before.
+
+Props: while an ambient activity plays, its prop (``moyena.ui.props``) is drawn
+behind and in front of the character. The prop comes and goes with the clip's
+progress; when the clip is cut short, ``PropLayer`` fades the last one out.
+With Reduce Motion an activity is a still picture: the prop at rest and the
+face, over plain breathing.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Hashable
+from collections.abc import Hashable, Sequence
+from dataclasses import replace
+from typing import NamedTuple
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
@@ -46,7 +54,7 @@ from moyena.appearance.expressions import (
 from moyena.appearance.schema import Face, Skin
 from moyena.appearance.skins import DEFAULT_SKIN, SKINS
 from moyena.character.ambient import AmbientView
-from moyena.character.behaviours import pose_of
+from moyena.character.behaviours import ACTIVITIES, pose_of
 from moyena.character.pose import BREATH_AMPLITUDE, BREATH_PERIOD, Pose, breath, smoothstep
 from moyena.character.reactions import (
     MAX_SQUASH,
@@ -56,16 +64,20 @@ from moyena.character.reactions import (
     apply_to_pose,
 )
 from moyena.core.events import Awareness, CharacterState
+from moyena.ui.props import PROP_IDS, draw_prop
 from moyena.ui.skin_painter import LOOK_TRAVEL, SkinArt, draw_face
 
 __all__ = [
     "BLEND_SECONDS",
     "BREATH_PERIOD",
     "LOOK_TRAVEL",
+    "PROP_FADE_SECONDS",
     "SETTLE_SECONDS",
     "CharacterRenderer",
     "Pose",
     "PoseBlender",
+    "PropFrame",
+    "PropLayer",
     "blend_poses",
     "pose_for",
 ]
@@ -80,6 +92,7 @@ BLEND_SECONDS = 0.15  # pose blend on every behaviour or state switch (120-200 m
 # After the frame timer stops (pause), the overlay keeps painting this long so
 # both the pose and the expression blends finish.
 SETTLE_SECONDS = max(BLEND_SECONDS, EXPRESSION_BLEND_SECONDS)
+PROP_FADE_SECONDS = 0.18  # a prop whose clip was cut is gone after this
 LID_SECONDS = 0.09  # eyes closed by a behaviour (doze, sleep) shut or open over this
 # States whose face is never replaced by a speech bubble's expression.
 _OWN_FACE = frozenset({CharacterState.DRAGGING, CharacterState.SLEEPING})
@@ -155,6 +168,7 @@ def blend_poses(a: Pose, b: Pose, weight: float) -> Pose:
         a.look + (b.look - a.look) * w,
         a.stretch + (b.stretch - a.stretch) * w,
         a.roll + (b.roll - a.roll) * w,
+        a.look_y + (b.look_y - a.look_y) * w,
     )
 
 
@@ -193,6 +207,77 @@ class PoseBlender:
         return max(0.0, self._start + self.duration - t)
 
 
+def _look_up_or_down(face: Face, look_y: float) -> Face:
+    """The pose's vertical gaze over the expression's own, as ``draw_face`` does
+    for the horizontal one."""
+    if not look_y:
+        return face
+    gaze = face.gaze_y * (1.0 - abs(look_y)) + look_y
+    return replace(face, gaze_y=min(max(gaze, -1.0), 1.0))
+
+
+class PropFrame(NamedTuple):
+    """One prop to draw in one frame."""
+
+    id: str
+    progress: float
+    t: float
+    mirrored: bool
+    look: float
+    opacity: float = 1.0
+
+
+class PropLayer:
+    """The prop of the clip on screen and, for a moment, the one before it.
+
+    A clip that plays to its end takes its own prop away; one that is cut (a
+    click, a bubble, a drag, a new mode) leaves it behind, and the last prop
+    drawn fades out where it was. The fade counts from the last frame that
+    showed it, so nothing reappears after the character was hidden.
+    """
+
+    def __init__(self) -> None:
+        self.reduced = False  # Reduce Motion: props stand still
+        self._key: Hashable | None = None
+        self._shown: PropFrame | None = None  # the current clip's prop, as last drawn
+        self._since = 0.0  # when that prop first appeared
+        self._last_t = 0.0  # when it was last drawn
+        self._leaving: tuple[PropFrame, float] | None = None  # and when it was cut
+
+    def frames(
+        self, ambient: AmbientView | None, key: Hashable | None, look: float, t: float
+    ) -> tuple[PropFrame, ...]:
+        """What to draw at ``t``: ``ambient`` is the clip on screen, None when
+        the character is not in Ambient."""
+        now = None
+        if ambient is not None and ambient.id in PROP_IDS:
+            now = PropFrame(ambient.id, ambient.progress, t, ambient.mirrored, look)
+        if self._shown is not None and (now is None or key != self._key):
+            self._leaving, self._shown = (self._shown, self._last_t), None
+        if now is not None:
+            if self._shown is None:
+                self._since = t
+            if self.reduced:
+                now = now._replace(progress=0.5, t=0.0, look=0.0, opacity=self._fade_in(t))
+            self._key, self._shown, self._last_t = key, now, t
+        out = self._fading(t)
+        return out if now is None else (*out, now)
+
+    def _fade_in(self, t: float) -> float:
+        """A still prop has no entrance of its own; it only fades in."""
+        return smoothstep((t - self._since) / PROP_FADE_SECONDS)
+
+    def _fading(self, t: float) -> tuple[PropFrame, ...]:
+        if self._leaving is None:
+            return ()
+        frame, cut = self._leaving
+        left = 1.0 - (t - cut) / PROP_FADE_SECONDS
+        if not 0.0 < left <= 1.0:
+            self._leaving = None
+            return ()
+        return (frame._replace(opacity=frame.opacity * smoothstep(left)),)
+
+
 class CharacterRenderer:
     """Draws the character: pose (from the state or ambient behaviour, blended),
     expression (from the character's own state, blended), blink (independent)
@@ -214,6 +299,7 @@ class CharacterRenderer:
         self.speech_expression: Expression | None = None
         # Phase 5C.2: short reactions around the bubble (wind-up, answers).
         self.reactions = CharacterReactions()
+        self.props = PropLayer()
         self.pose_drawn: Pose | None = None  # last pose drawn by the overlay, reactions included
 
     def set_motion_preferences(
@@ -221,9 +307,10 @@ class CharacterRenderer:
     ) -> None:
         """Calm mode, the system's Reduce Motion and quiet mode, for the
         reactions. With Reduce Motion, expressions also change within
-        ``REDUCED_FACE_SECONDS``. None keeps a value."""
+        ``REDUCED_FACE_SECONDS`` and activities stand still. None keeps a value."""
         self.reactions.set_preferences(calm=calm, reduced=reduced, quiet=quiet)
         if reduced is not None:
+            self.props.reduced = reduced
             self.expressions.duration = (
                 min(REDUCED_FACE_SECONDS, EXPRESSION_BLEND_SECONDS)
                 if reduced
@@ -277,10 +364,13 @@ class CharacterRenderer:
         live = key is not None
         # Phase 5C.2: reactions, never over a drag or sleep, nor on icons.
         reacting = live and state not in _OWN_FACE
+        clip = ambient if state is CharacterState.IDLE else None
         if reacting and self.reactions.holds(state, key):
             pose = Pose(0.0, 1.0 + breath(t), "open")  # an answer's reaction, not the click hop
         else:
             pose = pose_for(state, t, reaction_progress, ambient)
+            if live and self.props.reduced and clip is not None and clip.id in ACTIVITIES:
+                pose = Pose(0.0, 1.0 + breath(t), pose.eyes)  # Reduce Motion: she sits still
         frames = self.reactions.frames() if reacting else ()
         if live:
             pose = self.blender.pose(key, pose, t)
@@ -291,8 +381,8 @@ class CharacterRenderer:
         if live:
             self.pose_drawn = pose
         since = t - self._state_since if live else 0.0
-        behaviour = ambient.id if ambient is not None else None
-        expression = expression_for(state, behaviour, reaction_progress, since)
+        behaviour, progress = (None, reaction_progress) if clip is None else clip[:2]
+        expression = expression_for(state, behaviour, progress, since)
         if self.speech_expression is not None and state not in _OWN_FACE:
             expression = self.speech_expression
         if live:
@@ -300,13 +390,15 @@ class CharacterRenderer:
             self.expression = expression
         else:
             face = FACES[expression]
-        face = apply_pose_eyes(face, pose.eyes, expression)
+        face = _look_up_or_down(apply_pose_eyes(face, pose.eyes, expression), pose.look_y)
         for frame in frames:
             face = apply_to_face(face, frame)
         closure = self._closure(pose, ambient, t, live)
         if live:
             self.closure = closure
-        self.draw(painter, width, height, pose, face, closure=closure)
+        layer = self.props if live else PropLayer()  # an icon keeps nothing to fade
+        props = layer.frames(clip, key, pose.look, t)
+        self.draw(painter, width, height, pose, face, closure=closure, props=props)
         self._badge(painter, width, height, awareness)
 
     def _closure(self, pose: Pose, ambient: AmbientView | None, t: float, live: bool) -> float:
@@ -349,9 +441,10 @@ class CharacterRenderer:
         face: Face,
         *,
         closure: float = 0.0,
+        props: Sequence[PropFrame] = (),
     ) -> None:
-        """Draw the body in ``pose`` with ``face`` on it. No state, no
-        blending: the preview sheet and tests call this directly."""
+        """Draw the body in ``pose`` with ``face`` on it and ``props`` around it.
+        No state, no blending: the preview sheet and tests call this directly."""
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         art = self._art
         rest = self.body_rect(width, height)
@@ -361,10 +454,37 @@ class CharacterRenderer:
             painter, QRectF((width - sw) / 2.0, height - height * 0.085, sw, height * 0.06)
         )
         body = self._body(width, height, pose)
+        self._props(painter, props, body, "back", (width, height))
         art.draw_body(painter, body, pose.roll, height)
         draw_face(
             painter, art, body, face, look=pose.look, closure=closure, height=height, width=width
         )
+        self._props(painter, props, body, "front", (width, height))
+
+    @staticmethod
+    def _props(
+        painter: QPainter,
+        props: Sequence[PropFrame],
+        body: QRectF,
+        layer: str,
+        size: tuple[float, float],
+    ) -> None:
+        for prop in props:
+            painter.save()
+            painter.setOpacity(painter.opacity() * prop.opacity)
+            draw_prop(
+                painter,
+                prop.id,
+                body=body,
+                width=size[0],
+                height=size[1],
+                progress=prop.progress,
+                t=prop.t,
+                mirrored=prop.mirrored,
+                look=prop.look,
+                layer=layer,
+            )
+            painter.restore()
 
     def _badge(self, painter: QPainter, width: float, height: float, awareness: Awareness) -> None:
         """Camera indicator in the top-right corner. Green whenever the camera is
