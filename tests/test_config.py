@@ -256,7 +256,7 @@ def test_character_table_holds_only_the_characters_own_settings(tmp_path: Path) 
     keys = {ln.split("=")[0].strip() for ln in section.splitlines() if "=" in ln}
     assert keys == {
         "energy", "curiosity", "sleepiness", "restraint", "calm_mode",
-        "hop_frequency", "arrival_jump", "skin",
+        "hop_frequency", "activity_frequency", "arrival_jump", "skin",
     }  # fmt: skip
 
 

@@ -72,6 +72,7 @@ from moyena.character.movement import Point
 from moyena.character.perception_reactions import PerceptionReactions
 from moyena.character.state import CharacterModel
 from moyena.character.state_reactions import StateReactions
+from moyena.character.utility import Surroundings
 from moyena.core.event_bus import EventBus
 from moyena.core.events import (
     AwarenessChanged,
@@ -872,7 +873,11 @@ class MoyenaApp:
             personality=self.config.character.personality,
         )
         ch = self.config.character
-        model.set_preferences(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
+        model.set_preferences(
+            hop_frequency=ch.hop_frequency,
+            arrival=ch.arrival_jump,
+            activity_frequency=ch.activity_frequency,
+        )
         log.info("Character seed %d", model.seed)  # quote it in bug reports
         return model
 
@@ -923,6 +928,7 @@ class MoyenaApp:
             on_reset_baseline=self.state.reset_baseline,
             on_toggle_calm=self.toggle_calm,
             on_hop_frequency=self.set_hop_frequency,
+            on_activity_frequency=self.set_activity_frequency,
             on_toggle_arrival=self.toggle_arrival,
             on_toggle_window_mode=self.toggle_window_mode if IS_MACOS else None,
             on_skin=self.set_skin,  # Phase 5A
@@ -950,6 +956,7 @@ class MoyenaApp:
         menu.refresh_calm(self.config.character.calm_mode)
         menu.refresh_animation(
             hop_frequency=self.config.character.hop_frequency,
+            activity_frequency=self.config.character.activity_frequency,
             arrival=self.config.character.arrival_jump,
         )
         menu.refresh_window_mode(self.config.window_mode)
@@ -1071,6 +1078,11 @@ class MoyenaApp:
         self._apply_animation_preferences()
         self._save_config_now("hop frequency")
 
+    def set_activity_frequency(self, level: str) -> None:
+        self.config = self.config.with_character(activity_frequency=level)
+        self._apply_animation_preferences()
+        self._save_config_now("activity frequency")
+
     def toggle_arrival(self) -> None:
         self.config = self.config.with_character(
             arrival_jump=not self.config.character.arrival_jump
@@ -1080,9 +1092,22 @@ class MoyenaApp:
 
     def _apply_animation_preferences(self) -> None:
         ch = self.config.character
-        self.model.set_preferences(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
-        self.menu.refresh_animation(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
-        log.info("Hops %s; arrival jump %s", ch.hop_frequency, "on" if ch.arrival_jump else "off")
+        self.model.set_preferences(
+            hop_frequency=ch.hop_frequency,
+            arrival=ch.arrival_jump,
+            activity_frequency=ch.activity_frequency,
+        )
+        self.menu.refresh_animation(
+            hop_frequency=ch.hop_frequency,
+            activity_frequency=ch.activity_frequency,
+            arrival=ch.arrival_jump,
+        )
+        log.info(
+            "Hops %s; activities %s; arrival jump %s",
+            ch.hop_frequency,
+            ch.activity_frequency,
+            "on" if ch.arrival_jump else "off",
+        )
 
     # -- Phase 5A: appearance --------------------------------------------
 
@@ -2586,6 +2611,15 @@ class MoyenaApp:
 
     # -- event handlers --------------------------------------------------
 
+    def _surroundings(self) -> Surroundings:
+        """What her own activities may fit themselves to: the hour, and whether
+        she has promised to check back (then she looks at the clock)."""
+        due_in = getattr(self.state.policy, "follow_up_due_in", None)
+        return Surroundings(
+            hour=time.localtime().tm_hour,
+            promise_pending=due_in is not None and due_in(time.monotonic()) is not None,
+        )
+
     def _on_human_state(self, event: HumanStateUpdated) -> None:
         """Feed the character's ambient selector from the once-a-second human
         state. Unknown stays unknown: the selector treats it as neutral."""
@@ -2595,6 +2629,7 @@ class MoyenaApp:
             activity=_enum(ActivityState, s.activity.state, ActivityState.UNKNOWN),
             computer=_enum(ComputerState, computer, ComputerState.UNKNOWN),
             quiet=self.state.quiet,
+            surroundings=self._surroundings(),
         )
         if changed:
             self.overlay.sync()
