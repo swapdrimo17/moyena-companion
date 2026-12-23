@@ -727,7 +727,8 @@ def show_offer(app: MoyenaApp, topic: Topic, episode: str) -> int:
 def test_the_app_takes_down_an_offer_when_the_camera_sees_nobody(app: MoyenaApp) -> None:
     policy = app.state.engine.policy
     request_id = show_offer(app, Topic.CHECK_IN_ACTIVE, "check_in")
-    policy.set_camera_away(T0)
+    # Away for the full withdrawal delay on the app's own clock (T0 is not that clock).
+    policy.set_camera_away(time.monotonic() - policy.config.camera_withdraw_after)
     app.state._withdraw()
     assert app.model.state is not CharacterState.CHECKING_IN
     assert app.speech.spoken is None

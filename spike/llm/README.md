@@ -1,6 +1,6 @@
-# Phase 5C.0 LLM spike (measurement only)
+# On-device language model benchmark (measurement only)
 
-This folder is a **separate measurement tool** for the 5C.0 spike, which
+This folder is a **separate measurement tool** that
 checks whether a small on-device model fits Moyena's conversation budgets.
 It is **not part of the Moyena app**:
 
@@ -10,9 +10,11 @@ It is **not part of the Moyena app**:
 - Nothing runs unless you start it. The only network use is
   `llm-spike-fetch <id> --yes` (the model file) and
   `llm-spike-fetch <id> --verify-remote` (two small metadata documents).
-- Status: prepared, **not yet run on the target Mac**.
+- Status: experimental. The model is not used by the app. The CPU-only
+  configuration with prompt-state reuse is developed on the
+  [`feat/5c02-cpu`](https://github.com/swapdrimo17/moyena-companion/tree/feat/5c02-cpu/spike/llm) branch.
 
-Scope approved by the architect (December 2026):
+Scope (December 2026):
 
 - **Qwen3.5-0.8B Q4_K_M first, then Qwen3.5-2B Q4_K_M.** Llama 3.2 1B only as
   an optional comparison. Apple Foundation Models are **deferred**: the code

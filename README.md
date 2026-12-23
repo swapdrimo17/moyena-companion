@@ -2,6 +2,7 @@
 
 **A local-first, context-aware desktop companion for macOS.**
 
+[![CI](https://github.com/swapdrimo17/moyena-companion/actions/workflows/ci.yml/badge.svg)](https://github.com/swapdrimo17/moyena-companion/actions/workflows/ci.yml)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-3776AB)](pyproject.toml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-555)](LICENSE)
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-333333)](#run-locally)
@@ -96,6 +97,7 @@ The current Qwen experiment uses CPU-only inference with four threads and prompt
 | [`src/moyena/awareness`](src/moyena/awareness/) | Foreground tracking, app activity, working context |
 | [`src/moyena/state`](src/moyena/state/) | State estimation and behaviour policy |
 | [`src/moyena/dialogue`](src/moyena/dialogue/) | Dialogue catalogue, selection and feedback |
+| [`src/moyena/memory`](src/moyena/memory/) | Opt-in persistent memory: SQLite store, consent, retention, export and structured retrieval |
 | [`src/moyena/perception`](src/moyena/perception/) | Camera capture, inference, isolation and temporal features |
 | [`src/moyena/character`](src/moyena/character/) · [`ui`](src/moyena/ui/) | Character behaviour, rendering and conversation interface |
 | [`scripts`](scripts/) · [`tests`](tests/) | Simulators, profiling, packaging and regression tests |
