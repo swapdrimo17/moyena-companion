@@ -150,7 +150,7 @@ def test_private_kinds_are_ignored(path: str) -> None:
     [
         "README.md",
         "docs/architecture.md",
-        "docs/media/banner@2x.png",
+        "docs/media/architecture-light.svg",
         "docs/media/moyena-demo.gif",
         "LICENSE",
     ],
