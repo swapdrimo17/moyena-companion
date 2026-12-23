@@ -42,6 +42,7 @@ from moyena.dialogue.feedback import (
     QuietAppRequested,
     Reply,
     TransparencyRequested,
+    silencers_for,
 )
 from moyena.interpretation.presence import PresenceTracker
 from moyena.perception.events import CameraStateChanged, PerceptionObservation
@@ -537,7 +538,7 @@ def _converse(app: MoyenaApp, reply: Reply) -> list[str]:
     app._on_click()
     spoken = app.speech.spoken
     assert spoken is not None and app.model.state is CharacterState.CONVERSING
-    assert 2 <= len(spoken.replies) <= 4 and reply in spoken.replies
+    assert 2 <= len(spoken.replies) <= 3 and reply in spoken.replies
     app.speech.bubble.replied.emit(reply)
     ack = app.speech.spoken
     assert ack is not None
@@ -566,6 +567,8 @@ def test_conversations_and_app_bubbles_log_no_app_and_none_of_their_words(
         app.overlay.show()
         app.speech.chooser = LineChooser(seed=3)
         policy = app.state.engine.policy
+        # Turned down before: "Not in this app" is where "Not now" was.
+        policy._turned_down.add(Topic.CHAT_SWITCHED)
         for reply in (Reply.QUIET_HERE, Reply.WHAT_DO_YOU_KNOW):
             app.speech.chooser = _Offering(reply)
             now = time.monotonic()
@@ -635,7 +638,7 @@ class _Offering(LineChooser):
             line = super().choose(
                 topic, leave_out, break_mentions=break_mentions, category=category
             )
-            if self.reply in line.replies:
+            if self.reply in (*line.replies, *silencers_for(topic)):
                 return line
         return line
 

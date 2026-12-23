@@ -27,7 +27,7 @@ from moyena.awareness.tracker import AppTracker
 from moyena.awareness.webapps import canonical_bundle_id
 from moyena.character.interactions import InteractionKind
 from moyena.dialogue.catalogue import CATALOGUE
-from moyena.dialogue.feedback import REPLIES_FOR, FeedbackRecord, Reply
+from moyena.dialogue.feedback import REPLIES_FOR, FeedbackRecord, Reply, silencers_for
 from moyena.memory import forgetting as fg
 from moyena.memory import service as sv
 from moyena.memory import vocab
@@ -590,10 +590,12 @@ def _answer_recorder(port: Kept, episodes: dict[int, str]) -> AnswerRecorder:
 
 
 def _offered(topic: Topic) -> set[Reply]:
-    """Every answer some line of ``topic`` can offer: the line lists it and
-    the policy lets a bubble of that kind offer it."""
+    """Every answer some line of ``topic`` can offer: the line lists it, or
+    the policy puts a lasting silencer in the place of its way out, and a
+    bubble of that kind may offer it."""
     allowed = REPLIES_FOR[TWIN_KIND[vocab.storable_topic(topic)]]
-    return {reply for line in CATALOGUE[topic] for reply in line.replies if reply in allowed}
+    listed = {reply for line in CATALOGUE[topic] for reply in line.replies}
+    return (listed | set(silencers_for(topic) if listed else ())) & allowed
 
 
 def _stored_from(topic: Topic) -> set[Stored]:

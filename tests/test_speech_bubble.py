@@ -504,9 +504,9 @@ def test_a_check_in_shows_words_options_and_its_expression(app: MoyenaApp) -> No
     lines = [x for x in CATALOGUE[Topic.CHECK_IN_ACTIVE] if not placeholders(x.text)]
     assert spoken.text in {render(x, Durations(check_in=None)) for x in lines}
     assert [c.label for c in app.speech.bubble.chips] == [
-        "Still working",
-        "Just browsing",
-        "Quiet time",  # the Don't disturb reply
+        "Still at it",
+        "Just wandering",
+        "Not now",
     ]
     assert app.speech.bubble.isVisible()
     assert app.speech.bubble.tone is BubbleTone.CHECK_IN
@@ -514,8 +514,15 @@ def test_a_check_in_shows_words_options_and_its_expression(app: MoyenaApp) -> No
 
 
 def test_clicking_an_option_answers_acknowledges_and_applies_feedback(app: MoyenaApp) -> None:
+    # Turned down before: "Quiet for an hour" is where "Not now" was.
+    app.state.engine.policy._turned_down.add(Topic.CHECK_IN_ACTIVE)
     rid = offer(app, DecisionKind.CHECK_IN, Topic.CHECK_IN_ACTIVE)
     bubble = app.speech.bubble
+    assert [c.reply for c in bubble.chips] == [
+        Reply.STILL_WORKING,
+        Reply.JUST_BROWSING,
+        Reply.DONT_DISTURB,
+    ]
     at = bubble.chip_center(Reply.DONT_DISTURB)
     assert at is not None
     click(bubble, at)
@@ -566,7 +573,7 @@ def test_remind_me_later_on_a_break_offer(app: MoyenaApp) -> None:
     rid = offer(app, DecisionKind.SUGGEST_BREAK, Topic.BREAK_SESSION)
     assert app.model.state is CharacterState.SUGGESTING_BREAK
     labels = [c.label for c in app.speech.bubble.chips]
-    assert labels == ["Take a break", "Remind me later", "Skip"]
+    assert labels == ["Break time", "Ask me in 10 min", "Not now"]
     assert app.speech.bubble.tone is BubbleTone.BREAK
     at = app.speech.bubble.chip_center(Reply.REMIND_LATER)
     assert at is not None

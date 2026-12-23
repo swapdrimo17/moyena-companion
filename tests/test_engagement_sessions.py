@@ -408,12 +408,12 @@ def test_nothing_in_a_protected_part_and_something_in_the_normal_one(seed: int) 
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_an_explicit_request_silences_her_at_once(seed: int) -> None:
-    """ "Not in this app" on a conversation, "Not now" on a bubble of hers,
-    then quiet mode from the menu while a bubble is up."""
+    """Quiet in this app from the menu, "Not now" on a bubble of hers, then
+    quiet mode from the menu while a bubble is up."""
     found = run("f2", seed)
-    assert set(found.wishes) == {"not in this app", "not now", "quiet mode"}
-    asked = found.wishes["not in this app"]
-    # Not in this app: nothing of hers for as long as that app is in front.
+    assert set(found.wishes) == {"quiet in this app", "not now", "quiet mode"}
+    asked = found.wishes["quiet in this app"]
+    # Quiet in this app: nothing of hers for as long as that app is in front.
     assert found.own_between(asked, 24 * MIN) == []
     # Not now: the bubble closes with the click.
     declined = next(b for b in found.shown if b.reply == "not_now")
@@ -470,8 +470,10 @@ def test_a_user_who_answers_most_of_them_keeps_her_company(seed: int) -> None:
 # -- "Ask me in a bit", and the rest of the hour ------------------------------------------
 
 # The seeds in which the conversation opened at 33 minutes offers "Ask me in
-# a bit" (which line a click gets is the seed's choice).
-LATER = (4, 9, 12, 13, 19)
+# a bit" (which line a click gets is the seed's choice). Not all of them: a
+# bubble of her own just before the follow-up is due holds it a minute or two
+# (seed 2), as the spacing after any bubble does.
+LATER = (14, 19, 25, 34, 35)
 REMIND = 10 * MIN  # ``PolicyConfig.remind_later``
 
 

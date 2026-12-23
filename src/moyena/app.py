@@ -82,7 +82,7 @@ from moyena.core.events import (
     VisibilityChanged,
 )
 from moyena.core.lifecycle import Lifecycle
-from moyena.dialogue.catalogue import duration_phrase
+from moyena.dialogue.catalogue import LineChooser, duration_phrase
 from moyena.dialogue.feedback import (
     FeedbackRecord,
     Outcome,
@@ -816,6 +816,7 @@ class MoyenaApp:
             policy,
             self.overlay,
             self.renderer,
+            chooser=LineChooser(hour=lambda: time.localtime().tm_hour),
             on_dismiss=self.dismiss_offer,
             calm=lambda: self.config.character.calm_mode,
             reduce_motion=lambda: self._reduce_motion,

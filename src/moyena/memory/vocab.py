@@ -56,7 +56,8 @@ TOPICS: frozenset[str] = frozenset(storable_topic(t) for t in Topic)
 REPLIES: frozenset[str] = frozenset(r.value for r in Reply)
 
 # The answers that may be stored under a topic two topics share: only those
-# that both of them offer. An answer only the camera's topic offers ("Ask me
+# that both of them offer, on a line or from the policy in the place of "Not
+# now" (``silencers_for``). An answer only the camera's topic offers ("Ask me
 # in a bit", which she offers in a conversation only while the camera sees
 # the user) would say which of the two it was, however the topic is named.
 # A closed list: a test holds it to the catalogue, so a line that gives one
@@ -64,7 +65,9 @@ REPLIES: frozenset[str] = frozenset(r.value for r in Reply)
 SHARED_TOPIC_REPLIES: Mapping[str, frozenset[str]] = MappingProxyType(
     {
         "greet": frozenset(),  # a greeting offers no answers
-        "break": frozenset(r.value for r in (Reply.TAKE_BREAK, Reply.REMIND_LATER, Reply.SKIP)),
+        "break": frozenset(
+            r.value for r in (Reply.TAKE_BREAK, Reply.REMIND_LATER, Reply.SKIP, Reply.DONT_DISTURB)
+        ),
         "chat": frozenset(
             r.value
             for r in (
@@ -74,7 +77,7 @@ SHARED_TOPIC_REPLIES: Mapping[str, frozenset[str]] = MappingProxyType(
                 Reply.GOING_WELL,
                 Reply.SO_SO,
                 Reply.BIT_TIRING,
-                Reply.QUIET_HERE,
+                Reply.NOT_NOW,
                 Reply.DONT_DISTURB,
             )
         ),

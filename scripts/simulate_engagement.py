@@ -264,7 +264,7 @@ class Step:
     """One scripted event, ``at`` seconds into the session."""
 
     at: float
-    what: str  # "app", "click", "quiet", "lock"
+    what: str  # "app", "click", "hush", "quiet", "lock"
     app: AppIdentity | None = None  # "app": the app now in front
     on: bool = False  # "quiet": quiet mode on or off
     seconds: float = 0.0  # "lock": for how long
@@ -368,7 +368,7 @@ def _requests(_rng: random.Random) -> list[Step]:
     session runs to 64 minutes for it."""
     return [
         Step(0.0, "app", app=EDITOR),
-        Step(12 * MIN, "click"),  # answered "Not in this app"
+        Step(12 * MIN, "hush"),  # "Keep Quiet in the Current App", from the menu
         Step(24 * MIN, "app", app=WRITER),
         Step(62 * MIN, "quiet", on=True),  # if no bubble came to turn it on at
         Step(63 * MIN, "click"),  # a click is still answered in quiet mode
@@ -414,11 +414,10 @@ SESSIONS: dict[str, Session] = {
         ),
         Session(
             "f2",
-            "explicit requests: Not in this app, Not now, quiet mode",
+            "explicit requests: quiet in this app, Not now, quiet mode",
             _requests,
             minutes=64.0,
             wishes=(
-                Wish("not in this app", Reply.QUIET_HERE, "click"),
                 Wish("not now", Reply.NOT_NOW, "own", after=24 * MIN),
                 Wish("quiet mode", None, "own", after=24 * MIN, needs="not now"),
             ),
@@ -1158,6 +1157,8 @@ class Simulation:
             self._switch(step.app, opening=opening)
         elif step.what == "click":
             self._click()
+        elif step.what == "hush":
+            self._hush()
         elif step.what == "quiet":
             self._set_quiet(step.on)
         elif step.what == "lock":
@@ -1166,6 +1167,16 @@ class Simulation:
             self._named = None
             self.typist.hold(now, now + step.seconds)
             self.after(step.seconds, self._unlock)
+
+    def _hush(self) -> None:
+        """ "Keep Quiet in the Current App", from the menu: she is quiet in the
+        app in front from now on, as after the reply "Not in this app"."""
+        if self.front is None:
+            return
+        self.typist.touch(self.clock())
+        self.bus.publish(QuietAppRequested(self.front))
+        self._asked_quiet.add(self.front.bundle_id)
+        self.wishes["quiet in this app"] = self.elapsed
 
     def _unlock(self) -> None:
         self.locked = False

@@ -9,7 +9,7 @@ import string
 import pytest
 
 from moyena.dialogue.catalogue import CATALOGUE, REPLY_LABELS, Line
-from moyena.dialogue.feedback import SILENCERS, Reply
+from moyena.dialogue.feedback import SILENCERS, Reply, silencers_for
 from moyena.dialogue.recall_talk import _APPS, _QUESTIONS, about
 from moyena.dialogue.recollections import (
     ESTIMATED_FIELDS,
@@ -86,8 +86,10 @@ def test_an_answer_is_said_as_an_answer_and_an_estimate_as_an_estimate(
 
 @pytest.mark.parametrize(("shape", "line"), LINES, ids=lambda x: str(x)[:40])
 def test_every_line_can_be_turned_down_for_now_and_for_good(shape: Shape, line: Line) -> None:
-    assert line.replies[2:] == (Reply.NOT_NOW, Reply.NO_RECALL)
-    assert [r for r in line.replies if r in SILENCERS] == [Reply.NO_RECALL]
+    assert len(line.replies) == 3 and line.replies[2] is Reply.NOT_NOW
+    assert not set(line.replies) & SILENCERS
+    # "No look-backs" takes that place once one was turned down.
+    assert silencers_for(Topic.COMPANION_RECALL)[0] is Reply.NO_RECALL
     assert not line.break_themed and not line.categories
 
 

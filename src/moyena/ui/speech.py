@@ -35,6 +35,11 @@ the app in a log line. A line that suggests a break is chosen only while the
 policy allows a break mention, and is reported to it (``note_break_mention``)
 so break offers and such lines share one spacing.
 
+A line may also say how long the stretch or the gap was that the moment is
+about (``{span}``, ``span_minutes``), and a follow-up that comes late says how
+late (``SpeechContext.late_seconds``). The buttons that start a timer name its length from
+the settings (``reply_label``).
+
 Logging: a bubble shown or hidden is logged at DEBUG only, with no words, no
 reply and no reason it ended, so the log file never holds a history of the
 user's interactions. ``Spoken``'s ``repr`` hides its words.
@@ -67,15 +72,18 @@ from moyena.core.events import (
     VisibilityChanged,
 )
 from moyena.dialogue.catalogue import (
-    REPLY_LABELS,
     Durations,
     LineChooser,
     app_label,
     category_for,
     elapsed_minutes,
+    late_lines,
+    late_minutes,
     lead_in,
     leave_out_for,
     render,
+    reply_label,
+    span_minutes,
 )
 from moyena.dialogue.feedback import (
     QuietAppRequested,
@@ -238,23 +246,42 @@ class SpeechController(QObject):
         c = self._policy.config
         threshold = {
             Topic.CHECK_IN_ACTIVE: c.check_in_after,
+            Topic.CHAT_STRETCH: c.check_in_after,
             Topic.BREAK_SESSION: c.session_limit,
         }.get(topic)
         if threshold is None:
             return None
         return elapsed_minutes(self._policy.session_seconds(self._clock()), threshold)
 
-    def durations(self, elapsed: int | None = None) -> Durations:
+    def durations(
+        self, elapsed: int | None = None, span: int | None = None, late: int | None = None
+    ) -> Durations:
         """The placeholders' minutes: the measured ``elapsed`` time for
-        ``{minutes}`` and ``{duration}`` (None: no line may name it), the
-        settings for ``{snooze}`` and ``{quiet}``."""
+        ``{minutes}`` and ``{duration}``, the moment's own ``{span}`` and how
+        ``{late}`` a follow-up is (None: no line may name it), the settings
+        for ``{snooze}`` and ``{quiet}``."""
         c = self._policy.config
         return Durations(
             check_in=elapsed,
             session=elapsed,
             snooze=c.remind_later / 60.0,
             quiet=c.do_not_disturb / 60.0,
+            span=span,
+            late=late,
         )
+
+    def span(self, request_id: int | None) -> int | None:
+        """The figure of the moment this request is about, as a line may say
+        it (``span_minutes``), or None."""
+        context = None if request_id is None else self._policy.speech_context(request_id)
+        return None if context is None else span_minutes(context.minutes)
+
+    def late(self, request_id: int | None) -> int | None:
+        """How late a bubble the user asked for comes, in minutes, or None:
+        on time, not asked for, or the policy does not say
+        (``SpeechContext.late_seconds``)."""
+        context = None if request_id is None else self._policy.speech_context(request_id)
+        return late_minutes(getattr(context, "late_seconds", None))
 
     # -- showing -----------------------------------------------------------------------
 
@@ -270,8 +297,13 @@ class SpeechController(QObject):
         # Unsure how long it has been: a line that names no time. No app that
         # may be named: a line that names none. A break mentioned recently
         # (or turned down): a line that suggests none.
-        breaks = self._policy.break_mention_allowed(self._clock())
-        leave_out = leave_out_for(topic, elapsed_known=elapsed is not None, app=app)
+        # A break the user asked to hear about again may be mentioned.
+        asked = rid is not None and self._policy.asked_for(rid)
+        breaks = asked or self._policy.break_mention_allowed(self._clock())
+        span, late = self.span(rid), self.late(rid)
+        leave_out = leave_out_for(
+            topic, elapsed_known=elapsed is not None, app=app, span_known=span is not None
+        )
         # Milestone 1.1: an app that may be named also says what kind of app
         # it is, for the topics with lines for one kind (``category_for``).
         category = self.app_category(rid, topic) if app else None
@@ -282,6 +314,9 @@ class SpeechController(QObject):
             # The policy asked a moment ago, so this is a fault: small talk,
             # rather than a claim about a day nobody can vouch for.
             line = self.chooser.choose(Topic.COMPANION_CHAT, break_mentions=breaks)
+        elif late is not None:
+            lines = late_lines(topic)
+            line = self.chooser.pick(lines, lines)
         elif category is None:
             line = self.chooser.choose(topic, leave_out, break_mentions=breaks)
         else:
@@ -291,7 +326,7 @@ class SpeechController(QObject):
         if said is not None:
             text = render_recollection(line, said)
         else:
-            text = render(line, self.durations(elapsed), app)
+            text = render(line, self.durations(elapsed, span, late), app)
         lead = lead_in(line, text)
         replies = () if rid is None else self._policy.offerable(rid, line.replies)
         if decision.kind is DecisionKind.GREET:
@@ -348,7 +383,7 @@ class SpeechController(QObject):
         self.bubble.reduce_motion = self._reduce_motion()
         self.bubble.present(
             spoken.text,
-            [(r, REPLY_LABELS[r]) for r in spoken.replies],
+            [(r, reply_label(r, self.durations())) for r in spoken.replies],
             anchor=self.anchor(),
             areas=self._areas(),
             clear=self.click_area(),

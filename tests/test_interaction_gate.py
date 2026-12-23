@@ -39,6 +39,7 @@ from moyena.dialogue.feedback import REPLIES_FOR, Outcome, Reply
 from moyena.state.events import BehaviourDecided
 from moyena.state.policy import MOMENT_TOPIC, BehaviourPolicy, PolicyConfig
 from moyena.state.schema import (
+    APP_TOPICS,
     CHAT_TOPICS,
     BehaviourDecision,
     DecisionKind,
@@ -590,7 +591,7 @@ def test_silent_with_a_meeting_quiet_or_private_app_in_front(front: str) -> None
         talk = pol.start_conversation(-500.0)
         assert talk is not None and talk.request_id is not None
         rid = show(pol, talk, -500.0)
-        assert Reply.QUIET_HERE in pol.offerable(rid, (Reply.QUIET_HERE,))
+        assert pol.accepts(rid, Reply.QUIET_HERE)
         answer(pol, rid, Reply.QUIET_HERE, -499.0)
         assert pol.quiet_app_for(rid) is None  # already quiet
     candidates = [moment(0.0, Moment.LONG_STRETCH, None), moment(0.0, Moment.SETTLED_IN, app)]
@@ -703,10 +704,9 @@ def test_remind_me_in_a_bit_is_exempt_from_the_gate_but_not_from_silence() -> No
     rid = show(pol, talk, 1510.0)
     how = next(x for x in CATALOGUE[Topic.CHAT_PRESENT] if Reply.REMIND_IN_A_BIT in x.replies)
     assert pol.offerable(rid, how.replies) == (
-        Reply.GOING_WELL,
-        Reply.SO_SO,
+        how.replies[0],
         Reply.REMIND_IN_A_BIT,
-        Reply.DONT_DISTURB,  # the one way to quieten her, last
+        Reply.NOT_NOW,  # the one way out, last
     )
     answer(pol, rid, Reply.REMIND_IN_A_BIT, 1511.0)
     due = 1511.0 + pol.config.remind_later
@@ -874,7 +874,13 @@ def test_the_conversation_fits_the_context(setup: str, expected: Topic) -> None:
     d = pol.start_conversation(110.0)
     assert d is not None and d.topic is expected
     rid = show(pol, d, 110.0)
-    replies = pol.offerable(rid, CATALOGUE[expected][0].replies)
-    assert 2 <= len(replies) <= 4
-    has_app = pol.quiet_app_for(rid) is not None
-    assert (Reply.QUIET_HERE in replies) == has_app
+    line = CATALOGUE[expected][0].replies
+    replies = pol.offerable(rid, line)
+    assert len(replies) == 3 and replies[-1] is Reply.NOT_NOW
+    # Turned down before: in an app's conversation, "Not in this app".
+    pol._turned_down.add(expected)
+    replies = pol.offerable(rid, line)
+    assert len(replies) == 3
+    about_an_app = expected in APP_TOPICS and pol.quiet_app_for(rid) is not None
+    assert about_an_app == (setup in ("switched", "stretch"))
+    assert replies[-1] is (Reply.QUIET_HERE if about_an_app else Reply.DONT_DISTURB)

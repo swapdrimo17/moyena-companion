@@ -131,8 +131,10 @@ Milestone 1, desktop awareness and contextual engagement.
   conversation is already open (double clicks). A proactive bubble on screen
   ends INTERRUPTED (never a "not now"), and a pending one is cancelled and
   given back, so it never appears on top of the conversation. ``offerable``
-  says which of a line's replies to show: at most three on a proactive
-  bubble, four in a conversation, and only promises the policy can keep.
+  says which of a line's replies to show: three at most on any bubble, two
+  answers and one way out, and only promises the policy can keep. The way
+  out is "Not now"; a lasting silencer takes its place only after the topic
+  was turned down earlier in the session.
 * Learning, session-only unless the opt-in feedback store seeds it.
   Accepted or snoozed outcomes raise a moment topic's preference weight,
   which only orders simultaneous candidates and never shortens a wait. Two
@@ -261,13 +263,14 @@ from moyena.character.interactions import (
 from moyena.dialogue.feedback import (
     OUTCOME_OF,
     REPLIES_FOR,
-    SILENCERS,
+    WAYS_OUT,
     FeedbackRecord,
     FeedbackSink,
     NullFeedbackSink,
     Outcome,
     OutcomeSink,
     Reply,
+    silencers_for,
 )
 from moyena.state.engagement import EPISODES_KEPT, EngagementStats
 from moyena.state.pacing import MAX_SHOWN, Pacing
@@ -434,12 +437,8 @@ _LEARNED = MOMENT_TOPICS | {Topic.CHECK_IN_ACTIVE}
 _ASKS_NOTHING = frozenset(
     {Topic.GREET_RETURN, Topic.GREET_RESUMED, Topic.CHECK_IN_RESUMED, Topic.COMPANION_CHEER}
 )
-# Answers on one bubble: three keep a check-in or break offer in proportion
-# beside her; a context moment (two or three answers and one way out) and a
-# conversation the user opened may offer four.
+# Answers on one bubble, whatever its kind: two real ones and one way out.
 _MOST_REPLIES = 3
-_MOST_IN_CONVERSATION = 4
-_MOST_IN_CONTEXT = 4
 _FOLLOW_UP = "follow_up"  # episode kind of a requested follow-up
 
 
@@ -552,6 +551,9 @@ class SpeechContext:
 
     app: AppIdentity | None
     generic_names: bool
+    # The moment's own estimate (``MomentCandidate.minutes``), None if it has
+    # none: how long the stretch or the gap was that the line may name.
+    minutes: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -730,6 +732,7 @@ class BehaviourPolicy:
         self._requested_shown: float | None = None  # a follow-up or reminder: starts the gap
         self._last_break_mention: float | None = None  # a break offer or break-themed line shown
         self._break_ignored = False  # the latest break mention timed out unanswered
+        self._turned_down: set[Topic] = set()  # "Not now" or unanswered (``offerable``)
         self._reset_engagement()
         for req in self.interactions.undelivered():
             self.interactions.record(req.id, InteractionOutcome.CANCELLED, req.created_at, "reset")
@@ -908,11 +911,14 @@ class BehaviourPolicy:
 
     def speech_context(self, request_id: int) -> SpeechContext | None:
         """The app a context bubble or conversation may name (None when it is
-        about no app, or the app is private or unknown)."""
+        about no app, or the app is private or unknown), and the figure of
+        its moment."""
         ctx = self._contexts.get(request_id)
         if ctx is None:
             return None
-        return SpeechContext(ctx.app if _named(ctx.app) else None, self.generic_names)
+        minutes = ctx.candidate.minutes if ctx.candidate is not None else None
+        app = ctx.app if _named(ctx.app) else None
+        return SpeechContext(app, self.generic_names, minutes=minutes)
 
     def quiet_app_for(self, request_id: int) -> AppIdentity | None:
         """The app "Not in this app" would make quiet for this request: named,
@@ -1129,6 +1135,11 @@ class BehaviourPolicy:
     def _requested(req: InteractionRequest) -> bool:
         """The user asked for this one: a break reminder or a follow-up."""
         return req.topic == Topic.BREAK_REMINDER.value or req.episode[0] == _FOLLOW_UP
+
+    def asked_for(self, request_id: int) -> bool:
+        """Whether the user asked for this bubble (a reminder, a follow-up)."""
+        req = self.interactions.get(request_id)
+        return req is not None and self._requested(req)
 
     def _unsolicited(self, req: InteractionRequest) -> bool:
         return req.kind in _UNSOLICITED and not self._requested(req)
@@ -1515,6 +1526,7 @@ class BehaviourPolicy:
         """An offer ended ``outcome`` without a reply (closed or ignored):
         to the opt-in store, and to the topic's bounded hold."""
         topic = _topic_of(req)
+        self._note_refusal(topic, outcome)
         if topic is None or req.kind is InteractionKind.CONVERSATION:
             return
         # During a pause an unanswered bubble is weak evidence (nobody may be
@@ -1531,6 +1543,18 @@ class BehaviourPolicy:
         sink = self.feedback_sink
         if isinstance(sink, OutcomeSink):
             sink.record_outcome(topic, outcome)
+
+    def _note_refusal(self, topic: Topic | None, outcome: Outcome | None) -> None:
+        """Whether ``topic`` was turned down this session ("Not now", closed or
+        left unanswered): from then on its bubbles offer a lasting silencer
+        where "Not now" was (``offerable``), until it gets a real answer. An
+        unanswered bubble during a pause is no refusal: nobody may be there."""
+        if topic is None or outcome is None:
+            return
+        if outcome in (Outcome.ACCEPTED, Outcome.SNOOZED):
+            self._turned_down.discard(topic)
+        elif not (outcome is Outcome.IGNORED and topic in PAUSE_TOPICS):
+            self._turned_down.add(topic)
 
     def _learn(self, topic: Topic, outcome: Outcome, now: float) -> None:
         """Accepted or snoozed: a moment topic's weight rises (it only orders
@@ -2537,44 +2561,49 @@ class BehaviourPolicy:
         return max(0, self.config.max_reminders - (ctx.follow_ups if ctx is not None else 0))
 
     def offerable(self, request_id: int, replies: Iterable[Reply]) -> tuple[Reply, ...]:
-        """The replies of a line that this request may offer now, in order:
-        each must fit the kind, and a promise must be one the policy can keep
-        (a re-offer left, quiet not already on, an app that can be made
-        quiet). At most one of the ``SILENCERS``, the first the line lists
-        that can be kept, always last; at most three in all on a check-in or
-        break offer, four on a context moment or in a conversation. Never
-        more than the line has."""
+        """The replies of a line that this request may offer now: its answers
+        in order, then one way out, last, and never more than three in all.
+
+        Each must fit the kind, and a promise must be one the policy can keep
+        (a re-offer left, quiet not already on). Whichever way out the line
+        lists, "Not now" is shown (a break offer's is ``Reply.SKIP``), and a
+        lasting silencer only in its place, once the user turned the topic
+        down this session (``_note_refusal``) and it can be kept."""
         req = self.interactions.get(request_id)
         if req is None:
             return ()
         allowed = REPLIES_FOR.get(req.kind, frozenset())
         silenced = self.quiet or self.do_not_disturb_left(self._now_or_zero()) > 0
         answers: list[Reply] = []
-        way_out: Reply | None = None
+        leaves = False  # the line lists a way out
         for r in replies:
-            if r not in allowed or r in answers or r is way_out:
+            if r not in allowed or r in answers:
+                continue
+            if r in WAYS_OUT:
+                leaves = True
                 continue
             if r is Reply.REMIND_LATER and self.reminders_left(request_id) < 1:
                 continue
             if r is Reply.REMIND_IN_A_BIT and (silenced or self.follow_ups_left(request_id) < 1):
                 continue
-            if r is Reply.DONT_DISTURB and silenced:
-                continue
-            if r is Reply.QUIET_HERE and self.quiet_app_for(request_id) is None:
-                continue
-            if r is Reply.NO_RECALL and not self._recall_can_stop():
-                continue
-            if r in SILENCERS:
-                way_out = way_out or r
-            else:
-                answers.append(r)
-        most = {
-            InteractionKind.CONVERSATION: _MOST_IN_CONVERSATION,
-            InteractionKind.CONTEXT: _MOST_IN_CONTEXT,
-        }.get(req.kind, _MOST_REPLIES)
-        if way_out is None:
-            return tuple(answers[:most])
-        return (*answers[: most - 1], way_out)
+            answers.append(r)
+        if not leaves:
+            return tuple(answers[:_MOST_REPLIES])
+        return (*answers[: _MOST_REPLIES - 1], self._way_out(req, silenced=silenced))
+
+    def _way_out(self, req: InteractionRequest, *, silenced: bool) -> Reply:
+        """The one way out a bubble for ``req`` shows now (``offerable``)."""
+        topic = _topic_of(req)
+        if topic in self._turned_down:
+            can_keep = {
+                Reply.DONT_DISTURB: not silenced,
+                Reply.QUIET_HERE: self.quiet_app_for(req.id) is not None,
+                Reply.NO_RECALL: topic is Topic.COMPANION_RECALL and self._recall_can_stop(),
+            }
+            for reply in silencers_for(topic):
+                if reply in REPLIES_FOR[req.kind] and can_keep[reply]:
+                    return reply
+        return Reply.SKIP if req.kind is InteractionKind.SUGGEST_BREAK else Reply.NOT_NOW
 
     # -- Milestone 1: one spacing for everything break-themed -------------------
 
@@ -2675,6 +2704,7 @@ class BehaviourPolicy:
         elif reply is Reply.TAKE_BREAK:
             self._reminder = None
         outcome = OUTCOME_OF.get(reply)
+        self._note_refusal(_topic_of(req), outcome)
         topic = _topic_of(req) if req.kind is not InteractionKind.CONVERSATION else None
         if outcome is not None and topic is not None:
             self._learn(topic, outcome, now)
