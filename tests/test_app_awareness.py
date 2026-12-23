@@ -54,7 +54,7 @@ from moyena.state.pacing import Pacing, PacingStore
 from moyena.state.policy import MOMENT_TOPIC
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
 from moyena.ui.diagnostics import ENGAGEMENT_ROWS
-from moyena.ui.knows_panel import COUNTS_OFF, COUNTS_STOPPED
+from moyena.ui.knows_words import COUNTS_STOPPED, MEMORY_OFF, MEMORY_OFF_COUNTS
 from moyena.ui.tray import (
     AWARENESS_EXPLANATION,
     MODE_LABELS,
@@ -724,7 +724,7 @@ def test_menu_items(app: MoyenaApp) -> None:
 # -- the panel ---------------------------------------------------------------------------------
 
 
-def test_the_panel_is_plain_text_and_groups_by_knowledge(
+def test_the_panel_is_plain_text_in_three_sections_and_marks_how_it_knows(
     app: MoyenaApp, sensor: FakeSensor
 ) -> None:
     sensor.app = identity(OTHER_ID, "<b>Bold</b> &amp;")
@@ -732,12 +732,14 @@ def test_the_panel_is_plain_text_and_groups_by_knowledge(
     text = knows_text(app)
     panel = app.knows_panel
     assert panel is not None
-    for title in ("Seen", "Estimated", "Possible", "Unknown", "Replies"):
+    for title in ("Right now", "Today", "I remember"):
         assert title in text
     # Markup characters are stripped from names, and what is left is shown
     # as plain text: "&amp;" stays literally "&amp;".
-    assert "In front: bBold/b &amp;" in panel.labels["observed"].text()
-    for label in (*panel.labels.values(), *panel.titles.values(), panel.status, panel.footnote):
+    assert "bBold/b &amp; is in front, for under a minute. (seen)" in panel.now_section.text()
+    sections = (panel.now_section, panel.today_section, panel.memory_section)
+    labels = [label for section in sections for label in section.labels()]
+    for label in (*labels, panel.counts_label, panel.status, panel.footnote):
         assert label.textFormat() is Qt.TextFormat.PlainText
     assert panel.refreshing
     panel.close()
@@ -751,15 +753,18 @@ def test_transparency_request_opens_the_panel(app: MoyenaApp) -> None:
 
 
 def test_reply_counts_in_the_panel_and_deleting_them(app: MoyenaApp) -> None:
-    assert "Not kept" in knows_text(app)
+    assert MEMORY_OFF in knows_text(app)
     app.menu.feedback_store_action.trigger()
     assert app.feedback_store.enabled
     app.feedback_store.record_outcome(Topic.MOMENT_PAUSE, Outcome.ACCEPTED)
     path = app.config_path.with_name(FEEDBACK_FILENAME)
     assert path.exists()
-    assert "A pause after a long stretch: accepted 1" in knows_text(app)
+    text = knows_text(app)
+    assert "Your reply counts so far: 1 accepted." in text
+    assert "A pause after a long stretch: accepted 1" in text  # the tooltip, by kind
+    assert MEMORY_OFF_COUNTS in text and MEMORY_OFF not in text  # not everything is forgotten
     panel = app.knows_panel
-    assert panel is not None
+    assert panel is not None and not panel.delete_button.isHidden()
     panel.delete_button.click()
     assert not path.exists() and "deleted" in panel.status.text()
 
@@ -771,12 +776,12 @@ def test_turning_counting_off_says_the_saved_counts_stay_until_deleted(app: Moye
     app.toggle_feedback_store()  # off: nothing more is added, the file stays
     assert path.exists()
     text = knows_text(app)
-    assert COUNTS_STOPPED in text and "Not kept" not in text
+    assert COUNTS_STOPPED in text and MEMORY_OFF not in text
     panel = app.knows_panel
     assert panel is not None and panel.delete_button.isEnabled()
     panel.delete_button.click()
     assert not path.exists() and "deleted" in panel.status.text()
-    assert COUNTS_OFF in panel.text()
+    assert MEMORY_OFF in panel.text() and panel.delete_button.isHidden()
 
 
 def test_a_failed_delete_shows_an_error(app: MoyenaApp, monkeypatch: pytest.MonkeyPatch) -> None:

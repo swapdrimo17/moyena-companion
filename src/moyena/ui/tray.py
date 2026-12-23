@@ -4,9 +4,10 @@ Milestone 1 adds the App Awareness submenu and the Interaction Mode submenu.
 App names reach a menu item only through ``menu_text``, which escapes the
 ``&`` Qt would take for a keyboard mnemonic; nothing here logs a name.
 
-Milestone 2 adds the Memory submenu: what memory is doing now (a label), a
-switch, and "Memory…" for the window where everything stored can be looked
-at, exported and deleted. The submenu shows no stored value.
+Milestone 2 adds the Memory submenu: what memory is doing now (its title and
+a label), a switch, and "Memory…" for the window where everything stored can
+be looked at, exported and deleted. The submenu shows no stored value. It and
+"What Moyena knows…" are the first items of the menu.
 """
 
 from __future__ import annotations
@@ -233,6 +234,7 @@ class ControlMenu(QObject):
         self.hop_actions: dict[str, QAction] = {}
         self.arrival_action: QAction | None = None
         self.always_visible_action: QAction | None = None
+        self._add_knows_items(awareness, memory)
         if on_toggle_camera is not None:
             self.camera_status_action = QAction("Camera: off", self.menu)
             self.camera_status_action.setEnabled(False)  # a label, not a command
@@ -252,7 +254,6 @@ class ControlMenu(QObject):
             self.calm_action.setToolTip("Only breathing and blinking; no other idle animation")
         self._add_check_in_items(on_check_ins, on_end_do_not_disturb, on_start_do_not_disturb)
         self._add_awareness_items(awareness)
-        self._add_memory_items(memory)
         self._add_animation_items(on_hop_frequency, on_toggle_arrival, on_toggle_window_mode)
         self.skin_actions = {} if on_skin is None else self._add_skin_items(on_skin)
         self._add_movement_items(on_movement_mode, on_movement_frequency, on_return_home)
@@ -405,9 +406,6 @@ class ControlMenu(QObject):
             "Counts of how you answered, by kind of message, in a file on this Mac. "
             "No app, time or words"
         )
-        self.knows_action = QAction("What Moyena Knows…", menu)
-        self.knows_action.triggered.connect(actions.on_show_knows)
-        menu.addAction(self.knows_action)
 
     def refresh_awareness(self, view: AwarenessMenuState) -> None:
         if self._awareness is None:
@@ -468,9 +466,23 @@ class ControlMenu(QObject):
 
     # -- Milestone 2: Memory -------------------------------------------------------
 
+    def _add_knows_items(
+        self, awareness: AwarenessActions | None, memory: MemoryActions | None
+    ) -> None:
+        """First in the menu, since it answers "what does she even remember?":
+        the panel, and the Memory submenu, whose title says whether it is on."""
+        self.knows_action: QAction | None = None
+        if awareness is not None:
+            self.knows_action = QAction("What Moyena knows…", self.menu)
+            self.knows_action.triggered.connect(awareness.on_show_knows)
+            self.menu.addAction(self.knows_action)
+        self._add_memory_items(memory)
+        if awareness is not None or memory is not None:
+            self.menu.addSeparator()
+
     def _add_memory_items(self, actions: MemoryActions | None) -> None:
-        """A Memory submenu: what it is doing now (a label), the switch, and
-        the window."""
+        """A Memory submenu: what it is doing now (its title, and a label in
+        it), the switch, and the window."""
         self.memory_menu: QMenu | None = None
         self.memory_status_action: QAction | None = None
         self.memory_action: QAction | None = None
@@ -478,7 +490,7 @@ class ControlMenu(QObject):
         self.stop_recall_action: QAction | None = None
         if actions is None:
             return
-        menu = self.menu.addMenu("Memory")
+        menu = self.menu.addMenu(MEMORY_STATUS[MemoryState.OFF])
         menu.setToolTipsVisible(True)
         self.memory_menu = menu
         self.memory_status_action = QAction(MEMORY_STATUS[MemoryState.OFF], menu)
@@ -506,6 +518,8 @@ class ControlMenu(QObject):
         if self.memory_action is None or self.memory_status_action is None:
             return
         self.memory_status_action.setText(view.status)
+        if self.memory_menu is not None:  # the state shows without opening the submenu
+            self.memory_menu.setTitle("Memory: on" if view.enabled else "Memory: off")
         self.memory_action.setChecked(view.enabled)
         if self.stop_recall_action is not None:
             self.stop_recall_action.setEnabled(view.looks_back)

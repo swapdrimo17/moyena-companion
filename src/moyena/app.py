@@ -50,7 +50,16 @@ from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QSocketNotifier, Qt, QTimer
+from PySide6.QtCore import (
+    QDateTime,
+    QEvent,
+    QLocale,
+    QObject,
+    QPoint,
+    QSocketNotifier,
+    Qt,
+    QTimer,
+)
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QWidget
 
@@ -86,6 +95,7 @@ from moyena.core.lifecycle import Lifecycle
 from moyena.dialogue.catalogue import LineChooser, duration_phrase
 from moyena.dialogue.feedback import (
     FeedbackRecord,
+    MemoryConsentRequested,
     Outcome,
     QuietAppRequested,
     RecallStopRequested,
@@ -127,7 +137,8 @@ from moyena.state.pacing import PacingStore
 from moyena.state.policy import PolicyConfig
 from moyena.state.schema import MOMENT_TOPICS, ActivityState, ComputerState, Topic
 from moyena.ui.diagnostics import DiagnosticsPanel
-from moyena.ui.knows_panel import MAX_RECALLED, KnowsPanel, Recalled
+from moyena.ui.knows_panel import KnowsPanel, Recalled
+from moyena.ui.knows_words import Now, Today, apps_in_front
 from moyena.ui.macos import (
     IS_MACOS,
     DisplayOptionsWatcher,
@@ -195,7 +206,7 @@ MEMORY_FILENAME = "memory.sqlite3"  # in ``config.memory_dir``; the service owns
 MEMORY_FORGET_MARKER = "forget.pending"  # a delete that was not finished before a kill
 MEMORY_CLOSE_SECONDS = 2.0  # how long quitting waits for memory, at most
 EXPORT_FILENAME = "moyena-memory.json"
-RECALL_VIEW_DEADLINE_S = 0.05  # memory's time to answer for "What Moyena knows"
+RECALL_VIEW_DEADLINE_S = 0.5  # memory's time to answer for "What Moyena knows"; nobody waits
 _ANSWER_TABLES = frozenset({"interaction", "legacy_reply_count"})
 SEED_NOT_READ = (
     "Memory: earlier answers could not be read, so they order nothing until the next launch"
@@ -231,6 +242,12 @@ def _memory_days() -> tuple[str, str]:
     today = memory_day(round(time.time()), _utc_offset_min())
     yesterday = dt.date.fromisoformat(today) - dt.timedelta(days=1)
     return today, yesterday.isoformat()
+
+
+def _clock_in(seconds: float) -> str:
+    """The time of day ``seconds`` from now, as this Mac writes it ("9:40 PM")."""
+    at = QDateTime.fromSecsSinceEpoch(round(time.time() + seconds))
+    return QLocale.system().toString(at.time(), QLocale.FormatType.ShortFormat)
 
 
 class MemoryServiceLike(MemoryPort, Protocol):
@@ -460,13 +477,14 @@ class _CountedPort(_MemorySwitch):
 
 
 class _RecallView:
-    """What the "What Moyena knows" panel shows from earlier days: memory's
-    retriever, asked without waiting for it, and the lines of its last answer.
+    """What "What Moyena knows" shows under "I remember": memory's retriever
+    and a few named queries, asked without waiting for them, and the sentences
+    made from their last answer (``knows_memory``).
 
     It is built the first time the panel needs it with memory on, and never
     before: with memory off there is no retriever, and its module is not
-    imported. The retriever is built with app facts off, whatever the user's
-    Apps choice is, so no app is named or counted in any line.
+    imported. ``apps``: whether the user keeps app history now; without it no
+    app is named. ``app_name`` names an app, and never a private one.
 
     Nothing that may have been forgotten is shown. The lines go at once when
     anything is forgotten (``emptied`` is then called, inside the forget, and
@@ -482,12 +500,23 @@ class _RecallView:
         *,
         changed: Callable[[], None],
         emptied: Callable[[], None],
+        apps: Callable[[], bool],
+        app_name: Callable[[str], str],
     ) -> None:
         from moyena.memory.retrieval import StructuredRetriever  # noqa: PLC0415 (only with memory)
+        from moyena.ui.knows_memory import CHAR_BUDGET  # noqa: PLC0415
 
+        self._apps = apps
+        self._app_name = app_name
+        self._rows: list[Mapping[str, object]] = []  # what the named queries gave so far
+        self._today = ""  # the memory day of the request
         self._port = _CountedPort(port, self._now)
         self._retriever = StructuredRetriever(
-            self._port, now=self._now, utc_offset_min=_utc_offset_min, app_facts=False
+            self._port,
+            now=self._now,
+            utc_offset_min=_utc_offset_min,
+            app_facts=True,
+            char_budget=CHAR_BUDGET,
         )
         self._changed = changed
         self._emptied = emptied
@@ -507,15 +536,25 @@ class _RecallView:
         """Ask memory again. This returns at once: the answer comes through
         memory's callbacks, and until it does the lines stay as they are."""
         from moyena.memory.retrieval import Purpose, RetrievalQuery  # noqa: PLC0415
+        from moyena.ui.knows_memory import MOST_FACTS, more_queries  # noqa: PLC0415
 
         self._serial += 1
         serial = self._serial
+        self._rows = []
+        self._today = _memory_days()[0]
         tally = self._port.count(self._now() + RECALL_VIEW_DEADLINE_S)
         zone = dt.timezone(dt.timedelta(minutes=_utc_offset_min()))
         query = RetrievalQuery(
-            Purpose.PROACTIVE, None, dt.datetime.fromtimestamp(time.time(), zone), MAX_RECALLED
+            Purpose.PROACTIVE, None, dt.datetime.fromtimestamp(time.time(), zone), MOST_FACTS
         )
         try:
+            if self._port.state is MemoryState.ON:
+                # Memory answers in the order it is asked, so these are in when
+                # the context is; one that is not makes the count fall short.
+                for more in more_queries(self._today):
+                    self._port.query(
+                        more, partial(self._row, serial), deadline_s=RECALL_VIEW_DEADLINE_S
+                    )
             self._retriever.context_for(
                 query,
                 deadline_s=RECALL_VIEW_DEADLINE_S,
@@ -525,23 +564,24 @@ class _RecallView:
             self._take(serial, tally, None)
             raise
 
+    def _row(self, serial: int, result: QueryResult) -> None:
+        if serial == self._serial and result.ok:
+            self._rows += result.rows
+
     def _take(self, serial: int, tally: _Tally, context: MemoryContext | None) -> None:
         if serial != self._serial:
             return  # asked before a newer request, a forget or a close: not wanted
         self._serial += 1  # one answer for one request
+        rows, self._rows = self._rows, []
         self._context, self._lines = None, ()
         read = context is not None and tally.asked > 0 and tally.read == tally.asked
         if context is not None and read and self._retriever.is_current(context):
-            from moyena.memory.retrieval import render_lines  # noqa: PLC0415
+            from moyena.ui.knows_memory import remembered  # noqa: PLC0415
 
-            lines = render_lines(context)
-            self._context = context
-            # Today is what the panel's other groups show from working memory;
-            # this group is for what was kept from before.
-            self._lines = tuple(
-                (fact.knowledge, line)
-                for fact, line in zip(context.facts, lines, strict=True)
-                if fact.period != "today"
+            # Only its generation is kept: the facts may be about an app.
+            self._context = replace(context, facts=())
+            self._lines = remembered(
+                context.facts, rows, today=self._today, apps=self._apps(), app_name=self._app_name
             )
         self._answered = True
         self._failed = not read
@@ -567,7 +607,7 @@ class _RecallView:
     def empty(self) -> None:
         """Hold no line, and take no answer to what was asked so far."""
         self._serial += 1
-        self._context, self._lines = None, ()
+        self._context, self._lines, self._rows = None, (), []
         self._answered = self._failed = False
 
     def _on_forget(self, scope: ForgetScope) -> None:
@@ -824,6 +864,7 @@ class MoyenaApp:
             calm=lambda: self.config.character.calm_mode,
             reduce_motion=lambda: self._reduce_motion,
         )
+        speech.offer_memory = self._offers_memory_now
         speech.attach()
         reactions.on_presented = speech.present
         self.bus.subscribe(OfferWithdrawn, self._on_offer_withdrawn)
@@ -836,6 +877,7 @@ class MoyenaApp:
         self.confirm_awareness: Callable[[str], bool] = self._ask_to_turn_on_awareness
         self.tell_user: Callable[[str], None] = self._show_message
         self.knows_panel: KnowsPanel | None = None
+        self._counted_before = (0, 0)  # her bubbles and the answers, when last cleared
         self._awareness_pause_timer = QTimer(self.qt)
         self._awareness_pause_timer.setSingleShot(True)
         self._awareness_pause_timer.timeout.connect(self.resume_awareness)
@@ -850,6 +892,11 @@ class MoyenaApp:
         self.bus.subscribe(QuietAppRequested, self._on_quiet_app_requested)
         self.bus.subscribe(TransparencyRequested, lambda _e: self.show_knows_panel())
         self.bus.subscribe(RecallStopRequested, self._on_recall_stop_requested)
+        # After the click was handled: the screen waits for its answer, and
+        # her own line about it should be up by then.
+        self.bus.subscribe(
+            MemoryConsentRequested, lambda _e: QTimer.singleShot(0, self.offer_consent)
+        )
 
     def _restore_pacing(self) -> None:
         """Don't disturb and the mode's pacing hold across a restart. Called
@@ -1554,6 +1601,7 @@ class MoyenaApp:
     def clear_awareness(self) -> None:
         """ "Clear what Moyena knows": every app record goes, before this returns."""
         self.state.clear_awareness()
+        self._counted_before = self._chats_counted()
         self._forget_menu_app()
         self._empty_recalled()  # asked for again once today's delete is answered
         self._refresh_knows_panel()
@@ -1619,12 +1667,19 @@ class MoyenaApp:
         self.focus_guard.user_acted()  # the user asked for it
         if self.knows_panel is None:
             self.knows_panel = KnowsPanel(
-                snapshot=lambda: self.state.memory.snapshot(time.monotonic()),
+                now=self._known_now,
+                today=self._known_today,
+                clock=_clock_in,
                 reply_counts=self._reply_counts,
                 on_clear=self.clear_awareness,
                 on_delete_counts=self.delete_reply_counts,
                 counts_saved=self._reply_counts_saved,
+                on_remember=self.offer_consent,
+                on_open_memory=self.show_memory_window,
                 memory_settings=self._memory_settings_shown,
+                memory_kept=lambda: (
+                    not self._memory_enabled() and self.memory.state is MemoryState.PAUSED
+                ),
                 forget_today=self._forget_today,
                 recalled=self._recalled_shown,
                 ask_recalled=self._ask_recalled,
@@ -1633,6 +1688,54 @@ class MoyenaApp:
         self.knows_panel.show()
         self.knows_panel.raise_()
         self.knows_panel.activateWindow()
+
+    def _known_now(self) -> Now:
+        """What can be observed this moment, for "Right now". A private app in
+        front is passed on as an unknown one: nothing may tell them apart."""
+        at = time.monotonic()
+        state, seen = self.state, self.state.tracker.activity(at)
+        app = state.memory.front_app(at)
+        named = app is not None and not app.is_private
+        since = seen.current_since if named and seen.current == app else None
+        settings = self.config.awareness
+        camera = _CAMERA_STATUS[self.perception.camera_state]
+        return Now(
+            idle_seconds=seen.idle_seconds,
+            locked=seen.locked,
+            stretch_seconds=state.policy.session_seconds(at),
+            awareness="on" if state.awareness_active else "paused" if settings.enabled else "off",
+            app=app.display_name if app is not None and named else None,
+            app_seconds=None if since is None else at - since,
+            kept_awake=self._screen_kept_awake(),
+            camera=camera,
+            face=self._camera_present(),
+        )
+
+    def _screen_kept_awake(self) -> bool | None:
+        """Whether the screen is being kept awake with no input, which the
+        state calls ``watching``: its own guess at a video, made only while the
+        screen was read as kept awake. Otherwise None, not known."""
+        last = self.state.last
+        return True if getattr(last and last.state, "watching", None) is True else None
+
+    def _chats_counted(self) -> tuple[int, int]:
+        """Bubbles of her own and answers clicked since the start. Numbers only."""
+        return self.state.engagement.summary().initiated, self.speech.answered
+
+    def _known_today(self) -> Today:
+        """What is held only while Moyena runs, for "Today"."""
+        at, policy = time.monotonic(), self.state.policy
+        waits = policy.cooldowns(at)
+        spoke, answered = self._chats_counted()
+        return Today(
+            active_seconds=self.state.memory.active_today,
+            apps=apps_in_front(self.state.tracker.activity(at)),
+            spoke=max(0, spoke - self._counted_before[0]),
+            answered=max(0, answered - self._counted_before[1]),
+            check_back_in=waits.get("follow_up"),
+            reminder_in=waits.get("reminder"),
+            quiet_for=waits.get("do_not_disturb"),
+        )
 
     def _refresh_knows_panel(self) -> None:
         """An open panel shows what is known now: after App Awareness is
@@ -2068,6 +2171,24 @@ class MoyenaApp:
             self.memory_window.turn_off()
         self._refresh_menu()  # the item shows what is true, whatever was answered
 
+    def _offers_memory_now(self) -> bool:
+        """The user opened a conversation. Counts it while there is no memory
+        at all, and says whether it is the one in which she offers to
+        remember. The count is saved before she speaks, so it is once ever."""
+        said = self.config.memory_offer_chats
+        if self.memory_service is not None or said >= config_mod.MEMORY_OFFER_AT:
+            return False
+        self.config = replace(self.config, memory_offer_chats=said + 1)
+        self._save_config_now("the count of conversations")
+        return said + 1 == config_mod.MEMORY_OFFER_AT
+
+    def offer_consent(self) -> None:
+        """ "Let her remember…" and "Show me how": the consent screen, where
+        the user decides. Nothing if memory is on already."""
+        self.focus_guard.user_acted()
+        if not self._memory_enabled():
+            self.turn_memory_on()
+
     def _ask_memory_consent(self) -> ConsentResult:
         from moyena.ui.memory_consent import MemoryConsentDialog  # noqa: PLC0415
 
@@ -2099,6 +2220,8 @@ class MoyenaApp:
         self.config = self.config.with_memory(
             enabled=True, answers=result.answers, activity=result.activity, apps=result.apps
         )
+        # They know the way now: she never offers it.
+        self.config = replace(self.config, memory_offer_chats=config_mod.MEMORY_OFFER_AT)
         self._save_config_now("memory")
         self._consent_pending = True
         self._recall_wanted = True
@@ -2423,7 +2546,11 @@ class MoyenaApp:
         try:
             if self._recall_view is None:
                 self._recall_view = _RecallView(
-                    self.memory, changed=self._recalled_arrived, emptied=self._recalled_emptied
+                    self.memory,
+                    changed=self._recalled_arrived,
+                    emptied=self._recalled_emptied,
+                    apps=lambda: self._memory_settings_shown().allows(Category.APPS),
+                    app_name=self._memory_app_name,
                 )
             self._recall_view.ask()
         except Exception as exc:

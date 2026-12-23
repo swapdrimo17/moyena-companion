@@ -3,8 +3,9 @@
 Memory is off unless the file says ``enabled = true`` cleanly; a missing,
 corrupt or wrong-typed config leaves it off, and app history likewise needs a
 clean ``apps = true``. Any other damaged key reads as its default. The table
-holds four switches and four retention periods and nothing else: consent is
-kept in the memory file, never here.
+holds four switches, four retention periods and the small count behind her
+one offer of memory, and nothing else: consent is kept in the memory file,
+never here.
 """
 
 from __future__ import annotations
@@ -36,6 +37,8 @@ RETENTIONS = (
     "retain_history_days",
 )
 KEYS = (*SWITCHES, *RETENTIONS)
+OFFER = "offer_chats"  # how often she was asked for a chat with memory off, up to 3
+WRITTEN = {*KEYS, OFFER}
 
 # Values no key of the table accepts, as TOML. (true and 90 are each right
 # for one kind of key and wrong for the other; they are tested on their own.)
@@ -206,7 +209,7 @@ def test_unknown_keys_are_ignored(tmp_path: Path, caplog: pytest.LogCaptureFixtu
     assert loaded.memory == MemorySettings(enabled=True, retain_answers_days=45)
     assert not caplog.records  # nothing to warn about
     cfg.save(loaded, path)
-    assert set(tomllib.loads(path.read_text())["memory"]) == set(KEYS)  # and not written back
+    assert set(tomllib.loads(path.read_text())["memory"]) == WRITTEN  # and not written back
 
 
 def test_damaged_values_are_noted_by_key_and_never_logged(
@@ -330,6 +333,7 @@ def test_the_table_is_written_with_its_defaults() -> None:
         "retain_answers_days": 180,
         "retain_summaries_days": 365,
         "retain_history_days": 365,
+        "offer_chats": 0,
     }
 
 
@@ -348,17 +352,17 @@ def test_the_written_table_holds_these_keys_and_nothing_else(tmp_path: Path) -> 
     config = cfg.Config().with_memory(enabled=True, apps=True, retain_answers_days=45)
     cfg.save(config, path)
     text = path.read_text()
-    assert set(tomllib.loads(text)["memory"]) == set(KEYS)
-    # Every line of the section is a comment or one of the eight keys, each
+    assert set(tomllib.loads(text)["memory"]) == WRITTEN
+    # Every line of the section is a comment or one of the nine keys, each
     # once, each a bare true/false or a whole number.
     written: dict[str, str] = {}
     for line in memory_section(text):
         if not line or line.startswith("#"):
             continue
         key, _, value = line.partition(" = ")
-        assert key in KEYS and key not in written
+        assert key in WRITTEN and key not in written
         written[key] = value
-    assert set(written) == set(KEYS)
+    assert set(written) == WRITTEN
     assert all(written[key] in ("true", "false") for key in SWITCHES)
     assert all(written[key].isascii() and written[key].isdigit() for key in RETENTIONS)
     # The memory table is the last thing in the file.
@@ -475,3 +479,20 @@ def test_the_settings_are_the_contract_type() -> None:
     assert fields["memory"].default_factory is MemorySettings
     assert isinstance(cfg.Config().memory, MemorySettings)
     assert tuple(MemorySettings.__dataclass_fields__) == KEYS
+
+
+# -- the count behind her one offer -----------------------------------------------------
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 3])
+def test_the_count_of_conversations_survives_a_restart(tmp_path: Path, count: int) -> None:
+    path = tmp_path / "c.toml"
+    cfg.save(replace(cfg.Config(), memory_offer_chats=count), path)
+    assert cfg.load(path).memory_offer_chats == count
+
+
+@pytest.mark.parametrize("value", ["-1", "4", "true", '"2"', "1.5", "[1]", "nan"])
+def test_a_damaged_count_never_makes_her_ask(tmp_path: Path, value: str) -> None:
+    loaded = load_text(tmp_path, f"[memory]\noffer_chats = {value}\n")
+    assert loaded.memory_offer_chats == cfg.MEMORY_OFFER_AT
+    assert loaded.memory == MemorySettings()

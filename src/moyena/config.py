@@ -147,6 +147,9 @@ class Config:
     # Milestone 2: persistent memory, off by default. Preferences only: the
     # user's consent is kept in the memory file, so nothing here can give it.
     memory: MemorySettings = field(default_factory=MemorySettings)
+    # Conversations the user opened while memory was off, counted only up to
+    # ``MEMORY_OFFER_AT``: at that one she offers once to remember, never again.
+    memory_offer_chats: int = 0
 
     @property
     def private_apps_damaged(self) -> bool:
@@ -206,6 +209,7 @@ _LIMITS: dict[str, tuple[float, float]] = {
     "sleepiness": (0.0, 1.0),
     "restraint": (0.0, 1.0),
     "range": RANGE_LIMITS,
+    "offer_chats": (0, 3),
     "retain_activity_days": (RETENTION_MIN_DAYS, RETENTION_MAX_DAYS),
     "retain_answers_days": (RETENTION_MIN_DAYS, RETENTION_MAX_DAYS),
     "retain_summaries_days": (RETENTION_MIN_DAYS, RETENTION_MAX_DAYS),
@@ -213,6 +217,7 @@ _LIMITS: dict[str, tuple[float, float]] = {
 }
 
 MODEL_FILENAME = "face_landmarker.task"
+MEMORY_OFFER_AT = 3  # the conversation in which she offers to remember, once
 
 
 def default_config_path() -> Path:
@@ -551,6 +556,12 @@ def _memory(table: dict[str, Any]) -> MemorySettings:
     )
 
 
+def _offer_chats(table: dict[str, Any]) -> int:
+    """A damaged count reads as "already offered": one offer too few is better
+    than a second one."""
+    return int(_number({"offer_chats": 0} | table, "offer_chats", MEMORY_OFFER_AT, int))
+
+
 def from_dict(data: dict[str, Any]) -> Config:
     d = Config()
     window = _table(data, "window")
@@ -571,6 +582,7 @@ def from_dict(data: dict[str, Any]) -> Config:
         awareness_explained=explained,
         damaged_private_apps=damaged,
         memory=_memory(_table(data, "memory")),
+        memory_offer_chats=_offer_chats(_table(data, "memory")),
     )
 
 
@@ -687,6 +699,9 @@ def to_toml(config: Config) -> str:
         f"retain_answers_days = {m.retain_answers_days}",
         f"retain_summaries_days = {m.retain_summaries_days}",
         f"retain_history_days = {m.retain_history_days}",
+        "# Moyena offers once, in your third conversation with her, to turn memory on.",
+        "# This counts them up to 3, and then she never offers again.",
+        f"offer_chats = {config.memory_offer_chats}",
         "",
     ]
     return "\n".join(lines)

@@ -974,6 +974,8 @@ _ICONS: dict[Reply, Callable[[QPainterPath], None]] = {
     Reply.SOUNDS_RIGHT: _ink_tick,
     Reply.NOT_QUITE: _ink_wave,
     Reply.NO_RECALL: _ink_hushed_bubble,
+    Reply.SHOW_ME_HOW: _ink_book,
+    Reply.NEVER_MIND: _ink_page_turning,
 }
 """Each answer's drawing. Kept to one ink line like the chapter-head pictures."""
 

@@ -180,6 +180,9 @@ REPLY_LABELS: dict[Reply, str] = {
     R.SOUNDS_RIGHT: "Sounds right",
     R.NOT_QUITE: "Not quite",
     R.NO_RECALL: "No look-backs",
+    # Her one offer to remember.
+    R.SHOW_ME_HOW: "Show me how",
+    R.NEVER_MIND: "Never mind that",
 }
 # The labels of the replies that start a timer, with the configured time.
 TIMED_LABELS: dict[Reply, str] = {
@@ -1243,7 +1246,34 @@ ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
         Line("Sure. I'll leave the past be.", E.THINKING),
         Line("Understood. Only today from here.", E.NEUTRAL),
     ),
+    # Her one offer to remember. The consent screen follows, and decides.
+    R.SHOW_ME_HOW: (
+        Line("Ooh, lovely. It's all on this page.", E.EXCITED, lead="Ooh, lovely."),
+        Line("Yay. Read first, then you decide.", E.HAPPY),
+        Line("Here's what I'd keep, and what I never would.", E.THINKING),
+        Line("Fetching the fine print. It's short.", E.PLAYFUL),
+        Line("Coming right up. Nothing is on yet.", E.HAPPY),
+        Line("This way. You pick what I keep.", E.CURIOUS),
+    ),
+    R.NEVER_MIND: (
+        Line("Consider it dropped.", E.NEUTRAL),
+        Line("Sure. Head in the clouds, as ever.", E.PLAYFUL),
+        Line("Okay. I won't bring that up.", E.HAPPY),
+        Line("No problem. Every day is a fresh page.", E.HAPPY),
+        Line("Forgotten already. See, I'm good at it.", E.PLAYFUL),
+        Line("Fine by me. The menu has it, if that ever changes.", E.THINKING),
+    ),
 }
+
+# Said once per installation, with memory off, when the user opens their third
+# conversation with her (``SpeechController.offer_memory``).
+MEMORY_OFFER = Line(
+    "Confession: I forget today when you quit me. Want me to remember?",
+    E.CURIOUS,
+    (R.SHOW_ME_HOW, R.NOT_NOW, R.NEVER_MIND),
+    lead="Confession:",
+    tone=P,
+)
 
 # The jokes Moyena knows: the acknowledgement of "Tell me a joke".
 JOKES: tuple[Line, ...] = ACKNOWLEDGEMENTS[R.TELL_JOKE]

@@ -64,6 +64,7 @@ from moyena.awareness.webapps import (
 from moyena.character.interactions import InteractionKind, InteractionOutcome
 from moyena.character.state import CharacterModel
 from moyena.character.state_reactions import StateReactions
+from moyena.dialogue.catalogue import REPLY_LABELS
 from moyena.dialogue.feedback import Outcome, Reply
 from moyena.dialogue.feedback_store import FILENAME as FEEDBACK_FILENAME
 from moyena.dialogue.feedback_store import FeedbackStore
@@ -104,10 +105,10 @@ from moyena.ui.knows_panel import DELETED as REPLY_COUNTS_DELETED
 from moyena.ui.knows_panel import (
     RECALL_FAILED,
     RECALL_NONE,
-    RECALL_NOTE,
-    RECALL_TITLE,
+    REMEMBER_TITLE,
     KnowsPanel,
 )
+from moyena.ui.knows_words import MEMORY_OFF_KEPT
 from moyena.ui.memory_consent import DECLINED, ConsentResult
 from moyena.ui.memory_window import DELETED, DELETING
 from moyena.ui.speech import SpeechController
@@ -2178,15 +2179,15 @@ def open_panel(app: MoyenaApp) -> KnowsPanel:
 
 
 def earlier_days(desk: Desk, app: MoyenaApp) -> str:
-    """The lines of the panel's group "From earlier days", once memory has
-    answered. Memory has fifty real milliseconds for an answer; one that
+    """The lines of the panel's section "I remember", once memory has
+    answered. Memory has half a real second for an answer; one that
     missed them is asked for again, as the open panel does every minute."""
     panel = app.knows_panel
     assert panel is not None and panel.isVisible()
     deadline = time.perf_counter() + WAIT_S
     while True:
         desk.settle(app)
-        text = panel.recall_label.text()
+        text = panel.memory_section.text()
         if text and text != RECALL_FAILED:
             return text
         assert time.perf_counter() < deadline, "the panel never got its lines"
@@ -2228,12 +2229,11 @@ def a_day_and_the_next_morning(desk: Desk) -> tuple[MoyenaApp, str]:
 
 def lines_of_yesterday(reply: str) -> list[str]:
     """What the panel shows on day two of ``a_day_and_the_next_morning``."""
+    when = "Yesterday, Dec 16"
     return [
-        f"• Yesterday you chose '{reply.replace('_', ' ')}' (conversation). (Seen)",
-        "• Yesterday: about 8 min active. (Estimated)",
-        "• Yesterday: longest session about 5 min. (Estimated)",
-        "• Yesterday: about 2 sessions. (Estimated)",
-        "• Yesterday: about 8 min with code apps in front. (Estimated)",
+        f"{when}: you answered “{REPLY_LABELS[Reply(reply)]}” in a chat. (seen)",
+        f"{when}: about 8 min active, longest stretch 5 min. (estimate)",
+        f"{when}: Editor in front most, about 8 min. (estimate)",
     ]
 
 
@@ -2242,25 +2242,24 @@ def test_the_next_day_the_panel_shows_yesterday_until_that_day_is_deleted_in_the
 ) -> None:
     app, reply = a_day_and_the_next_morning(desk)
     panel = open_panel(app)
-    assert panel.recall_shown and panel.recall_label.text() == ""  # opening waited for nothing
+    assert panel.recall_shown and panel.memory_section.text() == ""  # opening waited for nothing
     lines = earlier_days(desk, app).split("\n")
     assert lines == lines_of_yesterday(reply)
     shown = panel.text()
-    assert RECALL_TITLE in shown and RECALL_NOTE in shown
-    # Apps is on and the canary was in front for two minutes: no app is in a line.
-    group = "\n".join(part.text() for part in panel._recall_group).lower()
-    for word in ("zzcanary", "editor", "com.example", "one app"):
-        assert word not in group
-    assert "zzcanary" not in shown.lower()
+    assert REMEMBER_TITLE in shown
+    # Apps is on, so Editor is named; the canary was in front for two minutes
+    # and private, and nothing says so.
+    for word in ("zzcanary", "com.example", "one app"):
+        assert word not in shown.lower()
 
     # Yesterday is deleted in the Memory window, with the panel left open.
     app.show_memory_window()
     window = app.memory_window
     assert window is not None
     desk.settle(app)
-    assert panel.recall_label.text().split("\n") == lines
+    assert panel.memory_section.text().split("\n") == lines
     window._delete_day_of("day_summary", {"day": DAY})
-    assert panel.recall_label.text() == ""  # gone before the delete is confirmed
+    assert panel.memory_section.text() == ""  # gone before the delete is confirmed
     assert window.status.text() == DELETING
     assert earlier_days(desk, app) == RECALL_NONE
     assert window.status.text() == DELETED
@@ -2268,7 +2267,7 @@ def test_the_next_day_the_panel_shows_yesterday_until_that_day_is_deleted_in_the
         assert line not in panel.text()
     window.close()
     panel.refresh()
-    assert panel.recall_label.text() == RECALL_NONE
+    assert panel.memory_section.text() == RECALL_NONE
 
     desk.quit(app)
     assert count(desk.file, "day_summary", "day = ?", (DAY,)) == 0
@@ -2278,7 +2277,7 @@ def test_the_next_day_the_panel_shows_yesterday_until_that_day_is_deleted_in_the
     panel = open_panel(app)
     # What the file still holds is this morning's two seconds, stored at the quit.
     # Today belongs to the panel's other groups: nothing of it is listed here.
-    assert earlier_days(desk, app) == "Nothing from earlier days yet."
+    assert earlier_days(desk, app) == RECALL_NONE
     assert "Yesterday" not in panel.text() and reply.replace("_", " ") not in panel.text()
 
     # None of it was logged: not a line, and not what a line was made from.
@@ -2310,8 +2309,8 @@ def test_the_recalled_lines_go_when_memory_is_turned_off_and_return_when_it_is_o
     panel.refresh()
     panel._recall_timer.timeout.emit()  # a minute later: still nothing is asked or shown
     desk.settle(app)
-    assert not panel.recall_shown and panel.recall_label.text() == ""
-    for word in (RECALL_TITLE, RECALL_NOTE, "Yesterday"):
+    assert not panel.recall_shown and panel.memory_section.text() == MEMORY_OFF_KEPT
+    for word in ("Yesterday", *lines):
         assert word not in panel.text()
     assert count(desk.file, "day_summary", "day = ?", (DAY,)) == 1  # kept, and not on show
 
@@ -2328,12 +2327,12 @@ def test_a_file_that_cannot_be_read_says_so_in_the_panel_and_the_lines_come_when
         assert service is not None and service.state is MemoryState.PAUSED
         panel = open_panel(app)
         desk.settle(app)
-        assert panel.recall_shown and panel.recall_label.text() == RECALL_FAILED
+        assert panel.recall_shown and panel.memory_section.text() == RECALL_FAILED
         desk.use(app, 5)
         panel.refresh()
         panel._recall_timer.timeout.emit()
         desk.settle(app)
-        assert panel.recall_label.text() == RECALL_FAILED
+        assert panel.memory_section.text() == RECALL_FAILED
         assert not service.preferences_loaded
 
     # The file can be read again: the panel, still open, gets its lines.
@@ -2344,7 +2343,7 @@ def test_a_file_that_cannot_be_read_says_so_in_the_panel_and_the_lines_come_when
         assert time.perf_counter() < deadline, "the file was never tried again"
     desk.use(app, 1)
     lines = earlier_days(desk, app).split("\n")
-    assert lines[0] == "• You told me the frequency for 'companion chat': 'never'. (You said)"
+    assert lines[0] == "Yesterday, Dec 16: you asked for no small talk. (you said)"
     assert "zzcanary" not in panel.text().lower()
 
 
