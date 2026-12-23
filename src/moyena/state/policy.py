@@ -1214,6 +1214,16 @@ class BehaviourPolicy:
             return 0.0
         return max(0.0, self._dnd_until - now)
 
+    def start_do_not_disturb(self, now: float) -> None:
+        """Quiet for ``do_not_disturb``, from a reply or from the menu: every
+        pending request, reminder and follow-up goes."""
+        self._dnd_until = now + self.config.do_not_disturb
+        self._reminder = None
+        self._follow_up = None
+        for pending in self.interactions.undelivered():
+            self._close(pending, _CANCELLED, now, "don't disturb")
+        self._pacing_changed()
+
     def end_do_not_disturb(self) -> None:
         self._dnd_until = None
         self._pacing_changed()
@@ -2637,12 +2647,7 @@ class BehaviourPolicy:
         elif req.topic == Topic.COMPANION_NUDGE.value and reply is Reply.NOT_NOW:
             self._nudge_wait(now + c.dismiss_snooze)  # "not now" to the nag, and only to it
         if reply is Reply.DONT_DISTURB:
-            self._dnd_until = now + c.do_not_disturb
-            self._reminder = None
-            self._follow_up = None
-            for pending in self.interactions.undelivered():
-                self._close(pending, _CANCELLED, now, "don't disturb")
-            self._pacing_changed()
+            self.start_do_not_disturb(now)
         elif reply is Reply.QUIET_HERE:
             app = self.quiet_app_for(request_id)
             if app is not None:  # at once, for this session; the app saves the setting

@@ -1786,11 +1786,17 @@ def test_the_memory_submenu_has_a_label_a_switch_and_the_window(app: MoyenaApp) 
     menu = app.menu.memory_menu
     assert menu is not None and menu.title() == "Memory"
     items = [a for a in menu.actions() if not a.isSeparator()]
-    assert [a.text() for a in items] == ["Memory: off", "Memory", "Memory…"]
-    status, switch, window = items
+    assert [a.text() for a in items] == [
+        "Memory: off",
+        "Memory",
+        "Memory…",
+        "Stop Looking Back",
+    ]
+    status, switch, window, stop = items
     assert not status.isEnabled()  # a label, not a command
     assert switch.isCheckable() and not switch.isChecked()
     assert not window.isCheckable()
+    assert not stop.isEnabled()  # memory is off: there is nothing to look back on
 
 
 def test_the_menu_says_what_memory_is_doing(app: MoyenaApp, factory: Factory) -> None:

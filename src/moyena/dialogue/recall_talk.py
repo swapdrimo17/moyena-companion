@@ -438,6 +438,11 @@ class RecallTalk:
         self._stopped = True
         self._drop()
 
+    def looks_back(self) -> bool:
+        """Whether earlier days may still come up: not stopped, and no
+        "never" stated (for the menu's own "No look-backs")."""
+        return not self._stopped and self.can_stop() and "never" not in self._frequency()
+
     # -- What the policy asks -----------------------------------------------------------
 
     def ready(self) -> bool:

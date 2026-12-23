@@ -82,6 +82,7 @@ from moyena.core.events import (
     VisibilityChanged,
 )
 from moyena.core.lifecycle import Lifecycle
+from moyena.dialogue.catalogue import duration_phrase
 from moyena.dialogue.feedback import (
     FeedbackRecord,
     Outcome,
@@ -931,6 +932,7 @@ class MoyenaApp:
             on_return_home=self.return_to_resting_place,
             on_check_ins=self.set_check_ins,  # Phase 5C.1
             on_end_do_not_disturb=self.end_do_not_disturb,
+            on_start_do_not_disturb=self.start_do_not_disturb,
             awareness=AwarenessActions(  # Milestone 1
                 on_toggle=self.toggle_awareness,
                 on_mode=self.set_interaction_mode,
@@ -944,6 +946,7 @@ class MoyenaApp:
             memory=MemoryActions(  # Milestone 2
                 on_toggle=self.toggle_memory,
                 on_show=self.show_memory_window,
+                on_stop_recall=self.stop_looking_back,
             ),
         )
         menu.refresh_quiet(prefs.quiet_mode)
@@ -1148,6 +1151,16 @@ class MoyenaApp:
         self._refresh_menu()
         log.info("Check-ins %s", level)
 
+    def start_do_not_disturb(self) -> None:
+        """Quiet time from the menu: what the reply does, and an offer on
+        screen goes too (withdrawn, which is not a "not now")."""
+        self.state.engine.policy.start_do_not_disturb(time.monotonic())
+        if self.model.withdraw_suggestion():
+            self.overlay.sync()
+        self.speech.hide("quiet time")
+        self._refresh_menu()
+        log.info("Quiet time (Don't disturb) started from the menu")
+
     def end_do_not_disturb(self) -> None:
         self.state.engine.policy.end_do_not_disturb()
         self._refresh_menu()
@@ -1239,6 +1252,7 @@ class MoyenaApp:
             policy.config.frequency,
             self.check_in_status(),
             do_not_disturb=policy.do_not_disturb_left(time.monotonic()) > 0,
+            quiet_for=duration_phrase(policy.config.do_not_disturb / 60),
         )
         self.menu.refresh_awareness(self._awareness_menu_state())
         self.menu.refresh_memory(self._memory_menu_state())
@@ -1917,6 +1931,12 @@ class MoyenaApp:
     def _may_recall(self) -> bool:
         return self._memory_enabled() and not self._consent_pending
 
+    def stop_looking_back(self) -> None:
+        """ "No look-backs" from the menu: as the reply."""
+        self.bus.publish(RecallStopRequested())
+        self._take_back_recollection()
+        self._refresh_menu()
+
     def _on_recall_stop_requested(self, _event: RecallStopRequested) -> None:
         """ "No look-backs": a stated "never" for that topic, in force at once
         and kept in memory, where the Memory window can delete it again."""
@@ -1981,7 +2001,10 @@ class MoyenaApp:
             status = MEMORY_STATUS[MemoryState.ON]
         else:
             status = MEMORY_NOT_RECORDING_STATUS
-        return MemoryMenuState(enabled=enabled, status=status)
+        talk = self._recall_talk
+        return MemoryMenuState(
+            enabled=enabled, status=status, looks_back=talk is not None and talk.looks_back()
+        )
 
     def _memory_changed(self) -> None:
         """Memory was turned on or off, or a choice changed: everything that

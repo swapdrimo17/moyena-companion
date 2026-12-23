@@ -180,6 +180,7 @@ class MemoryActions:
 
     on_toggle: Callable[[], None]  # turn memory on (asks first) or off (asks keep or delete)
     on_show: Callable[[], None]  # open the Memory window
+    on_stop_recall: Callable[[], None] | None = None  # "No look-backs", from the menu
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +190,7 @@ class MemoryMenuState:
 
     enabled: bool
     status: str
+    looks_back: bool = False  # earlier days may still come up (``RecallTalk.looks_back``)
 
 
 class ControlMenu(QObject):
@@ -215,6 +217,7 @@ class ControlMenu(QObject):
         on_return_home: Callable[[], None] | None = None,
         on_check_ins: Callable[[str], None] | None = None,
         on_end_do_not_disturb: Callable[[], None] | None = None,
+        on_start_do_not_disturb: Callable[[], None] | None = None,
         awareness: AwarenessActions | None = None,
         memory: MemoryActions | None = None,
     ) -> None:
@@ -247,7 +250,7 @@ class ControlMenu(QObject):
         if on_toggle_calm is not None:
             self.calm_action = self._checkable("Calm Mode", on_toggle_calm)
             self.calm_action.setToolTip("Only breathing and blinking; no other idle animation")
-        self._add_check_in_items(on_check_ins, on_end_do_not_disturb)
+        self._add_check_in_items(on_check_ins, on_end_do_not_disturb, on_start_do_not_disturb)
         self._add_awareness_items(awareness)
         self._add_memory_items(memory)
         self._add_animation_items(on_hop_frequency, on_toggle_arrival, on_toggle_window_mode)
@@ -283,12 +286,14 @@ class ControlMenu(QObject):
         self,
         on_level: Callable[[str], None] | None,
         on_end_do_not_disturb: Callable[[], None] | None,
+        on_start_do_not_disturb: Callable[[], None] | None,
     ) -> None:
         """A Check-ins submenu: what Moyena is doing about them now (a label),
-        how often (Off, Fewer, Normal), and ending "Quiet time" (the Don't
-        disturb reply) early."""
+        how often (Off, Fewer, Normal), and starting "Quiet time" (the Don't
+        disturb reply) or ending it early."""
         self.check_in_actions: dict[str, QAction] = {}
         self.check_in_status_action: QAction | None = None
+        self.start_dnd_action: QAction | None = None
         self.end_dnd_action: QAction | None = None
         if on_level is None:
             return
@@ -312,17 +317,29 @@ class ControlMenu(QObject):
             "Greetings and break reminders have their own switches"
         )
         self.check_in_actions["fewer"].setToolTip("Twice as long between proactive messages")
-        if on_end_do_not_disturb is not None:
+        if on_start_do_not_disturb is not None or on_end_do_not_disturb is not None:
             menu.addSeparator()
+        if on_start_do_not_disturb is not None:
+            self.start_dnd_action = QAction("Start Quiet Time", menu)
+            self.start_dnd_action.triggered.connect(on_start_do_not_disturb)
+            menu.addAction(self.start_dnd_action)
+        if on_end_do_not_disturb is not None:
             self.end_dnd_action = QAction("End Quiet Time", menu)
             self.end_dnd_action.triggered.connect(on_end_do_not_disturb)
             menu.addAction(self.end_dnd_action)
 
-    def refresh_check_ins(self, level: str, status: str, *, do_not_disturb: bool) -> None:
+    def refresh_check_ins(
+        self, level: str, status: str, *, do_not_disturb: bool, quiet_for: str = ""
+    ) -> None:
+        """``quiet_for``: how long "Quiet time" lasts, as she says it."""
         if level in self.check_in_actions:
             self.check_in_actions[level].setChecked(True)
         if self.check_in_status_action is not None:
             self.check_in_status_action.setText(status)
+        if self.start_dnd_action is not None:
+            self.start_dnd_action.setEnabled(not do_not_disturb)
+            if quiet_for:
+                self.start_dnd_action.setText(f"Quiet for {quiet_for}")
         if self.end_dnd_action is not None:
             self.end_dnd_action.setEnabled(do_not_disturb)
 
@@ -458,6 +475,7 @@ class ControlMenu(QObject):
         self.memory_status_action: QAction | None = None
         self.memory_action: QAction | None = None
         self.memory_window_action: QAction | None = None
+        self.stop_recall_action: QAction | None = None
         if actions is None:
             return
         menu = self.menu.addMenu("Memory")
@@ -475,12 +493,22 @@ class ControlMenu(QObject):
         self.memory_window_action.setToolTip("Look at, export or delete what is stored")
         self.memory_window_action.triggered.connect(actions.on_show)
         menu.addAction(self.memory_window_action)
+        if actions.on_stop_recall is not None:
+            self.stop_recall_action = QAction("Stop Looking Back", menu)
+            self.stop_recall_action.setToolTip(
+                "Moyena brings up nothing from earlier days. Undo it in Memory…"
+            )
+            self.stop_recall_action.setEnabled(False)
+            self.stop_recall_action.triggered.connect(actions.on_stop_recall)
+            menu.addAction(self.stop_recall_action)
 
     def refresh_memory(self, view: MemoryMenuState) -> None:
         if self.memory_action is None or self.memory_status_action is None:
             return
         self.memory_status_action.setText(view.status)
         self.memory_action.setChecked(view.enabled)
+        if self.stop_recall_action is not None:
+            self.stop_recall_action.setEnabled(view.looks_back)
 
     def _checkable_in(self, menu: QMenu, text: str, on_toggle: Callable[[], None]) -> QAction:
         action = QAction(text, menu)
