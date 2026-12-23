@@ -22,7 +22,11 @@ from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 from moyena.appearance.skins import SKINS
 from moyena.awareness.model import MODE_LIMITS, InteractionMode
-from moyena.character.behaviours import EXPLORE_FREQUENCIES, HOP_FREQUENCIES
+from moyena.character.behaviours import (
+    ACTIVITY_FREQUENCIES,
+    EXPLORE_FREQUENCIES,
+    HOP_FREQUENCIES,
+)
 from moyena.core.events import CharacterState
 from moyena.memory.contract import MemoryState
 from moyena.ui.renderer import CharacterRenderer
@@ -210,6 +214,7 @@ class ControlMenu(QObject):
         on_reset_baseline: Callable[[], None] | None = None,
         on_toggle_calm: Callable[[], None] | None = None,
         on_hop_frequency: Callable[[str], None] | None = None,
+        on_activity_frequency: Callable[[str], None] | None = None,
         on_toggle_arrival: Callable[[], None] | None = None,
         on_toggle_window_mode: Callable[[], None] | None = None,
         on_skin: Callable[[str], None] | None = None,
@@ -232,6 +237,7 @@ class ControlMenu(QObject):
         self.calm_action: QAction | None = None
         self.reset_baseline_action: QAction | None = None
         self.hop_actions: dict[str, QAction] = {}
+        self.activity_actions: dict[str, QAction] = {}
         self.arrival_action: QAction | None = None
         self.always_visible_action: QAction | None = None
         self._add_knows_items(awareness, memory)
@@ -254,6 +260,7 @@ class ControlMenu(QObject):
             self.calm_action.setToolTip("Only breathing and blinking; no other idle animation")
         self._add_check_in_items(on_check_ins, on_end_do_not_disturb, on_start_do_not_disturb)
         self._add_awareness_items(awareness)
+        self._add_activity_items(on_activity_frequency)
         self._add_animation_items(on_hop_frequency, on_toggle_arrival, on_toggle_window_mode)
         self.skin_actions = {} if on_skin is None else self._add_skin_items(on_skin)
         self._add_movement_items(on_movement_mode, on_movement_frequency, on_return_home)
@@ -531,6 +538,19 @@ class ControlMenu(QObject):
         menu.addAction(action)
         return action
 
+    def _add_activity_items(self, on_activity_frequency: Callable[[str], None] | None) -> None:
+        if on_activity_frequency is None:
+            return
+        activities = self.menu.addMenu("Her Activities")
+        group = QActionGroup(activities)
+        for level in ACTIVITY_FREQUENCIES:
+            action = QAction(level.replace("_", " ").capitalize(), activities)
+            action.setCheckable(True)
+            action.triggered.connect(lambda _c=False, lv=level: on_activity_frequency(lv))
+            group.addAction(action)
+            activities.addAction(action)
+            self.activity_actions[level] = action
+
     def _add_animation_items(
         self,
         on_hop_frequency: Callable[[str], None] | None,
@@ -660,7 +680,11 @@ class ControlMenu(QObject):
         if self.calm_action is not None:
             self.calm_action.setChecked(calm)
 
-    def refresh_animation(self, *, hop_frequency: str, arrival: bool) -> None:
+    def refresh_animation(
+        self, *, hop_frequency: str, activity_frequency: str, arrival: bool
+    ) -> None:
+        if activity_frequency in self.activity_actions:
+            self.activity_actions[activity_frequency].setChecked(True)
         if hop_frequency in self.hop_actions:
             self.hop_actions[hop_frequency].setChecked(True)
         if self.arrival_action is not None:

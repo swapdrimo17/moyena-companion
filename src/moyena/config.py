@@ -27,6 +27,8 @@ from typing import Any
 from moyena.appearance.skins import PREFERRED_SKIN, SKINS
 from moyena.awareness.model import AwarenessSettings, InteractionMode
 from moyena.character.behaviours import (
+    ACTIVITY_FREQUENCIES,
+    DEFAULT_ACTIVITY_FREQUENCY,
     DEFAULT_EXPLORE_FREQUENCY,
     DEFAULT_HOP_FREQUENCY,
     EXPLORE_FREQUENCIES,
@@ -94,6 +96,7 @@ class CharacterSettings:
     restraint: float = _PERSONALITY.restraint
     calm_mode: bool = False  # breathing and blinking only
     hop_frequency: str = DEFAULT_HOP_FREQUENCY  # off, fewer, normal or more
+    activity_frequency: str = DEFAULT_ACTIVITY_FREQUENCY  # off, now_and_then or often
     arrival_jump: bool = True  # jump once on an app or desktop switch (macOS)
     # Phase 5A: appearance preset. "classic" until the maintainer approves other artwork.
     skin: str = PREFERRED_SKIN
@@ -367,6 +370,9 @@ def _character(table: dict[str, Any]) -> CharacterSettings:
         restraint=_number(table, "restraint", d.restraint, float),
         calm_mode=_bool(table, "calm_mode", d.calm_mode),
         hop_frequency=_choice(table, "hop_frequency", d.hop_frequency, tuple(HOP_FREQUENCIES)),
+        activity_frequency=_choice(
+            table, "activity_frequency", d.activity_frequency, tuple(ACTIVITY_FREQUENCIES)
+        ),
         arrival_jump=_bool(table, "arrival_jump", d.arrival_jump),
         # Phase 5A: an unknown skin falls back to the preferred skin with a warning.
         skin=_choice(table, "skin", d.skin, tuple(SKINS)),
@@ -635,6 +641,8 @@ def to_toml(config: Config) -> str:
         f"calm_mode = {_toml_bool(ch.calm_mode)}",
         "# How often Moyena hops: off, fewer, normal or more.",
         f"hop_frequency = {_toml_string(ch.hop_frequency)}",
+        "# How often she reads, plays or naps by herself: off, now_and_then or often.",
+        f"activity_frequency = {_toml_string(ch.activity_frequency)}",
         "# One jump when you switch app or desktop (macOS).",
         f"arrival_jump = {_toml_bool(ch.arrival_jump)}",
         "# Appearance: jelly_mochi (default), classic, or a prototype: fluffy_puff, cosmic_bubble.",

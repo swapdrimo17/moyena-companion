@@ -8,6 +8,7 @@ config.toml and changed from the menu.
 from __future__ import annotations
 
 import os
+import time
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
@@ -21,7 +22,7 @@ pytest.importorskip("PySide6.QtWidgets")
 from moyena import config as cfg
 from moyena.app import MoyenaApp, create_qt_app
 from moyena.character.ambient import AmbientDirector
-from moyena.character.behaviours import BY_ID, HOP_FREQUENCIES
+from moyena.character.behaviours import ACTIVITIES, BY_ID, HOP_FREQUENCIES
 from moyena.character.utility import TURNED_OFF, Context
 from moyena.ui import macos
 from tests.test_character_ambient import run
@@ -100,17 +101,20 @@ def test_defaults_keep_phase_4_behaviour(tmp_path: Path) -> None:
     c = cfg.load(tmp_path / "missing.toml")
     assert c.window_mode == "always_visible"
     assert c.character.hop_frequency == "normal"
+    assert c.character.activity_frequency == "often"
     assert c.character.arrival_jump is True
 
 
 def test_bad_preference_values_fall_back(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     path.write_text(
-        '[window]\nmode = "sideways"\n[character]\nhop_frequency = 3\narrival_jump = "yes"\n'
+        '[window]\nmode = "sideways"\n[character]\nhop_frequency = 3\n'
+        'activity_frequency = "always"\narrival_jump = "yes"\n'
     )
     c = cfg.load(path)
     assert c.window_mode == "always_visible"
     assert c.character.hop_frequency == "normal"
+    assert c.character.activity_frequency == "often"
     assert c.character.arrival_jump is True
 
 
@@ -161,6 +165,38 @@ def test_menu_changes_hops_and_arrival_and_saves_them(app: MoyenaApp) -> None:
     assert saved.character.arrival_jump is False
 
 
+def test_menu_changes_her_activities_and_saves_them(app: MoyenaApp) -> None:
+    menu = app.menu
+    labels = [a.text() for a in menu.activity_actions.values()]
+    assert labels == ["Off", "Now and then", "Often"]
+    assert menu.activity_actions["often"].isChecked()
+    menu.activity_actions["now_and_then"].trigger()
+    director: Any = app.model._director
+    assert director.activity_frequency == "now_and_then"
+    assert not menu.activity_actions["often"].isChecked()
+    menu.activity_actions["off"].trigger()
+    assert director.disabled >= ACTIVITIES
+    menu.hop_actions["fewer"].trigger()  # one preference does not reset the other
+    assert director.activity_frequency == "off"
+    saved = cfg.load(app.config_path).character
+    assert (saved.activity_frequency, saved.hop_frequency) == ("off", "fewer")
+
+
+def test_the_app_tells_her_the_hour_and_about_a_promise(
+    app: MoyenaApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = app.state.engine.tick(time.monotonic())
+    seen = app._surroundings(out)
+    assert seen.hour is not None and 0 <= seen.hour <= 23
+    due: list[float | None] = [120.0]
+    monkeypatch.setattr(
+        type(app.state.policy), "follow_up_due_in", lambda _self, _now: due[0], raising=False
+    )
+    assert app._surroundings(out).promise_pending
+    due[0] = None
+    assert not app._surroundings(out).promise_pending
+
+
 def test_window_mode_toggle_saves_and_reaches_the_overlay(app: MoyenaApp) -> None:
     app.toggle_window_mode()
     assert app.overlay.window_mode == "floating"
@@ -177,6 +213,7 @@ def test_preferences_from_config_reach_the_character(tmp_path: Path) -> None:
         director: Any = a.model._director
         # Explore is off too: movement is stationary unless the user opts in.
         assert director.disabled == frozenset({"hop", "arrive", "explore"})
+        assert director.activity_frequency == "often"  # the default
         assert a.menu.hop_actions["off"].isChecked()
     finally:
         a.lifecycle.stop()

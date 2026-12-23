@@ -21,15 +21,20 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 from moyena.character.behaviours import (
+    ACTIVITIES,
+    ACTIVITY_FREQUENCIES,
     CATALOGUE,
+    DEFAULT_ACTIVITY_FREQUENCY,
     DEFAULT_EXPLORE_FREQUENCY,
     DEFAULT_HOP_FREQUENCY,
     EXPLORE,
     EXPLORE_FREQUENCIES,
     FALLBACK,
     HOP_FREQUENCIES,
+    PROMISE_PENDING,
     AmbientBehaviour,
     Interruption,
+    activity_for,
     explore_for,
     hop_for,
 )
@@ -123,6 +128,7 @@ class AmbientDirector:
         self._by_id = {b.id: b for b in catalogue}
         self._disabled: frozenset[str] = frozenset()  # user preferences
         self.hop_frequency = DEFAULT_HOP_FREQUENCY
+        self.activity_frequency = DEFAULT_ACTIVITY_FREQUENCY
         # Phase 5B: movement is off (stationary) until set_movement turns it on.
         self._animation_disabled: frozenset[str] = frozenset()
         self.explore_frequency: str | None = None
@@ -213,6 +219,11 @@ class AmbientDirector:
             # Respace the pending flourish: leaving quiet mode does not burst
             # straight into a flourish.
             self._next_flourish = max(self._next_flourish, now + self._draw_gap())
+        if context.promise_pending and not old.promise_pending:
+            # Once per promise: the long cooldown starts over with a new one.
+            for b in self._catalogue:
+                if PROMISE_PENDING in b.requires:
+                    self._last_started.pop(b.id, None)
         clip = self._clip
         if not self.running or clip is None:
             return False
@@ -224,20 +235,34 @@ class AmbientDirector:
         self._start(self._choose(now), now)
         return True
 
-    def set_preferences(self, *, hop_frequency: str, arrival: bool) -> None:
+    def set_preferences(
+        self,
+        *,
+        hop_frequency: str,
+        arrival: bool,
+        activity_frequency: str = DEFAULT_ACTIVITY_FREQUENCY,
+    ) -> None:
         """Apply the user's animation preferences: how often to hop ("off",
-        "fewer", "normal", "more") and whether to jump on app or desktop
-        switches. A clip already running finishes as it is."""
+        "fewer", "normal", "more"), whether to jump on app or desktop switches,
+        and how often she does something of her own ("off", "now_and_then",
+        "often"). A clip already running finishes as it is."""
         if hop_frequency not in HOP_FREQUENCIES:
             raise ValueError(f"unknown hop frequency {hop_frequency!r}")
+        if activity_frequency not in ACTIVITY_FREQUENCIES:
+            raise ValueError(f"unknown activity frequency {activity_frequency!r}")
         self.hop_frequency = hop_frequency
-        if "hop" in self._by_id:
-            hop = hop_for(hop_frequency)
-            self._catalogue = tuple(hop if b.id == "hop" else b for b in self._catalogue)
-            self._by_id["hop"] = hop
+        self.activity_frequency = activity_frequency
+        for bid in self._by_id:
+            if bid == "hop":
+                self._by_id[bid] = hop_for(hop_frequency)
+            elif bid in ACTIVITIES:
+                self._by_id[bid] = activity_for(bid, activity_frequency)
+        self._catalogue = tuple(self._by_id[b.id] for b in self._catalogue)
         disabled = set()
         if HOP_FREQUENCIES[hop_frequency] is None:
             disabled.add("hop")
+        if ACTIVITY_FREQUENCIES[activity_frequency] is None:
+            disabled |= ACTIVITIES & self._by_id.keys()
         if not arrival:
             disabled.add("arrive")
         self._animation_disabled = frozenset(disabled)

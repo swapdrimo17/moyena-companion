@@ -20,6 +20,7 @@ from moyena.character.ambient import (
     AmbientDirector,
 )
 from moyena.character.behaviours import (
+    ACTIVITIES,
     BY_ID,
     CATALOGUE,
     FALLBACK,
@@ -31,8 +32,11 @@ from moyena.character.personality import Personality
 from moyena.character.utility import Context, Inputs, score, select, suppression
 from moyena.state.schema import ActivityState, ComputerState
 
-# Explore (Phase 5B) is opt-in: a default director never chooses it.
-FLOURISHES = [b.id for b in CATALOGUE if b.flourish and not b.on_demand and b.id != "explore"]
+# What a default director chooses when nothing is known: not explore (opt-in,
+# Phase 5B) and not the clock (only while a check-back is promised).
+FLOURISHES = [
+    b.id for b in CATALOGUE if b.flourish and not b.on_demand and b.id not in ("explore", "clock")
+]
 
 
 def run(
@@ -147,7 +151,7 @@ def test_catalogue_has_the_calm_fallback_and_unique_ids() -> None:
         "doze",
         "arrive",
         "explore",  # Phase 5B: off unless the user turns movement on
-    } == set(BY_ID)
+    } | ACTIVITIES == set(BY_ID)
 
 
 @pytest.mark.parametrize(
@@ -173,14 +177,16 @@ def test_curves_are_finite_and_bounded(behaviour: AmbientBehaviour) -> None:
     for i in range(101):
         for mirrored in (False, True):
             pose = behaviour.curve(i / 100, i * 0.37, mirrored)
-            for value in (pose.lift, pose.squash, pose.look, pose.stretch):
+            for value in (pose.lift, pose.squash, pose.look, pose.stretch, pose.look_y):
                 assert math.isfinite(value)
-            assert -1.0 <= pose.look <= 1.0
+            assert -1.0 <= pose.look <= 1.0 and -1.0 <= pose.look_y <= 1.0
             assert 0.85 < pose.squash < 1.15 and 0.9 < pose.stretch < 1.15
             if behaviour.id in ("hop", "arrive"):
                 assert 0.0 <= pose.lift <= 0.15  # the renderer's headroom (BOUNCE_FRACTION)
+            elif behaviour.id == "handheld":
+                assert 0.0 <= pose.lift <= 0.05  # small victory bounces, idle frame rate
             else:
-                assert pose.lift == 0.0  # only the hops leave the ground
+                assert pose.lift == 0.0  # nothing else leaves the ground
             assert pose.eyes in {"open", "closed", "happy", "wide"}
 
 
@@ -193,20 +199,23 @@ def test_curves_start_and_end_near_rest() -> None:
 
 
 def test_curves_are_continuous() -> None:
-    """No pose jumps inside a clip: sampled densely, every step is small."""
-    n = 4000
+    """No pose jumps inside a clip: played back at its own speed and sampled
+    densely, every step is small."""
     for b in CATALOGUE:
         if not b.flourish:
             continue
+        seconds = b.duration[0]
+        n = max(4000, round(seconds * 1000))  # a long clip: a step every millisecond
         for mirrored in (False, True):
             prev = b.curve(0.0, 5.0, mirrored)
             for i in range(1, n + 1):
-                pose = b.curve(i / n, 5.0, mirrored)
+                pose = b.curve(i / n, 5.0 + seconds * i / n, mirrored)
                 for a, c in (
                     (prev.lift, pose.lift),
                     (prev.squash, pose.squash),
                     (prev.look, pose.look),
                     (prev.stretch, pose.stretch),
+                    (prev.look_y, pose.look_y),
                 ):
                     assert abs(c - a) < 0.005, (b.id, i / n)
                 prev = pose
@@ -310,10 +319,13 @@ def test_missing_context_is_neutral() -> None:
     assert Context(computer=ComputerState.AVAILABLE).available
     neutral = scores(inputs())
     assert all(  # nothing assumed
-        reason is None for bid, (_, reason) in neutral.items() if not BY_ID[bid].on_demand
+        reason is None
+        for bid, (_, reason) in neutral.items()
+        if not BY_ID[bid].on_demand and bid != "clock"
     )
     for b in CATALOGUE:
-        assert suppression(b, Context()) is None
+        if b.id != "clock":  # a promise is hers, not a sensor's: no promise, no clock
+            assert suppression(b, Context()) is None
 
 
 @pytest.mark.parametrize("computer", [ComputerState.LOCKED, ComputerState.SLEEPING])

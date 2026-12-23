@@ -931,6 +931,7 @@ def test_every_reply_set_is_two_answers_and_not_now() -> None:
     offered = {r for _t, x in ALL_LINES for r in x.replies}
     unoffered = {Reply.KEEP_GOING, Reply.SAME_AGAIN, Reply.DIFFERENT}
     unoffered |= {Reply.SOUNDS_RIGHT, Reply.NOT_QUITE}
+    unoffered |= {Reply.SHOW_ME_HOW, Reply.NEVER_MIND}  # ``MEMORY_OFFER``'s own
     assert set(Reply) - offered == unoffered | SILENCERS
 
 

@@ -5,8 +5,11 @@ seed reproduces every choice. It runs only when the current clip ends (a few
 times a minute), never per frame.
 
 Score = base weight x personality multiplier x context multiplier x freshness.
-A candidate is excluded (score 0, with a reason) when calm or quiet mode
-suppresses it, a context requirement is unmet, it is not its turn (flourish
+The context multiplier is the activity factor times the behaviour's own
+``Fit`` (a video perhaps on, the kind of app in front, the hour, a long
+stretch). A candidate is excluded (score 0, with a reason) when calm or quiet
+mode or a meeting suppresses it, a context requirement is unmet, the moment
+suits it badly (a multiplier below ``MISFIT``), it is not its turn (flourish
 not due), the character has not been settled in Ambient long enough, it is on
 cooldown, or it is among the recent history. If nothing is eligible the calm
 fallback (breathe) plays.
@@ -25,6 +28,7 @@ from moyena.awareness.model import AppCategory
 from moyena.character.behaviours import (
     FALLBACK,
     NO_RECENT_INPUT,
+    PROMISE_PENDING,
     SCREEN_AVAILABLE,
     AmbientBehaviour,
 )
@@ -33,6 +37,13 @@ from moyena.state.schema import ActivityState, ComputerState
 
 FRESH_AFTER = 600.0  # seconds after which a behaviour gets the full freshness bonus
 FRESH_BONUS = 0.5
+# Below this context multiplier a behaviour is left out altogether. Weights are
+# relative, so without a floor the least fitting activity would still be picked
+# whenever the fitting ones are on cooldown.
+MISFIT = 0.2
+# An activity that suits the moment less than usual also comes back later: its
+# cooldown grows by up to this factor.
+SLOWEST_RETURN = 2.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +54,7 @@ class Surroundings:
     category: AppCategory | None = None
     hour: int | None = None
     long_stretch: bool = False
+    promise_pending: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +72,7 @@ class Context:
     category: AppCategory | None = None
     hour: int | None = None  # local hour, 0-23
     long_stretch: bool = False  # the user has been active for a long while
+    promise_pending: bool = False  # she said she would check back, and has not yet
 
     @property
     def available(self) -> bool:
@@ -114,6 +127,13 @@ def suppression(b: AmbientBehaviour, context: Context) -> str | None:
         # Quiet mode: breathing and blinking only, the arrival jump included.
         # Direct interaction (click, drag) is not ambient and is unaffected.
         return "quiet mode"
+    if b.flourish and context.category is AppCategory.MEETING:
+        return "a meeting app is in front: breathing and blinking only"
+    return _unmet(b, context)
+
+
+def _unmet(b: AmbientBehaviour, context: Context) -> str | None:
+    """The first context requirement of ``b`` that does not hold, in words."""
     if SCREEN_AVAILABLE in b.requires and context.computer in (
         ComputerState.LOCKED,
         ComputerState.SLEEPING,
@@ -121,6 +141,8 @@ def suppression(b: AmbientBehaviour, context: Context) -> str | None:
         return f"needs the screen; computer is {context.computer.value}"
     if NO_RECENT_INPUT in b.requires and context.activity is ActivityState.ACTIVE:
         return "not while the user is typing or moving the mouse"
+    if PROMISE_PENDING in b.requires and not context.promise_pending:
+        return "no check-in is promised"
     return None
 
 
@@ -130,7 +152,19 @@ def context_multiplier(b: AmbientBehaviour, context: Context) -> float:
         m *= b.active_factor
     elif context.activity is ActivityState.IDLE:
         m *= b.idle_factor
-    return m
+    return m * b.fit.multiplier(
+        watching=context.watching,
+        category=context.category,
+        hour=context.hour,
+        long_stretch=context.long_stretch,
+    )
+
+
+def cooldown_for(b: AmbientBehaviour, suits: float) -> float:
+    """Seconds before ``b`` may start again when the context multiplier is ``suits``."""
+    if not b.activity or suits >= 1.0:
+        return b.cooldown
+    return b.cooldown * min(1.0 / max(suits, 0.01), SLOWEST_RETURN)
 
 
 def _in_recent(history: Sequence[str], behaviour_id: str, window: int) -> bool:
@@ -147,9 +181,13 @@ def score(b: AmbientBehaviour, inputs: Inputs) -> Candidate:
         reason = f"not due (next flourish in {max(inputs.flourish_in, 0.0):.0f} s)"
     if reason is None and inputs.settled_for < b.min_settled:
         reason = f"settling ({inputs.settled_for:.0f} of {b.min_settled:.0f} s)"
+    suits = context_multiplier(b, inputs.context)
     since = inputs.now - inputs.last_started[b.id] if b.id in inputs.last_started else None
-    if reason is None and since is not None and since < b.cooldown:
-        left = b.cooldown - since
+    if reason is None and suits < MISFIT:
+        reason = "does not suit the moment"
+    cooldown = cooldown_for(b, suits)
+    if reason is None and since is not None and since < cooldown:
+        left = cooldown - since
         reason = f"cooldown ({left:.1f} s left)" if left < 10 else f"cooldown ({left:.0f} s left)"
     history = inputs.recent_flourishes if b.flourish else inputs.recent
     if reason is None and _in_recent(history, b.id, b.not_in_last):
@@ -157,14 +195,7 @@ def score(b: AmbientBehaviour, inputs: Inputs) -> Candidate:
     if reason is not None:
         return Candidate(b.id, 0.0, reason)
     fresh = 1.0 + FRESH_BONUS * (1.0 if since is None else min(since / FRESH_AFTER, 1.0))
-    value = (
-        b.base_weight
-        * inputs.personality.affinity(b.trait)
-        * context_multiplier(b, inputs.context)
-        * fresh
-    )
-    if value <= 0:
-        return Candidate(b.id, 0.0, "context weight is zero")
+    value = b.base_weight * inputs.personality.affinity(b.trait) * suits * fresh
     return Candidate(b.id, value)
 
 

@@ -924,7 +924,11 @@ class MoyenaApp:
             personality=self.config.character.personality,
         )
         ch = self.config.character
-        model.set_preferences(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
+        model.set_preferences(
+            hop_frequency=ch.hop_frequency,
+            arrival=ch.arrival_jump,
+            activity_frequency=ch.activity_frequency,
+        )
         log.info("Character seed %d", model.seed)  # quote it in bug reports
         return model
 
@@ -975,6 +979,7 @@ class MoyenaApp:
             on_reset_baseline=self.state.reset_baseline,
             on_toggle_calm=self.toggle_calm,
             on_hop_frequency=self.set_hop_frequency,
+            on_activity_frequency=self.set_activity_frequency,
             on_toggle_arrival=self.toggle_arrival,
             on_toggle_window_mode=self.toggle_window_mode if IS_MACOS else None,
             on_skin=self.set_skin,  # Phase 5A
@@ -1004,6 +1009,7 @@ class MoyenaApp:
         menu.refresh_calm(self.config.character.calm_mode)
         menu.refresh_animation(
             hop_frequency=self.config.character.hop_frequency,
+            activity_frequency=self.config.character.activity_frequency,
             arrival=self.config.character.arrival_jump,
         )
         menu.refresh_window_mode(self.config.window_mode)
@@ -1125,6 +1131,11 @@ class MoyenaApp:
         self._apply_animation_preferences()
         self._save_config_now("hop frequency")
 
+    def set_activity_frequency(self, level: str) -> None:
+        self.config = self.config.with_character(activity_frequency=level)
+        self._apply_animation_preferences()
+        self._save_config_now("activity frequency")
+
     def toggle_arrival(self) -> None:
         self.config = self.config.with_character(
             arrival_jump=not self.config.character.arrival_jump
@@ -1134,9 +1145,22 @@ class MoyenaApp:
 
     def _apply_animation_preferences(self) -> None:
         ch = self.config.character
-        self.model.set_preferences(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
-        self.menu.refresh_animation(hop_frequency=ch.hop_frequency, arrival=ch.arrival_jump)
-        log.info("Hops %s; arrival jump %s", ch.hop_frequency, "on" if ch.arrival_jump else "off")
+        self.model.set_preferences(
+            hop_frequency=ch.hop_frequency,
+            arrival=ch.arrival_jump,
+            activity_frequency=ch.activity_frequency,
+        )
+        self.menu.refresh_animation(
+            hop_frequency=ch.hop_frequency,
+            activity_frequency=ch.activity_frequency,
+            arrival=ch.arrival_jump,
+        )
+        log.info(
+            "Hops %s; activities %s; arrival jump %s",
+            ch.hop_frequency,
+            ch.activity_frequency,
+            "on" if ch.arrival_jump else "off",
+        )
 
     # -- Phase 5A: appearance --------------------------------------------
 
@@ -2763,8 +2787,11 @@ class MoyenaApp:
 
     def _surroundings(self, out: EngineOutput) -> Surroundings:
         """What the ambient character may know of its surroundings: a guess,
-        a kind of app, the hour and whether it has been a long stretch."""
+        a kind of app, the hour, whether it has been a long stretch, and
+        whether she has promised to check back (then she looks at her clock)."""
+        due_in = self.state.policy.follow_up_due_in(time.monotonic())
         return Surroundings(
+            promise_pending=due_in is not None,
             watching=out.state.watching,
             category=self.state.front_category,
             hour=dt.datetime.now().hour,

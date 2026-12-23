@@ -1308,7 +1308,7 @@ CANARY_PREFERENCE = PreferenceKey("app", "frequency", bundle_id=CANARY_ID)
 _WHEN = date_words(_memory_days()[1], _memory_days()[0])  # "Yesterday, Dec 22"
 DAY_BEFORE_LINES = (
     f"{_WHEN}: you asked for small talk less often. (you said)",
-    f"{_WHEN}: you answered “Take a break” to a break offer. (seen)",
+    f"{_WHEN}: you answered “Break time” to a break offer. (seen)",
     f"{_WHEN}: about 3 h 10 min active, longest stretch 1 h 10 min. (estimate)",
 )
 # Only while the user keeps app history. She has no name for the app now, so
@@ -2428,7 +2428,7 @@ def answer_the_offer(app: MoyenaApp, reply: Reply) -> None:
     QApplication.processEvents()  # the consent screen opens after the click
 
 
-OFFERED = [Reply.SHOW_ME_HOW, Reply.NOT_NOW, Reply.NEVER_MIND]
+OFFERED = [Reply.SHOW_ME_HOW, Reply.NEVER_MIND, Reply.NOT_NOW]
 
 
 def test_she_offers_to_remember_once_ever_in_the_third_conversation(

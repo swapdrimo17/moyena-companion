@@ -1270,7 +1270,7 @@ ACKNOWLEDGEMENTS: dict[Reply, tuple[Line, ...]] = {
 MEMORY_OFFER = Line(
     "Confession: I forget today when you quit me. Want me to remember?",
     E.CURIOUS,
-    (R.SHOW_ME_HOW, R.NOT_NOW, R.NEVER_MIND),
+    (R.SHOW_ME_HOW, R.NEVER_MIND, R.NOT_NOW),
     lead="Confession:",
     tone=P,
 )

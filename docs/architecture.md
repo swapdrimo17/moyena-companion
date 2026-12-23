@@ -68,11 +68,17 @@ The bus is deliberately not thread-safe, which keeps it simple.
 polls. It exposes `next_deadline()`, and the overlay arms one single-shot timer
 for it.
 
+### Her own activities
+
+While the state is IDLE, an ambient director plays one clip after another: breathing and blinking, small flourishes (a glance, a stretch, a hop), and sixteen longer activities with a prop, such as reading a newspaper, a phone call, a handheld game or a nap in a nightcap. Every clip is a record in `character/behaviours.py`: how long it lasts, how soon it may return (a quarter of an hour at least for an activity), a pose curve (`character/activity_curves.py`) and a `Fit`, which holds one multiplier for each fact that may make it suit the moment: the kind of app in front, the hour, a long stretch, or a screen kept awake with no input. A fact that is not known changes nothing. An activity that suits the moment badly is left out, a meeting app in front leaves only breathing and blinking, and the clock comes out only while she has promised to check back.
+
+`appearance/expressions.py` lists which face an activity shows from which point on, and `ui/props.py` draws its prop behind and in front of her. A clip that is interrupted leaves its prop to fade out within 0.2 s. With the system's Reduce Motion setting an activity is a still prop and a changing face over plain breathing. The menu's **Her Activities** (Off, Now and then, Often) sets how often they come; Quiet Mode and Calm Mode stop them. `scripts/simulate_character_day.py --mix` prints what she spends her time on in typical moments.
+
 ## Timers and resource use
 
 | Situation | Frame timer | Deadline timer |
 |---|---|---|
-| Idle, visible | `idle_fps` (24) | off |
+| Idle, visible, activities included | `idle_fps` (24) | one shot at the end of the current clip |
 | Reacting or dragging | `active_fps` (60) | one shot at reaction end |
 | Paused | off (one static repaint) | off |
 | Hidden | off | off |
