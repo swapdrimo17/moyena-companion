@@ -60,7 +60,7 @@ def test_thousands_of_fatigue_episodes_keep_one_entry_and_offer_each_once() -> N
     for _ in range(5000):
         start = t
         # 580 s of elevated evidence, polled every 20 s: one episode every ten
-        # minutes, which Companion's six an hour (Milestone 1) always allows.
+        # minutes, which Companion's eight an hour always allows.
         for step in range(0, 580, 20):
             now = start + step
             d = pol.decide(_human(now, fatigue="elevated", fsince=start))

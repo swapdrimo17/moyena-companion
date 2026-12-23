@@ -382,7 +382,7 @@ def test_offering_curiosity_uses_up_no_other_moment() -> None:
 def test_an_offered_curiosity_leaves_the_short_pause_count_alone() -> None:
     """The short pause's own rule is 15 active minutes in the app since the
     last offered moment. A curiosity bubble does not start that again: in
-    Companion one comes every ten minutes or so, and the question for a
+    Companion one comes every six minutes or so, and the question for a
     pause would never be asked. Any other offer still does."""
     d = desk()
     d.use(16 * MIN)

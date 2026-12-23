@@ -278,16 +278,17 @@ def test_the_curiosity_moment_waits_its_time_after_her_last_bubble(
     assert desk.run(4.0, after + 2.0) == [after]
 
 
-def test_the_shipped_times_are_ten_and_twenty_minutes_and_never_in_quiet() -> None:
-    assert CURIOSITY_AFTER == {Q: None, B: 1200.0, C: 600.0}
+def test_the_shipped_times_are_six_and_twelve_minutes_and_never_in_quiet() -> None:
+    assert CURIOSITY_AFTER == {Q: None, B: 720.0, C: 360.0}
 
 
 @pytest.mark.parametrize("mode", [B, C])
-def test_the_shipped_time_is_a_pace_the_hourly_cap_can_keep_up(mode: InteractionMode) -> None:
-    """At seven minutes Companion had said all six of an hour by minute 36
-    to 45 and was then silent for 15 to 24 minutes."""
+def test_the_shipped_time_leaves_only_the_end_of_an_hour_to_the_cap(mode: InteractionMode) -> None:
+    """The owner asked for more conversation, so the times are a little
+    faster than the hourly cap can keep up. It is reached at minute 48 at
+    the earliest, never in the middle of the hour."""
     after, lim = CURIOSITY_AFTER[mode], MODE_LIMITS[mode]
-    assert after is not None and after >= HOUR / lim.max_per_hour
+    assert after is not None and after * lim.max_per_hour >= 48 * 60.0
 
 
 def test_quiet_mode_has_no_curiosity_moment() -> None:
@@ -314,7 +315,7 @@ def test_a_change_to_quiet_takes_a_pending_curiosity_moment_back() -> None:
 def test_nothing_curious_before_its_time_after_a_start() -> None:
     pol = BehaviourPolicy(config(C, hold=True))
     desk = Desk(pol)
-    assert desk.run(100.0, 702.0) == [700.0]  # first decision at 100, then 600 s
+    assert desk.run(100.0, 462.0) == [460.0]  # first decision at 100, then 360 s
 
 
 def test_a_check_in_restarts_the_wait_like_any_bubble_she_starts() -> None:
@@ -324,8 +325,9 @@ def test_a_check_in_restarts_the_wait_like_any_bubble_she_starts() -> None:
     assert d.kind is DecisionKind.CHECK_IN
     rid = show(pol, d, 60.0)
     assert pol.acknowledge(rid, OC.COMPLETED, 90.0)
-    assert pol.curiosity_wait(61.0) == 599.0
-    assert Desk(pol).run(91.0, 662.0) == [660.0]
+    assert pol.curiosity_wait(61.0) == 359.0
+    # Due at 420, after the spacing between kinds: 90 + 300 and the linger.
+    assert Desk(pol).run(91.0, 422.0) == [420.0]
 
 
 def _followed_up(pol: BehaviourPolicy, t: float) -> float:
@@ -354,34 +356,34 @@ def test_a_follow_up_still_a_while_off_does_not_keep_her_quiet() -> None:
     before it is due."""
     pol = BehaviourPolicy(config(C))
     settled(pol, 0.0)
-    due = _followed_up(pol, 350.0)  # asked for at 355: due at 955
+    due = _followed_up(pol, 200.0)  # asked for at 205: due at 805
     desk = Desk(pol)
-    assert desk.run(400.0, due - 121.0) == [600.0]  # her pacing, as without a follow-up
+    assert desk.run(250.0, due - 121.0) == [360.0]  # her pacing, as without a follow-up
 
 
 def test_her_own_moments_stop_two_minutes_before_a_follow_up_is_due() -> None:
     pol = BehaviourPolicy(config(C))
-    settled(pol, 0.0)
-    due = _followed_up(pol, 100.0)  # due at 705: her pacing ends at 600, 105 s before it
-    assert due == 705.0
+    due = _followed_up(pol, 0.0)
+    settled(pol, 200.0)  # her pacing ends at 560, 45 s before the follow-up
+    assert due == 605.0
     desk = Desk(pol)
-    said = desk.run(110.0, due + 1.0)
+    said = desk.run(210.0, due + 1.0)
     assert [topic for _at, topic in desk.shown] == [Topic.FOLLOW_UP]
-    assert said == [due]  # nothing of her own at 600: the follow-up was next
+    assert said == [due]  # nothing of her own at 560: the follow-up was next
 
 
 def test_a_follow_up_does_not_wait_out_the_spacing_after_a_moment_of_hers() -> None:
-    """Her own moment at 600, the follow-up due at 825, well within
+    """Her own moment at 360, the follow-up due at 625, well within
     ``bubble_gap`` of it: the user asked for this one, so it is on time."""
     pol = BehaviourPolicy(config(C))
     settled(pol, 0.0)
-    due = _followed_up(pol, 220.0)
-    assert due == 825.0
+    due = _followed_up(pol, 20.0)
+    assert due == 625.0
     desk = Desk(pol)
-    desk.run(230.0, 1200.0)
+    desk.run(30.0, 1200.0)
     assert [topic for _at, topic in desk.shown][:2] == [APP, Topic.FOLLOW_UP]
     hers, follow = desk.shown[0][0], desk.shown[1][0]
-    assert hers == 600.0
+    assert hers == 360.0
     closed = hers + desk.close_after
     assert follow == due < closed + WORDS_LINGER + pol.config.bubble_gap
 
@@ -391,15 +393,15 @@ def test_a_click_does_not_move_the_curiosity_pacing() -> None:
     settled(pol, 0.0)
     before = pol.curiosity_wait(200.0)
     closed = chat(pol, 200.0)
-    assert pol.curiosity_wait(200.0) == before == 400.0
-    assert closed + pol.config.after_conversation_gap + WORDS_LINGER < 600.0
-    assert Desk(pol).run(closed + 1.0, 602.0) == [600.0]
+    assert pol.curiosity_wait(200.0) == before == 160.0
+    assert closed + pol.config.after_conversation_gap + WORDS_LINGER < 360.0
+    assert Desk(pol).run(closed + 1.0, 362.0) == [360.0]
 
 
 def test_fewer_doubles_the_wait_like_every_cooldown() -> None:
     pol = BehaviourPolicy(config(C, frequency="fewer"))
     settled(pol, 0.0)
-    assert Desk(pol).run(4.0, 1202.0) == [1200.0]
+    assert Desk(pol).run(4.0, 722.0) == [720.0]
 
 
 def test_the_cooldowns_name_the_pacing_only_while_the_moment_is_on_offer() -> None:
@@ -408,8 +410,8 @@ def test_the_cooldowns_name_the_pacing_only_while_the_moment_is_on_offer() -> No
     pol.set_context(10.0, (), EDITOR)
     assert "curiosity" not in pol.cooldowns(10.0)  # as with App Awareness off
     pol.set_context(10.0, (moment(10.0),), EDITOR)
-    assert pol.cooldowns(10.0)["curiosity"] == 590.0
-    assert "curiosity" not in pol.cooldowns(600.0)
+    assert pol.cooldowns(10.0)["curiosity"] == 350.0
+    assert "curiosity" not in pol.cooldowns(360.0)
 
 
 # -- what recent replies make of the pacing --------------------------------------------
@@ -433,22 +435,21 @@ def test_an_engaged_reply_brings_the_next_one_sooner_where_the_cap_can_keep_up(
 
 
 @pytest.mark.parametrize("mode", [C, B])
-def test_no_reply_brings_it_faster_than_the_hourly_cap_can_keep_up(
+def test_no_reply_brings_it_faster_than_the_modes_own_time(
     mode: InteractionMode,
 ) -> None:
     """Four fifths of the shipped time would use the hour's bubbles up early
-    and leave the rest of it silent: the wait is never under an hour divided
-    by the mode's cap."""
+    and leave the rest of it silent: the hourly cap cannot keep up with
+    that, so the wait stays the mode's own."""
     after, lim = CURIOSITY_AFTER[mode], MODE_LIMITS[mode]
     assert after is not None
-    pace = HOUR / lim.max_per_hour
-    assert after * CURIOSITY_ENGAGED_FACTOR < pace
+    assert after * CURIOSITY_ENGAGED_FACTOR < HOUR / lim.max_per_hour
     pol = BehaviourPolicy(config(mode))
     desk = Desk(pol)
     desk.say(0.0, Reply.GOING_WELL)
     assert pol.curiosity_factor() == 0.8
-    assert pol.curiosity_wait(6.0) == pace - 6.0
-    assert desk.run(6.0, pace + 2.0) == [pace]
+    assert pol.curiosity_wait(6.0) == after - 6.0
+    assert desk.run(6.0, after + 2.0) == [after]
 
 
 def test_snoozing_is_an_engaged_reply_as_well() -> None:
@@ -479,7 +480,7 @@ def test_each_ignored_one_in_a_row_stretches_the_wait_up_to_three_times() -> Non
     for factor in (1.5, 2.25, 3.0, 3.0, 3.0, 3.0, 3.0):
         said.append(desk.say(t, None))
         assert pol.curiosity_factor() == factor
-        wait = 600.0 * factor
+        wait = 360.0 * factor
         assert pol.curiosity_wait(t + wait - 1.0) == pytest.approx(1.0)
         assert pol.curiosity_wait(t + wait) == 0.0
         t += wait
@@ -489,7 +490,7 @@ def test_each_ignored_one_in_a_row_stretches_the_wait_up_to_three_times() -> Non
 def test_ignored_bubbles_space_her_out_on_the_clock() -> None:
     pol = BehaviourPolicy(config(C))
     desk = Desk(pol, reply=None)
-    assert desk.run(0.0, 5860.0) == [0.0, 900.0, 2250.0, 4050.0, 5850.0]
+    assert desk.run(0.0, 3520.0) == [0.0, 540.0, 1350.0, 2430.0, 3510.0]
 
 
 @pytest.mark.parametrize("how", ["close", Reply.NOT_NOW, Reply.KEEP_GOING])
@@ -498,7 +499,7 @@ def test_closing_or_declining_counts_like_ignoring(how: Reply | str) -> None:
     desk = Desk(pol)
     desk.say(0.0, how)
     assert pol.curiosity_factor() == 1.5
-    assert desk.run(6.0, 902.0) == [900.0]
+    assert desk.run(6.0, 542.0) == [540.0]
 
 
 def test_a_click_ends_the_row_of_ignored_ones() -> None:
@@ -509,7 +510,7 @@ def test_a_click_ends_the_row_of_ignored_ones() -> None:
     assert pol.curiosity_factor() == 2.25
     chat(pol, 1000.0)
     assert pol.curiosity_factor() == 1.0
-    assert pol.curiosity_wait(1000.0) == 900.0 + 600.0 - 1000.0  # still from her last bubble
+    assert pol.curiosity_wait(1000.0) == 900.0 + 360.0 - 1000.0  # still from her last bubble
 
 
 def test_an_engaged_reply_to_any_bubble_ends_the_row_too() -> None:
@@ -766,13 +767,14 @@ def _curious_typing(pol: BehaviourPolicy, start: float, end: float, idle: float)
 
 def test_the_wait_for_a_pause_runs_with_the_last_of_the_pacing() -> None:
     """Steady typing with two-second gaps and never a real pause. She has
-    been looking for a pause through the last four minutes of her ten, so
-    when the ten are up she takes the small gap: at 600, not 840."""
+    been looking for a pause since her four-minute gap ended, so
+    she takes the small gap at 240 + 240, not two minutes later (360 + 240)."""
     pol = BehaviourPolicy(config(C))
     settled(pol, 0.0)
     tiers = BREAKPOINT_TIERS[C]
     assert tiers is not None
-    assert _curious_typing(pol, 4.0, 900.0, tiers.gentle_idle) == CURIOSITY_AFTER[C]
+    said = _curious_typing(pol, 4.0, 900.0, tiers.gentle_idle)
+    assert said == MODE_LIMITS[C].min_gap_seconds + tiers.gentle_after == 480.0
 
 
 def test_a_longer_gap_is_taken_as_soon_as_the_pacing_ends_too() -> None:
@@ -786,10 +788,10 @@ def test_the_early_wait_never_brings_her_before_the_pacing_ends() -> None:
     she may speak: a strict break point one second early is not used."""
     pol = BehaviourPolicy(config(C))
     settled(pol, 0.0)
-    for t in range(4, 600):
+    for t in range(4, 360):
         d = one(pol, float(t), [moment(float(t))])
         assert not d.proactive, t
-    assert one(pol, 600.0, [moment(600.0)]).proactive
+    assert one(pol, 360.0, [moment(360.0)]).proactive
 
 
 def test_never_mid_keystroke_at_the_end_of_the_pacing_either() -> None:
@@ -801,8 +803,8 @@ def test_never_mid_keystroke_at_the_end_of_the_pacing_either() -> None:
 
 
 def test_a_silence_in_the_last_of_the_pacing_starts_the_early_wait_again() -> None:
-    """Quiet mode from 400 to 450, inside the four minutes she looks out in.
-    The wait starts again when it ends: 450 + 240, not 600."""
+    """Quiet mode from 400 to 450, while she is looking out for a pause.
+    The wait starts again when it ends: 450 + 240, not 480."""
     pol = BehaviourPolicy(config(C))
     settled(pol, 0.0)
     said: float | None = None
@@ -819,9 +821,9 @@ def test_a_silence_in_the_last_of_the_pacing_starts_the_early_wait_again() -> No
 
 
 def test_balanced_looks_out_only_once_its_gap_is_over() -> None:
-    """Balanced's gentle wait is eight minutes and its gap fifteen: under
+    """Balanced's gentle wait is eight minutes and its gap ten: under
     the gap she could not speak, so that time is not waiting. The wait runs
-    from 900, and she speaks at 1380, three minutes after her twenty."""
+    from 600, and she speaks at 1080, six minutes after her twelve."""
     pol = BehaviourPolicy(config(B))
     settled(pol, 0.0)
     tiers = BREAKPOINT_TIERS[B]
@@ -893,14 +895,15 @@ def test_the_gap_and_the_rolling_hour_cap_hold_with_curiosity(
     assert len(shown) == 3 * lim.max_per_hour
     if not busy:
         assert all(topic in COMPANION_TOPICS for _at, topic in desk.shown)
-        # Spread over the hour, not used up early: one every hour over the cap.
-        pace = HOUR / lim.max_per_hour
-        assert shown == [i * pace for i in range(3 * lim.max_per_hour)]
+        # At the mode's own time, and quiet only from minute 48 on.
+        after = CURIOSITY_AFTER[mode]
+        assert after is not None
+        assert first_hour == [i * after for i in range(lim.max_per_hour)]
 
 
-def test_an_ordinary_companion_hour_has_four_to_six_and_never_more() -> None:
+def test_an_ordinary_companion_hour_has_five_to_eight_and_never_more() -> None:
     """Some answered, some left to run out, some closed: every hour of four
-    stays within the cap, and none is empty."""
+    stays within the cap, and none is quiet."""
     pol = BehaviourPolicy(config(C, hold=True))
     desk = Desk(pol)
     ways: list[Reply | str | None] = [Reply.GOING_WELL, None, Reply.SO_SO, "close"]
@@ -911,10 +914,10 @@ def test_an_ordinary_companion_hour_has_four_to_six_and_never_more() -> None:
         t += 1.0
     shown = [at for at, _topic in desk.shown]
     _within_limits(C, shown)
-    assert shown[0] == 600.0
+    assert shown[0] == 360.0
     for hour in range(4):
         said = [x for x in shown if hour * HOUR <= x < (hour + 1) * HOUR]
-        assert 4 <= len(said) <= 6, (hour, said)
+        assert 5 <= len(said) <= MODE_LIMITS[C].max_per_hour, (hour, said)
 
 
 SILENCES = [
@@ -1006,8 +1009,8 @@ def test_leaving_a_protected_app_is_not_an_invitation(which: str) -> None:
     desk.front, desk.app = front, None if front.is_private else front
     assert desk.run(0.0, 900.0) == []
     desk.front = desk.app = EDITOR
-    assert pol.curiosity_wait(900.0) == 599.0
-    assert desk.run(900.0, 1501.0) == [899.0 + 600.0]
+    assert pol.curiosity_wait(900.0) == 359.0
+    assert desk.run(900.0, 1261.0) == [899.0 + 360.0]
 
 
 def test_lifting_the_silence_does_not_let_out_a_burst() -> None:
@@ -1353,7 +1356,7 @@ def test_a_nudge_left_unanswered_waits_twice_as_long_and_break_offers_do_not() -
 @pytest.mark.parametrize("how", [Reply.GOOD_IDEA, Reply.NOT_NOW, "close", None])
 def test_the_break_offer_comes_when_it_would_without_the_nudge(how: Reply | str | None) -> None:
     """Seventy minutes in one sitting with the session break offer due at
-    seventy. The nudge appears at forty; answered, turned down, closed or
+    seventy. The nudge appears at thirty; answered, turned down, closed or
     left to run out, the offer still comes at seventy to the second. (The
     nudge used to start the break spacing, double it when it timed out and
     snooze break offers for an hour when it was closed or declined: the
@@ -1367,7 +1370,7 @@ def test_the_break_offer_comes_when_it_would_without_the_nudge(how: Reply | str 
         desk.reply = how if nudge_up else Reply.GOING_WELL
         desk.tick(t)
         t += 1.0
-    assert nudges(desk, 0.0) == [2400.0]
+    assert nudges(desk, 0.0) == [1800.0]
     offers = [at for at, topic in desk.shown if topic is Topic.BREAK_SESSION]
     assert offers == [limit]
     assert [x for x in pol.interactions.log if x.kind is InteractionKind.SUGGEST_BREAK]
@@ -1376,16 +1379,36 @@ def test_the_break_offer_comes_when_it_would_without_the_nudge(how: Reply | str 
 def test_no_nudge_when_a_break_offer_is_coming() -> None:
     """A sip of water asked ten minutes before "time for a break?" would be
     nagging twice: no nudge within ``NUDGE_BEFORE_BREAK`` of a break offer
-    that is due, so in an hour's sitting with the offer at sixty minutes
-    the last moment for it is forty. She says something else instead."""
+    that is due, so with the offer at forty-five minutes the last moment
+    for it is twenty-five. She says something else instead."""
     assert NUDGE_BEFORE_BREAK == 1200.0
-    pol = BehaviourPolicy(config(C, session_reminder=True, session_limit=HOUR))
+    limit = 45 * 60.0
+    pol = BehaviourPolicy(config(C, session_reminder=True, session_limit=limit))
     desk = Desk(pol)
-    desk.run(0.0, HOUR + 60.0)
+    desk.run(0.0, limit + 60.0)
     assert nudges(desk, 0.0) == []
     said = [topic for _at, topic in desk.shown]
-    assert said[-1] is Topic.BREAK_SESSION and desk.shown[-1][0] == HOUR
-    assert len(said) >= 5  # she did talk through the hour
+    assert said[-1] is Topic.BREAK_SESSION and desk.shown[-1][0] == limit
+    assert len(said) >= 5  # she did talk all along
+
+
+def test_her_talk_leaves_room_in_the_hour_for_a_break_offer_that_is_coming() -> None:
+    """Eight in the first 42 minutes would leave the offer at sixty waiting
+    for the cap until sixty-six. She keeps the last place for it, and uses
+    the one before halfway there rather than saying nothing from then on."""
+    pol = BehaviourPolicy(config(C, session_reminder=True, session_limit=HOUR))
+    desk = Desk(pol)
+    shown = desk.run(1.0, HOUR + 60.0)
+    assert shown[:6] == [1.0 + 360.0 * i for i in range(6)]
+    halfway = (shown[5] + shown[7]) / 2
+    assert shown[6] == pytest.approx(halfway, abs=1.0)
+    assert len(shown) == 8 and shown[7] == HOUR + 1.0
+    assert desk.shown[-1][1] is Topic.BREAK_SESSION
+
+
+def test_without_a_break_offer_ahead_she_uses_the_whole_hour() -> None:
+    pol = BehaviourPolicy(config(C))
+    assert len(Desk(pol).run(0.0, 2600.0)) == MODE_LIMITS[C].max_per_hour
 
 
 def test_the_nudge_is_said_while_the_break_offer_is_still_far() -> None:
@@ -1489,7 +1512,7 @@ def test_not_in_this_app_on_a_curiosity_bubble_silences_her_there_at_once() -> N
     # In another app she may talk again, but not on the switch: the whole
     # wait runs from the last moment the quiet app was in front.
     desk.front = desk.app = BROWSER
-    assert desk.run(1800.0, 2401.0) == [1799.0 + 600.0]
+    assert desk.run(1800.0, 2161.0) == [1799.0 + 360.0]
 
 
 def test_forgetting_the_app_context_takes_a_curiosity_bubble_down() -> None:
@@ -1508,14 +1531,14 @@ def test_a_moment_is_one_opportunity_and_its_bubble_one_start() -> None:
     pol = BehaviourPolicy(config(C))
     settled(pol, 0.0)
     desk = Desk(pol)
-    desk.run(4.0, 610.0)
+    desk.run(4.0, 370.0)
     s = pol.engagement.summary()
     assert dict(s.opportunities) == {"settled_in": 1, "curiosity": 2}  # the second: a new episode
     assert dict(s.started) == {"moment_settled": 1, "curiosity_app": 1}
-    assert (s.gaps, s.last_gap) == (1, 600.0)
-    # Held back by its pacing on each of the 596 ticks before it showed, and
+    assert (s.gaps, s.last_gap) == (1, 360.0)
+    # Held back by its pacing on each of the 356 ticks before it showed, and
     # the next episode on the nine ticks after.
-    assert s.held == (("context: companion paced, N s left", 605),)
+    assert s.held == (("context: companion paced, N s left", 365),)
     assert s.missed == ()
     assert pol.open_opportunities() == {"curiosity": 1}
 
@@ -1677,7 +1700,7 @@ def test_a_cancelled_request_keeps_its_reason_for_the_moment() -> None:
 
 def test_check_ins_and_break_offers_are_opportunities_too() -> None:
     """Balanced: a check-in at one minute, and the break offer due at ten
-    waits for the mode's gap until sixteen."""
+    waits for the mode's gap until eleven."""
     pol = BehaviourPolicy(
         PolicyConfig(mode=B, startup_hold=False, check_in_after=60.0, session_limit=600.0)
     )
@@ -1693,8 +1716,8 @@ def test_check_ins_and_break_offers_are_opportunities_too() -> None:
     s = pol.engagement.summary()
     assert dict(s.opportunities) == {"check_in": 1, "break": 1}
     assert dict(s.started) == {"check_in_active": 1, "break_session": 1}
-    assert (s.gaps, s.last_gap) == (1, 900.0)
-    assert s.held == (("break: interaction limit (balanced), N s left", 360),)
+    assert (s.gaps, s.last_gap) == (1, 600.0)
+    assert s.held == (("break: interaction limit (balanced), N s left", 60),)
     # What was used, not held back, is shown in the diagnostics but is no hold.
     assert "check-in: already checked in for this episode" in noted
     assert "break: already suggested for this episode" in noted
@@ -1738,16 +1761,16 @@ def test_a_conversation_is_neither_an_opportunity_nor_a_start() -> None:
 def test_time_asleep_or_before_a_restart_is_not_a_gap() -> None:
     pol = BehaviourPolicy(config(C))
     desk = Desk(pol)
-    desk.run(0.0, 640.0)
+    desk.run(0.0, 400.0)
     assert pol.engagement.summary().gaps == 1
     pol.note_sleep(700.0, 2 * HOUR)
-    desk.run(700.0, 1300.0)
+    desk.run(700.0, 1000.0)
     assert len(desk.shown) == 3
     assert pol.engagement.summary().gaps == 1  # the one across the sleep is not measured
-    pol.restore_pacing(Pacing(), 1300.0, 1300.0)
-    desk.run(1300.0, 1900.0)
+    pol.restore_pacing(Pacing(), 1000.0, 1000.0)
+    desk.run(1000.0, 1300.0)
     assert len(desk.shown) == 4 and pol.engagement.summary().gaps == 1
-    desk.run(1900.0, 2500.0)
+    desk.run(1300.0, 1600.0)
     assert len(desk.shown) == 5 and pol.engagement.summary().gaps == 2
 
 

@@ -158,10 +158,14 @@ holds: the mode's gap and cap and every silence rule apply unchanged on top.
   latest companion bubble got an engaged reply (accepted or snoozed); x1.5
   for each companion bubble in a row that was ignored, closed or declined,
   at most x3; a click on Moyena or an engaged reply to any bubble ends that
-  row. Never below the mode's minimum gap, and never faster than the mode's
-  hourly cap can keep up for the whole hour (an hour divided by the cap), so
-  she is not out of bubbles halfway through it; "fewer" doubles it like
-  every cooldown. Any other moment comes first.
+  row. Never below the mode's minimum gap, and an engaged reply never makes
+  it faster than the mode's own time unless the hourly cap can keep up with
+  that (an hour divided by the cap), so she is not out of bubbles halfway
+  through the hour; "fewer" doubles it like every cooldown. Any other
+  moment comes first.
+  The last place in the hour is left for a break offer that will come due
+  before the cap has room again, and the one before it is used halfway to
+  that offer (``_keeps_place_for_break``).
 * What it becomes: one of ``COMPANION_TOPICS``, chosen without chance
   (``_companion_topic``). The least recently shown comes first, never the
   same one twice in a row, and a held one is skipped. ``CURIOSITY_APP``
@@ -358,14 +362,14 @@ MOMENT_ORDER: tuple[Moment, ...] = (
 )
 # Milestone 1.1. How long after the last unsolicited bubble the curiosity
 # moment is considered, per mode (None: never). The mode's own gap and
-# rolling-hour cap still apply on top; recent replies stretch or shorten it
-# (never below the mode's gap, nor below an hour divided by the mode's cap).
-# Companion: ten minutes is the pace six an hour can keep up. At seven she
-# had said all six by minute 36 to 45 and was then silent to the hour's end.
+# rolling-hour cap still apply on top; recent replies stretch it, or shorten
+# it where the cap can keep up (never below the mode's gap). The owner asked
+# for more conversation: at these times the hour's cap (four, eight) is
+# reached around minute 48, so she is quieter for its last twelve minutes.
 CURIOSITY_AFTER: dict[InteractionMode, float | None] = {
     InteractionMode.QUIET: None,
-    InteractionMode.BALANCED: 20 * 60.0,
-    InteractionMode.COMPANION: 10 * 60.0,
+    InteractionMode.BALANCED: 12 * 60.0,
+    InteractionMode.COMPANION: 6 * 60.0,
 }
 CURIOSITY_ENGAGED_FACTOR = 0.8  # after an accepted or snoozed companion bubble
 CURIOSITY_IGNORED_FACTOR = 1.5  # per ignored or dismissed one in a row
@@ -433,6 +437,7 @@ WATCH_INPUT_WINDOW = 20.0
 WATCH_CATEGORIES = frozenset({AppCategory.MEDIA, AppCategory.BROWSER, AppCategory.OTHER})
 _WATCHING = "watching"  # its opportunity and episode kind
 _MIC = "microphone in use"
+_BREAK_PLACE = "room kept for a break offer"
 _ON_SCREEN = "another bubble on screen"
 _NO_BREAKPOINT = "no moment at a break point"
 _GONE = "moment passed"
@@ -1053,6 +1058,21 @@ class BehaviourPolicy:
     def _gate(self, now: float) -> str | None:
         return _LIMIT if self.gate_wait(now) > 0 else None
 
+    def _keeps_place_for_break(self, now: float) -> bool:
+        """Whether companion talk now would crowd out a break offer that is
+        coming before the cap has room again. The hour's last place is the
+        offer's. The one before it is used halfway to the offer, so that
+        she is not silent from then on."""
+        s = self._last_state
+        recent = sorted(t for t in self._shown_times if now - t < HOUR)
+        left = MODE_LIMITS[self.config.mode].max_per_hour - len(recent)
+        if s is None or not recent or left not in {1, 2}:
+            return False
+        due = self._break_due(s)
+        if due is None or due > recent[0] + HOUR:
+            return False
+        return left == 1 or now < (recent[-1] + due) / 2
+
     def _gate_note(self, now: float) -> str:
         return f"{_LIMIT} ({self.config.mode.value}), {self.gate_wait(now):.0f} s left"
 
@@ -1123,9 +1143,9 @@ class BehaviourPolicy:
         one). A conversation the user opened does not count, and neither
         does a follow-up or reminder the user asked for: after one of those
         only the mode's gap runs (``gate_wait``), not her whole pacing.
-        Never shorter than the mode's minimum gap, nor than the pace its
-        hourly cap can keep up (an hour divided by the cap), whatever the
-        replies were."""
+        Never shorter than the mode's minimum gap, and an engaged reply
+        never makes it shorter than the mode's own time unless its hourly
+        cap can keep up with that pace (an hour divided by the cap)."""
         base = CURIOSITY_AFTER[self.config.mode]
         if base is None:
             return None
@@ -1133,7 +1153,7 @@ class BehaviourPolicy:
         after = max(
             self._scaled(base) * self.curiosity_factor(),
             lim.min_gap_seconds,
-            HOUR / lim.max_per_hour,
+            min(base, HOUR / lim.max_per_hour),
         )
         since = [
             max(self._shown_times, default=None),
@@ -2493,18 +2513,23 @@ class BehaviourPolicy:
     def _break_ahead(self, s: HumanState, within: float) -> bool:
         """Whether a break offer is pending, or will be due within ``within``
         seconds as far as can be foreseen now (rule 2 above)."""
-        if self._pending(InteractionKind.SUGGEST_BREAK) is not None:
-            return True
-        c = self.config
+        due = self._break_due(s)
+        return due is not None and due <= s.timestamp + within
+
+    def _break_due(self, s: HumanState) -> float | None:
+        """When the next break offer is due, as far as can be foreseen now:
+        now or earlier when one is pending or overdue, None without one."""
         now = s.timestamp
-        horizon = now + within
+        if self._pending(InteractionKind.SUGGEST_BREAK) is not None:
+            return now
+        c = self.config
         snoozed = self._snoozed_until or now
         cooled = now + self._break_spacing_left(now)
         if self._last_break is not None:
             cooled = max(cooled, self._last_break + self._scaled(c.break_cooldown))
         rem = self._reminder
         if rem is not None:
-            return rem.due <= horizon  # it does not wait for the cooldown
+            return rem.due  # it does not wait for the cooldown
         due: list[float] = []
         f = s.fatigue
         if f.state == FatigueEvidence.ELEVATED.value and not self._already_offered(
@@ -2519,7 +2544,7 @@ class BehaviourPolicy:
             and not self._already_offered(("session", start))
         ):
             due.append(start + c.session_limit)
-        return any(max(d, snoozed, cooled) <= horizon for d in due)
+        return max(min(due), snoozed, cooled) if due else None
 
     def _held_for_others(self, kind: InteractionKind, s: HumanState) -> str | None:
         """Why a bubble of ``kind`` must not start now because of another kind
@@ -3038,6 +3063,8 @@ class BehaviourPolicy:
                 return _NO_COMPANION
             if wait > 0:
                 return f"{_PACED}, {wait:.0f} s left"
+            if self._keeps_place_for_break(now):
+                return _BREAK_PLACE
             if self._companion_topic(c, now) is None:
                 if self._proactive_gate is not None and all(
                     self._stated_hold(topic, now) for topic in COMPANION_ORDER
@@ -3287,6 +3314,8 @@ class BehaviourPolicy:
             why = self._gate_note(now)
         elif self.interactions.undelivered():
             why = "another request pending"
+        elif self._keeps_place_for_break(now):
+            why = _BREAK_PLACE
         elif self._follow_up_near(now):
             why = "a follow-up comes first"
         else:

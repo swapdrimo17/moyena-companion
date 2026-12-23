@@ -213,16 +213,16 @@ def test_restored_times_are_seeded_conservatively() -> None:
     wall = 5_000_000.0
     # A time ahead of the wall clock (the clock was set back) counts as now.
     pol.restore_pacing(Pacing(shown=(wall + 500.0,)), 100.0, wall)
-    assert pol.gate_wait(100.0) == pytest.approx(300.0)
+    assert pol.gate_wait(100.0) == pytest.approx(240.0)
     # Times older than an hour are gone.
     old = BehaviourPolicy(config(C))
     old.restore_pacing(Pacing(shown=(wall - 2 * HOUR,)), 0.0, wall)
     assert old.gate_wait(0.0) == 0
     # The pacing round trip carries times only.
     pol2 = BehaviourPolicy(config(C))
-    drive(pol2, 0.0, 301.0)
-    p = pol2.pacing(301.0, wall)
-    assert p.shown == (wall - 301.0, wall - 1.0) and p.quiet_until is None
+    drive(pol2, 0.0, 241.0)
+    p = pol2.pacing(241.0, wall)
+    assert p.shown == (wall - 241.0, wall - 1.0) and p.quiet_until is None
 
 
 def test_the_pacing_file_is_small_private_atomic_and_holds_times_only(tmp_path: Path) -> None:
@@ -292,7 +292,7 @@ def test_a_failing_save_never_stops_a_decision() -> None:
         raise OSError("disk full")
 
     pol.on_pacing_change = broken
-    assert drive(pol, 0.0, 301.0) == [0.0, 300.0]
+    assert drive(pol, 0.0, 241.0) == [0.0, 240.0]
 
 
 # -- review item 13: a follow-up starts the gap ----------------------------------------
