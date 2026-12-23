@@ -52,14 +52,16 @@ from moyena.character.movement import Rect
 from moyena.dialogue.catalogue import (
     ACKNOWLEDGEMENTS,
     CATALOGUE,
+    LATE_LINES,
     REPLY_LABELS,
     Durations,
     lead_in,
     render,
+    reply_label,
 )
-from moyena.dialogue.feedback import SILENCERS, Reply
+from moyena.dialogue.feedback import Reply, silencers_for
 from moyena.dialogue.placement import GAP, Side
-from moyena.state.schema import CHAT_TOPICS, COMPANION_TOPICS, MOMENT_TOPICS, Topic
+from moyena.state.schema import Topic
 from moyena.ui import bubble_art, overlay
 from moyena.ui import bubble_motion as bm
 from moyena.ui.bubble_art import page_shape, plate_path, silhouette
@@ -890,27 +892,19 @@ def test_the_tail_ends_just_short_of_her_click_area_on_every_side(qt: QApplicati
 # -- fitting, proportions, answers -------------------------------------------------------------
 
 
-def _shown(replies: tuple[Reply, ...], most: int) -> tuple[Reply, ...]:
-    """The answers a bubble shows at most (``BehaviourPolicy.offerable``): the
-    line's answers, then its first way to silence her, last."""
-    answers = [r for r in replies if r not in SILENCERS]
-    way_out = next((r for r in replies if r in SILENCERS), None)
-    if way_out is None:
-        return tuple(answers[:most])
-    return (*answers[: most - 1], way_out)
-
-
 def _all_lines() -> list[tuple[Any, tuple[Reply, ...], BubbleTone]]:
-    """Every line with the most answers it can show: three on a check-in or
-    break offer, four on a context moment or in a conversation
-    (``BehaviourPolicy.offerable``)."""
+    """Every line with the replies it shows: three at most, everywhere
+    (``tests/test_three_replies.py``), and with each lasting silencer that the
+    policy may put in the place of the way out."""
     out: list[tuple[Any, tuple[Reply, ...], BubbleTone]] = []
-    for topic, lines in CATALOGUE.items():
+    for topic in Topic:
         greet = topic in (Topic.GREET_RETURN, Topic.GREET_RESUMED)
         showing = Showing.GREETING if greet else Showing.OFFER
-        four = CHAT_TOPICS | MOMENT_TOPICS | COMPANION_TOPICS | {Topic.FOLLOW_UP}
-        most = 4 if topic in four else 3
-        out += [(x, _shown(x.replies, most), tone_for(showing, topic)) for x in lines]
+        for x in (*CATALOGUE.get(topic, ()), *LATE_LINES.get(topic, ())):
+            tone = tone_for(showing, topic)
+            out.append((x, x.replies, tone))
+            if x.replies:
+                out += [(x, (*x.replies[:-1], r), tone) for r in silencers_for(topic)]
     out += [(x, (), BubbleTone.ACK) for lines in ACKNOWLEDGEMENTS.values() for x in lines]
     return out
 
@@ -926,22 +920,19 @@ def test_every_catalogue_line_fits_and_stays_in_proportion(qt: QApplication) -> 
     bubble = SpeechBubble(animate=False)
     # The longest phrases: the measured time up to ``ELAPSED_LIMIT`` (rounded
     # down to five minutes), the settings' bounds for the others.
-    longest = Durations(check_in=235, session=235, snooze=59, quiet=479)
-    long_lines: list[str] = []
+    longest = Durations(check_in=235, session=235, snooze=59, quiet=479, span=235, late=235)
     for durations in (Durations(), longest):
         for line, replies, tone in _all_lines():
             text = render(line, durations)
             bubble.present(
                 text,
-                [(r, REPLY_LABELS[r]) for r in replies],
+                [(r, reply_label(r, durations)) for r in replies],
                 anchor=ANCHOR,
                 areas=[AREA],
                 tone=tone,
                 lead=lead_in(line, text),
             )
             assert len(bubble.lines) <= 3, text
-            if 0 < len(replies) < 4 and len(bubble.lines) == 3:
-                long_lines.append(text)
             assert bubble.display_text.replace("\n", " ") == curly(bubble.text)
             page = page_shape(bubble._plan).page.translated(bubble._origin())
             cx, cy, r = bubble._plan.picture
@@ -961,17 +952,12 @@ def test_every_catalogue_line_fits_and_stays_in_proportion(qt: QApplication) -> 
             drawn = QRectF()
             for path in silhouette(bubble._plan):
                 drawn = drawn.united(path.boundingRect())
-            # A conversation's fourth answer adds one answer's height.
-            extra = 0.0
-            if len(bubble.chips) > 3:
-                pitch = bubble.chips[1].rect.top() - bubble.chips[0].rect.top()
-                extra = (len(bubble.chips) - 3) * pitch
-            assert drawn.height() <= 1.5 * body_h + extra, (text, drawn.height(), body_h)
-            assert bubble.width() <= 440, text
-    # Three lines beside two or three answers only for the longest durations
-    # ("3 hours 55 minutes"). Beside four (a moment or a conversation) the
-    # answers' column is the taller one, so three lines of text add nothing.
-    assert all("hour" in x for x in long_lines), long_lines
+            # (Beside three answers their column is the taller one, so a third
+            # line of text adds nothing.)
+            assert len(bubble.chips) <= 3
+            assert drawn.height() <= 1.5 * body_h, (text, drawn.height(), body_h)
+            # Wide enough for a timed label ("Quiet for an hour").
+            assert bubble.width() <= 456, text
     bubble.close()
 
 
@@ -984,7 +970,6 @@ def test_answers_keep_their_order_and_the_first_is_the_primary(qt: QApplication)
             assert [c.primary for c in bubble.chips] == [True, False, False]
             tops = [c.rect.top() for c in bubble.chips]
             assert tops == sorted(tops)
-    assert REPLY_LABELS[Reply.DONT_DISTURB] == "Quiet time"
     bubble.close()
 
 

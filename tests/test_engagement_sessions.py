@@ -407,12 +407,12 @@ def test_nothing_in_a_protected_part_and_something_in_the_normal_one(seed: int) 
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_an_explicit_request_silences_her_at_once(seed: int) -> None:
-    """ "Not in this app" on a conversation, "Not now" on a bubble of hers,
-    then quiet mode from the menu while a bubble is up."""
+    """Quiet in this app from the menu, "Not now" on a bubble of hers, then
+    quiet mode from the menu while a bubble is up."""
     found = run("f2", seed)
-    assert set(found.wishes) == {"not in this app", "not now", "quiet mode"}
-    asked = found.wishes["not in this app"]
-    # Not in this app: nothing of hers for as long as that app is in front.
+    assert set(found.wishes) == {"quiet in this app", "not now", "quiet mode"}
+    asked = found.wishes["quiet in this app"]
+    # Quiet in this app: nothing of hers for as long as that app is in front.
     assert found.own_between(asked, 24 * MIN) == []
     # Not now: the bubble closes with the click.
     declined = next(b for b in found.shown if b.reply == "not_now")
@@ -470,10 +470,9 @@ def test_a_user_who_answers_most_of_them_keeps_her_company(seed: int) -> None:
 
 # The seeds in which the conversation opened at 33 minutes offers "Ask me in
 # a bit" (which line a click gets is the seed's choice).
-LATER = (1, 3, 4, 12, 13, 20)
-# In seed 4 the typing leaves no pause in the two and a half minutes she had
-# for one of her own before the follow-up.
-WITH_A_PAUSE = tuple(seed for seed in LATER if seed != 4)
+LATER = (6, 7, 17, 19, 22, 23, 27, 41)
+# In seed 27 the typing after the follow-up leaves no pause for one of her own.
+WITH_A_PAUSE = tuple(seed for seed in LATER if seed != 27)
 REMIND = 10 * MIN  # ``PolicyConfig.remind_later``
 
 
@@ -483,7 +482,7 @@ def test_ask_me_in_a_bit_is_asked_again_ten_minutes_later(seed: int) -> None:
     asked = found.wishes["ask me in a bit"]
     again = [b for b in found.shown if b.requested]
     assert len(again) == 1
-    assert REMIND <= again[0].at - asked <= REMIND + MIN
+    assert REMIND <= again[0].at - asked <= REMIND + 2.0  # when she said, to the second
     assert again[0] not in found.own  # asked for: not one of her conversations
 
 

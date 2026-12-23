@@ -1483,7 +1483,7 @@ def test_a_curiosity_request_works_like_any_context_request() -> None:
     context = pol.speech_context(rid)
     assert context is not None and context.app == EDITOR
     assert pol.quiet_app_for(rid) == EDITOR
-    line = (Reply.GOING_WELL, Reply.SO_SO, Reply.REMIND_IN_A_BIT, Reply.QUIET_HERE)
+    line = (Reply.GOING_WELL, Reply.REMIND_IN_A_BIT, Reply.NOT_NOW)
     assert pol.offerable(rid, line) == line
     answer(pol, rid, Reply.GOING_WELL, 3.0)
     # Used: the same episode is never offered twice.

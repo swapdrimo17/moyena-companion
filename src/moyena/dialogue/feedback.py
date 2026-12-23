@@ -27,13 +27,16 @@ working", "Just thinking" and "Taking a break" for a pause, "Going well" and
 "So-so" for how something is going, and so on. Those answers are the user's
 own statements, so they go to the ``FeedbackSink`` as ``Reply`` ids (never
 words) for Milestone 2; the opt-in store keeps only aggregate outcome
-counts. At most one of the ``SILENCERS`` shows on a bubble: one way to
-quieten Moyena, never most of the options. Two explicit preferences take effect at once: "Not in
-this app" (``QuietAppRequested``, which the app turns into a quiet-app
-setting) and "Quiet time" (Don't disturb). "What do you know?" asks the app to
-open the transparency panel (``TransparencyRequested``). "Not now" quietens
-nothing: it turns the one question down, so it may show next to a silencer
-(``WAYS_OUT`` is both kinds together).
+counts. A bubble has three options at most: two real answers and one way out,
+"Not now". One of the ``SILENCERS`` takes that same place only once its topic
+was turned down before (``silencers_for``, ``BehaviourPolicy.offerable``).
+Two explicit preferences take effect at once: "Not in this app"
+(``QuietAppRequested``, which the app turns into a quiet-app setting) and
+"Quiet time" (Don't disturb). "What do you know?" asks the app to open the
+transparency panel (``TransparencyRequested``). "Not now" quietens nothing: it
+turns the one question down (``WAYS_OUT`` is every way out). Each lasting
+silence can be reached from her menu at any time, so none has to be on a
+bubble.
 
 Milestone 1.1 adds the answers to her companionship questions (the curiosity
 moment's topics, ``schema.COMPANION_TOPICS``): what is going on in the app in
@@ -44,10 +47,7 @@ idea", "Just did") and "A kind word", which she answers with one, as "Tell me
 a joke" is answered with a joke. Every one of them is the user's own answer
 to a question, so each is an accepted offer; none of them changes a setting
 or starts anything beyond its acknowledgement. Turning one down is "Not
-now", on every line that asks; a line that also offers the lasting "Not in
-this app" or "Quiet time" shows it after "Not now", never instead of it. She
-speaks often now, so her own bubbles offer "Quiet time" too, where four
-answers leave room: the same Don't disturb as on a check-in.
+now", on every line that asks.
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ from typing import Protocol, runtime_checkable
 from moyena.awareness.model import AppIdentity
 from moyena.character.interactions import InteractionKind
 from moyena.core.events import Event
-from moyena.state.schema import Topic
+from moyena.state.schema import APP_TOPICS, Topic
 
 
 class Reply(Enum):
@@ -70,7 +70,7 @@ class Reply(Enum):
     DONT_DISTURB = "dont_disturb"
     TAKE_BREAK = "take_break"
     REMIND_LATER = "remind_later"
-    SKIP = "skip"  # "not now": the same snooze as closing the break offer
+    SKIP = "skip"  # a break offer's "Not now": the same snooze as closing it
     # Milestone 1: context moments and the conversation after a click.
     SURE = "sure"  # yes to a break suggestion in a moment ("How about a stretch?")
     NOT_NOW = "not_now"  # no to a moment's question (no snooze beyond the topic's own)
@@ -117,7 +117,7 @@ class Reply(Enum):
 REPLIES_FOR: dict[InteractionKind, frozenset[Reply]] = {
     InteractionKind.GREET: frozenset(),
     InteractionKind.CHECK_IN: frozenset(
-        {Reply.STILL_WORKING, Reply.JUST_BROWSING, Reply.DONT_DISTURB}
+        {Reply.STILL_WORKING, Reply.JUST_BROWSING, Reply.NOT_NOW, Reply.DONT_DISTURB}
     ),
     InteractionKind.SUGGEST_BREAK: frozenset(
         {Reply.TAKE_BREAK, Reply.REMIND_LATER, Reply.SKIP, Reply.DONT_DISTURB}
@@ -175,28 +175,33 @@ REPLIES_FOR: dict[InteractionKind, frozenset[Reply]] = {
             Reply.JUST_THINKING,
             Reply.ON_A_BREAK,
             Reply.REMIND_IN_A_BIT,
+            Reply.NOT_NOW,
             Reply.DONT_DISTURB,
             Reply.QUIET_HERE,
         }
     ),
 }
 
-# The ways to quieten Moyena. A bubble offers at most one of them
-# (``BehaviourPolicy.offerable``): the first the line lists that the policy
-# can keep, always last. "Skip" holds break offers for a while; "Quiet time"
-# and "Not in this app" hold everything, for a time or in an app. "No
-# look-backs" ends one topic, until the user takes it back.
-#
-# "Not now" is not one of them (Milestone 1.1): it turns one question down and
-# holds nothing beyond that topic's own wait, so a line may show it next to a
-# silencer. Then the light refusal is always there, and the lasting one is
-# never the only way to say no.
-SILENCERS: frozenset[Reply] = frozenset(
-    {Reply.SKIP, Reply.DONT_DISTURB, Reply.QUIET_HERE, Reply.NO_RECALL}
-)
-# Every reply that is not an answer to the line's question: the silencers and
-# "Not now".
-WAYS_OUT: frozenset[Reply] = SILENCERS | {Reply.NOT_NOW}
+# The lasting ways to quieten Moyena: "Quiet time" and "Not in this app" hold
+# everything, for a time or in an app; "No look-backs" ends one topic, until
+# the user takes it back. No line lists one. The policy offers one in the place
+# of "Not now", never beside it, and only once the user turned that topic down
+# (``BehaviourPolicy.offerable``): a lasting setting is never the first no.
+SILENCERS: frozenset[Reply] = frozenset({Reply.DONT_DISTURB, Reply.QUIET_HERE, Reply.NO_RECALL})
+# Every reply that is not an answer to the line's question: the silencers,
+# "Not now", and a break offer's own "Not now" (which holds break offers for a
+# while, as closing one does).
+WAYS_OUT: frozenset[Reply] = SILENCERS | {Reply.NOT_NOW, Reply.SKIP}
+
+
+def silencers_for(topic: Topic | None) -> tuple[Reply, ...]:
+    """The lasting silencers that fit ``topic``, in order of preference: what
+    the bubble is about first, then quiet for a while."""
+    if topic is Topic.COMPANION_RECALL:
+        return (Reply.NO_RECALL, Reply.DONT_DISTURB)
+    if topic in APP_TOPICS:
+        return (Reply.QUIET_HERE, Reply.DONT_DISTURB)
+    return (Reply.DONT_DISTURB,)
 
 
 class Outcome(Enum):

@@ -24,7 +24,7 @@ from moyena.character.interactions import InteractionOutcome
 from moyena.dialogue.catalogue import (
     CATALOGUE,
     ELAPSED_FIELDS,
-    LATE_FOLLOW_UPS,
+    LATE_LINES,
     LineChooser,
     placeholders,
 )
@@ -179,8 +179,9 @@ def test_a_follow_up_says_it_is_late_only_when_it_is(app: MoyenaApp, late: bool)
     follow = pol.decide(human(clock.now))
     assert follow.topic is Topic.FOLLOW_UP
     speech = speech_for(app, pol, clock)
-    lines = {x.text for x in (LATE_FOLLOW_UPS if late else CATALOGUE[Topic.FOLLOW_UP])}
-    assert set(said(speech, follow)) <= lines
+    lines = (LATE_LINES if late else CATALOGUE)[Topic.FOLLOW_UP]
+    fields = speech.durations(None, None, 20 if late else None).values()
+    assert set(said(speech, follow)) <= {x.text.format(**fields) for x in lines}
 
 
 def test_topics_without_an_elapsed_time_are_unchanged(app: MoyenaApp) -> None:

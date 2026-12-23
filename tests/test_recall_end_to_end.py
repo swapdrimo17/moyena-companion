@@ -81,7 +81,7 @@ def test_she_brings_up_yesterdays_answer_once_and_keeps_what_is_answered(
     spoken = app.speech.spoken
     assert spoken is not None
     assert SAID in spoken.text and "yesterday" in spoken.text and spoken.text.endswith("?")
-    assert spoken.replies == (Reply.SAME_AGAIN, Reply.DIFFERENT, Reply.NOT_NOW, Reply.NO_RECALL)
+    assert spoken.replies == (Reply.SAME_AGAIN, Reply.DIFFERENT, Reply.NOT_NOW)
     desk.use(app, 3)
     assert app.speech.spoken is spoken  # it stays up to be read
 
@@ -136,12 +136,28 @@ def test_a_deleted_day_leaves_the_screen_at_once_and_is_not_brought_up_again(
     desk.quit(app)
 
 
+@pytest.mark.parametrize("by", ["reply", "menu"])
 def test_no_look_backs_is_kept_across_restarts_until_it_is_taken_back(
     desk: Desk,  # noqa: F811
+    by: str,
 ) -> None:
     app = the_next_morning(desk, a_first_day(desk))
-    assert until_she_recalls(desk, app)
-    app.speech.bubble.replied.emit(Reply.NO_RECALL)
+    stop = app.menu.stop_recall_action
+    assert stop is not None
+    if by == "reply":  # offered in the place of "Not now", once turned down
+        app.state.engine.policy._turned_down.add(RECALL)
+        assert until_she_recalls(desk, app)
+        spoken = app.speech.spoken
+        assert spoken is not None
+        assert spoken.replies == (Reply.SAME_AGAIN, Reply.DIFFERENT, Reply.NO_RECALL)
+        app.speech.bubble.replied.emit(Reply.NO_RECALL)
+    else:
+        assert until_she_recalls(desk, app)
+        app._refresh_menu()
+        assert stop.isEnabled()
+        stop.trigger()
+        assert app.speech.spoken is None  # what she was bringing up goes too
+    assert not stop.isEnabled()
     assert app.memory.stated_preferences[NEVER] == "never"  # in force at once
     desk.flush(app)
     assert rows(
@@ -246,10 +262,5 @@ def test_yesterdays_time_is_brought_up_as_an_estimate(desk: Desk) -> None:  # no
     assert until_she_recalls(desk, app)
     spoken = app.speech.spoken
     assert spoken is not None and "about 50 minutes" in spoken.text
-    assert spoken.replies == (
-        Reply.SOUNDS_RIGHT,
-        Reply.NOT_QUITE,
-        Reply.NOT_NOW,
-        Reply.NO_RECALL,
-    )
+    assert spoken.replies == (Reply.SOUNDS_RIGHT, Reply.NOT_QUITE, Reply.NOT_NOW)
     desk.quit(app)

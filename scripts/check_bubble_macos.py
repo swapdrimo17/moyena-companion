@@ -81,7 +81,7 @@ def main() -> int:
     bubble = SpeechBubble()
     area = primary_area()
     anchor = Rect(area.x + area.width // 2, area.y + area.height // 2, 80, 70)
-    replies = [(Reply.STILL_WORKING, "Still working"), (Reply.SKIP, "Skip")]
+    replies = [(Reply.STILL_WORKING, "Still at it"), (Reply.SKIP, "Not now")]
     shown_from: list[int | None] = []
 
     def show() -> None:

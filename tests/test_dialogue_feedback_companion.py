@@ -8,9 +8,8 @@ speech controller passes the kind of app in front to the line chooser, so a
 line for one kind of app is said only for an app of that kind that may be
 named.
 
-After the review of Milestone 1.1: every line that asks shows "Not now", also
-next to "Not in this app"; her own bubbles offer "Quiet time" where four
-answers leave room, and it is the same Don't disturb as anywhere else.
+How many replies show, and which way out, is in ``tests/test_three_replies.py``;
+here is what the ways out do on her own bubbles.
 """
 
 from __future__ import annotations
@@ -57,14 +56,12 @@ from moyena.dialogue.feedback import (
 from moyena.state.policy import BehaviourPolicy, PolicyConfig
 from moyena.state.schema import (
     COMPANION_TOPICS,
-    MOMENT_TOPICS,
     BehaviourDecision,
     DecisionKind,
     Topic,
 )
 from moyena.ui.speech import Showing, SpeechController
 from tests.conftest import FakeClock
-from tests.test_dialogue_catalogue import _as_in_milestone_1
 from tests.test_interaction_gate import human
 from tests.test_policy_curiosity import C, Desk, answer, config, moment, one, show
 
@@ -79,17 +76,9 @@ COMPANION_REPLIES = frozenset(
     for topic in WRITTEN
     for line in CATALOGUE[topic]
     for r in line.replies
-    # Her questions' answers: not the ways out (Milestone 1.1 review: "Quiet
-    # time" is one of those now), not the deferral.
+    # Her questions' answers: not the ways out, not the deferral.
     if r not in WAYS_OUT and r is not Reply.REMIND_IN_A_BIT
 )
-# Every companionship line that asks something (a cheer asks nothing).
-ASKING_LINES = [
-    (topic, line)
-    for topic in sorted(WRITTEN, key=lambda t: t.value)
-    for line in CATALOGUE[topic]
-    if line.replies
-]
 
 
 class Kept:
@@ -157,151 +146,38 @@ def test_companionship_answers_belong_to_her_own_bubbles_only() -> None:
         )
 
 
-def test_every_companion_line_shows_its_answers_not_now_and_one_silencer_at_most() -> None:
-    """Through the policy, with an app that can be made quiet, one that
-    cannot be named, and quiet mode on: the answers first, then "Not now",
-    then at most one way to silence her. "Not now" is on every one of them:
-    the lasting "Not in this app" is never the only refusal on offer."""
-    assert len(ASKING_LINES) >= 40
-    for front in (EDITOR, None):
-        for quiet in (False, True):
-            pol, rid, _kept = context_bubble(front)
-            if quiet:
-                pol.set_quiet(True, 1.0)
-            for topic in WRITTEN:
-                for line in CATALOGUE[topic]:
-                    shown = pol.offerable(rid, line.replies)
-                    if not line.replies:
-                        assert shown == ()
-                        continue
-                    assert 3 <= len(shown) <= 4, (line.text, shown)
-                    assert Reply.NOT_NOW in shown, (line.text, shown)
-                    silencers = [r for r in shown if r in SILENCERS]
-                    assert len(silencers) <= 1, (line.text, shown)
-                    assert shown[len(shown) - 1 - len(silencers)] is Reply.NOT_NOW
-                    if silencers:
-                        assert shown[-1] is silencers[0], (line.text, shown)
-                    answers = shown[: shown.index(Reply.NOT_NOW)]
-                    assert len(answers) >= 2 and not set(answers) & WAYS_OUT
-                    assert answers == line.replies[: len(answers)]  # in the line's order
-                    if front is None:
-                        assert Reply.QUIET_HERE not in shown  # no app to make quiet
-                    if quiet:
-                        assert Reply.DONT_DISTURB not in shown  # already quiet
-                        assert Reply.REMIND_IN_A_BIT not in shown
-
-
-def test_not_in_this_app_is_never_the_only_refusal_on_an_app_question() -> None:
-    """The reviewer's finding: on eight of the twelve app questions the one
-    refusal shown was the permanent one. Now each shows "Not now" too, and
-    the ones that offer "Not in this app" still do, last."""
+def test_not_now_on_an_app_question_holds_nothing_and_quiet_here_comes_after_it() -> None:
+    """The first no is always the light one: "Not now" on a question about an
+    app leaves her as she was. Asked again, the same place offers "Not in this
+    app", which is kept at once."""
     pol, rid, _kept = context_bubble(EDITOR)
-    lines = CATALOGUE[Topic.CURIOSITY_APP]
-    quietable = 0
-    for line in lines:
-        shown = pol.offerable(rid, line.replies)
-        assert Reply.NOT_NOW in shown, (line.text, shown)
-        if Reply.QUIET_HERE in shown:
-            quietable += 1
-            assert shown[-2:] == (Reply.NOT_NOW, Reply.QUIET_HERE) and len(shown) == 4
-            assert Reply.REMIND_IN_A_BIT not in line.replies  # it gave its place up
-    # Every line that names the app or leans on its kind and asks how it is
-    # going, and the browser's: as many as before the fix, less the two that
-    # name no app and kept "Ask me in a bit" instead.
-    assert quietable == 6
-    named = REPLY_SETS["how_here"]
-    assert (
-        pol.offerable(rid, named)
-        == named
-        == (
-            Reply.GOING_WELL,
-            Reply.SO_SO,
-            Reply.NOT_NOW,
-            Reply.QUIET_HERE,
-        )
-    )
-    # "Not now" on one holds nothing; "Not in this app" on one is still kept.
+    how = REPLY_SETS["how"]
+    assert pol.offerable(rid, how) == how == (Reply.GOING_WELL, Reply.SO_SO, Reply.NOT_NOW)
     assert pol.feedback(rid, Reply.NOT_NOW, 5.0)
     assert pol.do_not_disturb_left(5.0) == 0 and pol.quiet_app_for(rid) == EDITOR
     assert Desk(pol).tick(4000.0).proactive  # she still speaks in this app
     pol, rid, _kept = context_bubble(EDITOR)
+    pol._turned_down.add(Topic.MOMENT_SETTLED)
+    assert pol.offerable(rid, how) == (Reply.GOING_WELL, Reply.SO_SO, Reply.QUIET_HERE)
     assert pol.feedback(rid, Reply.QUIET_HERE, 5.0)
     assert not Desk(pol).tick(4000.0).proactive  # quiet in this app at once
 
 
-def test_milestone_1_moments_show_what_they_always_did() -> None:
-    """ "Not now" no longer counts as a silencer, and nothing else changed
-    for the moments of Milestone 1: every one of their lines shows the same
-    replies as before, with or without an app that can be made quiet."""
-    for front in (EDITOR, None):
-        pol, rid, _kept = context_bubble(front)
-        assert (pol.quiet_app_for(rid) is None) == (front is None)
-        for topic in MOMENT_TOPICS | {Topic.FOLLOW_UP}:
-            for line in CATALOGUE[topic]:
-                shown = pol.offerable(rid, line.replies)
-                assert shown == _as_in_milestone_1(pol, rid, line.replies), line.text
-    # The one addition, for a line that offers both "Ask me in a bit" and
-    # "Not in this app" when the first cannot be kept (here: quiet mode came
-    # on while the bubble was up). Its place used to stay empty; now it goes
-    # to "Not now", so the lasting refusal is not the only one there either.
-    pol, rid, _kept = context_bubble(EDITOR)
-    how = CATALOGUE[Topic.MOMENT_SETTLED][4].replies
-    assert how == REPLY_SETS["how_app"]
-    assert pol.offerable(rid, how) == (
-        Reply.GOING_WELL,
-        Reply.SO_SO,
-        Reply.REMIND_IN_A_BIT,
-        Reply.QUIET_HERE,
-    )
-    pol.set_quiet(True, 1.0)
-    assert _as_in_milestone_1(pol, rid, how) == (Reply.GOING_WELL, Reply.SO_SO, Reply.QUIET_HERE)
-    assert pol.offerable(rid, how) == (
-        Reply.GOING_WELL,
-        Reply.SO_SO,
-        Reply.NOT_NOW,
-        Reply.QUIET_HERE,
-    )
-
-
-def test_a_third_of_her_questions_offer_quiet_time_next_to_not_now() -> None:
-    """The reviewer's finding: none of her 59 lines offered "Quiet time", so
-    asking her for quiet needed a click on her first. Now every question
-    about no app with room for a fourth answer offers it."""
-    pol, rid, _kept = context_bubble(EDITOR)
-    offering = []
-    for topic, line in ASKING_LINES:
-        shown = pol.offerable(rid, line.replies)
-        if Reply.DONT_DISTURB in shown:
-            offering.append((topic, line))
-            assert shown[-2:] == (Reply.NOT_NOW, Reply.DONT_DISTURB), (line.text, shown)
-            assert REPLY_LABELS[shown[-1]] == "Quiet time"
-    assert 3 * len(offering) >= len(ASKING_LINES), (len(offering), len(ASKING_LINES))
-    # In small talk, in play and on every gentle nag; an app question offers
-    # "Not in this app" instead.
-    topics = {topic for topic, _line in offering}
-    assert topics == {Topic.COMPANION_CHAT, Topic.COMPANION_PLAY, Topic.COMPANION_NUDGE}
-    assert all(Reply.DONT_DISTURB in x.replies for x in CATALOGUE[Topic.COMPANION_NUDGE])
-    for name in ("yet", "treat", "pace", "nudge"):
-        assert REPLY_SETS[name][-2:] == (Reply.NOT_NOW, Reply.DONT_DISTURB), name
-        assert len(REPLY_SETS[name]) == 4
-    # A set that already shows four keeps them.
-    for name in ("weather", "laugh", "making", "how_day"):
-        assert len(REPLY_SETS[name]) == 4 and Reply.DONT_DISTURB not in REPLY_SETS[name]
-
-
-@pytest.mark.parametrize("name", ["yet", "treat", "pace", "nudge"])
-def test_quiet_time_on_her_own_bubble_silences_her_at_once(name: str) -> None:
-    """ "Quiet time" on a curiosity bubble is the policy's own Don't disturb:
-    taken at once, for the whole configured time, with nothing new learnt
-    and nothing kept but the reply's id."""
+def test_quiet_time_on_her_own_bubble_silences_her_at_once() -> None:
+    """ "Quiet for an hour" on a curiosity bubble, once she was turned down,
+    is the policy's own Don't disturb: taken at once, for the whole configured
+    time, with nothing new learnt and nothing kept but the reply's id."""
     kept = Kept()
-    pol = BehaviourPolicy(config(C, session_reminder=name == "nudge"), feedback=kept)
+    pol = BehaviourPolicy(config(C), feedback=kept)
     desk = Desk(pol)
     d = one(pol, 0.0, [moment(0.0)])
     assert d.kind is DecisionKind.CONTEXT and d.topic in WRITTEN
     rid = show(pol, d, 0.0)
-    replies = REPLY_SETS[name]
-    assert pol.offerable(rid, replies) == replies and replies[-1] is Reply.DONT_DISTURB
+    replies = REPLY_SETS["yet"]
+    assert pol.offerable(rid, replies) == replies  # never the first no
+    pol._turned_down.add(d.topic)
+    # (An app question would offer "Not in this app" in that place instead.)
+    assert pol.offerable(rid, replies)[-1] in SILENCERS
     answer(pol, rid, Reply.DONT_DISTURB, 3.0)
     assert pol.do_not_disturb_left(3.0) == pol.config.do_not_disturb > 0
     (record,) = kept.records
@@ -315,6 +191,8 @@ def test_quiet_time_on_her_own_bubble_silences_her_at_once(name: str) -> None:
     talk = pol.start_conversation(end - 600.0)  # a click is still answered
     assert talk is not None and talk.request_id is not None
     show(pol, talk, end - 600.0)
+    assert talk.topic is not None
+    pol._turned_down.add(talk.topic)
     assert Reply.DONT_DISTURB not in pol.offerable(talk.request_id, replies)
     # When it is over she may speak again.
     assert pol.do_not_disturb_left(end + 1.0) == 0
@@ -358,13 +236,15 @@ def said(speech: SpeechController, decision: BehaviourDecision, times: int) -> l
 
 
 def _rendered(lines: list[Line], app: str) -> set[str]:
-    return {render(x, Durations(), app) for x in lines}
+    # (The moment's own 12 minutes, as a line says them.)
+    return {render(x, Durations(span=10), app) for x in lines}
 
 
 def _app_lines(category: AppCategory | None) -> tuple[list[Line], list[Line]]:
     """The app question's lines for ``category`` and the ones for any app
-    (no nudge: nothing was snoozed)."""
-    lines = [x for x in CATALOGUE[Topic.CURIOSITY_APP] if x.tone is not Tone.NUDGE]
+    (no nudge: nothing was snoozed; none for an hour: this chooser has no
+    clock)."""
+    lines = [x for x in CATALOGUE[Topic.CURIOSITY_APP] if x.tone is not Tone.NUDGE and not x.hours]
     return (
         [x for x in lines if category in x.categories],
         [x for x in lines if not x.categories],
@@ -476,7 +356,6 @@ def test_nag_words_on_another_moment_count_as_a_break_mention(app: MoyenaApp) ->
         Reply.GOOD_IDEA,
         Reply.JUST_DID,
         Reply.NOT_NOW,
-        Reply.DONT_DISTURB,
     )
     assert pol.acknowledge(d.request_id, InteractionOutcome.DISPLAYED, 0.0)
     assert not pol.break_mention_allowed(1.0)  # the shared spacing started

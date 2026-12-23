@@ -34,7 +34,12 @@ do you know?" ``TransparencyRequested`` for the app to act on; neither names
 the app in a log line. A line that suggests a break is chosen only while the
 policy allows a break mention, and is reported to it (``note_break_mention``)
 so break offers and such lines share one spacing. A follow-up that comes well
-after it was due says so (``LATE_FOLLOW_UPS``).
+after it was due says so (``LATE_LINES``).
+
+A line may also say how long the stretch or the gap was that the moment is
+about (``{span}``, ``span_minutes``), and a follow-up that comes late says how
+late (``SpeechContext.late_seconds``). The buttons that start a timer name its length from
+the settings (``reply_label``).
 
 Logging: a bubble shown or hidden is logged at DEBUG only, with no words, no
 reply and no reason it ended, so the log file never holds a history of the
@@ -68,16 +73,18 @@ from moyena.core.events import (
     VisibilityChanged,
 )
 from moyena.dialogue.catalogue import (
-    LATE_FOLLOW_UPS,
-    REPLY_LABELS,
     Durations,
     LineChooser,
     app_label,
     category_for,
     elapsed_minutes,
+    late_lines,
+    late_minutes,
     lead_in,
     leave_out_for,
     render,
+    reply_label,
+    span_minutes,
 )
 from moyena.dialogue.feedback import (
     QuietAppRequested,
@@ -240,23 +247,42 @@ class SpeechController(QObject):
         c = self._policy.config
         threshold = {
             Topic.CHECK_IN_ACTIVE: c.check_in_after,
+            Topic.CHAT_STRETCH: c.check_in_after,
             Topic.BREAK_SESSION: c.session_limit,
         }.get(topic)
         if threshold is None:
             return None
         return elapsed_minutes(self._policy.session_seconds(self._clock()), threshold)
 
-    def durations(self, elapsed: int | None = None) -> Durations:
+    def durations(
+        self, elapsed: int | None = None, span: int | None = None, late: int | None = None
+    ) -> Durations:
         """The placeholders' minutes: the measured ``elapsed`` time for
-        ``{minutes}`` and ``{duration}`` (None: no line may name it), the
-        settings for ``{snooze}`` and ``{quiet}``."""
+        ``{minutes}`` and ``{duration}``, the moment's own ``{span}`` and how
+        ``{late}`` a follow-up is (None: no line may name it), the settings
+        for ``{snooze}`` and ``{quiet}``."""
         c = self._policy.config
         return Durations(
             check_in=elapsed,
             session=elapsed,
             snooze=c.remind_later / 60.0,
             quiet=c.do_not_disturb / 60.0,
+            span=span,
+            late=late,
         )
+
+    def span(self, request_id: int | None) -> int | None:
+        """The figure of the moment this request is about, as a line may say
+        it (``span_minutes``), or None."""
+        context = None if request_id is None else self._policy.speech_context(request_id)
+        return None if context is None else span_minutes(context.minutes)
+
+    def late(self, request_id: int | None) -> int | None:
+        """How late a bubble the user asked for comes, in minutes, or None:
+        on time, not asked for, or the policy does not say
+        (``SpeechContext.late_seconds``)."""
+        context = None if request_id is None else self._policy.speech_context(request_id)
+        return late_minutes(getattr(context, "late_seconds", None))
 
     # -- showing -----------------------------------------------------------------------
 
@@ -272,8 +298,13 @@ class SpeechController(QObject):
         # Unsure how long it has been: a line that names no time. No app that
         # may be named: a line that names none. A break mentioned recently
         # (or turned down): a line that suggests none.
-        breaks = self._policy.break_mention_allowed(self._clock())
-        leave_out = leave_out_for(topic, elapsed_known=elapsed is not None, app=app)
+        # A break the user asked to hear about again may be mentioned.
+        asked = rid is not None and self._policy.asked_for(rid)
+        breaks = asked or self._policy.break_mention_allowed(self._clock())
+        span, late = self.span(rid), self.late(rid)
+        leave_out = leave_out_for(
+            topic, elapsed_known=elapsed is not None, app=app, span_known=span is not None
+        )
         # Milestone 1.1: an app that may be named also says what kind of app
         # it is, for the topics with lines for one kind (``category_for``).
         category = self.app_category(rid, topic) if app else None
@@ -284,8 +315,9 @@ class SpeechController(QObject):
             # The policy asked a moment ago, so this is a fault: small talk,
             # rather than a claim about a day nobody can vouch for.
             line = self.chooser.choose(Topic.COMPANION_CHAT, break_mentions=breaks)
-        elif topic is Topic.FOLLOW_UP and self.late_seconds(rid) is not None:
-            line = self.chooser.pick(LATE_FOLLOW_UPS, LATE_FOLLOW_UPS)
+        elif late is not None:
+            lines = late_lines(topic)
+            line = self.chooser.pick(lines, lines)
         elif category is None:
             line = self.chooser.choose(topic, leave_out, break_mentions=breaks)
         else:
@@ -295,7 +327,7 @@ class SpeechController(QObject):
         if said is not None:
             text = render_recollection(line, said)
         else:
-            text = render(line, self.durations(elapsed), app)
+            text = render(line, self.durations(elapsed, span, late), app)
         lead = lead_in(line, text)
         replies = () if rid is None else self._policy.offerable(rid, line.replies)
         if decision.kind is DecisionKind.GREET:
@@ -310,8 +342,8 @@ class SpeechController(QObject):
             self._show(
                 Spoken(rid, Showing.OFFER, topic, text, line.expression, replies, lead), timeout
             )
-        # DEBUG only: the policy logs the topic, the mode and a chosen reply
-        # (identifiers, for judging her timing), nothing logs the words.
+        # DEBUG only: the policy logs the topic and the mode (identifiers, for
+        # judging her timing), nothing logs the words or a reply.
         log.debug("Bubble #%s shown: %s", rid, topic.value)
 
     def _recollection(self) -> Recollection | None:
@@ -329,12 +361,6 @@ class SpeechController(QObject):
         if context is None:
             return ""
         return app_label(context.app, generic=context.generic_names)
-
-    def late_seconds(self, request_id: int | None) -> float | None:
-        """How late a bubble the user asked for is, when it is worth saying
-        (``SpeechContext.late_seconds``); None when it is on time."""
-        context = None if request_id is None else self._policy.speech_context(request_id)
-        return None if context is None else context.late_seconds
 
     def app_category(self, request_id: int | None, topic: Topic) -> AppCategory | None:
         """The kind of app this request's line may lean on (None when it may
@@ -358,7 +384,7 @@ class SpeechController(QObject):
         self.bubble.reduce_motion = self._reduce_motion()
         self.bubble.present(
             spoken.text,
-            [(r, REPLY_LABELS[r]) for r in spoken.replies],
+            [(r, reply_label(r, self.durations())) for r in spoken.replies],
             anchor=self.anchor(),
             areas=self._areas(),
             clear=self.click_area(),
@@ -422,8 +448,8 @@ class SpeechController(QObject):
             return
         self._renderer.reactions.answered(reply)  # her hop, nod or settle
         accepted = self._policy.feedback(spoken.request_id, reply, self._clock())
-        # The policy logs the chosen reply's identifier; the words of the line
-        # and of the answer are logged nowhere. The file outlives the session.
+        # Which reply was chosen, or even that one was, is the user's own
+        # answer: nothing about it is logged. The file outlives the session.
         if accepted and spoken.topic is not None and reply in _SNOOZES:
             self.chooser.note_snoozed(spoken.topic)  # its next offer today may nudge
         if accepted and quiet_app is not None:

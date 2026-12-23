@@ -13,8 +13,9 @@ by a model, and none says more than its fact holds:
   (``ESTIMATED_FIELDS``). Every such line asks whether it is right.
 * Every value comes through a placeholder. No line has a digit or a number
   word, and no line compares days, praises, blames or gives a reason.
-* Every line is a question, shows "Not now", and offers the way to end these
-  for good ("No look-backs") when that wish can be kept.
+* Every line is a question with two answers and "Not now". The way to end
+  these for good ("No look-backs") takes the place of "Not now" once one was
+  turned down (``BehaviourPolicy.offerable``), and is always in the menu.
 """
 
 from __future__ import annotations
@@ -59,8 +60,8 @@ ESTIMATED_FIELDS: Mapping[Shape, frozenset[str]] = MappingProxyType(
 )
 
 # Is it the same today? / Did she count right?
-AGAIN = (R.SAME_AGAIN, R.DIFFERENT, R.NOT_NOW, R.NO_RECALL)
-ROUGHLY = (R.SOUNDS_RIGHT, R.NOT_QUITE, R.NOT_NOW, R.NO_RECALL)
+AGAIN = (R.SAME_AGAIN, R.DIFFERENT, R.NOT_NOW)
+ROUGHLY = (R.SOUNDS_RIGHT, R.NOT_QUITE, R.NOT_NOW)
 
 _PSST = "Psst\u2026"
 
@@ -71,10 +72,14 @@ RECOLLECTIONS: Mapping[Shape, tuple[Line, ...]] = MappingProxyType(
             Line('Your answer {when} was "{said}". How about today?', E.HAPPY, AGAIN, tone=W),
             Line(f'{_PSST} {{when}} you chose "{{said}}". Today too?', E.PLAYFUL, AGAIN, _PSST, P),
             Line('"{said}" was your pick {when}. Still the one?', E.THINKING, AGAIN, tone=C),
+            Line('My tiny notebook has "{said}" {when}. And today?', E.HAPPY, AGAIN, tone=W),
+            Line('"{said}", you told me {when}. Any update?', E.CURIOUS, AGAIN, tone=C),
         ),
         Shape.REPEATED: (
             Line('You picked "{said}" {times} this past week. Today too?', E.HAPPY, AGAIN, tone=W),
             Line('"{said}" came up {times} in the last week. Again today?', E.CURIOUS, AGAIN),
+            Line('"{said}", {times} in a week. The usual today?', E.THINKING, AGAIN, tone=P),
+            Line('You and "{said}", {times} this past week. Today too?', E.HAPPY, AGAIN, tone=P),
             Line(
                 'Hehe, "{said}" {times} in a week. Same again today?',
                 E.PLAYFUL,
@@ -86,6 +91,8 @@ RECOLLECTIONS: Mapping[Shape, tuple[Line, ...]] = MappingProxyType(
         Shape.ACTIVE: (
             Line("I counted {about} on the computer {when}. Sound right?", E.THINKING, ROUGHLY),
             Line("My rough tally {when}: {about} active. Close?", E.CURIOUS, ROUGHLY, tone=C),
+            Line("My tiny clock got {about} active {when}. Is it right?", E.HAPPY, ROUGHLY),
+            Line("My abacus says {about} active {when}. Trust it?", E.PLAYFUL, ROUGHLY, tone=P),
             Line(
                 "By my count, {when} had {about} of computer time. Is that right?", E.HAPPY, ROUGHLY
             ),
@@ -98,6 +105,8 @@ RECOLLECTIONS: Mapping[Shape, tuple[Line, ...]] = MappingProxyType(
                 ROUGHLY,
             ),
             Line("Checking my sums: longest stretch {when}, {about}?", E.PLAYFUL, ROUGHLY, tone=P),
+            Line("My abacus says {when} peaked at {about} straight. Close?", E.PLAYFUL, ROUGHLY),
+            Line("My clock's best run {when}: {about}. Sound right?", E.HAPPY, ROUGHLY, tone=C),
         ),
         Shape.KIND: (
             Line(
@@ -106,6 +115,8 @@ RECOLLECTIONS: Mapping[Shape, tuple[Line, ...]] = MappingProxyType(
                 ROUGHLY,
             ),
             Line("My count {when}: {apps} in front for {about}. Close?", E.THINKING, ROUGHLY),
+            Line("My tally {when}: {apps} won, with {about}. Right?", E.PLAYFUL, ROUGHLY, tone=P),
+            Line("My chart {when}: {apps} on top at {about}. Agree?", E.HAPPY, ROUGHLY, tone=C),
             Line(
                 "In front the most {when}, by my count: {apps}, {about}. Right?", E.HAPPY, ROUGHLY
             ),

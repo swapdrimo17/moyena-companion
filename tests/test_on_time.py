@@ -439,8 +439,7 @@ def test_the_log_tells_a_follow_up_from_asked_to_shown(caplog: pytest.LogCapture
     follow = one_follow_up(mac)
     assert mac.policy.feedback(follow.request_id, Reply.GOING_WELL, mac.mono)
     lines = told(caplog)
-    assert lines[1:4] == [
-        "Reply chosen: remind_in_a_bit to chat_plain",
+    assert lines[1:3] == [
         "Follow-up asked, due in 600 s",
         "Follow-up due",
     ]
@@ -448,7 +447,7 @@ def test_the_log_tells_a_follow_up_from_asked_to_shown(caplog: pytest.LogCapture
     assert "Bubble shown: follow_up (balanced)" in lines
     [late] = [ln for ln in lines if ln.startswith("Follow-up shown, ")]
     assert 60 <= int(late.split()[2]) <= 62
-    assert lines[-1] == "Reply chosen: going_well to follow_up"
+    assert not [ln for ln in lines if "going_well" in ln]  # an answer is the user's own
     assert lines.count("Follow-up due") == 1  # once, however long it is held
 
 

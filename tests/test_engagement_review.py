@@ -471,7 +471,6 @@ def test_a_short_pause_is_asked_about_whether_or_not_input_has_turned_idle(
     assert ctx is not None and ctx.app == EDITOR  # the line may name the app
     line = CATALOGUE[Topic.MOMENT_SHORT_PAUSE][0]
     assert pol.offerable(rid, line.replies) == (
-        Reply.STILL_WORKING,
         Reply.JUST_THINKING,
         Reply.ON_A_BREAK,
         Reply.NOT_NOW,
@@ -499,12 +498,17 @@ def test_a_click_during_a_short_pause_talks_about_the_pause() -> None:
 def test_a_moment_offers_its_answers_and_one_way_to_silence_her() -> None:
     pol = BehaviourPolicy(config(C))
     rid = show(pol, one(pol, 0.0, [moment(0.0)]), 0.0)
-    line = CATALOGUE[Topic.MOMENT_SETTLED][4]  # "How's {app} so far?"
-    shown = pol.offerable(rid, line.replies)
-    assert shown == (Reply.GOING_WELL, Reply.SO_SO, Reply.REMIND_IN_A_BIT, Reply.QUIET_HERE)
-    assert sum(r in SILENCERS for r in shown) == 1
-    # The app already quiet: "Not now" instead, still only one.
-    answer(pol, rid, Reply.QUIET_HERE, 1.0)
-    rid2 = show(pol, one(pol, 400.0, [moment(400.0, app=None)], None), 400.0)
+    how = (Reply.GOING_WELL, Reply.SO_SO, Reply.NOT_NOW)
+    line = next(x for x in CATALOGUE[Topic.MOMENT_SETTLED] if x.replies == how)
+    assert pol.offerable(rid, line.replies) == how
+    # Turned down once: the same place now offers the lasting way, only one.
+    answer(pol, rid, Reply.NOT_NOW, 1.0)
+    rid2 = show(pol, one(pol, 400.0, [moment(400.0)]), 400.0)
     shown = pol.offerable(rid2, line.replies)
-    assert shown == (Reply.GOING_WELL, Reply.SO_SO, Reply.REMIND_IN_A_BIT, Reply.NOT_NOW)
+    assert shown == (Reply.GOING_WELL, Reply.SO_SO, Reply.QUIET_HERE)
+    assert sum(r in SILENCERS for r in shown) == 1
+    # No app to make quiet: quiet for a while instead, still only one.
+    answer(pol, rid2, Reply.NOT_NOW, 401.0)
+    rid3 = show(pol, one(pol, 9000.0, [moment(9000.0, app=None)], None), 9000.0)
+    shown = pol.offerable(rid3, line.replies)
+    assert shown == (Reply.GOING_WELL, Reply.SO_SO, Reply.DONT_DISTURB)

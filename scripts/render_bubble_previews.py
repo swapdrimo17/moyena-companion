@@ -74,7 +74,7 @@ from moyena.appearance.skins import skin_named
 from moyena.character.movement import Point, Rect
 from moyena.character.state import CharacterModel
 from moyena.core.event_bus import EventBus
-from moyena.dialogue.catalogue import REPLY_LABELS
+from moyena.dialogue.catalogue import Durations, reply_label
 from moyena.dialogue.feedback import Reply
 from moyena.ui import bubble_motion as bm
 from moyena.ui.bubble_art import (
@@ -106,7 +106,7 @@ class Case:
 
 def _labels(*names: str) -> tuple[tuple[Reply, str], ...]:
     """The replies' labels as the app shows them (the catalogue's)."""
-    return tuple((Reply[name], REPLY_LABELS[Reply[name]]) for name in names)
+    return tuple((Reply[name], reply_label(Reply[name], Durations())) for name in names)
 
 
 CASES = (
@@ -116,7 +116,7 @@ CASES = (
         BubbleTone.CHECK_IN,
         "Psst… 25 minutes already. Still at it?",
         "Psst…",
-        _labels("STILL_WORKING", "JUST_BROWSING", "DONT_DISTURB"),
+        _labels("STILL_WORKING", "JUST_BROWSING", "NOT_NOW"),
     ),
     Case(
         "break-offer",
