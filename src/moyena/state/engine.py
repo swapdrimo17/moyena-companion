@@ -183,7 +183,7 @@ class HumanStateEngine:
             self._last_wake = event.timestamp
             self.evidence.discontinuity()
             seconds = event.seconds or 0.0
-            self.policy.note_sleep(event.timestamp, seconds)
+            self.policy.note_sleep(event.timestamp, seconds, counted=event.counted)
             self.computer.note_sleep(event.timestamp, seconds)
             # Computer sleep, not a measurement.
             self._notes.append(f"computer: asleep for {seconds / 60:.1f} min (seen on wake)")

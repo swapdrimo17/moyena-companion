@@ -33,7 +33,8 @@ for a private or unknown app). Which replies show is the policy's call
 do you know?" ``TransparencyRequested`` for the app to act on; neither names
 the app in a log line. A line that suggests a break is chosen only while the
 policy allows a break mention, and is reported to it (``note_break_mention``)
-so break offers and such lines share one spacing.
+so break offers and such lines share one spacing. A follow-up that comes well
+after it was due says so (``LATE_FOLLOW_UPS``).
 
 Logging: a bubble shown or hidden is logged at DEBUG only, with no words, no
 reply and no reason it ended, so the log file never holds a history of the
@@ -67,6 +68,7 @@ from moyena.core.events import (
     VisibilityChanged,
 )
 from moyena.dialogue.catalogue import (
+    LATE_FOLLOW_UPS,
     REPLY_LABELS,
     Durations,
     LineChooser,
@@ -282,6 +284,8 @@ class SpeechController(QObject):
             # The policy asked a moment ago, so this is a fault: small talk,
             # rather than a claim about a day nobody can vouch for.
             line = self.chooser.choose(Topic.COMPANION_CHAT, break_mentions=breaks)
+        elif topic is Topic.FOLLOW_UP and self.late_seconds(rid) is not None:
+            line = self.chooser.pick(LATE_FOLLOW_UPS, LATE_FOLLOW_UPS)
         elif category is None:
             line = self.chooser.choose(topic, leave_out, break_mentions=breaks)
         else:
@@ -325,6 +329,12 @@ class SpeechController(QObject):
         if context is None:
             return ""
         return app_label(context.app, generic=context.generic_names)
+
+    def late_seconds(self, request_id: int | None) -> float | None:
+        """How late a bubble the user asked for is, when it is worth saying
+        (``SpeechContext.late_seconds``); None when it is on time."""
+        context = None if request_id is None else self._policy.speech_context(request_id)
+        return None if context is None else context.late_seconds
 
     def app_category(self, request_id: int | None, topic: Topic) -> AppCategory | None:
         """The kind of app this request's line may lean on (None when it may

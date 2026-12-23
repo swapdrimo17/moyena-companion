@@ -166,6 +166,9 @@ class Topic(Enum):
     # Milestone 3A: something from an earlier day, as memory holds it. Only
     # with memory on, and only while there is a fact to bring up.
     COMPANION_RECALL = "companion_recall"
+    # Company while the screen is kept awake with no input (perhaps a video):
+    # not one of the curiosity moment's topics, it has a rule of its own.
+    COMPANION_WATCHING = "companion_watching"
 
 
 MOMENT_TOPICS: frozenset[Topic] = frozenset(

@@ -69,6 +69,9 @@ _LOG_CLASS: dict[str, str] = {
     **{topic.value: APP_MOMENT for topic in MOMENT_TOPICS},
     **{topic.value: COMPANION for topic in COMPANION_TOPICS},
     Moment.CURIOSITY.value: COMPANION,
+    # Company while the screen is kept awake: the opportunity, and its topic.
+    "watching": COMPANION,
+    Topic.COMPANION_WATCHING.value: COMPANION,
 }
 
 

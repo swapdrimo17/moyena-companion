@@ -370,10 +370,9 @@ def test_her_own_moments_stop_two_minutes_before_a_follow_up_is_due() -> None:
     assert said == [due]  # nothing of her own at 600: the follow-up was next
 
 
-def test_a_follow_up_waits_out_the_spacing_after_a_moment_of_hers() -> None:
-    """Her own moment at 600, the follow-up due at 825: never two of hers
-    back to back, so it waits ``bubble_gap`` (and the linger) after hers
-    closed, and is not dropped for it."""
+def test_a_follow_up_does_not_wait_out_the_spacing_after_a_moment_of_hers() -> None:
+    """Her own moment at 600, the follow-up due at 825, well within
+    ``bubble_gap`` of it: the user asked for this one, so it is on time."""
     pol = BehaviourPolicy(config(C))
     settled(pol, 0.0)
     due = _followed_up(pol, 220.0)
@@ -384,8 +383,7 @@ def test_a_follow_up_waits_out_the_spacing_after_a_moment_of_hers() -> None:
     hers, follow = desk.shown[0][0], desk.shown[1][0]
     assert hers == 600.0
     closed = hers + desk.close_after
-    assert follow == closed + WORDS_LINGER + pol.config.bubble_gap
-    assert follow > due
+    assert follow == due < closed + WORDS_LINGER + pol.config.bubble_gap
 
 
 def test_a_click_does_not_move_the_curiosity_pacing() -> None:

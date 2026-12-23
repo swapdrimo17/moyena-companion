@@ -20,7 +20,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
 from moyena.app import MoyenaApp, create_qt_app
-from moyena.dialogue.catalogue import CATALOGUE, ELAPSED_FIELDS, LineChooser, placeholders
+from moyena.character.interactions import InteractionOutcome
+from moyena.dialogue.catalogue import (
+    CATALOGUE,
+    ELAPSED_FIELDS,
+    LATE_FOLLOW_UPS,
+    LineChooser,
+    placeholders,
+)
 from moyena.dialogue.feedback import Reply
 from moyena.state.policy import BehaviourPolicy, PolicyConfig
 from moyena.state.schema import BehaviourDecision, DecisionKind, Topic
@@ -158,6 +165,22 @@ def test_an_uncertain_time_is_left_out(app: MoyenaApp, case: str) -> None:
     ):
         assert speech.elapsed(topic) is None
         generic_only(topic, said(speech, decision))
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_a_follow_up_says_it_is_late_only_when_it_is(app: MoyenaApp, late: bool) -> None:
+    pol, clock = BehaviourPolicy(PolicyConfig(startup_hold=False)), FakeClock(0.0)
+    talk = pol.start_conversation(0.0)
+    assert talk is not None and talk.request_id is not None
+    for outcome in (InteractionOutcome.DISPLAYED, InteractionOutcome.ANSWERED):
+        assert pol.acknowledge(talk.request_id, outcome, 0.0)
+    assert pol.feedback(talk.request_id, Reply.REMIND_IN_A_BIT, 0.0)
+    clock.now = pol.config.remind_later + (20 * MIN if late else 0.0)
+    follow = pol.decide(human(clock.now))
+    assert follow.topic is Topic.FOLLOW_UP
+    speech = speech_for(app, pol, clock)
+    lines = {x.text for x in (LATE_FOLLOW_UPS if late else CATALOGUE[Topic.FOLLOW_UP])}
+    assert set(said(speech, follow)) <= lines
 
 
 def test_topics_without_an_elapsed_time_are_unchanged(app: MoyenaApp) -> None:

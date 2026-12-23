@@ -314,10 +314,14 @@ def test_a_follow_up_starts_the_gap_for_the_next_unsolicited_bubble() -> None:
     assert drive(pol, due + gap, due + gap + 400)[0] == pytest.approx(due + gap, abs=1.0)
 
 
-# -- review item 16: long-overdue follow-ups are dropped -----------------------------
+# -- review item 16: only long-overdue follow-ups are dropped -----------------------------
 
 
-def test_a_follow_up_does_not_outlive_a_sleep_or_a_lock_or_half_an_hour() -> None:
+def test_a_follow_up_outlives_a_lock_and_a_short_sleep_but_not_four_hours() -> None:
+    """It was dropped by any lock or sleep, and half an hour after it was due:
+    the user asked for it and never heard of it again (tests/test_on_time.py
+    has it on time)."""
+
     def asked() -> tuple[BehaviourPolicy, float]:
         pol = BehaviourPolicy(config(C))
         talk = pol.start_conversation(0.0)
@@ -331,8 +335,12 @@ def test_a_follow_up_does_not_outlive_a_sleep_or_a_lock_or_half_an_hour() -> Non
     assert one(pol, due + 5, []).topic is not Topic.FOLLOW_UP
     assert "follow_up" not in pol.cooldowns(due + 5)
     pol, due = asked()
+    pol.note_sleep(100.0, 60.0)  # a minute the monotonic clock did not see
+    assert one(pol, due - 61, []).topic is not Topic.FOLLOW_UP
+    assert one(pol, due - 60, []).topic is Topic.FOLLOW_UP
+    pol, due = asked()
     pol.decide(human(200.0, computer="locked"))
-    assert one(pol, due + 5, []).topic is not Topic.FOLLOW_UP
+    assert one(pol, due + 5, []).topic is Topic.FOLLOW_UP
     pol, due = asked()
     late = due + pol.config.follow_up_window + 1
     assert one(pol, late, []).topic is not Topic.FOLLOW_UP

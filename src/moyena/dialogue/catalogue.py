@@ -290,6 +290,8 @@ _TREAT = (R.TELL_JOKE, R.KIND_WORD, R.NOT_NOW, R.DONT_DISTURB)  # a joke? (or a 
 _PACE = (R.TORTOISE, R.HARE, R.NOT_NOW, R.DONT_DISTURB)  # tortoise or hare today?
 # The gentle nag: water, a blink, a shoulder roll.
 _NUDGE = (R.GOOD_IDEA, R.JUST_DID, R.NOT_NOW, R.DONT_DISTURB)
+# Company while the screen is kept awake with no input: how is it, or a joke?
+_COMPANY = (R.GOING_WELL, R.TELL_JOKE, R.NOT_NOW)
 # Every reply set a line may carry, by the question it answers. The catalogue
 # test checks that each line's words ask that question.
 REPLY_SETS: dict[str, tuple[Reply, ...]] = {
@@ -317,6 +319,7 @@ REPLY_SETS: dict[str, tuple[Reply, ...]] = {
     "treat": _TREAT,
     "pace": _PACE,
     "nudge": _NUDGE,
+    "company": _COMPANY,
 }
 _PSST = "Psst\u2026"
 # The kinds of app a ``CURIOSITY_APP`` line may be tagged for. Never MEETING:
@@ -838,6 +841,20 @@ CATALOGUE: dict[Topic, tuple[Line, ...]] = {
             break_themed=True,
         ),
         Line("Big breath in with me? And slowly out?", E.HAPPY, _NUDGE, tone=N, break_themed=True),
+    ),
+    # The screen is being kept awake with no input: perhaps a video, perhaps
+    # not. A guess is never said, so the lines are about her keeping company.
+    # They are also said as the first input comes back.
+    Topic.COMPANION_WATCHING: (
+        Line("Cosy over here. How's it going on your side?", E.HAPPY, _COMPANY, tone=W),
+        Line(
+            f"{_PSST} going well so far? I have a joke spare.",
+            E.PLAYFUL,
+            _COMPANY,
+            _PSST,
+            P,
+        ),
+        Line("I've been sitting so nicely. How's it going?", E.CURIOUS, _COMPANY, tone=C),
     ),
 }
 
@@ -1566,3 +1583,12 @@ def leave_out_for(topic: Topic, *, elapsed_known: bool, app: str) -> frozenset[s
     if not app or topic not in APP_TOPICS:
         out.add("app")
     return frozenset(out)
+
+
+# A follow-up the user asked for that comes well after it was due (a locked
+# screen, a meeting, a sleeping Mac): she says so (``SpeechContext.late_seconds``).
+LATE_FOLLOW_UPS: tuple[Line, ...] = (
+    Line("Sorry, I'm late! You asked me to check in. How's it going?", E.CONCERNED, _FOLLOW),
+    Line("A little later than I said. How are things now?", E.CURIOUS, _FOLLOW),
+    Line("I didn't forget, I just had to wait. How's it going?", E.HAPPY, _FOLLOW),
+)

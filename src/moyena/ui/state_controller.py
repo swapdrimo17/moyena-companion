@@ -261,6 +261,7 @@ class StateController(QObject):
         self._apply(now)  # no app is read or kept after quit
         self._flush_memory()  # the last sitting is with memory before the app closes it
         self.memory.clear(now)
+        self.engine.policy.drop_asked("quit")
         self.last = None
         closer = getattr(self.source, "close", None)
         if callable(closer):
