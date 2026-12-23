@@ -110,6 +110,9 @@ class Reply(Enum):
     SOUNDS_RIGHT = "sounds_right"  # her count of an earlier day is about right
     NOT_QUITE = "not_quite"  # her count of an earlier day is off
     NO_RECALL = "no_recall"  # "No look-backs": a stated "never" for this topic, kept in memory
+    # Her one offer to remember (``catalogue.MEMORY_OFFER``), once ever.
+    SHOW_ME_HOW = "show_me_how"  # opens the consent screen; turns nothing on by itself
+    NEVER_MIND = "never_mind"  # "Never mind that"
 
 
 # Which replies make sense for which kind of request. The policy refuses any
@@ -177,6 +180,10 @@ REPLIES_FOR: dict[InteractionKind, frozenset[Reply]] = {
             Reply.REMIND_IN_A_BIT,
             Reply.DONT_DISTURB,
             Reply.QUIET_HERE,
+            # Only on her one offer to remember.
+            Reply.SHOW_ME_HOW,
+            Reply.NOT_NOW,
+            Reply.NEVER_MIND,
         }
     ),
 }
@@ -308,3 +315,9 @@ class TransparencyRequested(Event):
 class RecallStopRequested(Event):
     """Milestone 3A: the user answered "No look-backs". The app states it as
     a "never" for ``Topic.COMPANION_RECALL``, which memory keeps."""
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryConsentRequested(Event):
+    """The user answered "Show me how" to her offer to remember: open the
+    consent screen, where they decide."""

@@ -252,7 +252,22 @@ def test_every_reply_can_be_offered_by_some_bubble() -> None:
     assert all(any(r in REPLIES_FOR[k] for k in TOPIC_OF_KIND) for r in Reply)
 
 
-@pytest.mark.parametrize("reply", list(Reply), ids=lambda r: r.value)
+# The answers to her one offer of memory, made only while memory is off.
+OFFER = (Reply.SHOW_ME_HOW, Reply.NEVER_MIND)
+STORED = [r for r in Reply if r not in OFFER]
+
+
+@pytest.mark.parametrize("reply", OFFER, ids=lambda r: r.value)
+def test_an_answer_to_the_offer_of_memory_is_never_a_row(
+    reply: Reply, port: FakePort, world: World
+) -> None:
+    rec = recorder(port, world)
+    kind = InteractionKind.CONVERSATION
+    rec.record(click(5, reply, TOPIC_OF_KIND[kind], kind))
+    assert port.answers == [] and "submit" not in port.calls
+
+
+@pytest.mark.parametrize("reply", STORED, ids=lambda r: r.value)
 def test_every_answer_becomes_one_row_with_what_was_known_at_the_click(
     reply: Reply, port: FakePort, world: World
 ) -> None:
@@ -821,9 +836,9 @@ def test_no_event_can_hold_words(port: FakePort, world: World) -> None:
     """Every text field of an answer's row is a short identifier."""
     world.apps_on = True
     rec = recorder(port, world)
-    for request_id, reply in enumerate(Reply, start=1):
+    for request_id, reply in enumerate(STORED, start=1):
         rec.answered(click(request_id, reply), moment=Moment.SETTLED_IN, line_id="line_1")
-    assert len(port.answers) == len(Reply)
+    assert len(port.answers) == len(STORED)
     for got in port.answers:
         for f in fields(got):
             value = getattr(got, f.name)
@@ -859,6 +874,7 @@ def test_what_an_answer_means_is_fixed_for_a_version() -> None:
     declined = {"skip", "not_now", "keep_going"}
     snoozed = {"remind_later", "remind_in_a_bit"}
     none = {"dont_disturb", "quiet_here", "just_saying_hi", "what_do_you_know", "no_recall"}
+    none |= {"show_me_how", "never_mind"}  # the offer of memory: about her, not a topic
     for reply, outcome in vocab.OUTCOME_OF_REPLY.items():
         expected = (
             "declined"

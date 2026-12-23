@@ -154,6 +154,8 @@ _REPLY_REACTIONS: dict[Reply, ReactionKind] = {
     Reply.SOUNDS_RIGHT: ReactionKind.HAPPY_HOP,
     Reply.NOT_QUITE: ReactionKind.NOD,
     Reply.NO_RECALL: ReactionKind.SETTLE,
+    Reply.SHOW_ME_HOW: ReactionKind.HAPPY_HOP,
+    Reply.NEVER_MIND: ReactionKind.SETTLE,
 }
 # Reactions to an answer: they replace the click hop of the REACTING that follows.
 _ANSWERS = frozenset({ReactionKind.HAPPY_HOP, ReactionKind.NOD, ReactionKind.SETTLE})

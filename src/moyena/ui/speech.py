@@ -67,6 +67,7 @@ from moyena.core.events import (
     VisibilityChanged,
 )
 from moyena.dialogue.catalogue import (
+    MEMORY_OFFER,
     REPLY_LABELS,
     Durations,
     LineChooser,
@@ -78,6 +79,7 @@ from moyena.dialogue.catalogue import (
     render,
 )
 from moyena.dialogue.feedback import (
+    MemoryConsentRequested,
     QuietAppRequested,
     RecallStopRequested,
     Reply,
@@ -201,8 +203,12 @@ class SpeechController(QObject):
         # Milestone 3A: hands over the fact a recollection is about, once, as
         # it is said. None: no memory, or nothing left to bring up.
         self.recollect: Callable[[], Recollection | None] | None = None
+        # Asked once for each conversation the user opens: whether this is the
+        # one, ever, in which she offers to remember. None: she never does.
+        self.offer_memory: Callable[[], bool] | None = None
         self.spoken: Spoken | None = None
         self.said = 0  # lines shown since start (diagnostics, demo)
+        self.answered = 0  # answers clicked since start: a number, never which
         self._unsubscribe: list[Callable[[], None]] = []
 
     # -- wiring ----------------------------------------------------------------------
@@ -282,6 +288,8 @@ class SpeechController(QObject):
             # The policy asked a moment ago, so this is a fault: small talk,
             # rather than a claim about a day nobody can vouch for.
             line = self.chooser.choose(Topic.COMPANION_CHAT, break_mentions=breaks)
+        elif decision.kind is DecisionKind.CONVERSATION and self._offers_memory():
+            line = MEMORY_OFFER
         elif category is None:
             line = self.chooser.choose(topic, leave_out, break_mentions=breaks)
         else:
@@ -309,6 +317,9 @@ class SpeechController(QObject):
         # DEBUG only, and never how it ends: the log file must not become a
         # history of the user's interactions.
         log.debug("Bubble #%s shown: %s", rid, topic.value)
+
+    def _offers_memory(self) -> bool:
+        return self.offer_memory is not None and self.offer_memory()
 
     def _recollection(self) -> Recollection | None:
         try:
@@ -412,6 +423,7 @@ class SpeechController(QObject):
             return
         self._renderer.reactions.answered(reply)  # her hop, nod or settle
         accepted = self._policy.feedback(spoken.request_id, reply, self._clock())
+        self.answered += accepted
         # Which reply was chosen, or even that one was, is the user's own
         # answer: nothing about it is logged. The file outlives the session.
         if accepted and spoken.topic is not None and reply in _SNOOZES:
@@ -422,6 +434,8 @@ class SpeechController(QObject):
             self._bus.publish(TransparencyRequested())
         if accepted and reply is Reply.NO_RECALL:
             self._bus.publish(RecallStopRequested())
+        if accepted and reply is Reply.SHOW_ME_HOW:
+            self._bus.publish(MemoryConsentRequested())
         ack = self.chooser.acknowledgement(reply)
         text = render(ack, self.durations())
         self._show(
