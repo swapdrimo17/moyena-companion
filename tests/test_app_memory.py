@@ -18,6 +18,7 @@ import tomllib
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -36,6 +37,7 @@ from moyena.app import (
     SEED_NOT_READ,
     MoyenaApp,
     _memory_days,
+    _utc_offset_min,
     create_qt_app,
 )
 from moyena.awareness.model import (
@@ -46,8 +48,10 @@ from moyena.awareness.model import (
     ForegroundObservation,
     ForegroundSource,
 )
+from moyena.character.interactions import InteractionKind
 from moyena.core.events import CharacterState
-from moyena.dialogue.feedback import Outcome, QuietAppRequested
+from moyena.dialogue.catalogue import MEMORY_OFFER, REPLY_LABELS
+from moyena.dialogue.feedback import Outcome, QuietAppRequested, Reply
 from moyena.dialogue.feedback_store import FILENAME as FEEDBACK_FILENAME
 from moyena.dialogue.feedback_store import FeedbackStore
 from moyena.memory.contract import (
@@ -71,6 +75,7 @@ from moyena.memory.contract import (
     OnDone,
     OnResult,
     PreferenceKey,
+    PreferencesQuery,
     QueryResult,
     RecallQuery,
     RecentAnswersQuery,
@@ -80,20 +85,20 @@ from moyena.memory.contract import (
 from moyena.memory.vocab import TOPICS
 from moyena.state.activity import ActivitySample
 from moyena.state.policy import WEIGHT_STEP
-from moyena.state.schema import MOMENT_TOPICS, Topic
+from moyena.state.schema import MOMENT_TOPICS, BehaviourDecision, DecisionKind, Topic
+from moyena.ui.knows_memory import date_words
 from moyena.ui.knows_panel import (
     CLEAR,
     CLEARED,
     FOOTNOTE,
-    MAX_RECALLED,
     RECALL_ASK_MS,
     RECALL_FAILED,
     RECALL_NONE,
-    RECALL_NOTE,
-    RECALL_TITLE,
+    REMEMBER_TITLE,
     KnowsPanel,
 )
 from moyena.ui.knows_panel import DELETED as REPLY_COUNTS_DELETED
+from moyena.ui.knows_words import MEMORY_OFF, MEMORY_OFF_KEPT
 from moyena.ui.memory_consent import DECLINED, ConsentResult
 from moyena.ui.memory_window import (
     AWARENESS_EXPLANATION_MEMORY,
@@ -488,6 +493,7 @@ banned = (
     "moyena.memory.recall", "moyena.memory.retrieval", "moyena.memory.legacy",
     "moyena.memory.seeding",
     "moyena.ui.memory_bridge", "moyena.ui.memory_consent", "moyena.ui.memory_window",
+    "moyena.ui.knows_memory",
 )
 out = {
     "loaded": sorted(name for name in banned if name in sys.modules),
@@ -505,7 +511,7 @@ out = {
     "menu": [app.menu.memory_status_action.text(), app.menu.memory_action.isChecked()],
     "earlier_days": [
         app._recall_view is not None, app.knows_panel.recall_shown,
-        "From earlier days" in app.knows_panel.text(),
+        app.knows_panel.memory_section.text(),
     ],
 }
 app.lifecycle.stop()
@@ -537,8 +543,8 @@ def test_with_memory_off_nothing_of_memory_is_built_loaded_or_written(tmp_path: 
     assert out["sink_is_store"] is True
     assert out["recorders"] == [False] * 9
     assert out["menu"] == ["Memory: off", False]
-    # The panel was opened: no retriever, no group "From earlier days".
-    assert out["earlier_days"] == [False, False, False]
+    # The panel was opened: no retriever, and she says that she forgets.
+    assert out["earlier_days"] == [False, False, MEMORY_OFF]
     assert "memory" not in out["files"]
 
 
@@ -1222,7 +1228,7 @@ def test_quit_closes_the_service_after_the_human_state_and_then_the_poster(
 # -- "What Moyena knows" --------------------------------------------------------------------
 
 
-def test_the_knows_panel_is_the_milestone_1_panel_while_memory_is_off(app: MoyenaApp) -> None:
+def test_clearing_with_memory_off_clears_and_says_so(app: MoyenaApp) -> None:
     app.show_knows_panel()
     panel = app.knows_panel
     assert panel is not None
@@ -1299,21 +1305,48 @@ def test_deleting_reply_counts_with_memory_says_deleted_only_when_memory_confirm
 
 CHAT_LESS = PreferenceKey("topic", "frequency", topic="companion_chat")
 CANARY_PREFERENCE = PreferenceKey("app", "frequency", bundle_id=CANARY_ID)
+_WHEN = date_words(_memory_days()[1], _memory_days()[0])  # "Yesterday, Dec 22"
 DAY_BEFORE_LINES = (
-    "• You told me the frequency for 'companion chat': 'less'. (You said)",
-    "• Yesterday you chose 'take break' (suggest break). (Seen)",
-    "• Yesterday: about 190 min active. (Estimated)",
-    "• Yesterday: longest session about 70 min. (Estimated)",
-    "• Yesterday: about 5 sessions. (Estimated)",
-    "• Yesterday: about 40 min with code apps in front. (Estimated)",
+    f"{_WHEN}: you asked for small talk less often. (you said)",
+    f"{_WHEN}: you answered “Take a break” to a break offer. (seen)",
+    f"{_WHEN}: about 3 h 10 min active, longest stretch 1 h 10 min. (estimate)",
 )
-STATED_ONLY = DAY_BEFORE_LINES[0]  # what is stated is held in RAM, whatever the file gives
+# Only while the user keeps app history. She has no name for the app now, so
+# it is the kind of app.
+KIND_LINE = f"{_WHEN}: code editors in front most, about 40 min. (estimate)"
+# What is stated is held in RAM, whatever the file gives; its date is not.
+STATED_ONLY = "You asked for small talk less often. (you said)"
+# One look at memory: the rest of the week, the dates of the preferences, and
+# what the retriever reads.
+ONE_LOOK = [
+    *[DaySummaryQuery] * 5,
+    PreferencesQuery,
+    RecentAnswersQuery,
+    DaySummaryQuery,
+    DaySummaryQuery,
+    AppUsageQuery,
+]
+LOOK = len(ONE_LOOK)
 
 
 def the_day_before(query: MemoryQuery) -> Sequence[Mapping[str, object]]:
     """What the file holds of yesterday, as the named queries return it: a
     summary, one answer, and the canary app in every place an app can be."""
     _today, yesterday = _memory_days()
+    if isinstance(query, PreferencesQuery):
+        return [
+            {
+                "pref_id": 1,
+                "subject_kind": "topic",
+                "topic": "companion_chat",
+                "bundle_id": None,
+                "attribute": "frequency",
+                "value": "less",
+                "stated_at": round(time.time()) - 86400,
+                "utc_offset_min": _utc_offset_min(),
+                "source": "memory_window",
+            }
+        ]
     if isinstance(query, DaySummaryQuery) and query.day == yesterday:
         return [
             {
@@ -1369,7 +1402,7 @@ def a_minute_passes(panel: KnowsPanel) -> None:
 
 def earlier_days(panel: KnowsPanel) -> str:
     """The lines of the group as they are on screen."""
-    return panel.recall_label.text()
+    return panel.memory_section.text()
 
 
 def memory_with_a_day_before(app: MoyenaApp, factory: Factory, **choices: bool) -> FakeService:
@@ -1380,58 +1413,73 @@ def memory_with_a_day_before(app: MoyenaApp, factory: Factory, **choices: bool) 
     return service
 
 
-def test_with_memory_on_the_panel_shows_what_she_recalls_and_how_each_line_is_known(
+def test_with_memory_on_the_panel_says_what_she_remembers_with_its_date(
     app: MoyenaApp, factory: Factory
 ) -> None:
     service = memory_with_a_day_before(app, factory, apps=True)
     panel = open_panel(app)
     # The call that opened the panel came back with nothing read yet.
     assert panel.recall_shown and earlier_days(panel) == ""
-    assert [type(query) for query in service.queries] == [
-        RecentAnswersQuery,
-        DaySummaryQuery,
-        DaySummaryQuery,
-        AppUsageQuery,
-    ]
+    assert [type(query) for query in service.queries] == ONE_LOOK
     assert {deadline_s for _q, _r, deadline_s in service.waiting} == {RECALL_VIEW_DEADLINE_S}
-    assert RECALL_VIEW_DEADLINE_S == 0.05
 
     service.answer_waiting(the_day_before)
-    assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
-    assert len(DAY_BEFORE_LINES) == MAX_RECALLED == 6
+    assert earlier_days(panel).split("\n") == [*DAY_BEFORE_LINES, KIND_LINE]
     shown = panel.text()
-    assert RECALL_TITLE == "From earlier days" and RECALL_TITLE in shown
-    assert RECALL_NOTE in shown and "memory file" in RECALL_NOTE and "Memory…" in RECALL_NOTE
-    assert "export" in RECALL_NOTE and "delete" in RECALL_NOTE
-    # What is seen now stays in its own groups: nothing recalled is filed under them.
-    for key in ("observed", "estimated", "inferred", "unknown"):
-        assert "Yesterday" not in panel.labels[key].text()
-        assert "You told me" not in panel.labels[key].text()
+    assert REMEMBER_TITLE == "I remember" and REMEMBER_TITLE in shown
+    assert not panel.memory_button.isHidden() and panel.remember_button.isHidden()
+    panel.memory_button.click()  # the way to every record, and to delete it
+    assert app.memory_window is not None and app.memory_window.isVisible()
+    # What is seen now stays in its own sections.
+    for section in (panel.now_section, panel.today_section):
+        assert "Yesterday" not in section.text() and "you said" not in section.text()
 
 
-def test_no_app_is_named_or_counted_in_the_recalled_lines_whatever_the_apps_choice_is(
+def test_an_app_is_named_only_with_app_history_on_and_never_once_it_is_private(
+    app: MoyenaApp, factory: Factory
+) -> None:
+    app.toggle_awareness()  # she reads the front app: the canary
+    app.state.tick()
+    service = memory_with_a_day_before(app, factory, apps=True)
+    panel = open_panel(app)
+    service.answer_waiting(the_day_before)
+    named = f"{_WHEN}: {CANARY_NAME} in front most, about 40 min. (estimate)"
+    assert named in earlier_days(panel).split("\n")
+    assert CANARY_ID not in panel.text()
+
+    # Private now. Even a file that still answers with it is not shown.
+    app._add_listed_app("private", CANARY_ID)
+    assert CANARY_NAME not in panel.text()
+    while service.forget_done:
+        service.finish_forget(True)
+    a_minute_passes(panel)
+    service.answer_waiting(the_day_before)
+    assert CANARY_NAME not in panel.text()
+    for section in (panel.now_section, panel.today_section, panel.memory_section):
+        assert "private" not in section.text().lower()  # nor that there is one
+
+
+def test_without_app_history_no_app_and_no_kind_of_app_is_in_a_line(
     app: MoyenaApp, factory: Factory
 ) -> None:
     """The canary is in an answer's row, in the app totals and in a stated
-    preference, and Apps is on: the retriever is still built without app
-    facts, so none of it reaches a line."""
-    service = memory_with_a_day_before(app, factory, apps=True)
-    assert app.config.memory.apps
+    preference: with Apps off none of it reaches a line."""
+    app.toggle_awareness()
+    app.state.tick()
+    service = memory_with_a_day_before(app, factory)
     panel = open_panel(app)
     service.answer_waiting(the_day_before)
-    view = app._recall_view
-    assert view is not None and view._retriever._app_facts is False
-    shown = panel.text().lower()
-    assert earlier_days(panel)
-    for word in (CANARY_ID, CANARY_NAME.lower(), "zzcanary", "one app", "com."):
-        assert word not in shown
+    held = earlier_days(panel)
+    assert "code editors" not in held and "in front most" not in held
+    service.answer_waiting(the_day_before)
+    assert CANARY_ID not in panel.text()
 
 
 def test_nothing_recalled_is_said_in_one_line(app: MoyenaApp, factory: Factory) -> None:
     service = turn_memory_on(app, factory)
     panel = open_panel(app)
     service.answer_waiting()
-    assert earlier_days(panel) == RECALL_NONE == "Nothing from earlier days yet."
+    assert earlier_days(panel) == RECALL_NONE and "My memory is on" in RECALL_NONE
 
 
 def test_the_lines_are_asked_for_on_opening_after_a_memory_change_and_once_a_minute(
@@ -1442,23 +1490,23 @@ def test_the_lines_are_asked_for_on_opening_after_a_memory_change_and_once_a_min
     assert service.queries == []  # the panel is not open: nobody asked
 
     panel = open_panel(app)
-    assert len(service.queries) == 4
+    assert len(service.queries) == LOOK
     service.answer_waiting(the_day_before)
     for _ in range(5):  # the panel's own refresh, about once a second
         panel.refresh()
     app._refresh_knows_panel()
-    assert len(service.queries) == 4
+    assert len(service.queries) == LOOK
     assert panel._recall_timer.isActive() and panel._recall_timer.interval() == RECALL_ASK_MS
     assert RECALL_ASK_MS == 60_000
 
     a_minute_passes(panel)
-    assert len(service.queries) == 8
+    assert len(service.queries) == 2 * LOOK
     assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)  # until the answer is in
     service.answer_waiting()
     assert earlier_days(panel) == STATED_ONLY
 
     app._apply_memory_settings(replace(app.config.memory, activity=False), "memory_window")
-    assert len(service.queries) == 12
+    assert len(service.queries) == 3 * LOOK
     service.answer_waiting(the_day_before)
     assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
 
@@ -1466,9 +1514,9 @@ def test_the_lines_are_asked_for_on_opening_after_a_memory_change_and_once_a_min
     assert not panel._recall_timer.isActive()
     assert earlier_days(panel) == ""  # a closed panel keeps no line
     app._memory_changed()
-    assert len(service.queries) == 12
+    assert len(service.queries) == 3 * LOOK
     panel = open_panel(app)
-    assert len(service.queries) == 16 and earlier_days(panel) == ""
+    assert len(service.queries) == 4 * LOOK and earlier_days(panel) == ""
 
 
 def test_an_answer_to_an_older_request_is_not_shown(app: MoyenaApp, factory: Factory) -> None:
@@ -1495,12 +1543,12 @@ def test_memory_that_cannot_be_read_says_so_and_the_next_answer_replaces_it(
     service = memory_with_a_day_before(app, factory)
     panel = open_panel(app)
     service.answer_waiting(ok=False)
-    assert earlier_days(panel) == RECALL_FAILED == "Could not read memory just now."
+    assert earlier_days(panel) == RECALL_FAILED == "I could not read my memory just now."
     a_minute_passes(panel)
     service.answer_waiting(the_day_before)
     assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
 
-    # One query of the four fails: what came is not passed off as everything.
+    # One query of them fails: what came is not passed off as everything.
     a_minute_passes(panel)
     failing, service.waiting = service.waiting[:1], service.waiting[1:]
     service.answer_waiting(the_day_before)
@@ -1571,7 +1619,7 @@ def test_any_forget_empties_the_lines_at_once_and_they_are_asked_for_only_after_
     asked = len(service.queries)
     a_minute_passes(panel)  # a request is on its way when the forget comes
     on_its_way, service.waiting = service.waiting, []
-    asked += 4
+    asked += LOOK
 
     done: list[bool] = []
     app.memory.forget(ForgetDay(_memory_days()[1]), done.append)
@@ -1587,7 +1635,7 @@ def test_any_forget_empties_the_lines_at_once_and_they_are_asked_for_only_after_
 
     service.finish_forget(True)
     assert done == [True]
-    assert len(service.queries) == asked + 4  # asked again, now that it is answered
+    assert len(service.queries) == asked + LOOK  # asked again, now that it is answered
     service.answer_waiting()
     assert earlier_days(panel) == STATED_ONLY
 
@@ -1596,9 +1644,9 @@ def test_any_forget_empties_the_lines_at_once_and_they_are_asked_for_only_after_
     app.memory.forget(ForgetDay(_memory_days()[0]), done.append)
     assert earlier_days(panel) == ""
     service.finish_forget(False)
-    assert len(service.queries) == asked + 4
+    assert len(service.queries) == asked + LOOK
     service.finish_forget(True)
-    assert len(service.queries) == asked + 8
+    assert len(service.queries) == asked + 2 * LOOK
 
 
 def test_a_forget_nobody_waits_for_empties_the_lines_until_the_next_minute(
@@ -1629,7 +1677,7 @@ def test_clearing_what_moyena_knows_empties_the_lines_until_todays_delete_is_ans
     panel.clear_button.click()
     assert earlier_days(panel) == "" and len(service.queries) == asked
     service.finish_forget(True)
-    assert len(service.queries) == asked + 4
+    assert len(service.queries) == asked + LOOK
     service.answer_waiting(the_day_before)
     assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
 
@@ -1639,7 +1687,7 @@ def test_clearing_what_moyena_knows_empties_the_lines_until_todays_delete_is_ans
     monkeypatch.setattr(service, "forget", refuse)
     panel.clear_button.click()  # the lines go even when memory does not take the delete
     assert earlier_days(panel) == ""
-    assert len(service.queries) == asked + 8  # no answer will come: asked again at once
+    assert len(service.queries) == asked + 2 * LOOK  # no answer will come: asked again at once
     service.answer_waiting(the_day_before)
     assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
 
@@ -1660,12 +1708,14 @@ def test_turning_memory_off_takes_the_group_away_and_on_brings_it_back_after_the
     service = memory_with_a_day_before(app, factory)
     panel = open_panel(app)
     service.answer_waiting(the_day_before)
-    assert RECALL_TITLE in panel.text()
+    assert "small talk" in panel.text()
 
     app._apply_memory_settings(replace(app.config.memory, enabled=False), "memory_window")
     assert service.state is MemoryState.PAUSED
-    assert not panel.recall_shown and earlier_days(panel) == ""
-    for word in (RECALL_TITLE, RECALL_NOTE, "Yesterday", "You told me"):
+    assert not panel.recall_shown
+    assert panel.memory_section.text() == MEMORY_OFF_KEPT  # and the way to it stays
+    assert not panel.memory_button.isHidden() and not panel.remember_button.isHidden()
+    for word in ("Yesterday", "small talk"):
         assert word not in panel.text()
     asked = len(service.queries)
     a_minute_passes(panel)
@@ -1677,7 +1727,7 @@ def test_turning_memory_off_takes_the_group_away_and_on_brings_it_back_after_the
     a_minute_passes(panel)
     assert len(service.queries) == asked  # the consent is not in the file yet
     service.finish_consent(True)
-    assert len(service.queries) == asked + 4
+    assert len(service.queries) == asked + LOOK
     service.answer_waiting(the_day_before)
     assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
 
@@ -1693,7 +1743,7 @@ def test_deleting_everything_takes_the_group_away_before_and_after_the_answer(
     assert earlier_days(panel) == ""
     service.finish_forget(True)
     assert not app.config.memory.enabled
-    assert not panel.recall_shown and RECALL_TITLE not in panel.text()
+    assert not panel.recall_shown and earlier_days(panel) == MEMORY_OFF
     assert len(service.queries) == asked
 
 
@@ -1724,10 +1774,7 @@ def test_a_panel_opened_while_the_file_is_still_being_read_gets_its_lines_when_i
         assert [type(query) for query in service.queries] == [
             RecallQuery,
             *SEED_QUERIES,
-            RecentAnswersQuery,
-            DaySummaryQuery,
-            DaySummaryQuery,
-            AppUsageQuery,
+            *ONE_LOOK,
         ]
         service.answer_waiting(the_day_before)
         assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
@@ -1745,7 +1792,7 @@ def test_nothing_recalled_reaches_the_log(
     service = memory_with_a_day_before(app, factory, apps=True)
     panel = open_panel(app)
     service.answer_waiting(the_day_before)
-    assert earlier_days(panel).split("\n") == list(DAY_BEFORE_LINES)
+    assert earlier_days(panel).split("\n") == [*DAY_BEFORE_LINES, KIND_LINE]
     a_minute_passes(panel)
     service.answer_waiting(ok=False)
     app.memory.forget(ForgetDay(_memory_days()[1]), lambda _ok: None)
@@ -1761,6 +1808,7 @@ def test_nothing_recalled_reaches_the_log(
     app.lifecycle.stop()
     text = caplog.text.lower()
     said = [line.removeprefix("• ").rsplit(" (", 1)[0].lower() for line in DAY_BEFORE_LINES]
+    said.append("code editors")
     for secret in (
         *said,
         "take break",
@@ -1784,7 +1832,7 @@ def test_nothing_recalled_reaches_the_log(
 
 def test_the_memory_submenu_has_a_label_a_switch_and_the_window(app: MoyenaApp) -> None:
     menu = app.menu.memory_menu
-    assert menu is not None and menu.title() == "Memory"
+    assert menu is not None and menu.title() == "Memory: off"
     items = [a for a in menu.actions() if not a.isSeparator()]
     assert [a.text() for a in items] == ["Memory: off", "Memory", "Memory…"]
     status, switch, window = items
@@ -2276,3 +2324,168 @@ def test_nothing_of_the_seed_reaches_the_log(
     words = {t.value for t in MOMENT_TOPICS} | {*TOOK_UP_THREE_TIMES, "keep_going"}
     for secret in (*words, *(w.replace("_", " ") for w in words), LEGACY_TABLE, "accepted"):
         assert secret not in text, secret
+
+
+# -- where to find it, and memory off ------------------------------------------------------
+
+
+def test_the_panel_and_the_state_of_memory_are_the_first_things_in_the_menu(
+    app: MoyenaApp, factory: Factory
+) -> None:
+    first, second, third = app.menu.menu.actions()[:3]
+    assert first.text() == "What Moyena knows…" and third.isSeparator()
+    assert second.menu() is app.menu.memory_menu and second.text() == "Memory: off"
+    first.trigger()
+    assert app.knows_panel is not None and app.knows_panel.isVisible()
+    turn_memory_on(app, factory)
+    app._refresh_menu()
+    assert second.text() == "Memory: on"
+
+
+def test_let_her_remember_opens_the_consent_screen_and_turns_nothing_on(
+    app: MoyenaApp, factory: Factory
+) -> None:
+    asked: list[int] = []
+
+    def read_and_decline() -> ConsentResult:
+        asked.append(1)
+        return DECLINED
+
+    app.ask_memory_consent = read_and_decline
+    panel = open_panel(app)
+    assert panel.memory_section.text() == MEMORY_OFF
+    assert MEMORY_OFF == "Nothing yet. My memory is off, so I forget everything when I quit."
+    assert panel.remember_button.text() == "Let her remember…"
+    assert not panel.remember_button.isHidden() and panel.memory_button.isHidden()
+    panel.remember_button.click()
+    assert asked == [1]
+    assert not app.config.memory.enabled and factory.built == []
+    assert panel.memory_section.text() == MEMORY_OFF
+
+
+def test_memory_turned_off_with_the_file_kept_does_not_claim_there_is_nothing(
+    app: MoyenaApp, factory: Factory
+) -> None:
+    turn_memory_on(app, factory)
+    app.ask_memory_turn_off = lambda: False  # keep what is stored
+    app.toggle_memory()
+    panel = open_panel(app)
+    assert panel.memory_section.text() == MEMORY_OFF_KEPT
+    assert not panel.remember_button.isHidden() and not panel.memory_button.isHidden()
+
+
+def test_a_promise_to_check_back_is_shown_with_its_time(
+    app: MoyenaApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from moyena.state import policy as policy_module  # noqa: PLC0415
+
+    monkeypatch.setattr("moyena.app._clock_in", lambda s: f"in {round(s / 60)} minutes")
+    panel = open_panel(app)
+    assert "I promised" not in panel.today_section.text()
+    app.state.policy._follow_up = policy_module._FollowUp(
+        Topic.COMPANION_CHAT, time.monotonic() + 1200.0, 1, None
+    )
+    panel.refresh()
+    assert "I promised to check back at in 20 minutes." in panel.today_section.text()
+
+
+def test_a_screen_kept_awake_is_told_only_when_the_state_says_so(
+    app: MoyenaApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert app._screen_kept_awake() is None
+    for says, expected in ((True, True), (False, None), (None, None)):
+        state = SimpleNamespace() if says is None else SimpleNamespace(watching=says)
+        monkeypatch.setattr(app.state, "last", SimpleNamespace(state=state))
+        assert app._screen_kept_awake() is expected
+
+
+# -- her one offer to remember ---------------------------------------------------------------
+
+
+def said_in_a_new_conversation(app: MoyenaApp) -> tuple[str, list[Reply]]:
+    """The user clicks her; what she says, and the replies. Then it is closed."""
+    start_a_conversation(app)
+    spoken = app.speech.spoken
+    assert spoken is not None
+    text, replies = app.speech.bubble.text, list(spoken.replies)
+    app.speech.bubble.closed.emit()
+    app.model._reaction_started = (app.model._reaction_started or 0.0) - 60.0  # it has settled
+    app.overlay.sync()
+    return text, replies
+
+
+def answer_the_offer(app: MoyenaApp, reply: Reply) -> None:
+    start_a_conversation(app)
+    spoken = app.speech.spoken
+    assert spoken is not None and spoken.replies == MEMORY_OFFER.replies
+    app.speech.bubble.replied.emit(reply)
+    QApplication.processEvents()  # the consent screen opens after the click
+
+
+OFFERED = [Reply.SHOW_ME_HOW, Reply.NOT_NOW, Reply.NEVER_MIND]
+
+
+def test_she_offers_to_remember_once_ever_in_the_third_conversation(
+    make_app: Build, tmp_path: Path
+) -> None:
+    app = make_app()
+    for count in (1, 2):
+        assert said_in_a_new_conversation(app)[1] != OFFERED
+        assert saved(tmp_path)["offer_chats"] == count
+    app.lifecycle.stop()
+    app = make_app()  # the count outlives a quit
+    text, replies = said_in_a_new_conversation(app)
+    assert text == MEMORY_OFFER.text and replies == OFFERED
+    assert [REPLY_LABELS[r] for r in replies] == ["Show me how", "Not now", "Never mind that"]
+    for _ in range(3):
+        assert said_in_a_new_conversation(app)[1] != OFFERED
+    app.lifecycle.stop()
+    app = make_app()
+    for _ in range(3):
+        assert said_in_a_new_conversation(app)[1] != OFFERED
+    assert saved(tmp_path)["offer_chats"] == 3
+
+
+@pytest.mark.parametrize("reply", OFFERED, ids=lambda r: r.value)
+def test_only_show_me_how_opens_the_consent_screen_and_the_user_still_decides_there(
+    app: MoyenaApp, factory: Factory, reply: Reply
+) -> None:
+    asked: list[int] = []
+
+    def read_and_decline() -> ConsentResult:
+        asked.append(1)
+        return DECLINED
+
+    app.ask_memory_consent = read_and_decline
+    app.config = replace(app.config, memory_offer_chats=2)
+    answer_the_offer(app, reply)
+    assert asked == ([1] if reply is Reply.SHOW_ME_HOW else [])
+    assert not app.config.memory.enabled and factory.built == []
+    assert app.config.memory_offer_chats == 3  # whatever the answer, it was the only time
+
+
+def test_she_does_not_offer_what_is_on_already(app: MoyenaApp, factory: Factory) -> None:
+    turn_memory_on(app, factory)
+    app.config = replace(app.config, memory_offer_chats=2)
+    assert said_in_a_new_conversation(app)[1] != OFFERED
+
+
+def test_agreeing_to_memory_ends_the_offer_for_good(app: MoyenaApp, factory: Factory) -> None:
+    turn_memory_on(app, factory)
+    assert app.config.memory_offer_chats == 3
+
+
+def test_a_bubble_of_her_own_never_makes_or_counts_the_offer(app: MoyenaApp) -> None:
+    app.config = replace(app.config, memory_offer_chats=2)
+    now = time.monotonic()
+    req = app.state.policy.interactions.issue(
+        InteractionKind.SUGGEST_BREAK, "test", ("session", now), now, 600.0
+    )
+    app.speech.present(
+        BehaviourDecision(
+            DecisionKind.SUGGEST_BREAK, "test", now, request_id=req.id, attempt=req.attempts
+        )
+    )
+    spoken = app.speech.spoken
+    assert spoken is not None and spoken.text != MEMORY_OFFER.text
+    assert app.config.memory_offer_chats == 2

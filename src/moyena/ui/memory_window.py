@@ -85,7 +85,7 @@ from moyena.memory.contract import (
     QueryResult,
     TablePageQuery,
 )
-from moyena.ui.knows_panel import plain_line
+from moyena.ui.knows_panel import NEVER_SEEN, plain_line
 from moyena.ui.memory_consent import (
     ACTIVITY_TEXT,
     ACTIVITY_TITLE,
@@ -209,23 +209,19 @@ Q_TURN_OFF = (
 # truth; whoever wires memory in shows these instead.
 
 KNOWS_FOOTNOTE_ANSWERS = (
-    "What is shown here is held only while Moyena runs, on this Mac. It is forgotten "
-    "when you turn App Awareness off, clear it here, or quit Moyena. Memory is on "
-    "and keeps your preferences and answers; see Memory… in the menu."
+    f"{NEVER_SEEN} What you asked for and what you answered is kept in a file on this "
+    "Mac; the rest is forgotten when you quit me."
 )
 KNOWS_FOOTNOTE_ACTIVITY = (
-    "What is shown here is held while Moyena runs. Memory is on with Activity, so "
-    "when you were active (not in which apps) is also kept in the memory file on "
-    "this Mac and is still there after you quit. Open Memory… in the menu to look "
-    "at it, export it or delete it."
+    f"{NEVER_SEEN} When you were active, not in which apps, is also kept in a file on "
+    "this Mac and is still there after you quit me."
 )
 KNOWS_FOOTNOTE_APPS = (
-    "What is shown here is held while Moyena runs. Memory is on with Apps, so which "
-    "apps you used and for how long is also kept in the memory file on this Mac "
-    "and is still there after you quit. Private apps are never kept. Open Memory… "
-    "in the menu to look at it, export it or delete it."
+    f"{NEVER_SEEN} When you were active and in which apps is also kept in a file on this "
+    "Mac and is still there after you quit me. Private apps are never kept."
 )
-KNOWS_CLEAR_WITH_MEMORY = "Clear what Moyena knows and delete today's stored activity"
+KNOWS_TODAY_KEPT = "also kept in my memory"
+KNOWS_CLEAR_WITH_MEMORY = "Clear this and delete today from memory"
 KNOWS_CLEARING = "Cleared here. Deleting today's stored activity…"
 KNOWS_CLEARED_WITH_MEMORY = "Cleared. Today's stored activity is deleted."
 KNOWS_CLEAR_NOT_CONFIRMED = (
@@ -250,6 +246,12 @@ def knows_footnote(settings: MemorySettings) -> str | None:
     if settings.enabled:
         return KNOWS_FOOTNOTE_ANSWERS
     return None
+
+
+def knows_today_hint(settings: MemorySettings) -> str | None:
+    """The hint beside "Today" while today's activity is recorded too; None
+    while it is only held until Moyena quits."""
+    return KNOWS_TODAY_KEPT if settings.allows(Category.ACTIVITY) else None
 
 
 # -- the tables and their columns -------------------------------------------------

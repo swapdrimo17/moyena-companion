@@ -847,6 +847,11 @@ class WorkingMemory:
             totals[bundle] = totals.get(bundle, 0.0) + stint.today_active
         return totals
 
+    @property
+    def active_today(self) -> float | None:
+        """Estimated active seconds counted today; None before the first reading."""
+        return None if self._day is None else self._day_active
+
     def _app_today(self, bundle: str) -> float:
         return self._totals().get(bundle, 0.0)
 
