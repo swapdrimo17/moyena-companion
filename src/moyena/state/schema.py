@@ -101,6 +101,15 @@ class HumanState:
     sensors: SensorReport
     timestamp: float
     computer: Estimate | None = None
+    # The screen is unlocked and being kept awake, with no input for a while
+    # and no microphone in use. A guess at a video, and only that: nothing
+    # may state it as one.
+    watching: bool = False
+    # When that stretch began; a touch of the trackpad does not end it. None:
+    # no such stretch (``WatchingEstimator``).
+    watching_since: float | None = None
+    mic_in_use: bool | None = None  # by any app; None: could not tell
+    display_asleep: bool | None = None  # nothing on the screen can be seen
 
 
 class DecisionKind(Enum):

@@ -47,6 +47,9 @@ class Context:
     activity_sensor: SensorStatus
     screen_locked: bool | None
     seconds_since_wake: float | None  # None if no sleep seen this session
+    display_kept_awake: bool | None = None
+    mic_in_use: bool | None = None
+    display_asleep: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,6 +319,52 @@ class ActivityEstimator:
             facts = (f"no input for {idle:.0f} s (holding)",)
             v = _Verdict(kept, facts, Reliability.MEDIUM, cov, summary="holding")
         return self._t.propose(ctx.now, v, 0.0)
+
+
+# -- watching --------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class WatchingConfig:
+    min_idle: float = 60.0  # seconds without input before it may be watching
+    # A stretch survives this long without the signs: a nudge of the trackpad,
+    # a volume key or a pause to answer a message is still the same film.
+    grace: float = 120.0
+
+
+class WatchingEstimator:
+    """Whether the screen is being kept awake with nobody typing: unlocked,
+    lit, no input for ``min_idle``, something asking macOS to keep the display
+    on, and no microphone in use. It is a guess at a video, never more: a
+    recipe page or a slide show looks the same. A sign that cannot be read
+    (None) is no sign, except the microphone and the dark display, which only
+    ever rule it out."""
+
+    def __init__(self, config: WatchingConfig | None = None) -> None:
+        self.config = config or WatchingConfig()
+        self.watching = False
+        self.since: float | None = None  # when the current stretch began
+        self._last: float | None = None
+
+    def update(self, ctx: Context) -> bool:
+        idle = ctx.evidence.seconds_since_input
+        self.watching = (
+            ctx.screen_locked is False
+            and ctx.display_kept_awake is True
+            and ctx.mic_in_use is not True
+            and ctx.display_asleep is not True
+            and idle is not None
+            and idle >= self.config.min_idle
+        )
+        if self.watching:
+            if self.since is None:
+                self.since = ctx.now
+            self._last = ctx.now
+        elif self._last is not None and (
+            ctx.screen_locked is True or ctx.now - self._last > self.config.grace
+        ):
+            self.since = self._last = None
+        return self.watching
 
 
 # -- fatigue evidence ------------------------------------------------------------

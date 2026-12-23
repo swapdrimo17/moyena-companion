@@ -43,6 +43,7 @@ from moyena.state.estimation import (
     Context,
     FatigueEstimator,
     PresenceEstimator,
+    WatchingEstimator,
 )
 from moyena.state.evidence import EvidenceAggregator, EvidenceSnapshot
 from moyena.state.policy import BehaviourPolicy
@@ -112,6 +113,10 @@ class HumanStateEngine:
         self.fatigue = fatigue or FatigueEstimator()
         self.policy = policy or BehaviourPolicy()
         self.computer = ComputerEstimator()
+        self.watching = WatchingEstimator()
+        self._kept_awake: bool | None = None  # the latest aggregate readings
+        self._mic_in_use: bool | None = None
+        self._display_asleep: bool | None = None
         self._notes: list[str] = []  # categorical transitions for the next tick
         self._activity_sensor = (
             SensorStatus.AVAILABLE if activity_available else SensorStatus.UNAVAILABLE
@@ -163,6 +168,9 @@ class HumanStateEngine:
 
     def on_activity(self, sample: ActivitySample) -> None:
         self.evidence.add_activity(sample)
+        self._kept_awake = sample.display_kept_awake
+        self._mic_in_use = sample.mic_in_use
+        self._display_asleep = sample.display_asleep
         if sample.screen_locked is not None and sample.screen_locked != self._locked:
             if self._locked is not None:
                 kind = SystemEventKind.LOCKED if sample.screen_locked else SystemEventKind.UNLOCKED
@@ -275,7 +283,8 @@ class HumanStateEngine:
 
     def tick(self, now: float) -> EngineOutput:
         if self._last_tick is not None and now - self._last_tick > MAX_TICK_GAP:
-            self.on_system(SystemEvent(SystemEventKind.WOKE, now, now - self._last_tick))
+            stall = now - self._last_tick
+            self.on_system(SystemEvent(SystemEventKind.WOKE, now, stall, counted=True))
         self._last_tick = now
         evidence = self.evidence.snapshot(now)
         if not self._camera_away(evidence.seconds_since_input):
@@ -287,6 +296,10 @@ class HumanStateEngine:
         baseline = self.baseline.snapshot(now)
         sensors = self.sensors()
         ctx = self._context(now, evidence, baseline)
+        was_watching = self.watching.watching
+        watching = self.watching.update(ctx)
+        if watching != was_watching:  # categorical, and a guess: see HumanState.watching
+            self._notes.append(f"watching: {'yes' if watching else 'no'} (display kept awake)")
         state = HumanState(
             presence=self.presence.update(ctx),
             activity=self.activity.update(ctx),
@@ -294,6 +307,10 @@ class HumanStateEngine:
             sensors=sensors,
             timestamp=now,
             computer=self.computer.update(ctx),
+            watching=watching,
+            watching_since=self.watching.since,
+            mic_in_use=self._mic_in_use,
+            display_asleep=self._display_asleep,
         )
         elevated = state.fatigue.state == "elevated"
         self.baseline.hold = "fatigue evidence elevated" if elevated else None
@@ -338,6 +355,9 @@ class HumanStateEngine:
             activity_sensor=sensors.activity,
             screen_locked=self._locked,
             seconds_since_wake=None if self._last_wake is None else now - self._last_wake,
+            display_kept_awake=self._kept_awake,
+            mic_in_use=self._mic_in_use,
+            display_asleep=self._display_asleep,
         )
 
     def _camera_away(self, seconds_since_input: float | None) -> bool:

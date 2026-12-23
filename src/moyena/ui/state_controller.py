@@ -95,6 +95,7 @@ from moyena.awareness.apps import AppSensor, create_app_sensor
 from moyena.awareness.context import WorkingMemory
 from moyena.awareness.model import (
     AppActivity,
+    AppCategory,
     AppIdentity,
     AwarenessSettings,
     ForegroundObservation,
@@ -307,6 +308,16 @@ class StateController(QObject):
     @property
     def awareness_suspended(self) -> frozenset[str]:
         return frozenset(self._suspended)
+
+    @property
+    def front_category(self) -> AppCategory | None:
+        """The kind of app in front, for the character's surroundings: None
+        while App Awareness is off or suspended, for a private app, and when
+        it is not known. Never which app."""
+        if not self.awareness_active:
+            return None
+        front = self.memory.front_app(self._clock())
+        return None if front is None or front.is_private else front.category
 
     def set_awareness(self, settings: AwarenessSettings) -> list[int]:
         """Apply the user's App Awareness settings at once (start and every
