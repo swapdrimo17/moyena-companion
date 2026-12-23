@@ -22,6 +22,11 @@ that fails to advance, timed states that end on time).
 
     uv run python scripts/simulate_character_day.py --seeds 1 2 3 --hours 8
     uv run python scripts/simulate_character_day.py --seeds 7 --hours 2 --camera
+    uv run python scripts/simulate_character_day.py --mix --seeds 1 2 3
+
+``--mix`` prints something else: what she spends her time on in five typical
+moments (coding in the morning, a varied afternoon, a video in the evening,
+idle late at night, a meeting), from the ambient selector alone.
 
 Synthetic data only; nothing is written unless ``--json`` is given.
 """
@@ -42,9 +47,12 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, TypeVar
 
+from moyena.awareness.model import AppCategory
+from moyena.character.behaviours import ACTIVITIES, BY_ID
 from moyena.character.state import CharacterModel
 from moyena.character.state_reactions import StateReactions
 from moyena.character.transitions import TIMED
+from moyena.character.utility import Surroundings
 from moyena.core.event_bus import EventBus
 from moyena.core.events import CharacterState, CharacterStateChanged, Event
 from moyena.interpretation.presence import PresenceChanged, PresenceTracker
@@ -619,12 +627,142 @@ def simulate(seed: int, hours: float, **kwargs: Any) -> DayReport:
     return DaySimulation(seed, hours, **kwargs).run()
 
 
+# -- what she does all day: the activity mix -----------------------------------
+
+
+@dataclass(frozen=True)
+class Scene:
+    """One stretch of a session: what the selector is told, for how long. The
+    user's hands move for ``active`` seconds, then rest for ``rest``."""
+
+    minutes: float
+    surroundings: Surroundings
+    active: float = 0.0
+    rest: float = 0.0
+
+
+def _scene(
+    minutes: float, hour: int, category: AppCategory | None, active: float, rest: float, **kw: bool
+) -> Scene:
+    return Scene(minutes, Surroundings(category=category, hour=hour, **kw), active, rest)
+
+
+_C = AppCategory
+MIX_SESSIONS: dict[str, tuple[Scene, ...]] = {
+    "morning coding": (
+        _scene(60, 8, _C.CODE, 300, 60),
+        _scene(60, 9, _C.CODE, 300, 60, long_stretch=True),
+    ),
+    "varied afternoon": (
+        _scene(30, 13, _C.CODE, 240, 90),
+        _scene(15, 13, _C.BROWSER, 60, 120),
+        _scene(15, 14, _C.MESSAGING, 90, 60),
+        _scene(25, 14, None, 0, 600),
+        _scene(20, 14, _C.DOCUMENTS, 180, 90),
+        _scene(15, 15, _C.MEDIA, 0, 600, watching=True),
+    ),
+    "evening video": (_scene(120, 20, _C.MEDIA, 0, 600, watching=True),),
+    "late-night idle": (_scene(120, 23, None, 0, 600),),
+    "meeting": (_scene(60, 11, _C.MEETING, 60, 60),),
+}
+
+
+@dataclass
+class Mix:
+    """What was played in a session: (start, end, id) of every flourish."""
+
+    seconds: float
+    played: list[tuple[float, float, str]]
+
+    def share(self, ids: frozenset[str] | None = None) -> float:
+        """Part of the time spent on ``ids`` (default: on any flourish)."""
+        busy = sum(end - start for start, end, bid in self.played if ids is None or bid in ids)
+        return busy / self.seconds
+
+    @property
+    def counts(self) -> Counter[str]:
+        return Counter(bid for _, _, bid in self.played)
+
+    def closest_repeat(self) -> float:
+        """Shortest time between two starts of the same activity."""
+        last: dict[str, float] = {}
+        closest = math.inf
+        for start, _, bid in self.played:
+            if bid in ACTIVITIES:
+                closest = min(closest, start - last.get(bid, -math.inf))
+                last[bid] = start
+        return closest
+
+
+def activity_mix(scenes: tuple[Scene, ...], seed: int, activity_frequency: str = "often") -> Mix:
+    """Play ``scenes`` to a fresh character on a fake clock."""
+    clock = FakeClock(0.0)
+    model = CharacterModel(EventBus(), clock=clock, ambient=True, seed=seed)
+    model.set_preferences(
+        hop_frequency="normal", arrival=True, activity_frequency=activity_frequency
+    )
+    played: list[tuple[float, float, str]] = []
+    running: tuple[float, str, int] | None = None
+
+    def observe() -> None:
+        nonlocal running
+        view = model.ambient
+        assert view is not None
+        if running is not None and running[2] == model.revision:
+            return
+        if running is not None and BY_ID[running[1]].flourish:
+            played.append((running[0], clock.now, running[1]))
+        running = (clock.now, view.id, model.revision)
+
+    end = 0.0
+    for scene in scenes:
+        end += scene.minutes * 60.0
+        hands = scene.active > 0
+        while clock.now < end:
+            model.set_context(
+                activity=ActivityState.ACTIVE if hands else ActivityState.IDLE,
+                computer=ComputerState.AVAILABLE,
+                surroundings=scene.surroundings,
+            )
+            observe()
+            until = min(end, clock.now + (scene.active if hands else scene.rest))
+            while (deadline := model.next_deadline()) is not None and deadline < until:
+                clock.now = deadline
+                model.update()
+                observe()
+            clock.now = until
+            hands = not hands and scene.active > 0
+    return Mix(end, played)
+
+
+def print_mix(seeds: list[int], out: Callable[[str], None] = print) -> None:
+    out(
+        f"{'session':<17} {'busy':>5} {'activity':>8} {'kinds':>5} {'hops':>5} "
+        f"{'repeat':>7}  plays per hour"
+    )
+    for name, scenes in MIX_SESSIONS.items():
+        mixes = [activity_mix(scenes, seed) for seed in seeds]
+        n = len(mixes)
+        counts = sum((m.counts for m in mixes), Counter[str]())
+        hours = sum(m.seconds for m in mixes) / 3600.0
+        kinds = statistics.mean(len(ACTIVITIES & m.counts.keys()) for m in mixes)
+        repeat = min(m.closest_repeat() for m in mixes) / 60.0
+        plays = " ".join(f"{bid} {c / hours:.1f}" for bid, c in counts.most_common())
+        out(
+            f"{name:<17} {sum(m.share() for m in mixes) / n:>5.0%} "
+            f"{sum(m.share(ACTIVITIES) for m in mixes) / n:>8.0%} {kinds:>5.1f} "
+            f"{counts['hop'] / max(counts.total(), 1):>5.0%} "
+            f"{'-' if math.isinf(repeat) else f'{repeat:.0f} min':>7}  {plays or 'nothing'}"
+        )
+
+
 def _short(d: dict[str, int], names: dict[str, str]) -> str:
     return " ".join(f"{names.get(k, k)}{v}" for k, v in d.items() if v)
 
 
 def print_report(rep: DayReport, out: Callable[[str], None] = print) -> None:
     fl = {"look_around": "L", "stretch": "S", "fidget": "F", "hop": "H", "doze": "D"}
+    fl |= {bid: f" {bid} " for bid in sorted(ACTIVITIES)}
     oc = {
         "requested": "req",
         "accepted": "acc",
@@ -664,7 +802,11 @@ def main() -> int:
     ap.add_argument("--hours", type=float, default=8.0)
     ap.add_argument("--camera", action="store_true", help="simulate the camera on (default off)")
     ap.add_argument("--json", type=Path, help="also write the reports here")
+    ap.add_argument("--mix", action="store_true", help="print the activity mix per moment")
     args = ap.parse_args()
+    if args.mix:
+        print_mix(args.seeds)
+        return 0
     reports = [simulate(seed, args.hours, camera=args.camera) for seed in args.seeds]
     for rep in reports:
         print_report(rep)

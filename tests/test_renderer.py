@@ -161,14 +161,15 @@ def test_gaze_and_stretch_change_the_drawing(qt: None) -> None:
 
 
 def test_ambient_lift_stays_inside_the_hop_headroom() -> None:
-    """Only the hop leaves the ground, and never higher than the click hop:
+    """Only the hops and the small bounces after a won game leave the ground,
+    and never higher than the click hop:
     the window keeps BOUNCE_FRACTION of headroom for exactly that."""
     for b in CATALOGUE:
         lifts = [
             pose_for(S.IDLE, 1.0, 0.0, AmbientView(b.id, i / 500, False)).lift for i in range(501)
         ]
         assert min(lifts) >= 0.0 and max(lifts) <= BOUNCE_FRACTION, b.id
-        assert (max(lifts) > 0.0) == (b.id in ("hop", "arrive")), b.id
+        assert (max(lifts) > 0.0) == (b.id in ("hop", "arrive", "handheld")), b.id
 
 
 def test_a_hop_lifts_the_body_in_the_drawing(qt: None) -> None:

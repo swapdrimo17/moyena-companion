@@ -9,7 +9,9 @@ behaviour.
 Three independent layers make the face on screen:
 
 1. ``expression_for`` picks an ``Expression`` from the character's state and
-   behaviour (``BEHAVIOUR_EXPRESSIONS`` and ``STATE_EXPRESSIONS``).
+   behaviour (``BEHAVIOUR_EXPRESSIONS`` and ``STATE_EXPRESSIONS``). A longer
+   activity tells a little story: ``ACTIVITY_EXPRESSIONS`` lists what it shows
+   from which progress on.
 2. ``ExpressionBlender`` eases from the face on screen to the new one over
    ``EXPRESSION_BLEND_SECONDS``, starting from whatever is shown, so a change
    in the middle of a blend never jumps.
@@ -32,6 +34,7 @@ from moyena.appearance.schema import Face, blend_faces
 from moyena.core.events import CharacterState
 
 __all__ = [
+    "ACTIVITY_EXPRESSIONS",
     "BEHAVIOUR_EXPRESSIONS",
     "BLINK_SECONDS",
     "EXPRESSION_BLEND_SECONDS",
@@ -233,6 +236,82 @@ BEHAVIOUR_EXPRESSIONS: dict[str, Expression] = {
     "explore": E.CURIOUS,  # Phase 5B: a short roll out and a look round
 }
 
+# Activities whose face changes on the way: (from this progress, expression),
+# in order, the first from 0. HAPPY smiles with closed eyes, so it is kept for
+# moments when her eyes follow nothing. The beats match the pose curves in
+# ``character/activity_curves.py``.
+ACTIVITY_EXPRESSIONS: dict[str, tuple[tuple[float, Expression], ...]] = {
+    "newspaper": (
+        (0.0, E.NEUTRAL),
+        (0.38, E.CURIOUS),  # an interesting story ...
+        (0.5, E.HAPPY),  # ... and a look over the top of the page
+        (0.6, E.NEUTRAL),
+    ),
+    "phone_chat": (
+        (0.0, E.HAPPY),
+        (0.28, E.CURIOUS),  # listening
+        (0.44, E.SURPRISED),  # "no!"
+        (0.48, E.EXCITED),  # laughing
+        (0.62, E.HAPPY),
+    ),
+    "handheld": (
+        (0.0, E.NEUTRAL),
+        (0.34, E.SURPRISED),  # a close call
+        (0.43, E.CONCERNED),
+        (0.56, E.CURIOUS),  # the last bit, all eyes
+        (0.73, E.EXCITED),  # won
+        (0.9, E.HAPPY),
+    ),
+    "popcorn": (
+        (0.0, E.NEUTRAL),
+        (0.52, E.SURPRISED),
+        (0.61, E.HAPPY),
+        (0.75, E.NEUTRAL),
+    ),
+    "tea": ((0.0, E.NEUTRAL), (0.8, E.HAPPY)),
+    "book": (
+        (0.0, E.NEUTRAL),
+        (0.5, E.CURIOUS),  # what happens next?
+        (0.74, E.HAPPY),
+        (0.87, E.NEUTRAL),
+    ),
+    "headphones": (
+        (0.0, E.HAPPY),
+        (0.6, E.PLAYFUL),  # sings along
+        (0.72, E.HAPPY),
+    ),
+    "laptop": (
+        (0.0, E.NEUTRAL),
+        (0.4, E.THINKING),
+        (0.56, E.NEUTRAL),
+        (0.82, E.HAPPY),
+    ),
+    "ball": ((0.0, E.NEUTRAL), (0.4, E.EXCITED), (0.62, E.NEUTRAL), (0.86, E.HAPPY)),
+    "bubbles": ((0.0, E.NEUTRAL), (0.3, E.CURIOUS), (0.6, E.NEUTRAL), (0.86, E.HAPPY)),
+    "plant": (
+        (0.0, E.NEUTRAL),
+        (0.34, E.CURIOUS),
+        (0.5, E.EXCITED),  # a flower!
+        (0.61, E.NEUTRAL),
+        (0.84, E.HAPPY),
+    ),
+    "nightcap": (
+        (0.0, E.SLEEPY),
+        (0.77, E.SURPRISED),  # what was that?
+        (0.83, E.CONFUSED),
+        (0.92, E.SLEEPY),
+    ),
+    "paper_plane": ((0.0, E.NEUTRAL), (0.4, E.CURIOUS), (0.62, E.NEUTRAL), (0.86, E.HAPPY)),
+    "sketch": (
+        (0.0, E.NEUTRAL),
+        (0.35, E.THINKING),
+        (0.48, E.NEUTRAL),
+        (0.8, E.HAPPY),
+    ),
+    "telescope": ((0.0, E.NEUTRAL), (0.56, E.SURPRISED), (0.64, E.HAPPY)),
+    "clock": ((0.0, E.CURIOUS), (0.62, E.HAPPY)),
+}
+
 # Character states other than IDLE (IDLE uses the ambient behaviour).
 STATE_EXPRESSIONS: dict[CharacterState, Expression] = {
     CharacterState.IDLE: E.NEUTRAL,
@@ -257,13 +336,16 @@ def expression_for(
 ) -> Expression:
     """The character's expression for its own state and behaviour.
 
-    ``behaviour`` is the ambient behaviour id while IDLE; ``progress`` the
-    reaction progress (0-1) of a click; ``seconds_in_state`` the time since
+    ``behaviour`` is the ambient behaviour id while IDLE; ``progress`` how far
+    that clip (IDLE) or the reaction to a click has come (0-1); ``seconds_in_state`` the time since
     the state began (used for a drag). Nothing about the user is an input.
     """
     if state is CharacterState.IDLE:
         if behaviour is None:
             return E.NEUTRAL
+        beats = ACTIVITY_EXPRESSIONS.get(behaviour)
+        if beats is not None:
+            return next(shown for start, shown in reversed(beats) if start <= max(progress, 0.0))
         return BEHAVIOUR_EXPRESSIONS.get(behaviour, E.NEUTRAL)
     if state is CharacterState.REACTING and progress < CLICK_SURPRISE:
         return E.SURPRISED

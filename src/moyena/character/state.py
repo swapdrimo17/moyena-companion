@@ -37,6 +37,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from moyena.character.ambient import AmbientDirector, AmbientSnapshot, AmbientView
+from moyena.character.behaviours import DEFAULT_ACTIVITY_FREQUENCY
 from moyena.character.personality import Personality
 from moyena.character.transitions import MODE_OF, TABLE, TIMED, Mode, Rule, Trigger, resolve_target
 from moyena.character.utility import Surroundings
@@ -315,6 +316,7 @@ class CharacterModel:
                 category=surroundings.category,
                 hour=surroundings.hour,
                 long_stretch=surroundings.long_stretch,
+                promise_pending=surroundings.promise_pending,
             )
         if new == old:
             return False
@@ -323,10 +325,20 @@ class CharacterModel:
             self._revision += 1
         return changed
 
-    def set_preferences(self, *, hop_frequency: str, arrival: bool) -> None:
+    def set_preferences(
+        self,
+        *,
+        hop_frequency: str,
+        arrival: bool,
+        activity_frequency: str = DEFAULT_ACTIVITY_FREQUENCY,
+    ) -> None:
         """The user's animation preferences (see AmbientDirector.set_preferences)."""
         if self._director is not None:
-            self._director.set_preferences(hop_frequency=hop_frequency, arrival=arrival)
+            self._director.set_preferences(
+                hop_frequency=hop_frequency,
+                arrival=arrival,
+                activity_frequency=activity_frequency,
+            )
 
     def set_movement(self, frequency: str | None) -> None:
         """Phase 5B: None keeps the character stationary; a frequency level lets

@@ -11,7 +11,7 @@ from collections import Counter
 import pytest
 
 from moyena.character.ambient import FLOURISH_GAP, HISTORY, REENTRY_SETTLE
-from moyena.character.behaviours import CATALOGUE
+from moyena.character.behaviours import ACTIVITIES, CATALOGUE
 from moyena.character.personality import Personality
 from moyena.character.state import CharacterModel
 from moyena.character.transitions import Mode
@@ -27,8 +27,11 @@ from moyena.state.schema import ActivityState, ComputerState
 from tests.conftest import FakeClock, Recorder
 
 S = CharacterState
-# Explore (Phase 5B) is opt-in: a default director never chooses it.
-FLOURISHES = {b.id for b in CATALOGUE if b.flourish and not b.on_demand and b.id != "explore"}
+# Not explore (Phase 5B, opt-in) and not the clock (only while a check-back is
+# promised): a default director never chooses them.
+FLOURISHES = {
+    b.id for b in CATALOGUE if b.flourish and not b.on_demand and b.id not in ("explore", "clock")
+}
 
 
 def make(clock: FakeClock, bus: EventBus | None = None, seed: int = 1) -> CharacterModel:
@@ -279,7 +282,11 @@ def test_long_session_has_no_deadlock_accumulation_or_excess_repetition() -> Non
     ids = sim.flourishes
     counts = Counter(ids)
     assert len(ids) > 40  # paused, hidden, locked or quiet much of the time, yet lively
-    assert set(counts) == FLOURISHES
+    # Every small flourish; of the fifteen activities, a session cut up every
+    # minute and a half has room for most (tests/test_character_activities.py
+    # covers undisturbed hours).
+    assert FLOURISHES - ACTIVITIES <= set(counts) <= FLOURISHES
+    assert len(set(counts) & ACTIVITIES) >= 12
     assert max(counts.values()) / len(ids) < 0.5  # no flourish dominates
     assert all(a != b for a, b in itertools.pairwise(ids))  # never the same one twice in a row
     assert min(sim.gaps) >= FLOURISH_GAP[0] - 1e-6  # never closer than the shortest gap

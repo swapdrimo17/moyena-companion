@@ -15,10 +15,19 @@ Two kinds of behaviour:
   out by the director (roughly 12-25 s apart at the default personality).
 * on-demand clips (arrive) are never chosen by the selector; the app asks for
   them when something happens, here when the user switches app or desktop.
+* activities (newspaper, tea, a nap in a nightcap, ...) are the longer
+  flourishes, 10-36 s each, with a prop. They make up most of her day; the
+  small ones above fill in while the activities are on cooldown. Their curves
+  are in ``activity_curves``, their props in ``moyena.ui.props`` under the
+  same id. How often they come is a preference (``ACTIVITY_FREQUENCIES``).
 * explore (Phase 5B) is a flourish like the others, but it is the one clip
   that lets the window move: while it plays, the overlay runs a short trip
   planned by ``moyena.character.locomotion``. It is turned off (stationary)
   unless the user chooses "Explore a Little".
+
+What suits the moment is data too: ``Fit`` holds one multiplier per known
+fact (a guess that a video is on, the kind of app in front, the hour, a long
+stretch of work). A fact that is not known never changes anything.
 
 Dozing is the character's own little behaviour. It is not a statement about
 the user, who is never assumed to be away.
@@ -30,10 +39,12 @@ Explore's movement comes from the locomotion controller, not from its curve.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
+from moyena.awareness.model import AppCategory
+from moyena.character import activity_curves as act
 from moyena.character.personality import TRAITS
 from moyena.character.pose import Pose, breath, bump, smoothstep
 
@@ -63,7 +74,55 @@ class Interruption(Enum):
 # the character does not assume anything it has not been told.
 SCREEN_AVAILABLE = "screen_available"  # the computer is not known to be locked or asleep
 NO_RECENT_INPUT = "no_recent_input"  # the user is not known to be typing or moving the mouse
-REQUIREMENTS = frozenset({SCREEN_AVAILABLE, NO_RECENT_INPUT})
+# The one requirement that must be known to hold: nobody checks the clock
+# without something to wait for.
+PROMISE_PENDING = "promise_pending"  # she said she would check back, and has not yet
+REQUIREMENTS = frozenset({SCREEN_AVAILABLE, NO_RECENT_INPUT, PROMISE_PENDING})
+
+
+@dataclass(frozen=True, slots=True)
+class Fit:
+    """How well a behaviour suits the moment: one multiplier for each fact, 1
+    where nothing is said. Only facts that are known count, so with everything
+    unknown the result is 1. The selector drops a behaviour whose multipliers
+    come out below ``utility.MISFIT``."""
+
+    watching: float = 1.0  # the screen is kept awake with no input
+    long_stretch: float = 1.0  # the user has been active for a long while
+    categories: Mapping[AppCategory, float] = field(default_factory=dict)
+    # (from hour, up to but not including, multiplier); may wrap past midnight.
+    hours: tuple[tuple[int, int, float], ...] = ()
+
+    def __post_init__(self) -> None:
+        factors = [self.watching, self.long_stretch, *self.categories.values()]
+        factors += [factor for _, _, factor in self.hours]
+        if min(factors) < 0:
+            raise ValueError("a fit is a multiplier and cannot be negative")
+        if any(not 0 <= h <= 24 for start, end, _ in self.hours for h in (start, end)):
+            raise ValueError("fit hours run from 0 to 24")
+
+    def multiplier(
+        self,
+        *,
+        watching: bool = False,
+        category: AppCategory | None = None,
+        hour: int | None = None,
+        long_stretch: bool = False,
+    ) -> float:
+        m = self.watching if watching else 1.0
+        if long_stretch:
+            m *= self.long_stretch
+        if category is not None:
+            m *= self.categories.get(category, 1.0)
+        if hour is not None:
+            for start, end, factor in self.hours:
+                inside = start <= hour < end if start < end else hour >= start or hour < end
+                if inside:
+                    m *= factor
+        return m
+
+
+NEUTRAL_FIT = Fit()
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +142,8 @@ class AmbientBehaviour:
     idle_factor: float = 1.0  # context multiplier while the user is idle
     fast_frames: bool = False  # draw at the active frame rate (big, quick motion)
     on_demand: bool = False  # never chosen by utility; played only when the app asks
+    fit: Fit = NEUTRAL_FIT  # what else in the surroundings makes it more or less likely
+    activity: bool = False  # one of the longer clips with a prop
 
     def __post_init__(self) -> None:
         lo, hi = self.duration
@@ -227,6 +288,196 @@ def _doze(p: float, t: float, _m: bool) -> Pose:
 # -- the catalogue ------------------------------------------------------------------
 
 _SCREEN = frozenset({SCREEN_AVAILABLE})
+_NOT_TYPING = frozenset({SCREEN_AVAILABLE, NO_RECENT_INPUT})
+_C = AppCategory
+_OUT = 0.05  # a fit that rules a behaviour out (see ``utility.MISFIT``)
+
+# Seated ones are welcome while the user types; the rest hold back, and the ones
+# that fly about wait until the hands rest (``_NOT_TYPING``).
+ACTIVITY_COOLDOWN = 900.0  # never the same one twice in a quarter of an hour
+_SEATED = 1.4
+_ASIDE = 0.4
+
+
+def _activity(
+    behaviour_id: str,
+    curve: Curve,
+    seconds: tuple[float, float],
+    fit: Fit,
+    *,
+    weight: float = 1.0,
+    active: float = _ASIDE,
+    idle: float = 1.0,
+    requires: frozenset[str] = _SCREEN,
+    trait: str | None = None,
+    cooldown: float = ACTIVITY_COOLDOWN,
+) -> AmbientBehaviour:
+    """An activity record. What they share: at least a quarter of an hour
+    before the same one again, a moment of calm before the first one, and giving way at once when
+    the moment changes."""
+    return AmbientBehaviour(
+        behaviour_id,
+        duration=seconds,
+        base_weight=weight,
+        cooldown=cooldown,
+        curve=curve,
+        requires=requires,
+        min_settled=10.0,  # not straight after a click, a drag or a bubble
+        not_in_last=3,
+        interruption=Interruption.YIELD,
+        trait=trait,
+        active_factor=active,
+        idle_factor=idle,
+        fit=fit,
+        activity=True,
+    )
+
+
+_ACTIVITIES: tuple[AmbientBehaviour, ...] = (
+    _activity(
+        "newspaper",
+        act.newspaper,
+        (28.0, 38.0),
+        Fit(
+            watching=0.4,
+            categories={_C.BROWSER: 2.5, _C.DOCUMENTS: 2.0},
+            hours=((5, 10, 3.0), (22, 5, 0.4)),
+        ),
+        active=_SEATED,
+    ),
+    _activity(
+        "phone_chat",
+        act.phone_chat,
+        (24.0, 34.0),
+        Fit(watching=_OUT, categories={_C.MESSAGING: 4.0}, hours=((18, 22, 1.8), (22, 7, _OUT))),
+        idle=1.5,
+    ),
+    _activity(
+        "handheld",
+        act.handheld,
+        (24.0, 34.0),
+        Fit(watching=0.4, categories={_C.GAMES: 4.0}, hours=((18, 22, 2.0), (22, 5, 0.5))),
+        idle=1.5,
+    ),
+    _activity(
+        "popcorn",
+        act.popcorn,
+        (25.0, 36.0),
+        Fit(watching=10.0, categories={_C.MEDIA: 3.0}, hours=((5, 12, 0.5),)),
+        weight=0.7,  # a treat, unless something may be on
+    ),
+    _activity(
+        "tea",
+        act.tea,
+        (20.0, 28.0),
+        Fit(
+            watching=2.0,
+            long_stretch=3.0,
+            categories={_C.CODE: 2.0},
+            hours=((5, 10, 2.0), (22, 5, 1.8)),
+        ),
+        active=_SEATED,
+    ),
+    _activity(
+        "book",
+        act.book,
+        (28.0, 38.0),
+        Fit(
+            watching=0.5,
+            categories={_C.DOCUMENTS: 3.0, _C.BROWSER: 2.0},
+            hours=((18, 22, 2.0), (22, 5, 1.8)),
+        ),
+        active=_SEATED,
+    ),
+    _activity(
+        "headphones",
+        act.headphones,
+        (28.0, 38.0),
+        Fit(watching=2.0, categories={_C.CODE: 2.5, _C.MEDIA: 3.0}),
+        active=_SEATED,
+    ),
+    _activity(
+        "laptop",
+        act.laptop,
+        (28.0, 38.0),
+        Fit(
+            watching=_OUT,
+            categories={_C.CODE: 4.0, _C.CHAT_AI: 3.0},
+            hours=((22, 5, 0.4),),
+        ),
+        active=_SEATED,
+    ),
+    _activity(
+        "ball",
+        act.ball,
+        (14.0, 22.0),
+        Fit(watching=_OUT, hours=((12, 17, 2.0), (22, 5, 0.25))),
+        idle=1.6,
+        requires=_NOT_TYPING,
+        trait="energy",
+    ),
+    _activity(
+        "bubbles",
+        act.bubbles,
+        (18.0, 26.0),
+        Fit(watching=_OUT, hours=((22, 5, 0.3),)),
+        idle=1.5,
+        requires=_NOT_TYPING,
+    ),
+    _activity(
+        "plant",
+        act.plant,
+        (16.0, 24.0),
+        Fit(watching=0.4, hours=((5, 10, 3.0), (22, 5, 0.2))),
+        weight=0.8,
+    ),
+    _activity(
+        "nightcap",
+        act.nightcap,
+        (26.0, 36.0),
+        Fit(watching=2.0, hours=((22, 5, 5.0), (5, 12, _OUT), (12, 22, 0.4))),
+        idle=1.6,
+        trait="sleepiness",
+    ),
+    _activity(
+        "paper_plane",
+        act.paper_plane,
+        (12.0, 17.0),
+        Fit(watching=_OUT, hours=((12, 17, 2.0), (22, 5, 0.25))),
+        idle=1.5,
+        requires=_NOT_TYPING,
+    ),
+    _activity(
+        "sketch",
+        act.sketch,
+        (28.0, 38.0),
+        Fit(
+            watching=0.5,
+            categories={_C.DESIGN: 4.0, _C.CHAT_AI: 2.0},
+            hours=((12, 17, 2.0), (22, 5, 0.6)),
+        ),
+        active=_SEATED,
+        trait="curiosity",
+    ),
+    _activity(
+        "telescope",
+        act.telescope,
+        (22.0, 32.0),
+        Fit(watching=0.5, hours=((22, 5, 4.0), (5, 18, _OUT))),
+        weight=0.8,
+        trait="curiosity",
+    ),
+    _activity(
+        "clock",
+        act.clock,
+        (10.0, 14.0),
+        Fit(),
+        weight=12.0,  # soon after she promised to check back, and once per promise
+        active=1.0,
+        requires=frozenset({SCREEN_AVAILABLE, PROMISE_PENDING}),
+        cooldown=4 * 3600.0,  # the director forgets it when a new promise is made
+    ),
+)
 
 CATALOGUE: tuple[AmbientBehaviour, ...] = (
     AmbientBehaviour(
@@ -259,11 +510,12 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         interruption=Interruption.YIELD,
         trait="curiosity",
         active_factor=0.8,
+        fit=Fit(watching=0.6),
     ),
     AmbientBehaviour(
         "stretch",
         duration=(2.5, 4.0),
-        base_weight=0.6,
+        base_weight=1.0,
         cooldown=180.0,
         curve=_stretch,
         requires=_SCREEN,
@@ -273,6 +525,7 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         trait="energy",
         active_factor=0.7,
         idle_factor=1.2,
+        fit=Fit(watching=0.6, long_stretch=5.0),
     ),
     AmbientBehaviour(
         "fidget",
@@ -285,6 +538,7 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         interruption=Interruption.FINISH,
         trait="energy",
         active_factor=0.6,
+        fit=Fit(watching=0.5),
     ),
     AmbientBehaviour(
         "hop",
@@ -299,11 +553,12 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         active_factor=0.6,  # fewer while the user is busy
         idle_factor=1.2,
         fast_frames=True,  # 24 fps steps of ~4 % of the height look choppy
+        fit=Fit(watching=_OUT, hours=((22, 5, 0.4),)),
     ),
     AmbientBehaviour(
         "doze",
         duration=(10.0, 20.0),
-        base_weight=0.5,
+        base_weight=1.2,
         cooldown=300.0,
         curve=_doze,
         requires=frozenset({SCREEN_AVAILABLE, NO_RECENT_INPUT}),
@@ -312,6 +567,7 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         interruption=Interruption.YIELD,
         trait="sleepiness",
         idle_factor=1.6,  # nothing is happening on screen: the character gets drowsy
+        fit=Fit(hours=((22, 5, 3.0),)),
     ),
     AmbientBehaviour(
         "arrive",
@@ -338,7 +594,9 @@ CATALOGUE: tuple[AmbientBehaviour, ...] = (
         not_in_last=2,
         interruption=Interruption.YIELD,  # quiet or calm mode: it settles at once
         trait="curiosity",
+        fit=Fit(watching=_OUT),
     ),
+    *_ACTIVITIES,
 )
 
 BY_ID: dict[str, AmbientBehaviour] = {b.id: b for b in CATALOGUE}
@@ -353,6 +611,29 @@ HOP_FREQUENCIES: dict[str, tuple[float, float] | None] = {
     "more": (1.0, 30.0),
 }
 DEFAULT_HOP_FREQUENCY = "normal"
+
+# How often she is busy with something of her own, a user preference. Each
+# level scales an activity's (base weight, cooldown); "off" leaves only the
+# small flourishes.
+ACTIVITY_FREQUENCIES: dict[str, tuple[float, float] | None] = {
+    "off": None,
+    "now_and_then": (0.25, 2.5),
+    "often": (1.0, 1.0),
+}
+DEFAULT_ACTIVITY_FREQUENCY = "often"
+ACTIVITIES = frozenset(b.id for b in _ACTIVITIES)
+
+
+def activity_for(behaviour_id: str, level: str) -> AmbientBehaviour:
+    """An activity's record for a frequency level (unchanged for "off", which
+    the director excludes instead)."""
+    record, tuning = BY_ID[behaviour_id], ACTIVITY_FREQUENCIES[level]
+    if tuning is None:
+        return record
+    weight, cooldown = tuning
+    return replace(
+        record, base_weight=record.base_weight * weight, cooldown=record.cooldown * cooldown
+    )
 
 
 # -- Phase 5B: how often the character explores, when movement is on ------------

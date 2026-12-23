@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from moyena.appearance.expressions import (
+    ACTIVITY_EXPRESSIONS,
     BEHAVIOUR_EXPRESSIONS,
     BLINK_SECONDS,
     EXPRESSION_BLEND_SECONDS,
@@ -209,7 +210,9 @@ def test_expression_changes_are_smooth_frame_to_frame() -> None:
 
 
 def test_every_ambient_behaviour_and_state_has_an_expression() -> None:
-    assert set(BEHAVIOUR_EXPRESSIONS) == {b.id for b in CATALOGUE}
+    # One face for a short clip, or a series of them for a long activity; never both.
+    assert not BEHAVIOUR_EXPRESSIONS.keys() & ACTIVITY_EXPRESSIONS.keys()
+    assert BEHAVIOUR_EXPRESSIONS.keys() | ACTIVITY_EXPRESSIONS.keys() == {b.id for b in CATALOGUE}
     assert set(STATE_EXPRESSIONS) == set(S)
 
 
