@@ -708,9 +708,9 @@ def _tea(s: _Stage) -> None:
 
 # -- headphones -------------------------------------------------------------------------
 
-_BAND = _Layers(
-    _curve((-42.0, 30.0), (-42.0, -15.0, 42.0, -15.0, 42.0, 30.0)), ("line", 7.6), ("line", 4.8)
-)
+_BAND = _curve((-42.0, 30.0), (-42.0, -15.0, 42.0, -15.0, 42.0, 30.0))
+# One long curve is cheaper to stroke than to fill as ``_Layers``.
+_BAND_OUT, _BAND_IN = _pen(INK, 7.6), _pen(CORAL, 4.8)
 _BAND_SHINE = QBrush(QColor(255, 190, 176))
 _BAND_LIGHT = _Layers(_curve((-24.0, -0.4), (-15.0, -4.6, -4.0, -5.4)), ("line", 1.4))
 _CUP_OUTER = _inked(_boxes((-5.5, -11.0, 10.5, 22.0, 5.0)))
@@ -740,7 +740,8 @@ def _headphones(s: _Stage) -> None:
     s.fade()
     pulse = max(0.0, _wave(s.t, BEAT)) ** 2
     s.at(0.0, -0.6 * pulse)
-    s.lay(_BAND, _INK_FILL, _CORAL_FILL)
+    s.draw(_BAND, _NO_BRUSH, _BAND_OUT)
+    s.draw(_BAND, _NO_BRUSH, _BAND_IN)
     s.lay(_BAND_LIGHT, _BAND_SHINE)
     for side in (-1.0, 1.0):
         s.at(side * 40.6, 37.0, 0.0, side * (1.0 + 0.05 * pulse), 1.0 + 0.05 * pulse)
