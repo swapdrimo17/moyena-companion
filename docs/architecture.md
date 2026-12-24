@@ -78,9 +78,9 @@ While the state is IDLE, an ambient director plays one clip after another: breat
 
 FOLD, the character a new configuration starts with, is a jointed paper figure rather than one body with a face. Her skin sets `rig="fold"`; `CharacterRenderer` then hands each frame to `ui/fold_figure.py`, and the overlay, the speech bubble and the menu carry on as with any other skin. Jelly Mochi and the others stay in the Appearance menu.
 
-- `character/fold/` decides, without Qt. `life.py` is how she stands by herself: breath, gaze, weight, blinks and small moments, each on its own clock. `performances.py` holds the activities, written as functions of time that move a pose. `springs.py` makes one movement of it: joints trail their targets on damped springs, solved exactly so any frame rate traces the same motion, and a jump is ballistic. `actor.py` puts the layers together for one frame.
+- `character/fold/` decides, without Qt. `life.py` is how she stands by herself: breath, gaze, weight, blinks and small moments, each on its own clock. `performances.py` and the four `scenes_*.py` hold the activities, written as functions of time that move a pose. `springs.py` makes one movement of it: joints trail their targets on damped springs, solved exactly so any frame rate traces the same motion, and a jump is ballistic. `actor.py` puts the layers together for one frame.
 - `ui/fold_painter.py` only draws. Each rigid piece of paper is rendered once per size into a small image with its texture and shadow; a frame places those images and draws the eyes.
-- `character/fold/activities.py` lists all 36 activities of her reference sheet. Eight are played so far (natural idle is `life.py`). The rest have a row and nothing else. The played ones are ordinary ambient records, so cooldowns, the hour, the app in front, Quiet Mode, Calm Mode and calls decide about them exactly as they do about every other skin's.
+- `character/fold/activities.py` lists the 36 activities of her reference sheet (natural idle is `life.py`) and one of ours, the tablet. They are ordinary ambient records, so cooldowns, the hour, the app in front, Quiet Mode, Calm Mode and calls decide about them exactly as they do about every other skin's. Two of them are company: she sits down with a laptop while the user works and with a tablet while a film may be playing, for minutes at a time, and packs up when that changes. That she does so is guessed from the same few facts as everything else; she knows nothing about the work or the film. `ui/fold_props/` draws what she holds, cut from paper when it is first needed.
 
 She has bones. `skeleton.py` solves limbs of fixed length from where hands and feet are wanted (two-bone inverse kinematics in three dimensions, drawn without perspective), so she can turn all the way round; `scripts/render_fold_sheet.py` draws her from sixteen sides. Her drawn poses go through the same skeleton and look as they did.
 
@@ -90,7 +90,7 @@ How she walks is worked out backwards from her feet. `gait.py` first plans every
 
 A window moves by whole pixels, which would make planted feet shiver. While she walks she is therefore drawn in `ui/stage.py`, a transparent strip as wide as the walk that stays still, and her own window goes along empty so that the bubble and the saved corner stay right. The strip exists only for the walk. With Reduce Motion she does not walk.
 
-A press on her shows in the next frame, before it is known to be a click or a drag. In Quiet Mode, Calm Mode or a call she only breathes and blinks. With Reduce Motion each activity is one still picture that fades in. `scripts/render_fold_previews.py` films all eight.
+A press on her shows in the next frame, before it is known to be a click or a drag. In Quiet Mode, Calm Mode or a call she only breathes and blinks. With Reduce Motion each activity is one still picture that fades in. `scripts/render_fold_previews.py` films them all, and `scripts/benchmark_fold_scenes.py` measures what each one costs.
 
 ## Timers and resource use
 
