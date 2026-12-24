@@ -74,6 +74,7 @@ class FootGoal:
     z: float = 0.0
     yaw: float = 0.0
     pitch: float = 0.0
+    toe: float = 0.0  # 1: the toes stay flat however the foot is pitched
 
 
 @dataclass(frozen=True, slots=True)

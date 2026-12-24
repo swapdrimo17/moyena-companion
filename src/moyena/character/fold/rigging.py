@@ -28,6 +28,7 @@ def _feet(a: FootGoal, b: FootGoal, w: float) -> FootGoal:
         _to(a.z, b.z, w),
         _to(a.yaw, b.yaw, w),
         _to(a.pitch, b.pitch, w),
+        _to(a.toe, b.toe, w),
     )
 
 
@@ -58,8 +59,9 @@ def walking(frame: FoldFrame, gait: Gait, off: float) -> FoldFrame:
     and the lean go over to it as far as ``gait.w`` says."""
     pose, w = frame.pose, gait.w
     own, stay = rig_from_pose(pose), 1.0 - gait.w
-    x, y = gait.x + off + pose.x * stay, gait.y + pose.y * stay
-    lean = gait.lean + pose.torso * stay
+    still = 1.0 - gait.legs
+    x, y = gait.x + off + pose.x * still, gait.y + pose.y * still
+    lean = gait.lean + pose.torso * still
     rig = Rig(
         x=x,
         y=y,

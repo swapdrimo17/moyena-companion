@@ -3,8 +3,10 @@ that takes her off it, the menu, the settings, and when she must not walk."""
 
 from __future__ import annotations
 
+import gc
 import os
 import time
+import weakref
 from collections.abc import Iterator
 
 import pytest
@@ -14,16 +16,20 @@ pytest.importorskip("PySide6.QtWidgets")
 
 from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
+from shiboken6 import isValid
 
 from moyena import config as cfg
 from moyena.app import create_qt_app
 from moyena.appearance.skins import SKINS
+from moyena.character.fold.activities import catalogue_for
 from moyena.character.fold.stroll import Stroll
 from moyena.character.movement import Point
 from moyena.character.state import CharacterModel
 from moyena.core.event_bus import EventBus
 from moyena.core.events import CharacterState as S
+from moyena.state.schema import ActivityState
 from moyena.ui.overlay import OverlayWindow
 from moyena.ui.renderer import CharacterRenderer
 from moyena.ui.stage import Stage
@@ -41,7 +47,8 @@ class Desk:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, skin: str = "fold") -> None:
         self.now = 5000.0
         monkeypatch.setattr(time, "monotonic", lambda: self.now)
-        self.model = CharacterModel(EventBus(), clock=lambda: self.now, seed=3)
+        self.model = CharacterModel(EventBus(), clock=lambda: self.now, ambient=True, seed=3)
+        self.model.set_catalogue(catalogue_for(SKINS[skin]))
         self.renderer = CharacterRenderer(SKINS[skin], seed=3)
         self.window = OverlayWindow(
             self.model, self.renderer, height=120, idle_fps=24, active_fps=60
@@ -57,16 +64,23 @@ class Desk:
         return self.window._stage
 
     def run(self, seconds: float) -> None:
+        """Only turns the clock and the event loop: whatever must be painted,
+        her window has to ask for itself."""
         for _ in range(round(seconds * 60)):
             self.now += 1 / 60
             self.window._on_frame()
-            (self.stage or self.window).grab()
+            QApplication.processEvents()
 
-    def mouse(self, kind: QEvent.Type, x: float, y: float) -> None:
+    def mouse(
+        self,
+        kind: QEvent.Type,
+        x: float,
+        y: float,
+        button: Qt.MouseButton = Qt.MouseButton.LeftButton,
+    ) -> None:
         stage = self.stage or self._held
         assert stage is not None
         self._held = stage
-        button = Qt.MouseButton.LeftButton
         up = kind is QEvent.Type.MouseButtonRelease
         held = Qt.MouseButton.NoButton if up else button
         event = QMouseEvent(
@@ -120,11 +134,11 @@ def test_she_is_never_missing_nor_left_behind(desk: Desk) -> None:
         stage = desk.stage
         desk.run(1 / 60)
         if desk.stage is None:
-            assert stage is window._leaving and stage is not None and stage.isVisible()
+            assert stage is not None and stage.isVisible()
             assert ink(window)
             break
-    desk.run(2 / 60)
-    assert window._leaving is None and not stage.isVisible()
+    QTest.qWait(120)
+    assert not isValid(stage)
 
 
 def test_a_click_on_her_stops_the_walk(desk: Desk) -> None:
@@ -213,3 +227,120 @@ def test_roaming_reaches_the_whole_screen() -> None:
     assert mv.explores and mv.reach == 1.0
     assert cfg.MovementSettings(mode="explore").reach == cfg.MovementSettings().range_fraction
     assert not cfg.MovementSettings().explores
+
+
+# -- found in review --------------------------------------------------------------------
+
+
+def test_her_own_window_empties_by_itself(desk: Desk) -> None:
+    desk.window.take_a_walk()
+    desk.run(0.5)
+    assert desk.window._blank
+    desk.window.locomotion.settle(desk.now)
+    desk.run(6.0)
+    assert desk.stage is None and not desk.window._blank
+
+
+def test_the_button_comes_up_on_a_strip_nobody_holds(desk: Desk) -> None:
+    """The press ends the walk, and with it the window's hold on the strip."""
+    clicks: list[bool] = []
+    desk.window.clicked.connect(lambda: clicks.append(True))
+    desk.window.take_a_walk()
+    desk.run(4.0)
+    x, y = desk.window.x() + desk.window.width() / 2, desk.window.y() + 60.0
+    desk.mouse(QEvent.Type.MouseButtonPress, x, y)
+    ref, desk._held = weakref.ref(desk._held), None
+    gc.collect()
+    QTest.qWait(120)
+    strip = ref()
+    assert strip is not None and strip.isVisible() and strip.empty
+    desk._held = strip
+    desk.mouse(QEvent.Type.MouseButtonRelease, x, y)
+    assert clicks == [True] and desk.window._press_global is None
+
+
+def test_a_second_button_does_not_lose_the_first(desk: Desk) -> None:
+    desk.window.take_a_walk()
+    desk.run(4.0)
+    x, y = desk.window.x() + desk.window.width() / 2, desk.window.y() + 60.0
+    desk.mouse(QEvent.Type.MouseButtonPress, x, y)
+    for kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
+        desk.mouse(kind, x, y, Qt.MouseButton.RightButton)
+    desk.mouse(QEvent.Type.MouseButtonRelease, x, y)
+    assert desk.window._press_global is None
+
+
+def test_a_pause_on_the_way_leaves_no_strip(desk: Desk) -> None:
+    """The frame timer stops with the walk; the strip goes all the same."""
+    desk.window.take_a_walk()
+    desk.run(3.0)
+    strip = desk.stage
+    desk.window.set_animating(False)
+    while desk.window.locomotion.moving:
+        desk.run(1 / 60)
+    assert not desk.window.frame_timer_active
+    QTest.qWait(120)
+    assert strip is not None and not isValid(strip)
+
+
+def test_back_home_from_a_step_away(desk: Desk) -> None:
+    """Too near to walk: she is put there, and does not freeze on the strip."""
+    desk.window.take_a_walk()
+    desk.run(1.4)
+    assert desk.window.return_home()
+    desk.run(5.0)
+    assert desk.stage is None and not desk.window._blank
+    assert abs(desk.window.x() - 60) <= 1 and not desk.window.locomotion.moving
+
+
+def test_quiet_mode_ends_a_walk_she_was_asked_for(desk: Desk) -> None:
+    desk.window.take_a_walk()
+    desk.run(4.0)
+    desk.model.set_context(quiet=True)
+    desk.window.sync()
+    assert desk.window.locomotion.purpose == "settle"
+
+
+def test_asked_in_quiet_mode_she_goes(desk: Desk) -> None:
+    desk.model.set_context(quiet=True)
+    assert desk.window.take_a_walk()
+    desk.run(4.0)
+    assert desk.window.locomotion.purpose == "cross"
+
+
+def test_typing_does_not_call_her_back(desk: Desk) -> None:
+    desk.window.take_a_walk()
+    desk.run(4.0)
+    desk.model.set_context(activity=ActivityState.ACTIVE)
+    desk.window.sync()
+    assert desk.window.locomotion.purpose == "cross"
+
+
+def test_reduce_motion_on_the_way_stops_her_at_once(desk: Desk) -> None:
+    desk.window.take_a_walk()
+    desk.run(4.0)
+    desk.renderer.set_motion_preferences(reduced=True)
+    desk.run(1 / 60)
+    x = desk.window.x()
+    desk.run(1.0)
+    assert desk.stage is None and desk.window.x() == x
+
+
+def test_no_clip_begins_while_she_crosses(desk: Desk) -> None:
+    desk.window.take_a_walk()
+    trip = desk.window.locomotion.trip
+    assert trip is not None
+    desk.run(1.0)
+    key = desk.model.revision
+    desk.run(min(trip.end - desk.now - 1.0, 30.0))
+    assert desk.model.revision == key
+
+
+def test_one_moment_in_both_windows(desk: Desk) -> None:
+    """Painting twice does not move her on twice."""
+    desk.window.take_a_walk()
+    desk.run(2.0)
+    stage = desk.stage
+    assert stage is not None
+    first = stage.grab().toImage()
+    assert stage.grab().toImage() == first

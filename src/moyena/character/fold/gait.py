@@ -24,7 +24,7 @@ import bisect
 import math
 import random
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from moyena.character.fold.pose import HIP
 from moyena.character.fold.skeleton import (
@@ -58,8 +58,12 @@ FLAT = 0.18  # after landing: the sole is down
 HEEL_OFF = 0.70  # and the heel comes up again
 STRIKE, PUSH = -17.0, 38.0  # degrees of the foot as it lands and as it leaves
 
+PIVOT = 0.32  # seconds a foot takes to turn on its heel before a walk, and after it
+ROLLS = 0.17  # and to come up on its ball, out of standing
 GLANCE = 0.42  # seconds she looks before anything else moves
 SHIFT = 0.42  # and lets her weight sink onto one leg
+READY = 15.0  # where a foot points, nearly at us, as she sets off or arrives
+CHANGES = 0.4  # seconds the upper body takes over to another plan
 SETTLE = 1.0  # from the last footfall to complete rest
 LONGEST = 42.55  # hip to ankle, just short of a locked knee
 
@@ -100,6 +104,7 @@ class Footstep:
     strike: float  # and of toe when it lands
     height: float  # how far it clears the ground
     seconds: float  # the length of the step it belongs to
+    settles: float | None = None  # where it turns to on its heel once it is down
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +130,7 @@ class Gait:
     look: float
     planted: tuple[bool, bool]
     speed: float = 0.0
+    legs: float = 1.0  # like ``w``, for how she holds the pelvis: earlier, and longer
 
 
 # -- curves ---------------------------------------------------------------------------
@@ -285,6 +291,66 @@ class _Carry:
         return (self.x + (self.v + self.x / 0.11) * u) * fade, self.y * fade
 
 
+@dataclass(frozen=True, slots=True)
+class _Late:
+    """How far a foot is from where a new plan would have it."""
+
+    since: float
+    until: float
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    yaw: float = 0.0
+    pitch: float = 0.0
+
+    def on(self, f: FootGoal, k: float) -> FootGoal:
+        return FootGoal(
+            f.x + self.x * k,
+            f.y + self.y * k,
+            f.z + self.z * k,
+            f.yaw + self.yaw * k,
+            f.pitch + self.pitch * k,
+            f.toe,
+        )
+
+
+_ON_TIME = _Late(0.0, 1.0)
+
+
+def _between(a: float, b: float, w: float) -> float:
+    return a + (b - a) * w
+
+
+def _turned_over(a: Gait, b: Gait, w: float) -> Gait:
+    """The upper body goes from plan ``a`` to plan ``b``; the feet and the
+    weight are b's already."""
+    arms = [
+        ArmGoal(*(_between(getattr(p, k), getattr(q, k), w) for k in ArmGoal.__slots__))
+        for p, q in zip(a.arms, b.arms, strict=True)
+    ]
+
+    def mixed(name: str) -> float:
+        return _between(getattr(a, name), getattr(b, name), w)
+
+    return replace(
+        b,
+        arms=(arms[0], arms[1]),
+        yaw=mixed("yaw"),
+        hips=mixed("hips"),
+        twist=mixed("twist"),
+        lean=mixed("lean"),
+        list=mixed("list"),
+        z=mixed("z"),
+        w=mixed("w"),
+        legs=mixed("legs"),
+        look=mixed("look"),
+        head=mixed("head"),
+        head_yaw=mixed("head_yaw"),
+        head_x=mixed("head_x"),
+        head_y=mixed("head_y"),
+    )
+
+
 class Walk:
     """One or more stretches, sampled at any time."""
 
@@ -296,6 +362,7 @@ class Walk:
         self._first: tuple[Print, Print] = self._stand(self.legs[0].x)
         self._yaw, self._head = Ramps(), Ramps()
         self._look, self._w, self._go = Ramps(), Ramps(), Ramps()
+        self._legs = Ramps()
         self._beats: list[tuple[float, int, float]] = []  # footfall, side, length of step
         keys = [(start, self.legs[0].x)]
         for leg in self.legs:
@@ -303,6 +370,8 @@ class Walk:
         self.end = keys[-1][0]
         self.goal = self.legs[-1].goal
         self._x = Spline(keys)
+        self._was: tuple[Walk, float] | None = None  # the plan before, and when it changed
+        self._late: tuple[_Late, _Late] | None = None  # and what its feet were still doing
         self._beat_times = [b[0] for b in self._beats]
         self._y = self._heights()
 
@@ -314,7 +383,17 @@ class Walk:
 
     def _foot_now(self, side: int) -> Print:
         steps = self.steps[side > 0]
-        return steps[-1].to if steps else self._first[side > 0]
+        if not steps:
+            return self._first[side > 0]
+        last = steps[-1]
+        return last.to if last.settles is None else self._spun(last.to, last.settles)
+
+    @staticmethod
+    def _spun(p: Print, yaw: float) -> Print:
+        """The same foot after turning on its heel."""
+        x0, z0 = turned(0.0, HEEL, p.yaw)
+        x1, z1 = turned(0.0, HEEL, yaw)
+        return Print(p.x + x0 - x1, p.z + z0 - z1, yaw)
 
     def _lay(self, leg: Leg, keys: list[tuple[float, float]]) -> None:
         d, pace, x0 = leg.facing, leg.pace, leg.x
@@ -324,15 +403,18 @@ class Walk:
             # The pressure goes back and out; the weight sinks onto the leg that stays.
             keys.append((first - SHIFT, x0))
             keys.append((first - 0.55 * SHIFT, x0 + 1.5 * d))
-        keys.append((first, x0 + 9.5 * d))
+        keys.append((first, x0 + (6.0 if moving else 9.5) * d))
 
         # Eyes, head, then shoulders and hips.
         early = first - 0.2 if leg.glance is None else leg.glance
-        self._look.to(4.5 * d, early, 0.09)
-        self._head.to(HEAD_YAW * d, early + 0.07, 0.42)
-        self._yaw.to(WALK_YAW * d, first - 0.12, 0.66)
+        if not moving:
+            self._look.to(4.5 * d, early, 0.09)
+            self._head.to(HEAD_YAW * d, early + 0.07, 0.42)
+        if not moving:
+            self._yaw.to(WALK_YAW * d, first - 0.34, 0.8)
         self._look.to(1.6 * d, first + 0.5, 0.2)
         self._w.to(1.0, first - 0.2, 0.62)
+        self._legs.to(1.0, min(early, first - 0.4), 0.34)
 
         lift, before = first, leg.begin
         side = -d
@@ -347,7 +429,8 @@ class Walk:
                     side,
                     lift,
                     land,
-                    self._foot_now(side),
+                    # Out of standing it has turned the way she goes before it leaves.
+                    self._foot_now(side) if i else self._spun(self._foot_now(side), READY * d),
                     to,
                     24.0 if i == 0 else PUSH * min(1.0, 0.4 + 0.6 * pace.step / STROLL.step),
                     STRIKE * (0.6 if calm else 1.0),
@@ -376,32 +459,39 @@ class Walk:
         lift = fell + 0.42 * beat
         leg.opens = lift + 0.4
         keys.append((fell, goal + 6.5 * d))
-        keys.append((lift + 0.1, goal + 12.0 * d))
+        keys.append((lift + 0.1, goal + 11.0 * d))
         side = -d
+        stands = Print(goal + side * STAND, 0.0, side * 90.0)
         self.steps[side > 0].append(
             Footstep(
                 side,
                 lift,
                 leg.opens,
                 self._foot_now(side),
-                Print(goal + side * STAND, 0.0, side * 90.0),
+                self._spun(stands, -READY * d),
                 20.0,
                 0.0,
                 3.6,
                 beat,
+                settles=stands.yaw,
             )
         )
+        if leg.turns:
+            # Eyes, head, body, in one go from this way to that: she never stops
+            # half-way to face us.
+            self._look.to(-4.5 * d, fell - 0.42, 0.12)
+            self._head.to(-HEAD_YAW * d, fell - 0.34, 0.66)
+            self._yaw.to(-WALK_YAW * d, fell - 0.16, 0.86)
+            keys[-1] = (lift + 0.1, goal + 9.0 * d)
+            keys.append((leg.opens, goal + 0.5 * d))
+            return
         self._head.to(0.0, fell - 0.25, 0.5)
         self._look.to(0.0, fell - 0.3, 0.12)
-        if leg.turns:
-            self._yaw.to(0.0, fell - 0.05, 0.34)
-            keys.append((leg.opens, goal + 4.0 * d))
-            return
         self._yaw.to(0.0, fell - 0.1, 0.62)
         self._w.to(0.0, fell + 0.1, 0.62)
+        self._legs.to(0.0, leg.opens + 0.34, SETTLE - 0.4)
         keys.append((leg.opens, goal + 6.0 * d))
-        keys.append((leg.opens + 0.32, goal - 1.1 * d))
-        keys.append((leg.opens + 0.62, goal + 0.15 * d))
+        keys.append((leg.opens + 0.34, goal - 0.7 * d))
         keys.append((leg.opens + SETTLE, goal))
 
     # -- the feet -----------------------------------------------------------------------
@@ -412,7 +502,9 @@ class Walk:
         along = BALL if pitch > 0.0 else HEEL
         px, pz = turned(0.0, along, p.yaw)
         ax, up, az = ankle_over(p.yaw, pitch)
-        return FootGoal(p.x + px + ax, SOLE - up, p.z + pz + az, p.yaw, pitch)
+        # On the ball the toes stay flat on the ground: the shoe bends.
+        toe = 1.0 if pitch > 0.0 else 0.0
+        return FootGoal(p.x + px + ax, SOLE - up, p.z + pz + az, p.yaw, pitch, toe)
 
     def _pitch_down(self, came: Footstep | None, goes: Footstep | None, t: float) -> float:
         """Of a foot on the ground: the toes come down, later the heel comes up."""
@@ -422,8 +514,8 @@ class Walk:
                 return came.strike * (1.0 - u) ** 2 * (1.0 + 0.6 * u)
         if goes is not None:
             begin = goes.lift - (1.0 + DOUBLE - HEEL_OFF) * goes.seconds
-            if came is None:
-                begin = goes.lift - 0.17
+            if came is None or came.to.yaw != goes.start.yaw:
+                begin = goes.lift - ROLLS  # it has to turn on its heel first
             begin = max(begin, came.land + 0.02 if came is not None else begin)
             if t > begin:
                 u = (t - begin) / (goes.lift - begin)
@@ -452,18 +544,55 @@ class Walk:
         tip = (BALL - HEEL) / 2.0 * math.sqrt(math.sin(r) ** 2 + soft * soft)
         up = ANKLE * math.cos(r) + (BALL + HEEL) / 2.0 * math.sin(r) + tip
         up += step.height * _CLEARANCE.at(u)[0]
-        return FootGoal(x, SOLE - up, z, yaw, pitch)
+        return FootGoal(x, SOLE - up, z, yaw, pitch, 1.0 - smoothstep((u - 0.06) / 0.34))
 
     def foot(self, side: int, t: float) -> tuple[FootGoal, bool]:
         """(the foot, whether it is on the ground)"""
         steps = self.steps[side > 0]
         i = bisect.bisect_right(steps, t, key=lambda s: s.lift) - 1
+        late, k = self._still_late(side, t)
         if i >= 0 and t < steps[i].land:
-            return self._swing(steps[i], t), False
+            foot = self._swing(steps[i], t)
+            return (foot if k <= 0.0 else late.on(foot, k)), False
         came = steps[i] if i >= 0 else None
         goes = steps[i + 1] if i + 1 < len(steps) else None
         at = came.to if came is not None else self._first[side > 0]
-        return self._roll(at, self._pitch_down(came, goes, t)), True
+        pitch, turning = self._pitch_down(came, goes, t), 0.0
+        if came is not None and came.settles is not None:
+            turning = min((t - came.land) / PIVOT, 1.0)
+            at = self._spun(at, _between(at.yaw, came.settles, smoothstep(turning)))
+        if goes is not None and goes.start.yaw != at.yaw and t > goes.lift - PIVOT - ROLLS:
+            turning = min((t - goes.lift + PIVOT + ROLLS) / PIVOT, 1.0)
+            at = self._spun(at, _between(at.yaw, goes.start.yaw, smoothstep(turning)))
+        if pitch <= 0.0:
+            pitch -= 7.0 * math.sin(math.pi * turning)  # the toes come off the floor
+        if k > 0.0:
+            at, pitch = self._spun(at, at.yaw + late.yaw * k), pitch + late.pitch * k
+        return self._roll(at, pitch), True
+
+    def _still_late(self, side: int, t: float) -> tuple[_Late, float]:
+        """What a foot was doing when the plan changed, and how much of it is left."""
+        if self._late is None:
+            return _ON_TIME, 0.0
+        late = self._late[side > 0]
+        return late, 1.0 - smoothstep((t - late.since) / (late.until - late.since))
+
+    def _catch_up(self, old: Walk, now: float) -> None:
+        """The feet go on from where the old plan has them. One in the air has
+        until it lands; one on the ground turns and rolls where it stands."""
+
+        def late(side: int) -> _Late:
+            a, (b, down) = old.foot(side, now)[0], self.foot(side, now)
+            steps = self.steps[side > 0]
+            times = [s.lift for s in steps] if down else [s.land for s in steps]
+            until = min([t for t in times if t > now + 0.02] or [math.inf])
+            if down:
+                until = min(until, now + PIVOT)
+            return _Late(
+                now, until, a.x - b.x, a.y - b.y, a.z - b.z, a.yaw - b.yaw, a.pitch - b.pitch
+            )
+
+        self._late = (late(-1), late(1))
 
     # -- the pelvis ---------------------------------------------------------------------
 
@@ -591,8 +720,9 @@ class Walk:
         """Forward with the other leg. The elbow is later than the shoulder."""
         shoulder = -side * self._twist(t - 0.035)
         fore = -side * self._twist(t - 0.09)
-        a = math.radians(-12.0 + pace.swing * shoulder * (1.0 if shoulder > 0 else 0.86))
-        bend = math.radians(52.0 + 0.9 * pace.swing * fore)
+        swing = pace.swing * (1.0 if side > 0 else 0.88)  # nobody swings both alike
+        a = math.radians(-4.0 + swing * shoulder * (1.0 if shoulder > 0 else 0.86))
+        bend = math.radians(27.0 + 0.45 * swing * fore)
         ahead = UPPER_ARM * math.sin(a) + FOREARM * math.sin(a + bend)
         down = UPPER_ARM * math.cos(a) + FOREARM * math.cos(a + bend)
         return ArmGoal(7.0 + 1.5 * max(shoulder, 0.0), down, ahead, 72.0)
@@ -609,6 +739,14 @@ class Walk:
         return 0.5 * (self._tilt(t) + self._tilt(t - 0.05))
 
     def sample(self, t: float) -> Gait:
+        now = self._sample(t)
+        if self._was is None:
+            return now
+        old, since = self._was
+        w = smoothstep((t - since) / CHANGES)
+        return now if w >= 1.0 else _turned_over(old.sample(t), now, w)
+
+    def _sample(self, t: float) -> Gait:
         pace, busy = self._pace(t), self._busy(t)
         x, y, v = self.pelvis(t)
         z, hang = self._sway(t)
@@ -633,7 +771,10 @@ class Walk:
             feet=(left, right),
             arms=(self._arm(-1, t, pace), self._arm(1, t, pace)),
             w=self._w.at(t),
-            head=0.9 * lean - 0.55 * self._tilt(t - 0.2) + 1.1 * self._twist(t - 0.12) * busy,
+            legs=self._legs.at(t),
+            head=0.9 * lean
+            - 0.55 * self._tilt(t - 0.2) * busy
+            + 1.1 * self._twist(t - 0.12) * busy,
             head_yaw=self._head.at(t) + 2.0 * self._twist(t - 0.1) * d,
             head_x=-0.35 * (self._tilt(t) - self._tilt(t - 0.16)),
             head_y=nod,
@@ -671,6 +812,8 @@ class Walk:
         new = Walk(self.start, [*done, leg])
         nx, ny, nv = new.pelvis(now)
         new._carry = _Carry(now, x - nx, v - nv, y - ny)
+        new._was = (self, now)
+        new._catch_up(self, now)
         return new
 
     def _stand_down(self, now: float, x: float) -> Walk:
@@ -697,6 +840,11 @@ class Hesitation(Walk):
         self.end = now + self.BACK
         self.goal = self._home
 
+    def _foot_back(self, i: int, k: float) -> FootGoal:
+        """It turns back on its heel, if it had begun to turn."""
+        stands, was = self._stand(self._home)[i], self._from.gait.feet[i]
+        return self._roll(self._spun(stands, _between(stands.yaw, was.yaw, k)), was.pitch * k)
+
     def pelvis(self, t: float) -> tuple[float, float, float]:
         g = self.sample(t)
         return g.x, g.y, 0.0
@@ -713,12 +861,10 @@ class Hesitation(Walk):
             twist=g.twist * k,
             lean=g.lean * k,
             list=g.list * k,
-            feet=(
-                FootGoal(self._home - STAND, SOLE - ANKLE, 0.0, -90.0),
-                FootGoal(self._home + STAND, SOLE - ANKLE, 0.0, 90.0),
-            ),
+            feet=(self._foot_back(0, k), self._foot_back(1, k)),
             arms=g.arms,
             w=g.w * k,
+            legs=g.legs * k,
             head=g.head * k,
             head_yaw=g.head_yaw * k,
             head_x=g.head_x * k,
@@ -744,5 +890,5 @@ def plan(
         leg.turns = i + 1 < len(targets)
         leg.opens = leg.lands[-1] + 0.42 * pace.seconds + 0.4
         legs.append(leg)
-        x, begin = leg.goal, leg.opens + 0.34
+        x, begin = leg.goal, leg.opens + 0.18
     return Walk(start, legs)

@@ -43,7 +43,7 @@ from moyena.character.fold.pose import (
     body_y,
     head_at,
 )
-from moyena.character.fold.skeleton import ANKLE, PITCH, SIDES, rig_from_pose, solve
+from moyena.character.fold.skeleton import ANKLE, BALL, PITCH, SIDES, FootGoal, rig_from_pose, solve
 from moyena.character.pose import clamp01, smoothstep
 
 __all__ = ["BODY", "FOOT", "SPAN", "FoldPainter", "rest_frame", "units"]
@@ -345,6 +345,18 @@ def _shoe(d: _Pen) -> None:
     d.line("M7 -8 Q14 -7 16 -4", "#857b72", 1)
 
 
+def _vamp(d: _Pen) -> None:
+    """The shoe up to the ball of the foot, for when it bends there."""
+    d.path("M-7 -12 L5 -12 L7 -9 Q11 -8.6 13 -6.5 Q14.5 -2 12 2 L-8 2 Z", DARK)
+    d.line("M-7 0 H11", "#241e1a", 1)
+
+
+def _tip(d: _Pen) -> None:
+    d.path("M5 -8.6 Q18 -8 19 -1 Q20 2 14 2 L5 2 Z", DARK)
+    d.line("M6 0 H17", "#241e1a", 1)
+    d.line("M11 -6.6 Q14.5 -6 16 -4", "#857b72", 1)
+
+
 def _toe(d: _Pen) -> None:
     """A shoe pointing at us."""
     d.path("M-6 -12 L6 -12 L7.5 -6 Q9 2 5 2 L-5 2 Q-9 2 -7.5 -6 Z", DARK)
@@ -432,6 +444,8 @@ _PIECES: dict[str, tuple[Callable[[_Pen], None], tuple[float, float, float, floa
     "flank": (_flank, (-4, -31, BODY_DEEP + 5, 56)),
     "mitten": (_mitten, (-11, -11, 23, 22)),
     "shoe": (_shoe, (-10, -14, 31, 18)),
+    "vamp": (_vamp, (-10, -14, 26, 18)),
+    "tip": (_tip, (3, -11, 18, 15)),
     "toe": (_toe, (-10, -14, 20, 18)),
     "heel": (_heel, (-9, -14, 18, 18)),
     "sole": (_sole, (-13, -17, 26, 34)),
@@ -542,7 +556,7 @@ class _Drawing:
         for i in behind:
             self._arm(i)
             self._mitten(i)
-        for i in sorted((0, 1), key=lambda i: at.hip[i][2]):
+        for i in sorted((0, 1), key=lambda i: at.hip[i][2] + at.ankle[i][2]):
             self._leg(i)
         self._torso()
         before = [i for i in (0, 1) if i not in behind]
@@ -642,12 +656,19 @@ class _Drawing:
         if sit >= 0.5:
             self._put("sole", *shoe, side * 27.0, (0.55 + 0.9 * (sit - 0.5), 1.0))
             return
-        self._shoe(shoe, foot.yaw, math.degrees(a) * (1.0 - sit), 1.0 - 0.9 * sit)
+        self._shoe(shoe, foot, math.degrees(a) * (1.0 - sit), 1.0 - 0.9 * sit)
 
-    def _shoe(self, at: _Pt, yaw: float, angle: float, wide: float) -> None:
-        a = math.radians(yaw)
+    def _shoe(self, at: _Pt, foot: FootGoal, angle: float, wide: float) -> None:
+        a = math.radians(foot.yaw)
         along, towards = math.sin(a), math.cos(a)
-        if abs(along) > 0.08:
+        if foot.toe > 0.0 and foot.pitch > 1.0 and abs(along) > 0.3:
+            bent, flat = (along * wide, 1.0), angle * (1.0 - foot.toe)
+            r, q, reach = math.radians(angle), math.radians(flat), BALL * along * wide
+            x = at[0] + reach * (math.cos(r) - math.cos(q))
+            y = at[1] + reach * (math.sin(r) - math.sin(q))
+            self._put("tip", x, y, flat, bent)
+            self._put("vamp", *at, angle, bent)
+        elif abs(along) > 0.08:
             self._put("shoe", *at, angle, (along * wide, 1.0))
         if abs(towards) > 0.08:
             end = 7.0 if towards > 0.0 else -1.0

@@ -21,7 +21,7 @@ from moyena.character.movement import Point, Rect, Size
 __all__ = ["FROM_WALL", "LEAN", "LOOK", "Pause", "Stroll", "plan_crossing", "plan_stroll"]
 
 LOOK, LEAN = "look", "lean"
-FROM_WALL = 82.0  # units between her middle and the edge she leans on
+FROM_WALL = 92.0  # units between her middle and the edge she leans on
 NEAREST = 44.0  # units: a shorter way is not worth setting out for
 OVERHEAD = GLANCE + SHIFT + 1.7  # seconds of a walk that are not steps
 LOOKS = (1.3, 2.6)

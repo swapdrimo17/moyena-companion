@@ -67,16 +67,19 @@ def _lean(s: Stage, p: Pause) -> Hold:
     d, end = p.side, p.length
     reach = gate(s.u, 0.05, end - 0.2, 0.42, 0.45)
     rests = gate(s.u, 0.3, end - 0.3, 0.75, 0.8)
-    s.pose.x += 8.5 * d * rests
-    s.pose.torso += 7.0 * d * rests
-    s.pose.y += 1.3 * rests
-    s.pose.head -= 2.0 * d * rests
+    # Past the foot she stands on: without the edge she would fall. The elbow
+    # gives a little as it takes her.
+    gives = arc(s.u, 0.75, 1.5)
+    s.pose.x += d * (20.0 * rests + 1.6 * gives)
+    s.pose.torso += 6.5 * d * rests
+    s.pose.y += 2.2 * rests + 0.8 * gives
+    s.pose.head -= 2.5 * d * rests
 
     thinks = gate(s.u, 1.7, end - 1.75, 0.5, 0.4)
     idea = end - 2.3  # it comes to her
     muse = gate(s.u, 1.9, idea, 0.45, 0.12)
     turn = ramp(s.u, 1.9 + 0.48 * (idea - 1.9), 0.4)  # on the other hand...
-    chin = (-d * 1.0 + 2.0 * d * turn, 116.0 - 1.6 * _taps(s.u, 2.7) * muse)
+    chin = (-d * 1.0 + 2.0 * d * turn, 112.0 - 1.6 * _taps(s.u, 2.7) * muse)
     if d > 0:
         s.hands(chin, None, thinks)
     else:
@@ -116,7 +119,7 @@ def _crossed(u: float, end: float, d: int) -> FootGoal | None:
     if w <= 0.0:
         return None
     pitch, yaw = 58.0 * w, d * (-90.0 + 150.0 * w)
-    x = d * (-19.0 + 47.0 * w)
+    x = d * (-19.0 + 49.0 * w)
     px, pz = turned(0.0, BALL, yaw)
     ax, up, az = ankle_over(yaw, pitch)
     lift = 5.0 * (arc(u, there, there + 0.62) + arc(u, back, back + 0.6))
@@ -149,9 +152,13 @@ def applied(rig: Rig, hold: Hold) -> Rig:
 
 
 def mixed(a: ArmGoal, b: ArmGoal, w: float) -> ArmGoal:
+    # Between her chin and her side the hand goes round the shoulder, close to
+    # the chest: straight past the joint, the elbow would whip about.
+    passes = min(max(-a.down * b.down, 0.0) / 150.0, max(-a.out * b.out, 0.0) / 150.0, 1.0)
+    bow = 40.0 * w * (1.0 - w) * passes
     return ArmGoal(
-        a.out + (b.out - a.out) * w,
+        a.out + (b.out - a.out) * w - bow,
         a.down + (b.down - a.down) * w,
         a.ahead + (b.ahead - a.ahead) * w,
-        a.swivel + (b.swivel - a.swivel) * w,
+        a.swivel + (b.swivel - a.swivel) * w + 3.0 * bow,
     )

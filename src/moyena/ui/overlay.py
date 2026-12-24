@@ -10,6 +10,7 @@ from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QContextMenuEvent,
     QGuiApplication,
+    QHideEvent,
     QMouseEvent,
     QMoveEvent,
     QPainter,
@@ -25,6 +26,7 @@ from moyena.character.locomotion import (
     DEFAULT_RANGE,
     TRIP_CROSS,
     TRIP_EXPLORE,
+    TRIP_RETURN,
     TRIP_SETTLE,
     Locomotion,
     MotionSample,
@@ -127,7 +129,8 @@ class OverlayWindow(QWidget):
     _wandered = False  # a trip has moved the window since the user placed it
     # A character with legs walks on a stage of its own (``ui.stage``).
     _stage: Stage | None = None
-    _leaving: Stage | None = None  # done with, gone at the next frame
+    _blank = False  # she is seen on the stage, so this window shows nothing
+    _hushed = False  # it was quiet already when she was asked to walk
     _stride: tuple[Moment, float] | None = None  # as last sampled, and when
 
     def __init__(
@@ -299,7 +302,9 @@ class OverlayWindow(QWidget):
         """Apply model deadlines and choose timer settings for the state."""
         # Ambient clips are only chosen while someone can see them, so a hidden
         # or covered character has no ambient deadline and no timer at all.
-        self._model.set_ambient_suspended(not (self._animating and self.is_exposed()))
+        # Nor while she walks because she was asked to: a clip would call her back.
+        asked = self._stage is not None and self.locomotion.purpose in (TRIP_CROSS, TRIP_RETURN)
+        self._model.set_ambient_suspended(asked or not (self._animating and self.is_exposed()))
         state = self._model.update()
         self._update_motion(state)  # Phase 5B: start, settle or cancel a trip
         moving = self.locomotion.moving
@@ -386,6 +391,10 @@ class OverlayWindow(QWidget):
             self._float_above_all_spaces()
             QTimer.singleShot(0, self, self._float_above_all_spaces)
 
+    def hideEvent(self, event: QHideEvent) -> None:  # noqa: N802
+        super().hideEvent(event)
+        self._cancel_motion("hidden")
+
     @property
     def window_mode(self) -> str:
         return self._window_mode
@@ -417,6 +426,8 @@ class OverlayWindow(QWidget):
     def _float_above_all_spaces(self) -> None:
         """macOS: stay on every Space and over full-screen apps. Never activates."""
         ok = float_above_all_spaces(int(self.winId()), self._window_mode)
+        if self._stage is not None:
+            float_above_all_spaces(int(self._stage.winId()), self._window_mode)
         if not self._spaces_logged:
             self._spaces_logged = True
             log.debug("Overlay set to show on all Spaces: %s", ok)
@@ -428,9 +439,6 @@ class OverlayWindow(QWidget):
 
     def _on_frame(self) -> None:
         self.frame_ticks += 1
-        if self._leaving is not None:
-            self._leaving.finish()
-            self._leaving = None
         if self.locomotion.moving:
             self._step_motion()  # Phase 5B
         self._redraw()
@@ -445,8 +453,10 @@ class OverlayWindow(QWidget):
         if stage is None:
             self.update()
             return
-        if stage.frames <= 1:
-            self.update()  # the first frame shows her in both, then this one empties
+        if not self._blank:
+            # The first frames show her in both, the same; then this one empties.
+            self._blank = stage.frames > 1
+            self.update()
         if self._stride is not None:
             stride, body = self._stride[0], self._beside()
             reach = QRect(round(stride.left + body), self.y(), self.width(), self.height())
@@ -478,19 +488,22 @@ class OverlayWindow(QWidget):
         self._redraw()
         self._stage.show()
         if _native_macos_window():
-            float_above_all_spaces(int(self._stage.winId()), self._window_mode)
+            self._float_above_all_spaces()
+            QTimer.singleShot(0, self, self._float_above_all_spaces)
 
     def _strike_the_stage(self, *, at_once: bool = False) -> None:
         """She is drawn in her own window again. The stage keeps its last frame
-        until that one is up (``_on_frame``)."""
+        until that one is up."""
         stage, self._stage, self._stride = self._stage, None, None
+        self._blank = False
         if stage is None:
             return
         if at_once:
             self.repaint()
             stage.finish()
         else:
-            self._leaving = stage
+            self.update()
+            stage.leave()
 
     def _from_stage(self, event: QEvent) -> None:
         if isinstance(event, QContextMenuEvent):
@@ -515,10 +528,9 @@ class OverlayWindow(QWidget):
         timers = (self._frame_timer, self._deadline_timer, self._reclamp_timer, self._settle_timer)
         for timer in timers:
             timer.stop()
-        for stage in (self._stage, self._leaving):
-            if stage is not None:
-                stage.finish()
-        self._stage = self._leaving = None
+        if self._stage is not None:
+            self._stage.close_now()
+            self._stage = None
         self.hide()
         self.close()
 
@@ -573,6 +585,7 @@ class OverlayWindow(QWidget):
         if self.locomotion.cross(now, pos, available_areas()) is None:
             return False
         log.info("Movement: walking across the screen")
+        self._hushed = self._model.still
         self._set_the_stage()
         self.sync()
         return True
@@ -603,6 +616,7 @@ class OverlayWindow(QWidget):
         areas = available_areas()
         if home is None or not areas:
             return False
+        self._cancel_motion("asked to go back")
         now = time.monotonic()
         pos = Point(self.x(), self.y())
         can_roll = (
@@ -633,6 +647,8 @@ class OverlayWindow(QWidget):
         screen end the clip, see the behaviour's requirements)."""
         if state is not CharacterState.IDLE or not self._animating or self._renderer.stays_put:
             return False
+        if self.locomotion.purpose == TRIP_CROSS and self._model.still and not self._hushed:
+            return False  # quiet or calm began on the way
         if self.locomotion.purpose != TRIP_EXPLORE:
             return True
         ambient = self._model.ambient
@@ -674,6 +690,10 @@ class OverlayWindow(QWidget):
             self._set_the_stage()
 
     def _step_motion(self) -> None:
+        if self._renderer.stays_put:  # Reduce Motion was switched on
+            self._cancel_motion("Reduce Motion")
+            self.sync()
+            return
         s = self.locomotion.frame(time.monotonic(), available_areas())
         if s is None:
             return
@@ -691,6 +711,7 @@ class OverlayWindow(QWidget):
     def _cancel_motion(self, why: str) -> None:
         stopped = self.locomotion.cancel(time.monotonic())
         if stopped is None:
+            self._strike_the_stage(at_once=True)
             return
         areas = available_areas()
         p = constrain(stopped.position, self._size(), areas) if areas else stopped.position
@@ -707,8 +728,8 @@ class OverlayWindow(QWidget):
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
             painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-            if self._stage is None or self._stage.frames <= 1:
-                self._draw(painter, (self.x(), self.y()))
+            if not self._blank:
+                self._draw(painter, (self.x(), self.y()), *(self._stride or ()))
         finally:
             painter.end()
 
@@ -733,7 +754,7 @@ class OverlayWindow(QWidget):
             awareness=self._model.awareness,
             ambient=self._model.ambient,
             key=self._model.revision,
-            stride=self._stride[0] if stride is None and self._stride is not None else stride,
+            stride=stride,
             still=self._model.still,
             drowsy=self._model.drowsiness,
             place=place,

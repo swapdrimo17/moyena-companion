@@ -957,7 +957,7 @@ class MoyenaApp:
         )
         mv = self.config.movement  # Phase 5B: stationary unless the user opted in
         self.model.set_movement(mv.frequency if mv.explores else None)
-        overlay.set_movement(mv.explores, mv.range_fraction)
+        overlay.set_movement(mv.explores, mv.reach)
         return overlay
 
     def _attach_character_context(self) -> Callable[[], None]:

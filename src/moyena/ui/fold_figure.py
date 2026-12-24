@@ -104,6 +104,8 @@ class FoldFigure:
 
     def _drag(self, place: tuple[float, float] | None, dt: float, k: float) -> tuple[float, float]:
         """How fast the window is being moved, smoothed, in units a second."""
+        if dt == 0.0 and place is not None:
+            return self._hand  # the same moment, painted in her other window
         last, self._place = self._place, place
         if place is None or last is None or not 0.0 < dt < 0.4:
             self._hand = (0.0, 0.0)
