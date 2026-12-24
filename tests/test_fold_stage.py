@@ -375,3 +375,13 @@ def test_nothing_pops_as_she_turns(qt: None, since: float) -> None:
         shots.append(pixels.astype(np.int16))
     changed = [int((np.abs(b - a).max(axis=2) > 60).sum()) for a, b in itertools.pairwise(shots)]
     assert max(changed) < 3 * sorted(changed)[len(changed) // 2] + 90, changed
+
+
+def test_one_picture_for_each_frame(desk: Desk) -> None:
+    desk.window.take_a_walk()
+    desk.run(3.0)
+    stage = desk.stage
+    assert stage is not None
+    before = stage.frames
+    desk.run(1.0)
+    assert 58 <= stage.frames - before <= 62

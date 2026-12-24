@@ -82,6 +82,14 @@ FOLD, the character a new configuration starts with, is a jointed paper figure r
 - `ui/fold_painter.py` only draws. Each rigid piece of paper is rendered once per size into a small image with its texture and shadow; a frame places those images and draws the eyes.
 - `character/fold/activities.py` lists all 36 activities of her reference sheet. Eight are played so far (natural idle is `life.py`). The rest have a row and nothing else. The played ones are ordinary ambient records, so cooldowns, the hour, the app in front, Quiet Mode, Calm Mode and calls decide about them exactly as they do about every other skin's.
 
+She has bones. `skeleton.py` solves limbs of fixed length from where hands and feet are wanted (two-bone inverse kinematics in three dimensions, drawn without perspective), so she can turn all the way round; `scripts/render_fold_sheet.py` draws her from sixteen sides. Her drawn poses go through the same skeleton and look as they did.
+
+How she walks is worked out backwards from her feet. `gait.py` first plans every footstep in place and time, each a little different, then carries the pelvis over them, low enough for both legs to reach, and lets arms, chest and head follow late. A foot on the ground cannot slide, because its print is what everything else is computed from. A walk is a function of time, so the frame rate changes nothing. Called at any moment, it is planned again from where the feet are, and what was still moving dies away. The table of pelvis heights is filled as she walks, which makes a new plan cost about a millisecond.
+
+`stroll.py` decides where to: walks with pauses between them, in which she looks round or, at the edge of the screen, leans on it and thinks (`pauses.py`). It takes the place of the roll that `locomotion.py` plans for the round characters. *Movement* in the menu has *Roam the Whole Screen* and *Take a Walk Now*.
+
+A window moves by whole pixels, which would make planted feet shiver. While she walks she is therefore drawn in `ui/stage.py`, a transparent strip as wide as the walk that stays still, and her own window goes along empty so that the bubble and the saved corner stay right. The strip exists only for the walk. With Reduce Motion she does not walk.
+
 A press on her shows in the next frame, before it is known to be a click or a drag. In Quiet Mode, Calm Mode or a call she only breathes and blinks. With Reduce Motion each activity is one still picture that fades in. `scripts/render_fold_previews.py` films all eight.
 
 ## Timers and resource use
@@ -90,6 +98,7 @@ A press on her shows in the next frame, before it is known to be a click or a dr
 |---|---|---|
 | Idle, visible, activities included | `idle_fps` (24) | one shot at the end of the current clip |
 | Idle as FOLD | 24, 60 while a gesture is quick, 12 while she only breathes or sleeps | as above |
+| Walking, rolling | `active_fps` (60) | one shot at the end of the current clip; none during a walk that was asked for |
 | Reacting or dragging | `active_fps` (60) | one shot at reaction end |
 | Paused | off (one static repaint) | off |
 | Hidden | off | off |

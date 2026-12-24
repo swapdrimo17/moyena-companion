@@ -5,10 +5,12 @@ Usage:  uv run python scripts/benchmark_frames.py [--skins fold jelly_mochi]
 
 The real app runs in a fresh process per skin, with the camera refused and a
 throwaway config, so it can run beside an installed Moyena. On a Mac her window
-is on screen meanwhile: leave the mouse away from it. Two spells per run:
+is on screen meanwhile: leave the mouse away from it. Spells per run:
 
 * ``idle``: left to herself;
-* ``lively``: one jump after another.
+* ``hushed``: as in a call;
+* ``lively``: one jump after another;
+* ``walking``: from one edge of the screen to the other, for one with legs.
 
 What the Mac is really doing is kept from her, because it changes what she does:
 an open microphone would hush her for the whole run. ``mic_seen`` says if one was.
@@ -75,16 +77,26 @@ def summary(paints: list[tuple[float, float, float]], cpu: float, wall: float) -
 def time_paints(paints: list[tuple[float, float, float]]) -> None:
     """Call before the window is made: Qt looks ``paintEvent`` up only once."""
     from moyena.ui.overlay import OverlayWindow  # noqa: PLC0415
+    from moyena.ui.stage import Stage  # noqa: PLC0415
 
-    original = OverlayWindow.paintEvent
+    original, on_stage = OverlayWindow.paintEvent, Stage.paintEvent
+    asked = [0.0]
 
     def timed(self: Any, event: QPaintEvent) -> None:
         start = time.perf_counter()
         original(self, event)
-        interval = self._frame_timer.interval() / 1000
-        paints.append((start, time.perf_counter() - start, interval))
+        asked[0] = self._frame_timer.interval() / 1000
+        if not self._blank:  # else she is painted on the stage
+            paints.append((start, time.perf_counter() - start, asked[0]))
+
+    def timed_on_stage(self: Any, event: QPaintEvent) -> None:
+        start = time.perf_counter()
+        on_stage(self, event)
+        if self.frames > 2:
+            paints.append((start, time.perf_counter() - start, asked[0]))
 
     OverlayWindow.paintEvent = timed  # type: ignore[method-assign]
+    Stage.paintEvent = timed_on_stage  # type: ignore[method-assign]
 
 
 def spell(
@@ -165,6 +177,10 @@ def child(skin: str, seconds: float) -> dict[str, Any]:
         ):
             pin_surroundings(app, mic=mic, seen=seen)
             result[name] = spell(app, paints, seconds, lively)
+        if app.renderer.walks:
+            pin_surroundings(app, mic=False, seen=seen)
+            if app.overlay.take_a_walk():
+                result["walking"] = spell(app, paints, seconds, None)
         result["mic_seen"] = any(seen)
         app.lifecycle.stop()
     return result
@@ -189,7 +205,7 @@ def main() -> int:
                 stdout=subprocess.PIPE,
                 text=True,
                 check=True,
-                timeout=args.seconds * 3 + 60,
+                timeout=args.seconds * 4 + 60,
             )
             runs.append(json.loads(out.stdout.splitlines()[-1]))
     report = json.dumps({"machine": platform.platform(), "runs": runs}, indent=2)

@@ -433,7 +433,10 @@ class OverlayWindow(QWidget):
             log.debug("Overlay set to show on all Spaces: %s", ok)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        if event.type() == QEvent.Type.Expose and watched == self.windowHandle():
+        # Moving a window can expose it again, and while she is on the stage it
+        # moves with every step: only being covered matters then.
+        exposed = event.type() == QEvent.Type.Expose and watched == self.windowHandle()
+        if exposed and (self._stage is None or not self.is_exposed()):
             self.sync()
         return False
 
