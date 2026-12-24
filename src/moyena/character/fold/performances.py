@@ -367,7 +367,9 @@ def page_turn(s: Stage) -> None:
         nice += 1.7
     smile = gate(s.u, nice, nice + 1.9, 0.2, 0.4)
 
-    s.hands((-29.0, 161.0), (28.0, 160.0), book)
+    # Her hands meet around the closed book, open it, and close it again.
+    hold = gate(s.u, BOOK_OPENS - 0.75, shut + 0.65, 0.35, 0.3)
+    s.hands((-6.0 - 23.0 * book, 161.0), (6.0 + 22.0 * book, 160.0), hold)
     if turning:
         # The right hand takes the corner across and comes back alone.
         x = 28.0 - 34.0 * flip * (1.0 - smoothstep((flip - 0.72) / 0.28))
