@@ -988,6 +988,7 @@ class MoyenaApp:
             on_movement_mode=self.set_movement_mode,
             on_movement_frequency=self.set_movement_frequency,
             on_return_home=self.return_to_resting_place,
+            on_walk=self.take_a_walk,
             on_check_ins=self.set_check_ins,  # Phase 5C.1
             on_end_do_not_disturb=self.end_do_not_disturb,
             on_start_do_not_disturb=self.start_do_not_disturb,
@@ -1019,6 +1020,7 @@ class MoyenaApp:
         menu.refresh_movement(
             mode=self.config.movement.mode, frequency=self.config.movement.frequency
         )
+        menu.refresh_walk(self.renderer.walks and not self.renderer.stays_put)
         menu.refresh_break_reminder(prefs.break_reminder, prefs.break_reminder_minutes)
         return menu
 
@@ -1177,6 +1179,7 @@ class MoyenaApp:
         if self.config.position is not None:  # the saved corner is of the new window
             self.config = self.config.with_position(self.overlay.resting_position)
         self.menu.refresh_skin(skin.id)
+        self._refresh_walk()
         self.tray.set_icon(character_icon(self.renderer))
         self._save_config_now("skin")
         log.info("Skin %s", skin.id)
@@ -1185,7 +1188,7 @@ class MoyenaApp:
     # -- Phase 5B: autonomous movement ----------------------------------------
 
     def set_movement_mode(self, mode: str) -> None:
-        """ "stationary" (the default) or "explore"."""
+        """ "stationary" (the default), "explore" or "wander"."""
         self.config = self.config.with_movement(mode=mode)
         self._apply_movement()
         self._save_config_now("movement")
@@ -1198,12 +1201,19 @@ class MoyenaApp:
     def return_to_resting_place(self) -> None:
         self.overlay.return_home()
 
+    def take_a_walk(self) -> None:
+        if not self.overlay.take_a_walk():
+            log.info("Movement: no walk now")
+
+    def _refresh_walk(self) -> None:
+        self.menu.refresh_walk(self.renderer.walks and not self.renderer.stays_put)
+
     def _apply_movement(self) -> None:
         mv = self.config.movement
         self.model.set_movement(mv.frequency if mv.explores else None)
-        self.overlay.set_movement(mv.explores, mv.range_fraction)
+        self.overlay.set_movement(mv.explores, mv.reach)
         self.menu.refresh_movement(mode=mv.mode, frequency=mv.frequency)
-        log.info("Movement %s (%s, range %.0f%%)", mv.mode, mv.frequency, mv.range_fraction * 100)
+        log.info("Movement %s (%s, range %.0f%%)", mv.mode, mv.frequency, mv.reach * 100)
 
     # -------------------------------------------------------------------------
 
@@ -2751,6 +2761,7 @@ class MoyenaApp:
             return False
         self._reduce_motion = enabled
         self.renderer.set_motion_preferences(reduced=enabled)
+        self._refresh_walk()
         log.info("Reduce Motion %s", "on" if enabled else "off")
         self.bus.publish(ReduceMotionChanged(enabled))
         return True

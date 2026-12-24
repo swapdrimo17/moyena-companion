@@ -9,6 +9,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, fields, replace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from moyena.character.fold.skeleton import Rig
 
 GROUND = 205.0
 SEAT_DROP = 23.0  # how far the body comes down to sit
@@ -96,6 +100,9 @@ class FoldFrame:
     prop: Prop | None = None
     effects: tuple[Effect, ...] = ()
     shadow: float = 1.0  # strength of the ground shadow, less while she is carried
+    rig: Rig | None = None  # where her bones are, when the pose alone cannot say
+    head_yaw: float = 0.0  # which way she faces, degrees, > 0 to the right
+    swing: float = 0.0  # 1: the mittens hang along the forearms, as in a walk
     under: FoldFrame | None = None  # Reduce Motion: the picture this one fades over
     shown: float = 1.0  # and how far it has
 

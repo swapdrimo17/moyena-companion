@@ -82,6 +82,7 @@ from moyena.app import MoyenaApp, create_qt_app
 from moyena.appearance.expressions import FACES, Expression
 from moyena.appearance.skins import PREFERRED_SKIN
 from moyena.character.behaviours import BY_ID, EXPLORE
+from moyena.character.fold.stroll import Stroll
 from moyena.character.locomotion import RANGE_LIMITS, TRIP_EXPLORE, TRIP_SETTLE
 from moyena.character.movement import Point, Rect
 from moyena.character.pose import Pose
@@ -92,7 +93,7 @@ from moyena.state.activity import NullActivitySource
 from moyena.ui.macos import FOREGROUND_TRANSFORM_VAR, IS_MACOS, _objc
 from moyena.ui.overlay import OverlayWindow
 
-TRIP_TIMEOUT = 15.0  # s: the longest planned trip is about 9 s
+TRIP_TIMEOUT = 60.0  # s: the longest roll is about 9 s, the longest walk about 52 s
 RSS_LIMIT_MB = 2.0
 REST = Pose(0.0, 1.0, "open")
 MIN_EXPRESSION_DIFF = 100  # pixels at 1x (Phase 5A measured >= 300 between any pair)
@@ -325,7 +326,11 @@ class Driver:
         if trip is None:
             return True
         if quick:
-            roll_end = next(s.end for s in trip.segments if s.kind == "roll")
+            roll_end = (
+                trip.parts[0].end  # FOLD walks: there, a pause, and often back
+                if isinstance(trip, Stroll)
+                else next(s.end for s in trip.segments if s.kind == "roll")
+            )
 
             def rolled_out() -> bool:
                 return not self.loco.moving or time.monotonic() > roll_end

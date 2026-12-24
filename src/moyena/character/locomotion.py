@@ -44,13 +44,22 @@ import random
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
+from moyena.character.fold.stroll import (
+    Ground,
+    Moment,
+    Stroll,
+    plan_crossing,
+    plan_stroll,
+    plan_way_back,
+)
 from moyena.character.movement import Point, Rect, Size, area_for, constrain
 from moyena.character.pose import Pose, bump, smoothstep
 
-MOVEMENT_MODES = ("stationary", "explore")
+MOVEMENT_MODES = ("stationary", "explore", "wander")
 DEFAULT_MOVEMENT_MODE = "stationary"  # never moves unless the user opts in
 RANGE_LIMITS = (0.05, 0.5)  # fraction of the current screen's available width
 DEFAULT_RANGE = 0.2
+WHOLE_SCREEN = 1.0  # the range of "wander"
 
 ROLL_SPEED = 140.0  # peak speed, logical px/s: a gentle roll
 RAMP = 0.45  # seconds to speed up, and to slow down
@@ -71,6 +80,7 @@ BUDGET_SLACK = 0.2  # seconds left free at the end of the explore clip
 
 TRIP_EXPLORE = "explore"  # a trip chosen by the ambient selector
 TRIP_RETURN = "return"  # the user asked it to go back to its resting place
+TRIP_CROSS = "cross"  # the user asked to see it cross the screen
 TRIP_SETTLE = "settle"  # coasting to a stop
 
 
@@ -131,6 +141,7 @@ class MotionSample:
     phase: str = "still"
     velocity: float = 0.0  # px/s, signed
     active: bool = False  # a trip is in progress
+    stride: Moment | None = None  # a character with legs: her body on the way
 
     @property
     def position(self) -> Point:
@@ -373,7 +384,19 @@ def _segment_at(trip: Trip, t: float) -> Segment:
     return trip.segments[-1]
 
 
-def sample_trip(trip: Trip, t: float, radius: float) -> MotionSample:
+def sample_trip(trip: Trip | Stroll, t: float, radius: float) -> MotionSample:
+    if isinstance(trip, Stroll):
+        now = trip.at(t)
+        phase = "roll" if now.gait is not None else "look"
+        return MotionSample(
+            now.left,
+            trip.y,
+            0.0,
+            phase=phase if not now.done else "still",
+            velocity=now.speed,
+            active=not now.done,
+            stride=None if now.done else now,
+        )
     seg = _segment_at(trip, t)
     x, v, lift, squash, look = sample_segment(seg, t)
     x = min(max(x, trip.lane[0]), trip.lane[1])
@@ -422,7 +445,8 @@ class Locomotion:
         self.range_fraction = range_fraction
         self.home: Point | None = None
         self.roll = 0.0
-        self.trip: Trip | None = None
+        self.trip: Trip | Stroll | None = None
+        self.walks: float | None = None  # px in a unit of a character that walks; else it rolls
         self._rng = random.Random(seed)
         self.trips = 0  # trips started, for diagnostics
         self.last_outcome = ""  # why the last trip ended, for the log
@@ -434,7 +458,7 @@ class Locomotion:
     @range_fraction.setter
     def range_fraction(self, value: float) -> None:
         lo, hi = RANGE_LIMITS
-        if not lo <= value <= hi:
+        if not lo <= value <= hi and value != WHOLE_SCREEN:
             raise ValueError(f"range {value!r} outside [{lo}, {hi}]")
         self._range = value
 
@@ -451,7 +475,7 @@ class Locomotion:
 
     def explore(
         self, now: float, pos: Point, areas: Sequence[Rect], *, budget: float
-    ) -> Trip | None:
+    ) -> Trip | Stroll | None:
         """Start an exploration from ``pos`` that fits in ``budget`` seconds."""
         if self.trip is not None or not areas:
             return None
@@ -460,6 +484,17 @@ class Locomotion:
             # Home is on another display (or unknown): re-anchor here rather
             # than wander across, so the range still bounds where it goes.
             self.home = pos
+        if self.walks is not None:
+            return self._begin(
+                plan_stroll(
+                    self._ground(pos, self.home, area),
+                    range_px=self.range_fraction * area.width,
+                    budget=budget - BUDGET_SLACK,
+                    now=now,
+                    rng=self._rng,
+                    purpose=TRIP_EXPLORE,
+                )
+            )
         trip = plan_exploration(
             pos,
             self.home,
@@ -473,7 +508,23 @@ class Locomotion:
         )
         return self._begin(trip)
 
-    def go_home(self, now: float, pos: Point, areas: Sequence[Rect]) -> Trip | None:
+    def _ground(self, pos: Point, home: Point, area: Rect) -> Ground:
+        assert self.walks is not None
+        return Ground(pos, home, self.size, area, EDGE_MARGIN, self.walks)
+
+    def cross(self, now: float, pos: Point, areas: Sequence[Rect]) -> Trip | Stroll | None:
+        """From one edge of the screen to the other, and home. Only for a
+        character that walks."""
+        if self.trip is not None or not areas or self.walks is None:
+            return None
+        area = area_for(pos, self.size, areas)
+        home = self.home
+        if home is None or area_for(home, self.size, areas) != area:
+            home = pos
+        ground = self._ground(pos, home, area)
+        return self._begin(plan_crossing(ground, now=now, rng=self._rng, purpose=TRIP_CROSS))
+
+    def go_home(self, now: float, pos: Point, areas: Sequence[Rect]) -> Trip | Stroll | None:
         """Roll back to the resting place. None if already there or it cannot
         roll there (then the caller may simply place the window)."""
         if self.home is None or not areas:
@@ -482,10 +533,13 @@ class Locomotion:
         area = area_for(pos, self.size, areas)
         if area_for(self.home, self.size, areas) != area:
             return None
+        if self.walks is not None and self.home.y == pos.y:
+            ground = self._ground(pos, self.home, area)
+            return self._begin(plan_way_back(ground, now=now, rng=self._rng, purpose=TRIP_RETURN))
         trip = plan_return(pos, self.home, self.size, area, now=now, roll0=self.roll)
         return self._begin(trip)
 
-    def _begin(self, trip: Trip | None) -> Trip | None:
+    def _begin(self, trip: Trip | Stroll | None) -> Trip | Stroll | None:
         if trip is not None:
             self.trip = trip
             self.trips += 1
@@ -533,10 +587,12 @@ class Locomotion:
             return None
         return MotionSample(0.0, 0, self.roll)
 
-    def _settled_roll(self, trip: Trip, s: MotionSample) -> float:
+    def _settled_roll(self, trip: Trip | Stroll, s: MotionSample) -> float:
         """The angle for where the window really stops (a whole pixel), so the
         next trip, which starts from that pixel, continues it exactly and many
         trips never wind it up."""
+        if isinstance(trip, Stroll):
+            return 0.0
         return trip.roll0 + (round(s.x) - trip.x_start) / self.radius
 
     def settle(self, now: float) -> None:
@@ -544,6 +600,10 @@ class Locomotion:
         that is in the air, then let the gaze settle."""
         trip = self.trip
         if trip is None or trip.purpose == TRIP_SETTLE:
+            return
+        if isinstance(trip, Stroll):
+            self.trip = trip.settled(now, TRIP_SETTLE)
+            self.last_outcome = f"{trip.purpose} settled"
             return
         seg = _segment_at(trip, now)
         x, v, _lift, _squash, look = sample_segment(seg, now)
@@ -573,4 +633,4 @@ class Locomotion:
         self.roll = self._settled_roll(trip, s)
         self.trip = None
         self.last_outcome = f"{trip.purpose} cancelled"
-        return replace(s, lift=0.0, squash=0.0, look=None, active=False, velocity=0.0)
+        return replace(s, lift=0.0, squash=0.0, look=None, active=False, velocity=0.0, stride=None)

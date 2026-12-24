@@ -41,10 +41,9 @@ from moyena.character.fold.pose import (
     FoldPose,
     Prop,
     body_y,
-    hands_at,
     head_at,
-    on_torso,
 )
+from moyena.character.fold.skeleton import ANKLE, PITCH, SIDES, rig_from_pose, solve
 from moyena.character.pose import clamp01, smoothstep
 
 __all__ = ["BODY", "FOOT", "SPAN", "FoldPainter", "rest_frame", "units"]
@@ -220,10 +219,9 @@ def _cast(d: _Pen) -> None:
     d.rect((-46, -24, 99, 60), 10, SHADOW, None, grain=False)
 
 
-def _head(d: _Pen) -> None:
-    d.path(
-        "M-42 -27 L37 -31 Q54 -30 54 -19 L52 21 Q51 32 41 32 L-39 32 Q-49 31 -50 20 Z", "#324942"
-    )
+def _face(d: _Pen) -> None:
+    """The front of her head, with the screen."""
+    d.path("M-42 -27 L37 -30 L45 -20 L44 22 Q43 32 33 32 L-39 32 Q-49 31 -50 20 Z", "#324942")
     d.path(
         "M-48 -23 Q-47 -30 -39 -30 L34 -32 Q47 -32 46 -21 L45 20 Q45 29 35 29 L-39 30 "
         "Q-51 30 -51 20 Z",
@@ -246,8 +244,68 @@ def _head(d: _Pen) -> None:
     d.line("M-41 -18 Q-39 -23 -34 -23 L20 -24", "#fff7e7", 1.3)
 
 
-def _torso(d: _Pen) -> None:
+def _back(d: _Pen) -> None:
+    """The back of it: the same paper, three slots and two copper screws."""
+    d.path("M-45 -22 L-44 -30 L40 -29 L50 20 Q49 32 39 32 L-34 32 Q-44 31 -45 20 Z", "#2b2623")
+    d.path(
+        "M48 -23 Q47 -30 39 -30 L-34 -32 Q-47 -32 -46 -21 L-45 20 Q-45 29 -35 29 L39 30 "
+        "Q51 30 51 20 Z",
+        "#514844",
+    )
+    d.path("M-14 -31 L-36 -32 Q-47 -32 -46 -21 L-45 20 Q-45 29 -35 29 L-15 29 Z", SAGE, "#30443d")
+    d.line("M45 -24 Q44 -29 38 -29 L-33 -31", "#87766a", 0.9)
+    for y in (-10, -3, 4):
+        d.line(f"M2 {y} H32", "#2e2a27", 2.4)
+        d.line(f"M2 {y + 1.4} H32", "#746a64", 0.6)
+    for x, y in ((40, -22), (39, 21)):
+        d.oval(x, y, 3.0, 3.0, GOLD, edge=EDGE, width=0.6, grain=True)
+        d.line(f"M{x - 1.6} {y} H{x + 1.6}", "#76462b", 0.9)
+
+
+# A side of her head: TUCK of it lies under the face, the rest is as deep as she is.
+TUCK, DEEP = 14.0, 46.0
+
+
+def _cheek(d: _Pen, paper: str, light: str) -> None:
+    end = TUCK + DEEP
+    d.path(
+        f"M0 -30 L{end - 9} -30 Q{end} -29 {end} -19 L{end} 21 Q{end} 32 {end - 9} 32 L0 32 Z",
+        paper,
+    )
+    d.line(f"M2 -29 L{end - 10} -29 Q{end - 2} -28 {end - 1} -20", light, 0.9)
+
+
+def _sage_cheek(d: _Pen) -> None:
+    _cheek(d, "#36504a", "#7d978a")
+    d.line(f"M{TUCK + 12} -14 V18", "#2b413a", 1.2, 0.7)
+
+
+def _dark_cheek(d: _Pen) -> None:
+    _cheek(d, "#443b37", "#87766a")
+    for i in range(3):  # what she hears with
+        d.line(f"M{TUCK + 14 + 7 * i} -7 V9", "#2e2824", 2.2)
+
+
+RIM = 14.0  # as long as no more of the cheek shows, its rounded edge is all there is
+
+
+def _sage_rim(d: _Pen) -> None:
+    d.path(
+        "M-42 -27 L37 -31 Q54 -30 54 -19 L52 21 Q51 32 41 32 L-39 32 Q-49 31 -50 20 Z", "#324942"
+    )
+
+
+def _dark_rim(d: _Pen) -> None:
+    d.path(
+        "M42 -27 L-41 -31 Q-58 -30 -58 -19 L-57 21 Q-56 32 -46 32 L36 32 Q45 31 45 20 Z", "#3a322e"
+    )
+
+
+def _neck(d: _Pen) -> None:
     d.rect((-11, -36, 22, 19), 2, EDGE)
+
+
+def _torso(d: _Pen) -> None:
     d.path("M-17 -29 L21 -28 L31 25 L-30 24 Z", EDGE)
     d.path("M-20 -30 L19 -29 L28 23 L-31 22 Z", DARK)
     d.path("M19 -29 L28 23 L-6 22 Z", "#809082")
@@ -255,6 +313,25 @@ def _torso(d: _Pen) -> None:
     d.oval(9, -12, 6.5, 6.5, "#2f211a")
     d.oval(9, -13, 6, 6, GOLD, edge=EDGE, width=0.75, grain=True)
     d.line("M7 -15 L11 -11 M11 -15 L7 -11", "#76462b", 1.35)
+
+
+def _torso_back(d: _Pen) -> None:
+    d.path("M17 -29 L-21 -28 L-31 25 L30 24 Z", EDGE)
+    d.path("M20 -30 L-19 -29 L-28 23 L31 22 Z", DARK)
+    d.path("M-19 -29 L-28 23 L6 22 Z", "#809082")
+    d.line("M29 21 L20 -28", "#87766a", 0.9)
+    for i in range(5):  # the seam that holds her together
+        y = -22 + 8.5 * i
+        d.line(f"M{4 + i * 0.4} {y} l5 3".replace("l5 3", f"L{9 + i * 0.4} {y + 3}"), GOLD, 1.3)
+
+
+BODY_DEEP = 24.0
+
+
+def _flank(d: _Pen) -> None:
+    """The side of her body, as a plain strip; a frame slants it to fit."""
+    d.path(f"M-3 -29.5 L{BODY_DEEP} -29.5 L{BODY_DEEP} 23 L-3 23 Z", "#3b322d")
+    d.line(f"M0 21.8 H{BODY_DEEP - 1}", "#6b5c52", 0.8)
 
 
 def _mitten(d: _Pen) -> None:
@@ -266,6 +343,20 @@ def _shoe(d: _Pen) -> None:
     d.path("M-7 -12 L5 -12 L7 -9 Q18 -8 19 -1 Q20 2 14 2 L-8 2 Z", DARK)
     d.line("M-7 0 H17", "#241e1a", 1)
     d.line("M7 -8 Q14 -7 16 -4", "#857b72", 1)
+
+
+def _toe(d: _Pen) -> None:
+    """A shoe pointing at us."""
+    d.path("M-6 -12 L6 -12 L7.5 -6 Q9 2 5 2 L-5 2 Q-9 2 -7.5 -6 Z", DARK)
+    d.line("M-6 0 H6", "#241e1a", 1)
+    d.line("M-5 -6.5 Q0 -9 5 -6.5", "#857b72", 1)
+
+
+def _heel(d: _Pen) -> None:
+    """And away from us."""
+    d.path("M-6 -12 L6 -12 L7 -1 Q7 2 4.5 2 L-4.5 2 Q-7 2 -7 -1 Z", DARK)
+    d.line("M-6 0 H6", "#241e1a", 1)
+    d.line("M0 -11 V-3", "#2e2824", 1)
 
 
 def _sole(d: _Pen) -> None:
@@ -329,10 +420,20 @@ def _ground(d: _Pen) -> None:
 # piece -> (how to draw it, its bounds: left, top, width, height)
 _PIECES: dict[str, tuple[Callable[[_Pen], None], tuple[float, float, float, float]]] = {
     "cast": (_cast, (-47, -25, 101, 62)),
-    "head": (_head, (-53, -34, 109, 72)),
-    "torso": (_torso, (-33, -38, 66, 65)),
+    "face": (_face, (-53, -34, 101, 68)),
+    "back": (_back, (-48, -34, 101, 68)),
+    "sage_cheek": (_sage_cheek, (-1, -32, TUCK + DEEP + 2, 66)),
+    "dark_cheek": (_dark_cheek, (-1, -32, TUCK + DEEP + 2, 66)),
+    "sage_rim": (_sage_rim, (-52, -33, 108, 67)),
+    "dark_rim": (_dark_rim, (-60, -33, 107, 67)),
+    "neck": (_neck, (-12, -37, 24, 21)),
+    "torso": (_torso, (-33, -32, 66, 59)),
+    "torso_back": (_torso_back, (-33, -32, 66, 59)),
+    "flank": (_flank, (-4, -31, BODY_DEEP + 5, 56)),
     "mitten": (_mitten, (-11, -11, 23, 22)),
     "shoe": (_shoe, (-10, -14, 31, 18)),
+    "toe": (_toe, (-10, -14, 20, 18)),
+    "heel": (_heel, (-9, -14, 18, 18)),
     "sole": (_sole, (-13, -17, 26, 34)),
     "pin": (_pin, (-7, -7, 15, 15)),
     "limb": (_limb, (-3, -7, ROD + 6, 15)),
@@ -415,6 +516,13 @@ class FoldPainter:
 _CLIP = Qt.ClipOperation.IntersectClip
 
 
+# At rest she is turned a little to her right: the paper has always shown the
+# sage side of her head.
+AT_REST = -10.0
+FACE_LEFT, FACE_RIGHT = -50.0, 45.0
+BEHIND = -7.0  # a shoulder this far back is behind her
+
+
 class _Drawing:
     """One frame, from the ground up."""
 
@@ -423,22 +531,32 @@ class _Drawing:
         self.pieces = pieces
         self.f = frame
         self.pose = frame.pose
+        self.rig = rig_from_pose(frame.pose) if frame.rig is None else frame.rig
+        self.at = solve(self.rig)
         self.base = painter.worldTransform()
 
     def run(self) -> None:
-        pose, frame = self.pose, self.f
+        frame, at = self.f, self.at
+        behind = [i for i in (0, 1) if at.shoulder[i][2] - self.rig.z < BEHIND]
         self._ground_shadow()
-        self._leg(-1)
-        self._leg(1)
-        self._put("torso", pose.x, HIP + body_y(pose), pose.torso, self._breath())
+        for i in behind:
+            self._arm(i)
+            self._mitten(i)
+        for i in sorted((0, 1), key=lambda i: at.hip[i][2]):
+            self._leg(i)
+        self._torso()
+        before = [i for i in (0, 1) if i not in behind]
         if not frame.arms_front:
-            self._arms()
+            for i in before:
+                self._arm(i)
         self._head()
         if frame.arms_front:
-            self._arms()
+            for i in before:
+                self._arm(i)
         if frame.prop is not None:
             self._prop(frame.prop)
-        self._mittens()
+        for i in before:
+            self._mitten(i)
         for effect in frame.effects:
             self._effect(effect)
 
@@ -475,81 +593,166 @@ class _Drawing:
         near = max(0.0, 1.0 - self.pose.lift / 90.0)
         opacity = self.p.opacity()
         self.p.setOpacity(opacity * near * self.f.shadow)
-        self._put("ground", self.pose.x * 0.8, GROUND, 0.0, (near, near))
+        x = self.pose.x * 0.8 if self.f.rig is None else self.rig.x
+        self._put("ground", x, GROUND, 0.0, (near, near))
         self.p.setOpacity(opacity)
 
-    def _leg(self, side: int) -> None:
-        pose, sit = self.pose, smoothstep(self.pose.sit)
-        hip = on_torso(pose, side * 14.0, 155.0)
-        fx, fy, angle = (
-            (pose.lfx, pose.lfy, pose.lfa) if side < 0 else (pose.rfx, pose.rfy, pose.rfa)
-        )
-        foot = (fx, GROUND - 1.0 - fy - pose.lift)
-        ankle = (foot[0], foot[1] - 8.0)
-        # The knee gives as the hip comes down towards the foot.
-        bend = 1.0 + min(11.0, max(0.0, 42.0 - (foot[1] - 9.0 - hip[1])) * 0.65)
-        knee = ((foot[0] + hip[0]) / 2.0 + side * bend, (foot[1] - 9.0 + hip[1]) / 2.0)
+    def _torso(self) -> None:
+        """Front or back, and as much of one side as she is turned."""
+        rig, a = self.rig, math.radians(self.rig.yaw)
+        c, s = math.cos(a), math.sin(a)
+        x, y = rig.x, HIP + rig.y
+        bx, by = self._breath()
+        self._put("neck", x, y, rig.lean, (0.72 + 0.28 * abs(c), 1.0))
+        shift, wide = 0.5 * BODY_DEEP * abs(s), max(abs(c), 0.02)
+        if abs(s) > 0.03:
+            # Which side of the plate we see round, and on which side of the screen.
+            out = -math.copysign(1.0, s) if c >= 0.0 else math.copysign(1.0, s) * -1.0
+            top, hem = (19.5, 28.0) if out * c > 0.0 else (20.0, 31.0)
+            slope = (hem - top) / 52.5 * wide * out
+            start = out * (hem * wide - shift) - slope * 23.0
+            r = math.radians(rig.lean)
+            slant = QTransform(out * abs(s), 0.0, slope, 1.0, start, 0.0)
+            place = QTransform(math.cos(r), math.sin(r), -math.sin(r), math.cos(r), x, y)
+            self.p.setWorldTransform(slant * place * self.base)
+            pixmap, target, source = self.pieces["flank"]
+            self.p.drawPixmap(target, pixmap, source)
+            self.p.setWorldTransform(self.base)
+            r_shift = -out * shift
+            x, y = x + r_shift * math.cos(r), y + r_shift * math.sin(r)
+        self._put("torso" if c >= 0.0 else "torso_back", x, y, rig.lean, (wide * bx, by))
+
+    def _leg(self, i: int) -> None:
+        rig, at, side = self.rig, self.at, SIDES[i]
+        sit = smoothstep(rig.sit)
+        hip, knee, ankle = _flat(at.hip[i]), _flat(at.knee[i]), _flat(at.ankle[i])
+        foot = rig.feet[i]
+        a = math.radians(foot.pitch) * math.sin(math.radians(foot.yaw))
+        shoe = (ankle[0] - ANKLE * math.sin(a), ankle[1] + ANKLE * math.cos(a))
         if sit > 0.0:
-            seat = GROUND - 17.0 - pose.lift
-            knee = _between(knee, (pose.x + side * 34.0, seat), sit)
-            ankle = _between(ankle, (pose.x + side * 20.0, seat + 11.0), sit)
-            foot = _between(foot, (pose.x + side * 27.0, seat + 6.0), sit)
+            seat = GROUND - 17.0 - self.pose.lift
+            knee = _between(knee, (rig.x + side * 34.0, seat), sit)
+            ankle = _between(ankle, (rig.x + side * 20.0, seat + 11.0), sit)
+            shoe = _between(shoe, (rig.x + side * 27.0, seat + 6.0), sit)
         self._rod(hip, knee, 12.0 + 3.0 * sit)
         self._rod(knee, ankle, 11.0 + 3.0 * sit)
         self._pin(knee, 5.6 + 0.4 * sit)
         # Sitting down turns the feet towards us: the side view narrows, then
         # the soles open.
-        if sit < 0.5:
-            self._put("shoe", *foot, angle * (1.0 - sit), (side * (1.0 - 0.9 * sit), 1.0))
-        else:
-            self._put("sole", *foot, side * 27.0, (0.55 + 0.9 * (sit - 0.5), 1.0))
+        if sit >= 0.5:
+            self._put("sole", *shoe, side * 27.0, (0.55 + 0.9 * (sit - 0.5), 1.0))
+            return
+        self._shoe(shoe, foot.yaw, math.degrees(a) * (1.0 - sit), 1.0 - 0.9 * sit)
 
-    def _arms(self) -> None:
-        for side, hand in zip((-1, 1), hands_at(self.pose), strict=True):
-            shoulder = on_torso(self.pose, side * 19.0, 119.0)
-            x, y = hand
-            # Hanging arms bend outwards; a raised or reaching arm straightens.
-            out = 5.0 + 8.0 * smoothstep((39.0 - abs(x - shoulder[0])) / 16.0)
-            drop = 1.0 + 12.0 * smoothstep((24.0 - (y - shoulder[1])) / 16.0)
-            elbow = ((shoulder[0] + x) / 2.0 + side * out, (shoulder[1] + y) / 2.0 + drop)
-            self._rod(shoulder, elbow, 9.0)
-            self._rod(elbow, hand, 9.0)
-            self._pin(elbow)
+    def _shoe(self, at: _Pt, yaw: float, angle: float, wide: float) -> None:
+        a = math.radians(yaw)
+        along, towards = math.sin(a), math.cos(a)
+        if abs(along) > 0.08:
+            self._put("shoe", *at, angle, (along * wide, 1.0))
+        if abs(towards) > 0.08:
+            end = 7.0 if towards > 0.0 else -1.0
+            size = (0.35 + 0.65 * abs(towards)) * wide
+            r = math.radians(angle)
+            x = at[0] + end * along * math.cos(r)
+            y = at[1] + end * along * math.sin(r)
+            self._put("toe" if towards > 0.0 else "heel", x, y, angle, (size, 1.0))
 
-    def _mittens(self) -> None:
-        dy = body_y(self.pose)
-        for side, (x, y) in zip((-1, 1), hands_at(self.pose), strict=True):
-            # Fingers hang down below the shoulder and point up above it.
-            raised = smoothstep((128.0 + dy - y) / 18.0)
-            self._put("mitten", x, y, side * 180.0 * raised, (-side, 1.0))
+    def _arm(self, i: int) -> None:
+        at = self.at
+        shoulder, elbow, hand = _flat(at.shoulder[i]), _flat(at.elbow[i]), _flat(at.hand[i])
+        self._rod(shoulder, elbow, 9.0)
+        self._rod(elbow, hand, 9.0)
+        self._pin(elbow)
+
+    def _mitten(self, i: int) -> None:
+        side, hand, elbow = SIDES[i], _flat(self.at.hand[i]), _flat(self.at.elbow[i])
+        # Fingers hang down below the shoulder and point up above it.
+        raised = smoothstep((128.0 + self.rig.y - hand[1]) / 18.0)
+        angle, follow = side * 180.0 * raised, self.f.swing
+        flip = -float(side)
+        if follow > 0.0:
+            along = math.degrees(math.atan2(hand[1] - elbow[1], hand[0] - elbow[0])) - 90.0
+            angle += (0.8 * along - angle) * follow
+            a = math.radians(self.rig.yaw + self.rig.twist)
+            flip = max(-1.0, min(1.0, 1.2 * (-side * math.cos(a) + math.sin(a))))
+            flip = math.copysign(max(abs(flip), 0.6), flip)
+        self._put("mitten", *hand, angle, (flip, 1.0))
 
     # -- the head ----------------------------------------------------------------
 
-    def _cast_shadow(self, x: float, y: float) -> None:
+    def _cast_shadow(self, x: float, y: float, across: float) -> None:
         """The head's shadow falls on her shoulders. Beside them there is no
         paper to fall on, only somebody's desktop: a trace of it is enough."""
-        opacity = self.p.opacity()
+        opacity, size = self.p.opacity(), (across / 103.0, 1.0)
         self.p.setOpacity(opacity * 0.06)
-        self._put("cast", x, y, self.pose.head)
+        self._put("cast", x, y, self.pose.head, size)
         self.p.save()
         self.p.setWorldTransform(
-            QTransform().rotate(self.pose.torso)
-            * QTransform(1, 0, 0, 1, self.pose.x, HIP + body_y(self.pose))
+            QTransform().rotate(self.rig.lean)
+            * QTransform(1, 0, 0, 1, self.rig.x, HIP + self.rig.y)
             * self.base
         )
+        turn = math.radians(self.rig.yaw)
+        narrow = abs(math.cos(turn)) + 0.42 * abs(math.sin(turn))
+        self.p.scale(min(narrow, 1.0), 1.0)
         self.p.setClipPath(svg("M-20 -30 L19 -29 L31 25 L-30 24 Z"), _CLIP)
         self.p.setOpacity(opacity * 0.18)
-        self._put("cast", x, y, self.pose.head)
+        self._put("cast", x, y, self.pose.head, size)
         self.p.restore()
         self.p.setOpacity(opacity)
 
     def _head(self) -> None:
+        """A box of paper. Seen without perspective, turning it only narrows
+        one face and opens the next."""
         pose, frame = self.pose, self.f
         x, y = head_at(pose)
-        self._cast_shadow(x, y)
-        self._put("head", x, y, pose.head)
+        a, rest = math.radians(frame.head_yaw + AT_REST), math.radians(AT_REST)
+        c, s = math.cos(a) / math.cos(rest), math.sin(a)
+        wide = min(max(abs(c), 0.02), 1.0)
+        # The box turns about its middle; at rest the face is where it was drawn.
+        home = -0.5 * DEEP * math.sin(rest) * (0.5 + 0.5 * math.cos(math.radians(frame.head_yaw)))
+        front = c >= 0.0
+        plate = home + (0.5 if front else -0.5) * DEEP * s
+        r = math.radians(pose.head)
+        self._cast_shadow(x, y, (FACE_RIGHT - FACE_LEFT) * wide + DEEP * abs(s))
+        if abs(s) > 0.02:
+            out = 1.0 if (s < 0.0) == front else -1.0  # where the cheek shows
+            edge = (FACE_RIGHT if out > 0.0 else -FACE_LEFT) if front else 0.0
+            if not front:
+                edge = -FACE_LEFT if out > 0.0 else FACE_RIGHT
+            deep = DEEP * abs(s)
+            tuck = TUCK * wide
+            start = plate + out * (edge * wide - tuck)
+            name = "sage_cheek" if s < 0.0 else "dark_cheek"
+            if front and deep < RIM:
+                rim = plate + out * (deep - 8.0)
+                self._put(
+                    name.replace("cheek", "rim"),
+                    x + rim * math.cos(r),
+                    y + rim * math.sin(r),
+                    pose.head,
+                    (wide, 1.0),
+                )
+            else:
+                self._put(
+                    name,
+                    x + start * math.cos(r),
+                    y + start * math.sin(r),
+                    pose.head,
+                    (out * (deep + tuck) / (DEEP + TUCK), 1.0),
+                )
+        x, y = x + plate * math.cos(r), y + plate * math.sin(r)
+        self._put("face" if front else "back", x, y, pose.head, (wide, 1.0))
+        if front and wide > 0.12:
+            self._eyes(x, y, wide)
+
+    def _eyes(self, x: float, y: float, wide: float) -> None:
+        pose, frame = self.pose, self.f
         self.p.setWorldTransform(
-            QTransform().rotate(pose.head) * QTransform(1, 0, 0, 1, x, y) * self.base
+            QTransform().scale(wide, 1.0)
+            * QTransform().rotate(pose.head)
+            * QTransform(1, 0, 0, 1, x, y)
+            * self.base
         )
         d = _Pen(self.p)
         look = max(-9.0, min(9.0, pose.look))
@@ -615,6 +818,11 @@ class _Drawing:
             pen.line(letter, PAPER, 4.2, e.amount)
             pen.line(letter, SAGE, 2.1, e.amount)
             p.restore()
+
+
+def _flat(joint: tuple[float, float, float]) -> _Pt:
+    """Onto the paper. We look down on her a little."""
+    return joint[0], joint[1] + PITCH * joint[2]
 
 
 def _between(a: _Pt, b: _Pt, w: float) -> _Pt:

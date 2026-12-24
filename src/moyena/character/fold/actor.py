@@ -32,9 +32,12 @@ from moyena.character.ambient import AmbientView
 from moyena.character.fold import performances as play
 from moyena.character.fold.activities import FOLD_CATALOGUE, SCORES
 from moyena.character.fold.life import Life
+from moyena.character.fold.pauses import Hold, pause_on
 from moyena.character.fold.pose import FoldFrame, FoldPose, Prop, copy
+from moyena.character.fold.rigging import between, pausing, walking
 from moyena.character.fold.springs import Air, Springs
 from moyena.character.fold.stage import Score, Stage, Take
+from moyena.character.fold.stroll import Moment
 from moyena.character.pose import clamp01, smoothstep
 from moyena.character.reactions import ReactionKind
 from moyena.core.events import CharacterState
@@ -57,6 +60,7 @@ CALM_SIZE = 0.5
 FEET_FIRST = 0.08  # seconds before landing that the feet are back in place
 STILL_FADE = 0.2  # Reduce Motion: one picture fades into the next
 PROP_FADE = 0.18
+CHANGE = 0.34  # seconds from standing to walking, or back, when it is sudden
 LANDING = 2.1  # how much of a fall the knees take up
 
 
@@ -76,10 +80,9 @@ class Cue:
     drowsy: float = 0.0
     calm: bool = False
     reduced: bool = False
-    walk: float = 0.0  # speed over the ground, reference units / s
-    walked: float = 0.0  # and how far, for the steps
-    hop: float = 0.0  # an exploration's own small hop, in units
-    look: float | None = None  # and where it looks, -1 to 1
+    stride: Moment | None = None  # she is on her way somewhere
+    off: float = 0.0  # what the window, on whole pixels, is behind that, in units
+    place: float = 0.0  # where the window is, in units
     drag: tuple[float, float] = (0.0, 0.0)  # speed of the user's hand, units / s
 
 
@@ -140,6 +143,12 @@ _MERRY: tuple[tuple[Score, float, tuple[float, float]], ...] = (
 _QUICK = frozenset(b.id for b in FOLD_CATALOGUE if b.fast_frames)
 
 
+def _stirs(stride: Moment) -> bool:
+    """Whether a pause has her moving: at both ends, and when the idea comes."""
+    p = stride.pause
+    return p is not None and (p.u < 1.8 or p.u > p.length - 2.5)
+
+
 class _Eyes:
     """Changes from one kind of eye to another while the lids are down."""
 
@@ -187,6 +196,12 @@ class Actor:
         self._picture: tuple[object, float, FoldFrame] | None = None
         self._fading: FoldFrame | None = None
         self._shadow = 1.0
+        # On her way: what a pause holds in place, and the change from standing to
+        # walking and back.
+        self._hold_on: Hold | None = None
+        self._kind = 0.0  # standing; -1 walking; in a pause, how long that is
+        self._last: tuple[FoldFrame, float] | None = None
+        self._change: tuple[float, FoldFrame, float] | None = None
         self._wanted_at = 0.0  # when the pace she has was last needed
         self.pace = IDLE
         self.frame_shown: FoldFrame | None = None
@@ -291,7 +306,7 @@ class Actor:
             self._start(play.settle, 1.6, cue)
 
     def _follow_clip(self, cue: Cue) -> None:
-        view = cue.ambient if cue.state is S.IDLE else None
+        view = cue.ambient if cue.state is S.IDLE and cue.stride is None else None
         clip = None if view is None else (cue.key, view.id)
         now = self._playing
         if clip != self._clip:
@@ -327,7 +342,7 @@ class Actor:
         speaking = cue.expression is not None
         stage, _breath = self.life.step(
             dt,
-            busy=now is not None or cue.look is not None or speaking,
+            busy=now is not None or cue.stride is not None or speaking,
             hushed=cue.hushed,
             asleep=gone,
             drowsy=cue.drowsy,
@@ -342,7 +357,7 @@ class Actor:
             now.score(stage)
         self._speak(cue, stage)
         self._touch(cue, stage)
-        self._walk(cue, stage)
+        self._pause(cue, stage)
         stage.pose.y += 90.0 * cue.wind_up
         stage.eye_scale += 1.2 * cue.wind_up
         self._move(cue, stage, dt, first)
@@ -375,26 +390,37 @@ class Actor:
             self._scale = 1.22
             stage.blink = self._eyes.kind == "open"
 
-    def _walk(self, cue: Cue, stage: Stage) -> None:
-        """An exploration moves the window; she takes the steps for it."""
-        if cue.look is not None:
-            stage.pose.look = 5.0 * cue.look
-            stage.pose.head += 4.0 * cue.look
-        share = clamp01(abs(cue.walk) / 90.0)
-        if share <= 0.0:
-            return
-        way = math.copysign(1.0, cue.walk)
-        a = math.tau * cue.walked / 58.0
-        p = stage.pose
-        p.lfx += 10.0 * share * math.sin(a)
-        p.rfx -= 10.0 * share * math.sin(a)
-        p.lfy += 7.0 * share * max(math.cos(a), 0.0)
-        p.rfy += 7.0 * share * max(-math.cos(a), 0.0)
-        p.lx -= 6.0 * share * math.sin(a)
-        p.rx += 6.0 * share * math.sin(a)
-        p.y -= 1.8 * share * abs(math.cos(a))
-        p.torso += 4.0 * way * share
-        p.head += 1.6 * share * math.sin(a)
+    def _pause(self, cue: Cue, stage: Stage) -> None:
+        """Between two walks. It holds what must not move while the rest does."""
+        self._hold_on = None
+        if cue.stride is not None and cue.stride.pause is not None:
+            self._hold_on = pause_on(stage, cue.stride.pause)
+
+    def _bones(self, cue: Cue, frame: FoldFrame) -> FoldFrame:
+        """Her skeleton: from the walk, from a pause, or, standing, from the pose
+        alone. Going from one to another, what was on screen fades into what
+        comes, so a walk broken off by a hand or a word does not snap."""
+        stride = cue.stride
+        # A pause that is cut short goes on from a later moment of it: a change too.
+        kind = 0.0 if stride is None else -1.0 if stride.pause is None else stride.pause.length
+        if stride is not None and stride.gait is not None:
+            frame = walking(frame, stride.gait, cue.off)
+        elif stride is not None and stride.pause is not None and self._hold_on is not None:
+            frame = pausing(frame, self._hold_on, stride.pause.x + cue.off)
+        last = self._last
+        if kind != self._kind:
+            self._kind = kind
+            self._change = None if last is None else (cue.t, *last)
+        self._last = (frame, cue.place)
+        if self._change is None:
+            return frame
+        since, old, place = self._change
+        w = smoothstep((cue.t - since) / CHANGE)
+        if w >= 1.0:
+            self._change = None
+            return frame
+        self._last = (between(old, frame, w, place - cue.place), cue.place)
+        return self._last[0]
 
     def _move(self, cue: Cue, stage: Stage, dt: float, first: bool) -> None:
         """Springs and gravity."""
@@ -419,7 +445,7 @@ class Actor:
             if impact > 0.0:
                 self._land(impact)
         springs.step(stage.pose, dt)
-        springs.at.lift = air.height + cue.hop
+        springs.at.lift = air.height
 
     def _land(self, impact: float) -> None:
         """What the ground stops at once, the rest of her stops late."""
@@ -451,7 +477,7 @@ class Actor:
         lifted = CARRIED_SHADOW if cue.state is S.DRAGGING else 1.0
         self._shadow += (lifted - self._shadow) * (1.0 - math.exp(-dt / 0.08))
         self._set_pace(self._needed(cue, asleep, lids=shut > 0.0 or self.life.lids.due), cue.t)
-        return FoldFrame(
+        frame = FoldFrame(
             pose,
             self._eyes.kind,
             clamp01(lids),
@@ -462,6 +488,7 @@ class Actor:
             tuple(stage.effects),
             self._shadow,
         )
+        return self._bones(cue, frame)
 
     def _hold(self, prop: Prop | None, dt: float) -> Prop | None:
         """A prop whose performance was cut folds away instead of vanishing."""
@@ -487,7 +514,8 @@ class Actor:
         if (
             (now is not None and now.fast and not math.isinf(now.length))
             or cue.state is S.DRAGGING
-            or cue.walk != 0.0
+            or (cue.stride is not None and (cue.stride.gait is not None or _stirs(cue.stride)))
+            or self._change is not None
             or self._touched
             or self.air.flying
             or self.springs.restless()

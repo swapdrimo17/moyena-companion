@@ -20,8 +20,10 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QWidget
 
 from moyena.character.behaviours import BY_ID, EXPLORE
+from moyena.character.fold.stroll import Moment, Stroll
 from moyena.character.locomotion import (
     DEFAULT_RANGE,
+    TRIP_CROSS,
     TRIP_EXPLORE,
     TRIP_SETTLE,
     Locomotion,
@@ -34,11 +36,13 @@ from moyena.character.state import CharacterModel
 from moyena.core.events import CharacterState
 from moyena.ui.macos import IS_MACOS, float_above_all_spaces
 from moyena.ui.renderer import CharacterRenderer, PoseBlender
+from moyena.ui.stage import Stage
 
 log = logging.getLogger(__name__)
 
 WIDTH_RATIO = 0.85  # of every skin but FOLD (``Skin.window_ratio``)
 SLOW_FPS = 12  # nothing but a breath to draw
+STAGE_ROOM = 48  # px either side of her window that a walk may be drawn in
 
 
 def _rect(r: QRect) -> Rect:
@@ -119,6 +123,12 @@ class OverlayWindow(QWidget):
     _feet: tuple[Point, float, int] | None = None  # see ``fit_skin``
     _fast = False  # the state asks for the active frame rate (set by ``sync``)
     _reacting = False  # Phase 5C.2: a reaction is drawn (set by ``sync``)
+    _explore_key: int | None = None  # model revision of the last explore clip seen
+    _wandered = False  # a trip has moved the window since the user placed it
+    # A character with legs walks on a stage of its own (``ui.stage``).
+    _stage: Stage | None = None
+    _leaving: Stage | None = None  # done with, gone at the next frame
+    _stride: tuple[Moment, float] | None = None  # as last sampled, and when
 
     def __init__(
         self,
@@ -195,9 +205,8 @@ class OverlayWindow(QWidget):
         self.locomotion = Locomotion(
             self._size(), radius=self._radius(), seed=(model.seed or 0) ^ 0x10C0
         )
+        self.locomotion.walks = self._stride_scale()
         self._explore_enabled = False
-        self._explore_key: int | None = None  # model revision of the last explore clip seen
-        self._wandered = False  # a trip has moved the window since the user placed it
 
     # -- geometry --------------------------------------------------------
 
@@ -213,11 +222,17 @@ class OverlayWindow(QWidget):
         body = self._renderer.body_rect(self.width(), self.height())
         return max(body.width() / 2.0, 1.0)
 
+    def _stride_scale(self) -> float | None:
+        """px in a unit of a character that walks; None for one that rolls."""
+        return self._renderer.unit(self.height()) if self._renderer.walks else None
+
     def fit_skin(self) -> None:
         """The appearance changed: give the window its size, with the feet
         where they were. A taller window may not fit there; ``_feet`` keeps
         the spot, so that going back to the smaller one finds it again."""
         size = self._skin_size()
+        if self._renderer.walks != (self.locomotion.walks is not None):
+            self._cancel_motion("another appearance")
         if size != (self.width(), self.height()):
             self._cancel_motion("another appearance")
             old, before, home = self._size(), Point(self.x(), self.y()), self.locomotion.home
@@ -242,6 +257,7 @@ class OverlayWindow(QWidget):
             if self._press_window is not None:  # held while it changed
                 self._press_window += QPoint(here.x - before.x, here.y - before.y)
         self.locomotion.radius = self._radius()
+        self.locomotion.walks = self._stride_scale()
         self.position_changed.emit()
         self.sync()
 
@@ -333,7 +349,7 @@ class OverlayWindow(QWidget):
                 fast = True  # Phase 5C.2: back to the state's own rate when it ends
             self._fast = fast
             self._set_pace()
-        self.update()
+        self._redraw()
 
     def _set_pace(self) -> None:
         """Start the frame timer, or change its interval, for the rate that
@@ -412,13 +428,81 @@ class OverlayWindow(QWidget):
 
     def _on_frame(self) -> None:
         self.frame_ticks += 1
+        if self._leaving is not None:
+            self._leaving.finish()
+            self._leaving = None
         if self.locomotion.moving:
             self._step_motion()  # Phase 5B
-        self.update()
+        self._redraw()
         if self._reacting and not self._renderer.reactions.active():
             self.sync()  # Phase 5C.2: the reaction ended; this frame draws its rest
         elif self._renderer.pace is not None and self._frame_timer.isActive():
             self._set_pace()  # as of the frame before this one
+
+    def _redraw(self) -> None:
+        """Her next frame: on the stage while she walks, else here."""
+        stage = self._stage
+        if stage is None:
+            self.update()
+            return
+        if stage.frames <= 1:
+            self.update()  # the first frame shows her in both, then this one empties
+        if self._stride is not None:
+            stride, body = self._stride[0], self._beside()
+            reach = QRect(round(stride.left + body), self.y(), self.width(), self.height())
+            stage.follow(stride.left, body, reach.adjusted(-STAGE_ROOM, 0, STAGE_ROOM, 0))
+
+    def _beside(self) -> float:
+        """px that she stands beside the middle of her window: it cannot leave
+        the screen, but she may lean on the edge."""
+        if self._stride is None:
+            return 0.0
+        now = self._stride[0]
+        x = now.gait.x if now.gait is not None else now.pause.x if now.pause is not None else 0.0
+        return x * (self.locomotion.walks or 0.0)
+
+    def _set_the_stage(self) -> None:
+        trip = self.locomotion.trip
+        if not isinstance(trip, Stroll):
+            return
+        lo, hi = trip.reach
+        room = self.width() / 2.0 + STAGE_ROOM
+        left = max(round(lo - room), trip.area.x)
+        right = min(round(hi + room), trip.area.right)
+        rect = QRect(left, self.y(), right - left, self.height())
+        self._stage = Stage(
+            rect, window_flags(self._window_mode), self._draw_stride, self._from_stage
+        )
+        now = time.monotonic()
+        self._stride = (trip.at(now), now)
+        self._redraw()
+        self._stage.show()
+        if _native_macos_window():
+            float_above_all_spaces(int(self._stage.winId()), self._window_mode)
+
+    def _strike_the_stage(self, *, at_once: bool = False) -> None:
+        """She is drawn in her own window again. The stage keeps its last frame
+        until that one is up (``_on_frame``)."""
+        stage, self._stage, self._stride = self._stage, None, None
+        if stage is None:
+            return
+        if at_once:
+            self.repaint()
+            stage.finish()
+        else:
+            self._leaving = stage
+
+    def _from_stage(self, event: QEvent) -> None:
+        if isinstance(event, QContextMenuEvent):
+            self.contextMenuEvent(event)
+        elif isinstance(event, QMouseEvent):
+            kind = event.type()
+            if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+                self.mousePressEvent(event)
+            elif kind == QEvent.Type.MouseMove:
+                self.mouseMoveEvent(event)
+            else:
+                self.mouseReleaseEvent(event)
 
     def _settle_frame(self) -> None:
         self.update()
@@ -431,6 +515,10 @@ class OverlayWindow(QWidget):
         timers = (self._frame_timer, self._deadline_timer, self._reclamp_timer, self._settle_timer)
         for timer in timers:
             timer.stop()
+        for stage in (self._stage, self._leaving):
+            if stage is not None:
+                stage.finish()
+        self._stage = self._leaving = None
         self.hide()
         self.close()
 
@@ -466,6 +554,28 @@ class OverlayWindow(QWidget):
             self._ensure_motion_layer()
         if self.locomotion.moving:
             self.sync()
+
+    def take_a_walk(self) -> bool:
+        """The user asked to see her walk: from edge to edge, and home. Only a
+        character with legs, seen, idle and allowed to move."""
+        if (
+            not self._renderer.walks
+            or self._renderer.stays_put
+            or not (self._animating and self.isVisible() and self.is_exposed())
+            or self._model.state is not CharacterState.IDLE
+            or self._press_global is not None
+        ):
+            return False
+        now = time.monotonic()
+        if self.locomotion.moving:
+            self._cancel_motion("asked for a longer walk")
+        pos = Point(self.x(), self.y())
+        if self.locomotion.cross(now, pos, available_areas()) is None:
+            return False
+        log.info("Movement: walking across the screen")
+        self._set_the_stage()
+        self.sync()
+        return True
 
     def _ensure_motion_layer(self) -> None:
         """Put the motion on the pose from now on. Not done until movement is
@@ -505,7 +615,8 @@ class OverlayWindow(QWidget):
         if can_roll:
             self._ensure_motion_layer()
         if can_roll and self.locomotion.go_home(now, pos, areas) is not None:
-            log.info("Movement: rolling back to the resting place")
+            log.info("Movement: going back to the resting place")
+            self._set_the_stage()
             self.sync()
             return True
         self._cancel_motion("return to the resting place")
@@ -537,6 +648,8 @@ class OverlayWindow(QWidget):
         now = time.monotonic()
         seen = self.isVisible() and self.is_exposed()
         if loco.moving:
+            if loco.purpose == TRIP_CROSS and self._model.ambient is not None:
+                self._explore_key = self._model.revision  # no second trip after this one
             if not seen:
                 self._cancel_motion("hidden or covered")
             elif loco.purpose != TRIP_SETTLE and not self._may_keep_moving(state):
@@ -558,16 +671,20 @@ class OverlayWindow(QWidget):
             log.info("Movement: no room to explore here")
         else:
             log.info("Movement: exploring %.0f px over %.1f s", trip.distance, trip.end - now)
+            self._set_the_stage()
 
     def _step_motion(self) -> None:
         s = self.locomotion.frame(time.monotonic(), available_areas())
         if s is None:
             return
+        if s.stride is not None:
+            self._stride = (s.stride, time.monotonic())
         p = s.position
         if (p.x, p.y) != (self.x(), self.y()):
             self.move(p.x, p.y)
             self._wandered = True
         if not s.active:
+            self._strike_the_stage()
             log.info("Movement: %s at (%d, %d)", self.locomotion.last_outcome, p.x, p.y)
             self.sync()  # back to the resting frame rate
 
@@ -579,6 +696,7 @@ class OverlayWindow(QWidget):
         p = constrain(stopped.position, self._size(), areas) if areas else stopped.position
         if (p.x, p.y) != (self.x(), self.y()):
             self.move(p.x, p.y)
+        self._strike_the_stage(at_once=True)
         log.info("Movement: stopped (%s)", why)
 
     # -- painting --------------------------------------------------------
@@ -589,23 +707,37 @@ class OverlayWindow(QWidget):
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
             painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-            self._renderer.paint(
-                painter,
-                self.width(),
-                self.height(),
-                self._model.state,
-                t=time.monotonic() - self._t0,
-                reaction_progress=self._model.reaction_progress(),
-                awareness=self._model.awareness,
-                ambient=self._model.ambient,
-                key=self._model.revision,
-                trip=self.locomotion.moving,
-                still=self._model.still,
-                drowsy=self._model.drowsiness,
-                place=(self.x(), self.y()),
-            )
+            if self._stage is None or self._stage.frames <= 1:
+                self._draw(painter, (self.x(), self.y()))
         finally:
             painter.end()
+
+    def _draw_stride(self, painter: QPainter) -> None:
+        if self._stride is not None:
+            self._draw(painter, (self._stride[0].left, self.y()), *self._stride)
+
+    def _draw(
+        self,
+        painter: QPainter,
+        place: tuple[float, float],
+        stride: Moment | None = None,
+        now: float | None = None,
+    ) -> None:
+        self._renderer.paint(
+            painter,
+            self.width(),
+            self.height(),
+            self._model.state,
+            t=(time.monotonic() if now is None else now) - self._t0,
+            reaction_progress=self._model.reaction_progress(),
+            awareness=self._model.awareness,
+            ambient=self._model.ambient,
+            key=self._model.revision,
+            stride=self._stride[0] if stride is None and self._stride is not None else stride,
+            still=self._model.still,
+            drowsy=self._model.drowsiness,
+            place=place,
+        )
 
     # -- input -----------------------------------------------------------
 

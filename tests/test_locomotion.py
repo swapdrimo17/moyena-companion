@@ -108,7 +108,7 @@ def test_roll_angle_matches_the_distance_rolled() -> None:
     start = Point(700, 500)
     m.set_home(start)
     trip = plan_return(start, Point(900, 500), SIZE, PRIMARY, now=0.0)
-    assert trip is not None
+    assert isinstance(trip, Trip)
     for s in (sample_trip(trip, t, RADIUS) for t in (0.0, 0.7, 1.2, trip.end)):
         assert s.roll == pytest.approx((s.x - 700) / RADIUS)
     end = sample_trip(trip, trip.end, RADIUS)
@@ -127,7 +127,7 @@ def test_roll_is_kept_between_trips_and_continues_from_there() -> None:
     assert motion is not None and motion.roll == m.roll and motion.look is None
     m.set_home(Point(600, 500))
     trip = m.go_home(100.0, Point(500, 500), [PRIMARY])
-    assert trip is not None and trip.roll0 == m.roll
+    assert isinstance(trip, Trip) and trip.roll0 == m.roll
 
 
 def test_no_motion_layer_before_the_first_roll() -> None:
@@ -152,7 +152,7 @@ def test_exploration_shape_and_budget() -> None:
     for seed in range(40):
         m = loco(seed=seed)
         trip = m.explore(10.0, HOME, [PRIMARY], budget=8.0)
-        assert trip is not None and trip.purpose == TRIP_EXPLORE
+        assert isinstance(trip, Trip) and trip.purpose == TRIP_EXPLORE
         kinds = [s.kind for s in trip.segments]
         assert kinds[:3] == ["ready", "roll", "look"] and kinds[-1] == "rest"
         assert set(kinds) <= {"ready", "roll", "look", "hop", "turn", "rest"}
@@ -185,7 +185,7 @@ def test_some_explorations_hop_turn_and_roll_back() -> None:
     kinds = []
     for seed in range(60):
         trip = loco(seed=seed).explore(0.0, HOME, [PRIMARY], budget=10.0)
-        assert trip is not None
+        assert isinstance(trip, Trip)
         kinds.append([s.kind for s in trip.segments])
     assert any("hop" in k for k in kinds) and any("hop" not in k for k in kinds)
     assert any("turn" in k for k in kinds) and any("turn" not in k for k in kinds)
@@ -193,7 +193,7 @@ def test_some_explorations_hop_turn_and_roll_back() -> None:
 
 def test_a_short_clip_gives_a_short_trip_or_none() -> None:
     trip = loco().explore(0.0, HOME, [PRIMARY], budget=3.5)
-    assert trip is not None and trip.end <= 3.5
+    assert isinstance(trip, Trip) and trip.end <= 3.5
     assert [s.kind for s in trip.segments] == ["ready", "roll", "look", "rest"]
     assert loco().explore(0.0, HOME, [PRIMARY], budget=1.0) is None
 
@@ -219,6 +219,7 @@ def test_no_room_no_trip() -> None:
     assert loco(home=Point(0, 200)).explore(0.0, Point(0, 200), [narrow], budget=10.0) is None
     tiny = loco(range_fraction=RANGE_LIMITS[0])  # 72 px of range, MIN_STEP 40, at the edge
     tiny_trip = tiny.explore(0.0, HOME, [PRIMARY], budget=10.0)
+    assert isinstance(tiny_trip, Trip)
     assert tiny_trip is None or all(
         HOME.x - 0.05 * 1440 <= s.x1 <= HOME.x + 0.05 * 1440 for s in tiny_trip.segments
     )
@@ -308,7 +309,7 @@ def test_home_on_another_display_is_reanchored_not_crossed() -> None:
     start = Point(2000, 600)  # but it is on the right one now
     trip = m.explore(0.0, start, SIDE_BY_SIDE, budget=10.0)
     assert m.home == start
-    assert trip is not None
+    assert isinstance(trip, Trip)
     assert all(right.x <= s.x1 <= right.right - SIZE.width for s in trip.segments)
 
 
@@ -339,7 +340,7 @@ def test_display_resized_mid_move_stops() -> None:
 def test_every_frame_is_constrained_to_the_current_screens() -> None:
     m = loco(seed=4)
     trip = m.explore(0.0, HOME, [PRIMARY], budget=10.0)
-    assert trip is not None
+    assert isinstance(trip, Trip)
     s = m.frame(0.9, [])  # a moment with no screens at all: stop, do not crash
     assert s is not None and not s.active
 
@@ -349,7 +350,7 @@ def test_every_frame_is_constrained_to_the_current_screens() -> None:
 
 def _mid_roll(m: Locomotion) -> float:
     trip = m.trip
-    assert trip is not None
+    assert isinstance(trip, Trip)
     roll = next(s for s in trip.segments if s.kind == "roll")
     return (roll.start + roll.end) / 2.0
 
@@ -393,10 +394,10 @@ def test_settle_coasts_to_a_stop_without_reversing() -> None:
 def test_settle_while_standing_still_just_settles_the_gaze() -> None:
     m = loco(seed=1)
     trip = m.explore(0.0, HOME, [PRIMARY], budget=10.0)
-    assert trip is not None
+    assert isinstance(trip, Trip)
     look = next(s for s in trip.segments if s.kind == "look")
     m.settle(look.start + 0.1)
-    assert m.trip is not None and [s.kind for s in m.trip.segments] == ["rest"]
+    assert isinstance(m.trip, Trip) and [s.kind for s in m.trip.segments] == ["rest"]
     assert m.trip.end == pytest.approx(look.start + 0.1 + REST)
 
 
@@ -404,14 +405,14 @@ def test_settle_mid_hop_lands_first() -> None:
     for seed in range(60):
         m = loco(seed=seed)
         trip = m.explore(0.0, HOME, [PRIMARY], budget=10.0)
-        assert trip is not None
+        assert isinstance(trip, Trip)
         hop = next((s for s in trip.segments if s.kind == "hop"), None)
         if hop is None:
             continue
         t = hop.start + 0.5 * hop.duration  # in the air
         assert sample_trip(trip, t, RADIUS).lift > 0.05
         m.settle(t)
-        assert m.trip is not None and m.trip.segments[0] == hop
+        assert isinstance(m.trip, Trip) and m.trip.segments[0] == hop
         frames = run_trip(m, t, [PRIMARY])
         assert frames[-1].lift == 0.0
         assert max(f.lift for f in frames) <= HOP_HEIGHT
@@ -424,6 +425,7 @@ def test_settle_never_crosses_the_lane() -> None:
     for seed in range(30):
         m = loco(home=edge, seed=seed, range_fraction=0.5)
         trip = m.explore(0.0, edge, [PRIMARY], budget=10.0)
+        assert trip is None or isinstance(trip, Trip)
         if trip is None:
             continue
         for t in [s.start + 0.6 * s.duration for s in trip.segments if s.kind == "roll"]:
@@ -440,7 +442,7 @@ def test_settle_never_crosses_the_lane() -> None:
 def test_return_home_rolls_back_along_the_row() -> None:
     m = loco(home=Point(400, 600))
     trip = m.go_home(0.0, Point(650, 600), [PRIMARY])
-    assert trip is not None and trip.purpose == TRIP_RETURN
+    assert isinstance(trip, Trip) and trip.purpose == TRIP_RETURN
     assert [s.kind for s in trip.segments] == ["ready", "roll", "rest"]
     frames = run_trip(m, 0.0, [PRIMARY])
     assert frames[-1].position == Point(400, 600)
@@ -459,7 +461,7 @@ def test_return_home_refused_when_there_or_elsewhere() -> None:
 def test_return_home_reaches_a_home_at_the_very_edge() -> None:
     edge = Point(PRIMARY.right - SIZE.width, 600)  # dragged right into the corner
     trip = plan_return(Point(1000, 600), edge, SIZE, PRIMARY, now=0.0)
-    assert trip is not None and trip.target == edge.x
+    assert isinstance(trip, Trip) and trip.target == edge.x
 
 
 def test_return_home_interrupts_an_exploration() -> None:
@@ -469,7 +471,7 @@ def test_return_home_interrupts_an_exploration() -> None:
     here = m.frame(t, [PRIMARY])
     assert here is not None
     trip = m.go_home(t, here.position, [PRIMARY])
-    assert trip is not None and trip.purpose == TRIP_RETURN
+    assert isinstance(trip, Trip) and trip.purpose == TRIP_RETURN
     assert run_trip(m, t, [PRIMARY])[-1].position == HOME
 
 

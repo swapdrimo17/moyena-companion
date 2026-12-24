@@ -315,7 +315,7 @@ class AmbientDirector:
             raise ValueError(f"unknown movement frequency {frequency!r}")
         self.explore_frequency = frequency
         if EXPLORE in self._by_id:
-            record = explore_for(frequency or DEFAULT_EXPLORE_FREQUENCY)
+            record = explore_for(frequency or DEFAULT_EXPLORE_FREQUENCY, self._by_id[EXPLORE])
             self._catalogue = tuple(record if b.id == EXPLORE else b for b in self._catalogue)
             self._by_id[EXPLORE] = record
         self._refresh_disabled()

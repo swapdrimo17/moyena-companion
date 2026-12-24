@@ -39,6 +39,7 @@ from moyena.character.locomotion import (
     DEFAULT_RANGE,
     MOVEMENT_MODES,
     RANGE_LIMITS,
+    WHOLE_SCREEN,
 )
 from moyena.character.movement import Point
 from moyena.character.personality import Personality
@@ -111,13 +112,18 @@ class MovementSettings:
     """Phase 5B: whether the character may move about on its own. Stationary
     by default: nothing moves unless the user chooses "Explore a Little"."""
 
-    mode: str = DEFAULT_MOVEMENT_MODE  # "stationary" or "explore"
+    mode: str = DEFAULT_MOVEMENT_MODE  # "stationary", "explore" or "wander"
     frequency: str = DEFAULT_EXPLORE_FREQUENCY  # "fewer", "normal" or "more"
     range_fraction: float = DEFAULT_RANGE  # how far from its resting place, of the screen width
 
     @property
     def explores(self) -> bool:
-        return self.mode == "explore"
+        return self.mode != "stationary"
+
+    @property
+    def reach(self) -> float:
+        """How far from its resting place it may go, as a share of the screen."""
+        return WHOLE_SCREEN if self.mode == "wander" else self.range_fraction
 
 
 # macOS window behaviour. "always_visible": on every desktop and above
@@ -654,7 +660,8 @@ def to_toml(config: Config) -> str:
         f"skin = {_toml_string(ch.skin)}",
         "",
         "[movement]",
-        '# "stationary": stays where you put it. "explore": now and then rolls a short way',
+        '# "stationary": stays where you put it. "explore": now and then goes a short way',
+        '# from it. "wander": the same, over the whole width of the screen. Always',
         "# along the screen edge and back; never while you type, never to another display.",
         f"mode = {_toml_string(config.movement.mode)}",
         "# How often it explores: fewer, normal or more.",

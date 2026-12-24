@@ -14,7 +14,7 @@ or calm mode, on a call or behind a locked screen. A row without a record
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from moyena.appearance.schema import Skin
 from moyena.awareness.model import AppCategory
@@ -230,7 +230,8 @@ def implemented() -> tuple[Activity, ...]:
 FOLD_CATALOGUE: tuple[AmbientBehaviour, ...] = (
     BY_ID["breathe"],
     BY_ID["arrive"],
-    BY_ID["explore"],
+    # On legs it takes longer to get anywhere, and she stops to look about.
+    replace(BY_ID["explore"], duration=(18.0, 52.0)),
     *(a.record for a in ACTIVITIES if a.record is not None),
 )
 

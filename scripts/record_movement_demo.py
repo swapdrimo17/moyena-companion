@@ -206,8 +206,8 @@ def find_seed(clock: VirtualClock, wanted: frozenset[str], limit: int = 400) -> 
         try:
             set_movement(True)(rig)
             explore(rig)
-            trip: Trip | None = rig.loco.trip
-            if trip is not None and wanted <= {s.kind for s in trip.segments}:
+            trip = rig.loco.trip
+            if isinstance(trip, Trip) and wanted <= {s.kind for s in trip.segments}:
                 return seed
         finally:
             rig.overlay.shutdown()

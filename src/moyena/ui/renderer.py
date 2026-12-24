@@ -59,6 +59,7 @@ from moyena.appearance.schema import Face, Skin
 from moyena.appearance.skins import DEFAULT_SKIN, SKINS
 from moyena.character.ambient import AmbientView
 from moyena.character.behaviours import ACTIVITIES, pose_of
+from moyena.character.fold.stroll import Moment
 from moyena.character.pose import BREATH_AMPLITUDE, BREATH_PERIOD, Pose, breath, smoothstep
 from moyena.character.reactions import (
     MAX_SQUASH,
@@ -70,6 +71,7 @@ from moyena.character.reactions import (
 from moyena.core.events import Awareness, CharacterState
 from moyena.ui.fold_figure import SETTLE_SECONDS as FOLD_SETTLE_SECONDS
 from moyena.ui.fold_figure import FoldFigure
+from moyena.ui.fold_painter import units
 from moyena.ui.props import PROP_IDS, draw_prop
 from moyena.ui.skin_painter import LOOK_TRAVEL, SkinArt, draw_face
 
@@ -362,6 +364,16 @@ class CharacterRenderer:
         return SETTLE_SECONDS if self._fold is None else FOLD_SETTLE_SECONDS
 
     @property
+    def walks(self) -> bool:
+        """The character has legs: it walks where the others roll."""
+        return self._fold is not None
+
+    @staticmethod
+    def unit(height: float) -> float:
+        """px in a reference unit of a character that walks."""
+        return units(height)
+
+    @property
     def stays_put(self) -> bool:
         """With Reduce Motion FOLD is a still picture, and a picture does not
         cross the screen."""
@@ -408,7 +420,7 @@ class CharacterRenderer:
         awareness: Awareness = Awareness.OFF,
         ambient: AmbientView | None = None,
         key: Hashable | None = None,
-        trip: bool = False,
+        stride: Moment | None = None,
         still: bool = False,
         drowsy: float = 0.0,
         place: tuple[float, float] | None = None,
@@ -416,8 +428,8 @@ class CharacterRenderer:
         """Draw one frame. With ``key`` (the overlay passes the model's
         revision) poses and expressions blend across switches and the eyes
         blink; without it (icons) they do not. The rest is for FOLD: ``still``
-        and ``drowsy`` colour what she does between clips, ``trip`` says that
-        the window is on its way somewhere, and ``place`` (where it is) how
+        and ``drowsy`` colour what she does between clips, ``stride`` is
+        her walk, while she is on one, and ``place`` (where it is) how
         she hangs from the hand that carries her."""
         if self._fold is None:
             self._paint_blob(
@@ -439,7 +451,7 @@ class CharacterRenderer:
                 t=t,
                 ambient=ambient,
                 key=key,
-                trip=trip,
+                stride=stride,
                 still=still,
                 drowsy=drowsy,
                 place=place,
@@ -508,7 +520,7 @@ class CharacterRenderer:
         t: float,
         ambient: AmbientView | None,
         key: Hashable | None,
-        trip: bool,
+        stride: Moment | None,
         still: bool,
         drowsy: float,
         place: tuple[float, float] | None,
@@ -526,8 +538,6 @@ class CharacterRenderer:
             if self.speech_expression is not None and not own
             else expression_for(state, *((None, 0.0) if clip is None else clip[:2]))
         )
-        # The movement is layered on whatever pose goes through the blender.
-        self.pose_drawn = self.blender.pose(key, Pose(0.0, 1.0, "open"), t)
         frame = self._fold.step(
             t=t,
             state=state,
@@ -536,8 +546,7 @@ class CharacterRenderer:
             expression=None if own else self.speech_expression,
             reactions=self.reactions,
             frames=() if own else self.reactions.frames(),
-            motion=self.pose_drawn,
-            trip=trip,
+            stride=stride,
             still=still,
             drowsy=drowsy,
             place=place,

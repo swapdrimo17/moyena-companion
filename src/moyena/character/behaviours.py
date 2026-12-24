@@ -654,10 +654,10 @@ EXPLORE_FREQUENCIES: dict[str, tuple[float, float]] = {
 DEFAULT_EXPLORE_FREQUENCY = "normal"
 
 
-def explore_for(level: str) -> AmbientBehaviour:
-    """The explore record for a frequency level."""
+def explore_for(level: str, record: AmbientBehaviour | None = None) -> AmbientBehaviour:
+    """The explore record (or the character's own) for a frequency level."""
     weight, cooldown = EXPLORE_FREQUENCIES[level]
-    return replace(BY_ID[EXPLORE], base_weight=weight, cooldown=cooldown)
+    return replace(record or BY_ID[EXPLORE], base_weight=weight, cooldown=cooldown)
 
 
 def hop_for(level: str) -> AmbientBehaviour:

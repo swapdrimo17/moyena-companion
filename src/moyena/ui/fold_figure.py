@@ -17,7 +17,7 @@ from moyena.appearance.expressions import Expression
 from moyena.character.ambient import AmbientView
 from moyena.character.fold.actor import Actor, Cue
 from moyena.character.fold.pose import GROUND, FoldFrame
-from moyena.character.pose import Pose
+from moyena.character.fold.stroll import Moment
 from moyena.character.reactions import CharacterReactions, Motion, ReactionFrame, ReactionKind
 from moyena.core.events import CharacterState
 from moyena.ui.fold_painter import BODY, FOOT, FoldPainter, rest_frame, units
@@ -36,7 +36,6 @@ class FoldFigure:
         self.actor = Actor(seed)
         self.painter = FoldPainter()
         self._played = 0  # the reactions already answered to
-        self._walked = 0.0
         self._place: tuple[float, float] | None = None
         self._hand = (0.0, 0.0)
         self._t: float | None = None
@@ -66,15 +65,13 @@ class FoldFigure:
         expression: Expression | None,
         reactions: CharacterReactions,
         frames: Sequence[ReactionFrame],
-        motion: Pose,
-        trip: bool,
+        stride: Moment | None,
         still: bool,
         drowsy: float,
         place: tuple[float, float] | None,
         height: float,
     ) -> FoldFrame:
-        """``motion`` is a pose at rest with only the movement layered on it;
-        ``trip`` says that she is on her way somewhere."""
+        """``stride`` is where her walk has her now; ``place`` where the window is."""
         kind, answering = reactions.kind, reactions.holds(state, key)
         new = reactions.played != self._played
         # Even when this frame comes late, an answer is answered.
@@ -82,10 +79,6 @@ class FoldFigure:
         self._played = reactions.played
         dt = 0.0 if self._t is None else t - self._t
         self._t = t
-        # A blob rolls; she walks as far as the rim of the ball would turn.
-        walked = motion.roll * BODY[2] / 2.0
-        speed = (walked - self._walked) / dt if 0.0 < dt < 0.4 else 0.0
-        self._walked = walked
         k = units(height)
         wound = kind is ReactionKind.WIND_UP and reactions.motion is not Motion.REDUCED
         return self.actor.frame(
@@ -102,10 +95,9 @@ class FoldFigure:
                 drowsy=drowsy,
                 calm=reactions.motion is Motion.CALM,
                 reduced=reactions.motion is Motion.REDUCED,
-                walk=speed,
-                walked=walked,
-                hop=motion.lift * height / k,
-                look=motion.look if trip else None,
+                stride=stride,
+                off=0.0 if stride is None or place is None else (stride.left - place[0]) / k,
+                place=0.0 if place is None else place[0] / k,
                 drag=self._drag(place, dt, k),
             )
         )

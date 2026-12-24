@@ -44,7 +44,7 @@ def test_movement_round_trip(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "table",
     [
-        'mode = "wander"\nfrequency = "always"\nrange = 2.0',
+        'mode = "teleport"\nfrequency = "always"\nrange = 2.0',
         "mode = 1\nfrequency = true\nrange = true",
         'mode = "explore"\nrange = "far"',
         "range = 0.01",

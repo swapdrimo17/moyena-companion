@@ -34,7 +34,11 @@ from moyena.ui.renderer import CharacterRenderer
 log = logging.getLogger(__name__)
 
 # Phase 5B: the Movement submenu's wording.
-MOVEMENT_LABELS = {"stationary": "Stay Put", "explore": "Explore a Little"}
+MOVEMENT_LABELS = {
+    "stationary": "Stay Put",
+    "explore": "Explore a Little",
+    "wander": "Roam the Whole Screen",
+}
 FREQUENCY_LABELS = {"fewer": "Now and Then", "normal": "Sometimes", "more": "Often"}
 # Phase 5C.1: the Check-ins submenu's wording.
 # "Off" also silences App Awareness moments (the policy treats them as check-ins).
@@ -221,6 +225,7 @@ class ControlMenu(QObject):
         on_movement_mode: Callable[[str], None] | None = None,
         on_movement_frequency: Callable[[str], None] | None = None,
         on_return_home: Callable[[], None] | None = None,
+        on_walk: Callable[[], None] | None = None,
         on_check_ins: Callable[[str], None] | None = None,
         on_end_do_not_disturb: Callable[[], None] | None = None,
         on_start_do_not_disturb: Callable[[], None] | None = None,
@@ -263,7 +268,7 @@ class ControlMenu(QObject):
         self._add_activity_items(on_activity_frequency)
         self._add_animation_items(on_hop_frequency, on_toggle_arrival, on_toggle_window_mode)
         self.skin_actions = {} if on_skin is None else self._add_skin_items(on_skin)
-        self._add_movement_items(on_movement_mode, on_movement_frequency, on_return_home)
+        self._add_movement_items(on_movement_mode, on_movement_frequency, on_return_home, on_walk)
         if on_reset_baseline is not None:
             self.reset_baseline_action = QAction("Forget What Moyena Learned", self.menu)
             self.reset_baseline_action.setToolTip(
@@ -608,7 +613,9 @@ class ControlMenu(QObject):
         on_mode: Callable[[str], None] | None,
         on_frequency: Callable[[str], None] | None,
         on_return_home: Callable[[], None] | None,
+        on_walk: Callable[[], None] | None,
     ) -> None:
+        self.walk_action: QAction | None = None
         self.movement_actions: dict[str, QAction] = {}
         self.movement_frequency_actions: dict[str, QAction] = {}
         self.return_home_action: QAction | None = None
@@ -625,8 +632,11 @@ class ControlMenu(QObject):
                 movement.addAction(action)
                 self.movement_actions[mode] = action
             self.movement_actions["explore"].setToolTip(
-                "Now and then rolls a short way along the screen and back. "
+                "Now and then goes a short way along the screen and back. "
                 "Never while you type; a click or drag stops it at once"
+            )
+            self.movement_actions["wander"].setToolTip(
+                "The same, as far as the edges of the screen"
             )
         if on_frequency is not None:
             movement.addSeparator()
@@ -644,13 +654,23 @@ class ControlMenu(QObject):
             self.return_home_action.setToolTip("Back to where you last put Moyena")
             self.return_home_action.triggered.connect(on_return_home)
             movement.addAction(self.return_home_action)
+        if on_walk is not None:
+            self.walk_action = QAction("Take a Walk Now", movement)
+            self.walk_action.setToolTip("From one edge of the screen to the other, and home")
+            self.walk_action.triggered.connect(on_walk)
+            movement.addAction(self.walk_action)
+
+    def refresh_walk(self, possible: bool) -> None:
+        """Only for a character with legs, and not with Reduce Motion on."""
+        if self.walk_action is not None:
+            self.walk_action.setVisible(possible)
 
     def refresh_movement(self, *, mode: str, frequency: str) -> None:
         if mode in self.movement_actions:
             self.movement_actions[mode].setChecked(True)
         for level, action in self.movement_frequency_actions.items():
             action.setChecked(level == frequency)
-            action.setEnabled(mode == "explore")  # how often only matters when it moves
+            action.setEnabled(mode != "stationary")  # how often only matters when it moves
 
     # -------------------------------------------------------------------------
 

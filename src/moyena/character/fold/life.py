@@ -235,6 +235,27 @@ def _clasp(s: Stage) -> None:
     s.pose.head_y += 0.9 * down
 
 
+def _ponder(s: Stage) -> None:
+    """A mitten to her chin, her eyes up in a corner. Either that... or that.
+    Yes, that."""
+    d, end = s.take.side, s.length
+    w = gate(s.u, 0.1, end - 0.7, 0.5, 0.45)
+    turn = ramp(s.u, 0.46 * end, 0.45)
+    taps = pulse(s.u, 1.3, 0.07) + pulse(s.u, 1.56, 0.07) + pulse(s.u, 0.46 * end + 0.9, 0.08)
+    chin = (d * (3.0 - 3.0 * turn), 116.0 - 1.6 * taps)
+    rest = (-d * 9.0, 142.0)  # the other hand holds the elbow up
+    s.hands(chin if d < 0 else rest, rest if d < 0 else chin, w)
+    s.pose.look += 3.6 * d * w * (1.0 - 1.9 * turn)
+    s.pose.look_y -= 3.4 * w * (1.0 - 0.4 * turn)
+    s.pose.head += d * w * (5.5 - 9.5 * turn)
+    s.pose.torso += 1.6 * d * w * (1.0 - 1.6 * turn)
+    s.pose.x += 2.4 * d * w * (1.0 - 1.7 * turn)
+    nod = pulse(s.u, end - 0.85, 0.12) + 0.6 * pulse(s.u, end - 0.5, 0.11)
+    s.pose.head_y += 2.6 * nod
+    if s.u > end - 0.9:
+        s.eyes = "joy"
+
+
 def _toes(s: Stage) -> None:
     """Taps one foot, three or four times, then stops herself."""
     beats = 3 + (s.take.dice[0] > 0.6)
@@ -327,6 +348,7 @@ MOMENTS: tuple[Moment, ...] = (
     Moment("smile", _smile, (1.7, 2.3), lambda m: 0.6 + 1.8 * m.warmth, eyes=False),
     Moment("wonder", _wonder, (1.9, 3.0), lambda m: 1.0 - 0.6 * m.drowsy),
     Moment("button", _button, (2.6, 3.0), lambda m: 0.7),
+    Moment("ponder", _ponder, (4.6, 6.2), lambda m: 0.9 * (1.0 - 0.6 * m.drowsy)),
     Moment("clasp", _clasp, (5.0, 8.0), lambda m: 0.9, eyes=False),
     Moment("toes", _toes, (2.0, 2.4), lambda m: 0.7 * (1.0 - 0.8 * m.drowsy)),
     Moment("sigh", _sigh, (4.4, 4.8), lambda m: 0.4 + 1.4 * m.drowsy + 0.8 * m.energy, eyes=False),
