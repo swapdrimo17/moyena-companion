@@ -510,7 +510,7 @@ class Locomotion:
 
     def _ground(self, pos: Point, home: Point, area: Rect) -> Ground:
         assert self.walks is not None
-        return Ground(pos, home, self.size, area, EDGE_MARGIN, self.walks)
+        return Ground(pos, home, self.size, area, self.walks)
 
     def cross(self, now: float, pos: Point, areas: Sequence[Rect]) -> Trip | Stroll | None:
         """From one edge of the screen to the other, and home. Only for a

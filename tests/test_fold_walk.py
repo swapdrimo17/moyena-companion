@@ -49,7 +49,7 @@ SIZE = Size(138, 150)
 
 def ground(x: int = 60, home: int | None = None) -> Ground:
     y = SCREEN.bottom - SIZE.height
-    return Ground(Point(x, y), Point(x if home is None else home, y), SIZE, SCREEN, 8, K)
+    return Ground(Point(x, y), Point(x if home is None else home, y), SIZE, SCREEN, K)
 
 
 def crossing(seed: int = 4) -> Stroll:
@@ -437,11 +437,11 @@ def test_every_way_fits_the_time_and_the_screen(seed: int) -> None:
         ground(here, home), range_px=1470.0, budget=budget, now=0.0, rng=rng, purpose="explore"
     )
     assert walk is not None
-    assert walk.end < budget + 1.5  # what is over is cut short on the way
+    assert walk.end < budget
     for i in range(int(walk.end * 10)):
         m = walk.at(i / 10)
         assert 0.0 <= m.left <= SCREEN.right - SIZE.width
-    assert 8.0 <= walk.target <= SCREEN.right - SIZE.width - 8.0
+    assert 0.0 <= walk.target <= SCREEN.right - SIZE.width
 
 
 def test_a_crossing_goes_to_both_edges_and_home() -> None:
@@ -465,9 +465,31 @@ def test_leaning_keeps_the_hand_on_the_edge() -> None:
     assert hands[0] == pytest.approx(SCREEN.right / K - 7.0, abs=0.1)
 
 
+def test_a_plan_costs_nothing_until_it_is_walked() -> None:
+    """It is made between two frames, and so is a change of it, late in a long
+    walk as well."""
+    wide = Rect(0, 25, 3840, 870)
+    here = Point(60, wide.bottom - SIZE.height)
+    walk = plan_crossing(
+        Ground(here, here, SIZE, wide, K), now=0.0, rng=random.Random(4), purpose="cross"
+    )
+    assert walk is not None and walk.parts[0].walk is not None
+    assert not walk.parts[0].walk._wished
+    late = walk.start + 0.9 * (walk.parts[0].end - walk.start)
+    short = walk.settled(late, "settle").parts[0].walk
+    assert short is not None and len(short._wished) < 40
+
+
+def test_she_stops_soon_wherever_she_is() -> None:
+    walk = crossing()
+    for i in range(200):
+        t = walk.start + (walk.end - walk.start) * i / 200
+        assert walk.settled(t, "settle").end - t < 3.2
+
+
 def test_there_is_no_walk_without_room() -> None:
     tiny = Rect(0, 0, 200, 600)
-    g = Ground(Point(20, 450), Point(20, 450), SIZE, tiny, 8, K)
+    g = Ground(Point(20, 450), Point(20, 450), SIZE, tiny, K)
     rng = random.Random(1)
     assert plan_crossing(g, now=0.0, rng=rng, purpose="cross") is None
     assert plan_stroll(g, range_px=5.0, budget=30, now=0, rng=rng, purpose="explore") is None

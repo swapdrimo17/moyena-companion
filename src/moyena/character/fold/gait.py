@@ -351,6 +351,11 @@ def _turned_over(a: Gait, b: Gait, w: float) -> Gait:
     )
 
 
+_NEAR = 4  # samples either side that the pelvis is smoothed over
+_BELL = [1.0 + math.cos(math.pi * k / (_NEAR + 1)) for k in range(-_NEAR, _NEAR + 1)]
+_BELL = [b / sum(_BELL) for b in _BELL]
+
+
 class Walk:
     """One or more stretches, sampled at any time."""
 
@@ -373,7 +378,8 @@ class Walk:
         self._was: tuple[Walk, float] | None = None  # the plan before, and when it changed
         self._late: tuple[_Late, _Late] | None = None  # and what its feet were still doing
         self._beat_times = [b[0] for b in self._beats]
-        self._y = self._heights()
+        self._wished: dict[int, float] = {}
+        self._y: dict[int, float] = {}
 
     # -- laying it out ----------------------------------------------------------------
 
@@ -683,27 +689,31 @@ class Walk:
 
     _RATE = 60.0
 
-    def _heights(self) -> list[float]:
-        """The pelvis as a table: low enough for both legs at every moment, and
-        smooth. A hard limit would show as a jerk of the knee."""
-        n = math.ceil((self.end - self.start) * self._RATE) + 2
-        raw = [self._wish(self.start + i / self._RATE) for i in range(n)]
-        reach = 4
-        low = [max(raw[max(0, i - reach) : i + reach + 1]) for i in range(n)]
-        bell = [0.5 + 0.5 * math.cos(math.pi * k / (reach + 1)) for k in range(-reach, reach + 1)]
-        total = sum(bell)
-        padded = [low[0]] * reach + low + [low[-1]] * reach
-        return [sum(b * padded[i + k] for k, b in enumerate(bell)) / total for i in range(n)]
+    def _low(self, i: int) -> float:
+        """The lowest that the legs ask for around sample ``i``."""
+        for n in range(i - _NEAR, i + _NEAR + 1):
+            if n not in self._wished:
+                self._wished[n] = self._wish(self.start + n / self._RATE)
+        return max(self._wished[n] for n in range(i - _NEAR, i + _NEAR + 1))
+
+    def _down(self, i: int) -> float:
+        """How far down the pelvis is at sample ``i``: low enough for both legs
+        at every moment, and smooth. A hard limit would show as a jerk of the
+        knee. Worked out when it is needed: a plan is made between two frames,
+        and most of a long one may never be walked."""
+        i = min(max(i, 0), math.ceil((self.end - self.start) * self._RATE) + 1)
+        if i not in self._y:
+            self._y[i] = sum(
+                b * self._low(i + k) for k, b in zip(range(-_NEAR, _NEAR + 1), _BELL, strict=True)
+            )
+        return self._y[i]
 
     def _height(self, t: float) -> float:
-        at = min(max((t - self.start) * self._RATE, 0.0), len(self._y) - 1.001)
+        at = max((t - self.start) * self._RATE, 0.0)
         i = int(at)
         # Catmull-Rom, so that the speed is smooth as well.
-        y, last = self._y, len(self._y) - 1
-        a, b = y[i], y[min(i + 1, last)]
-        va = 0.5 * (b - y[max(i - 1, 0)])
-        vb = 0.5 * (y[min(i + 2, last)] - a)
-        return hermite(at - i, 1.0, (a, b), (va, vb))[0]
+        before, a, b, after = (self._down(n) for n in range(i - 1, i + 3))
+        return hermite(at - i, 1.0, (a, b), (0.5 * (b - before), 0.5 * (after - a)))[0]
 
     def pelvis(self, t: float) -> tuple[float, float, float]:
         """(x, how far down, speed along the screen)"""

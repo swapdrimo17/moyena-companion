@@ -4,18 +4,21 @@ that takes her off it, the menu, the settings, and when she must not walk."""
 from __future__ import annotations
 
 import gc
+import itertools
 import os
+import random
 import time
 import weakref
 from collections.abc import Iterator
 
+import numpy as np
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtWidgets")
 
 from PySide6.QtCore import QEvent, QPointF, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QImage, QMouseEvent, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from shiboken6 import isValid
@@ -24,12 +27,14 @@ from moyena import config as cfg
 from moyena.app import create_qt_app
 from moyena.appearance.skins import SKINS
 from moyena.character.fold.activities import catalogue_for
-from moyena.character.fold.stroll import Stroll
-from moyena.character.movement import Point
+from moyena.character.fold.actor import Actor, Cue
+from moyena.character.fold.stroll import Ground, Stroll, plan_crossing
+from moyena.character.movement import Point, Rect, Size
 from moyena.character.state import CharacterModel
 from moyena.core.event_bus import EventBus
 from moyena.core.events import CharacterState as S
 from moyena.state.schema import ActivityState
+from moyena.ui.fold_painter import FoldPainter
 from moyena.ui.overlay import OverlayWindow
 from moyena.ui.renderer import CharacterRenderer
 from moyena.ui.stage import Stage
@@ -344,3 +349,29 @@ def test_one_moment_in_both_windows(desk: Desk) -> None:
     assert stage is not None
     first = stage.grab().toImage()
     assert stage.grab().toImage() == first
+
+
+@pytest.mark.parametrize("since", [0.0, 0.62])
+def test_nothing_pops_as_she_turns(qt: None, since: float) -> None:
+    """Pictures a two-hundredth of a second apart: what goes behind her, or
+    comes round the side of her head, does so bit by bit."""
+    ground = Ground(
+        Point(60, 500), Point(60, 500), Size(166, 180), Rect(0, 0, 1280, 800), 180 / 208
+    )
+    walk = plan_crossing(ground, now=0.0, rng=random.Random(4), purpose="cross")
+    assert walk is not None
+    actor, painter, shots = Actor(4), FoldPainter(), []
+    for i in range(round((since + 0.6) * 200)):
+        t = i / 200
+        frame = actor.frame(Cue(t=t, state=S.IDLE, key=0, stride=walk.at(t)))
+        if t < since:
+            continue
+        image = QImage(166, 180, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.white)
+        p = QPainter(image)
+        painter.draw(p, 166, 180, frame)
+        p.end()
+        pixels = np.frombuffer(image.constBits(), np.uint8).reshape(180, 166, 4)[..., :3]
+        shots.append(pixels.astype(np.int16))
+    changed = [int((np.abs(b - a).max(axis=2) > 60).sum()) for a, b in itertools.pairwise(shots)]
+    assert max(changed) < 3 * sorted(changed)[len(changed) // 2] + 90, changed

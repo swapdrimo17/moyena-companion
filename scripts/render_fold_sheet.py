@@ -62,7 +62,7 @@ def crossing(seed: int = 4) -> Stroll:
     """One walk across a screen, as the app plans it."""
     area, size = Rect(0, 0, 1280, 800), Size(138, 150)
     here = Point(60, 650)
-    ground = Ground(here, here, size, area, 8, units(size.height))
+    ground = Ground(here, here, size, area, units(size.height))
     walk = plan_crossing(ground, now=1.0, rng=random.Random(seed), purpose="sheet")
     assert walk is not None
     return walk

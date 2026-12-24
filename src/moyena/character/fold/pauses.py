@@ -70,12 +70,12 @@ def _lean(s: Stage, p: Pause) -> Hold:
     # Past the foot she stands on: without the edge she would fall. The elbow
     # gives a little as it takes her.
     gives = arc(s.u, 0.75, 1.5)
-    s.pose.x += d * (20.0 * rests + 1.6 * gives)
-    s.pose.torso += 6.5 * d * rests
+    s.pose.x += d * (23.0 * rests + 1.6 * gives)
+    s.pose.torso += 7.0 * d * rests
     s.pose.y += 2.2 * rests + 0.8 * gives
     s.pose.head -= 2.5 * d * rests
 
-    thinks = gate(s.u, 1.7, end - 1.75, 0.5, 0.4)
+    thinks = gate(s.u, 1.4, end - 1.5, 0.95, 0.8)
     idea = end - 2.3  # it comes to her
     muse = gate(s.u, 1.9, idea, 0.45, 0.12)
     turn = ramp(s.u, 1.9 + 0.48 * (idea - 1.9), 0.4)  # on the other hand...

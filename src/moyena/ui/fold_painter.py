@@ -534,7 +534,8 @@ _CLIP = Qt.ClipOperation.IntersectClip
 # sage side of her head.
 AT_REST = -10.0
 FACE_LEFT, FACE_RIGHT = -50.0, 45.0
-BEHIND = -7.0  # a shoulder this far back is behind her
+# How far back a shoulder is when its arm goes behind her, from first to last.
+BEHIND = (-7.0, -12.5)
 
 
 class _Drawing:
@@ -551,15 +552,22 @@ class _Drawing:
 
     def run(self) -> None:
         frame, at = self.f, self.at
-        behind = [i for i in (0, 1) if at.shoulder[i][2] - self.rig.z < BEHIND]
+        first, last = BEHIND
+        hidden = [
+            clamp01((at.shoulder[i][2] - self.rig.z - first) / (last - first)) for i in (0, 1)
+        ]
         self._ground_shadow()
-        for i in behind:
-            self._arm(i)
-            self._mitten(i)
+        for i in (0, 1):
+            if hidden[i] > 0.0:
+                self._arm(i)
+                self._mitten(i)
         for i in sorted((0, 1), key=lambda i: at.hip[i][2] + at.ankle[i][2]):
             self._leg(i)
         self._torso()
-        before = [i for i in (0, 1) if i not in behind]
+        for i in (0, 1):
+            if 0.0 < hidden[i] < 1.0:
+                self._going_behind(i, hidden[i])
+        before = [i for i in (0, 1) if hidden[i] <= 0.0]
         if not frame.arms_front:
             for i in before:
                 self._arm(i)
@@ -573,6 +581,21 @@ class _Drawing:
             self._mitten(i)
         for effect in frame.effects:
             self._effect(effect)
+
+    def _going_behind(self, i: int, share: float) -> None:
+        """An arm on its way behind her, or out again: her side passes over it,
+        beginning at the middle, so it is never there one frame and gone the next."""
+        at = self.at
+        xs = [_flat(joint[i])[0] for joint in (at.shoulder, at.elbow, at.hand)]
+        out = 1.0 if at.shoulder[i][0] >= self.rig.x else -1.0
+        inner, outer = min(out * x for x in xs) - 9.0, max(out * x for x in xs) + 11.0
+        edge = inner + (outer - inner) * share
+        left = edge if out > 0.0 else -edge - 200.0
+        self.p.save()
+        self.p.setClipRect(QRectF(left, -80.0, 200.0, 400.0), _CLIP)
+        self._arm(i)
+        self._mitten(i)
+        self.p.restore()
 
     # -- placing pieces ---------------------------------------------------------
 
@@ -736,7 +759,7 @@ class _Drawing:
         plate = home + (0.5 if front else -0.5) * DEEP * s
         r = math.radians(pose.head)
         self._cast_shadow(x, y, (FACE_RIGHT - FACE_LEFT) * wide + DEEP * abs(s))
-        if abs(s) > 0.02:
+        if abs(s) > 1e-3:
             out = 1.0 if (s < 0.0) == front else -1.0  # where the cheek shows
             edge = (FACE_RIGHT if out > 0.0 else -FACE_LEFT) if front else 0.0
             if not front:
@@ -746,7 +769,11 @@ class _Drawing:
             start = plate + out * (edge * wide - tuck)
             name = "sage_cheek" if s < 0.0 else "dark_cheek"
             if front and deep < RIM:
-                rim = plate + out * (deep - 8.0)
+                # Drawn for how she stands, 8 deep. With less there is less of
+                # it, and it changes sides unseen.
+                rim = plate + out * max(deep - 8.0, 0.0)
+                opacity = self.p.opacity()
+                self.p.setOpacity(opacity * smoothstep(deep / 8.0))
                 self._put(
                     name.replace("cheek", "rim"),
                     x + rim * math.cos(r),
@@ -754,6 +781,7 @@ class _Drawing:
                     pose.head,
                     (wide, 1.0),
                 )
+                self.p.setOpacity(opacity)
             else:
                 self._put(
                     name,

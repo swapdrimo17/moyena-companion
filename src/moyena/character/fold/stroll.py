@@ -15,15 +15,17 @@ import math
 import random
 from dataclasses import dataclass, replace
 
-from moyena.character.fold.gait import EASY, GLANCE, SHIFT, STROLL, Gait, Pace, Walk, plan
+from moyena.character.fold.gait import BRISK, EASY, GLANCE, SHIFT, STROLL, Gait, Pace, Walk, plan
 from moyena.character.movement import Point, Rect, Size
 
 __all__ = ["FROM_WALL", "LEAN", "LOOK", "Pause", "Stroll", "plan_crossing", "plan_stroll"]
 
 LOOK, LEAN = "look", "lean"
-FROM_WALL = 92.0  # units between her middle and the edge she leans on
+FROM_WALL = 97.0  # units between her middle and the edge she leans on: her window just fits
 NEAREST = 44.0  # units: a shorter way is not worth setting out for
-OVERHEAD = GLANCE + SHIFT + 1.7  # seconds of a walk that are not steps
+A_STEP = 10.0  # but she goes home from anywhere, unless she as good as stands there
+FAR = 650.0  # units: over this she walks briskly, when somebody is watching
+OVERHEAD = GLANCE + SHIFT + 1.9  # seconds of a walk that are not steps
 LOOKS = (1.3, 2.6)
 LEANS = (7.5, 10.5)
 TO_THE_EDGE = 0.6  # when it is near enough to go there, lean and come back
@@ -183,18 +185,28 @@ class _Way:
         self.parts.append(_Part(self.t, walk.end, walk, walk.goal))
         self.t, self.x = walk.end, walk.goal
 
+    def fit(self, end: float) -> None:
+        """Steps differ, so a way can take longer than was reckoned: the last
+        walk is made shorter, or left out."""
+        while self.t > end and len(self.parts) > 1 and self.parts[-1].walk is not None:
+            gone, before = self.parts.pop(), self.parts[-1]
+            self.t, self.x = before.end, before.x
+            far = 0.85 * (gone.x - self.x)
+            if abs(far) >= NEAREST:
+                self.walk(self.x + far)
+
     def pause(self, kind: str, seconds: float) -> None:
         self.parts.append(_Part(self.t, self.t + seconds, None, self.x, kind, self.side))
         self.t += seconds
 
 
-def _lane(area: Rect, size: Size, margin: int) -> tuple[float, float]:
-    lo, hi = float(area.x + margin), float(area.right - size.width - margin)
+def _lane(area: Rect, size: Size) -> tuple[float, float]:
+    lo, hi = float(area.x), float(area.right - size.width)
     return (lo, hi) if hi > lo else (lo, lo)
 
 
 def _seconds(units: float, pace: Pace) -> float:
-    return OVERHEAD + abs(units) / pace.step * pace.seconds * 1.08
+    return OVERHEAD + abs(units) / pace.step * pace.seconds * 1.13
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,7 +217,6 @@ class Ground:
     home: Point
     size: Size
     area: Rect
-    margin: int
     scale: float
 
 
@@ -220,14 +231,14 @@ def plan_stroll(
 ) -> Stroll | None:
     """Out, a look round (or, at the edge of the screen, a lean on it), and often
     back, within ``budget`` seconds. None: no room, or no time."""
-    lane, k, x0 = _lane(ground.area, ground.size, ground.margin), ground.scale, float(ground.pos.x)
+    lane, k, x0 = _lane(ground.area, ground.size), ground.scale, float(ground.pos.x)
     lo, hi = max(lane[0], ground.home.x - range_px), min(lane[1], ground.home.x + range_px)
     if lo > hi:
         return None
     pace = rng.choice((EASY, STROLL, STROLL))
     near = NEAREST * k
     left, right = max(0.0, min(hi, x0 - near) - lo), max(0.0, hi - max(lo, x0 + near))
-    longest = (budget - _seconds(0.0, pace) - LOOKS[0]) * pace.step / pace.seconds / 1.1 * k
+    longest = (budget - _seconds(0.0, pace) - LOOKS[0]) * pace.step / pace.seconds / 1.18 * k
     if left + right <= 0.0 or longest < near:
         return None
     # Mostly the roomier way, and a good part of it: a walk goes somewhere.
@@ -261,9 +272,10 @@ def plan_stroll(
     if must or (abs(home - way.x) > NEAREST and rng.random() < 0.6):
         if abs(home - way.x) < NEAREST:
             home = way.x - facing * NEAREST
-        most = (left_over - OVERHEAD) * pace.step / pace.seconds / 1.1
+        most = (left_over - OVERHEAD) * pace.step / pace.seconds / 1.18
         if must or most > NEAREST:
             way.walk(way.x + math.copysign(min(abs(home - way.x), max(most, 60.0)), home - way.x))
+    way.fit(now + budget)
     return _stroll(way, ground, lane, purpose)
 
 
@@ -276,7 +288,7 @@ def _beside(ground: Ground, x0: float, facing: int) -> float:
 def plan_crossing(ground: Ground, *, now: float, rng: random.Random, purpose: str) -> Stroll | None:
     """To the far edge of the screen, a lean on it, then all the way to the other
     edge, and home. The user asked to see her walk."""
-    lane, k, x0 = _lane(ground.area, ground.size, ground.margin), ground.scale, float(ground.pos.x)
+    lane, k, x0 = _lane(ground.area, ground.size), ground.scale, float(ground.pos.x)
     if lane[1] - lane[0] < 3.0 * NEAREST * k:
         return None
     first = 1 if lane[1] - x0 >= x0 - lane[0] else -1
@@ -284,11 +296,13 @@ def plan_crossing(ground: Ground, *, now: float, rng: random.Random, purpose: st
     for i, facing in enumerate((first, -first)):
         target = _beside(ground, x0, facing)
         if abs(target - way.x) >= NEAREST:
+            way.pace = BRISK if abs(target - way.x) > FAR else STROLL
             way.walk(target)
             way.pause(LEAN, rng.uniform(*LEANS) - 1.5 * i)
     home = (min(max(float(ground.home.x), lane[0]), lane[1]) - x0) / k
     if abs(home - way.x) < NEAREST:
         home = way.x - way.side * NEAREST
+    way.pace = STROLL  # the last way she takes her time
     way.walk(home)
     return _stroll(way, ground, lane, purpose)
 
@@ -296,10 +310,10 @@ def plan_crossing(ground: Ground, *, now: float, rng: random.Random, purpose: st
 def plan_way_back(ground: Ground, *, now: float, rng: random.Random, purpose: str) -> Stroll | None:
     way = _Way(now, rng, STROLL, ground.scale)
     distance = (ground.home.x - ground.pos.x) / ground.scale
-    if abs(distance) < NEAREST:
+    if abs(distance) < A_STEP:
         return None
     way.walk(distance)
-    return _stroll(way, ground, _lane(ground.area, ground.size, 0), purpose)
+    return _stroll(way, ground, _lane(ground.area, ground.size), purpose)
 
 
 def _stroll(way: _Way, ground: Ground, lane: tuple[float, float], purpose: str) -> Stroll:
