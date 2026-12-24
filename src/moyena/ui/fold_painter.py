@@ -678,6 +678,8 @@ class _Drawing:
                 )
                 self.p.restore()
             if turned > 0.0:  # with more, the whole cheek comes over it
+                # Its corners are sharper: they stay on the rim until it is solid.
+                inside = 4.5 * math.sqrt(1.0 - turned)
                 opacity = self.p.opacity()
                 self.p.setOpacity(opacity * turned)
                 self._put(
@@ -685,7 +687,7 @@ class _Drawing:
                     x + start * math.cos(r),
                     y + start * math.sin(r),
                     pose.head,
-                    (out * (deep + tuck) / (DEEP + TUCK), 1.0),
+                    (out * (deep - inside + tuck) / (DEEP + TUCK), 1.0),
                 )
                 self.p.setOpacity(opacity)
         x, y = x + plate * math.cos(r), y + plate * math.sin(r)
