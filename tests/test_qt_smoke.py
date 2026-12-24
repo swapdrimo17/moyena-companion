@@ -51,7 +51,7 @@ def test_transparent_corners_and_opaque_body(app: MoyenaApp) -> None:
     image = app.overlay.grab().toImage()
     assert image.pixelColor(0, 0).alpha() == 0
     assert image.pixelColor(image.width() - 1, 0).alpha() == 0
-    centre = image.pixelColor(image.width() // 2, int(image.height() * 0.75))
+    centre = image.pixelColor(image.width() // 2, int(image.height() * 0.65))  # above her hem
     assert centre.alpha() == 255
 
 

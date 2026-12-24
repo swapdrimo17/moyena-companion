@@ -18,6 +18,9 @@ varies (a book can be read for as long as you like) hangs its ending on
 from __future__ import annotations
 
 import math
+import random
+from dataclasses import dataclass
+from functools import lru_cache
 
 from moyena.character.fold.pose import Effect, Prop
 from moyena.character.fold.springs import GRAVITY
@@ -88,12 +91,14 @@ def all_ears(s: Stage) -> None:
 # -- 07 Happy hops, 24 Victory leap -------------------------------------------------------
 
 
-def _spring_up(s: Stage, off: float, height: float, wind: float) -> None:
+def _spring_up(s: Stage, off: float, height: float, wind: float, crouch: float = 1.0) -> None:
     """One jump that leaves the ground at ``off``: the knees fold over
     ``wind`` seconds, open again just before, and gravity does the rest.
     In calm mode she only comes up on her toes."""
-    # The crouch starts at the wind-up and is let go just before take-off.
-    fold = ramp(s.u, off - wind, wind * 0.75) * (1.0 - ramp(s.u, off - 0.07, 0.07))
+    # The crouch is let go early enough for the knees to be straight at
+    # take-off: she pushes herself up, she is not lifted.
+    fold = ramp(s.u, off - wind, wind * 0.6) * (1.0 - ramp(s.u, off - 0.17, 0.1))
+    fold *= crouch
     deep = min(5.0 + 0.24 * height, 14.0)
     s.pose.y += deep * fold
     s.pose.head_y += 2.4 * fold
@@ -101,7 +106,7 @@ def _spring_up(s: Stage, off: float, height: float, wind: float) -> None:
     s.pose.head += 2.0 * fold
     s.pose.lx += 5.0 * fold
     s.pose.rx -= 5.0 * fold
-    s.pose.y -= 5.0 * gate(s.u, off - 0.07, off + 0.16, 0.06, 0.12)
+    s.pose.y -= 5.0 * gate(s.u, off - 0.15, off + 0.16, 0.1, 0.12)
     s.jump_at(off, height)
     if not s.leaps:
         s.pose.y -= 3.0 * arc(s.u, off, off + 0.5)
@@ -112,7 +117,7 @@ def hop_times(take_tempo: float, heights: tuple[float, ...], start: float) -> li
     out, t = [], start
     for h in heights:
         out.append(t)
-        t += air_time(h) + 0.27 / take_tempo
+        t += air_time(h) + 0.24 / take_tempo
     return out
 
 
@@ -130,16 +135,17 @@ def happy_hops(s: Stage) -> None:
     heights = _hop_heights(s)
     offs = hop_times(s.take.tempo, heights, 0.42)
     for i, (off, h) in enumerate(zip(offs, heights, strict=True)):
-        _spring_up(s, off, h, 0.34 if i == 0 else 0.2)
-    up = s.air
+        # After the first, the landing is the crouch for the next.
+        _spring_up(s, off, h, 0.38 if i == 0 else 0.24, 1.0 if i == 0 else 0.5)
+    up, feet = s.air, s.feet
     s.hands((-63.0, 98.0), (60.0, 90.0), 0.35 * gate(s.u, 0.42, offs[-1] + 0.4) + 0.65 * up)
-    lean = 3.0 if int(s.u * 1.4) % 2 else -3.0
+    lean = s.take.side * (3.0 if sum(s.u >= off for off in offs) % 2 else -3.0)
     s.pose.head += (lean - 4.0) * up
     s.pose.torso += 0.6 * lean * up
-    s.pose.lfx -= 9.0 * up
-    s.pose.rfx += 9.0 * up
-    s.pose.lfa += 9.0 * up  # toes hang while she is in the air
-    s.pose.rfa -= 9.0 * up
+    s.pose.lfx -= 9.0 * feet
+    s.pose.rfx += 9.0 * feet
+    s.pose.lfa += 9.0 * feet
+    s.pose.rfa -= 9.0 * feet
     landed = offs[-1] + air_time(heights[-1])
     if 0.12 < s.u < landed + 0.75:
         s.eyes = "joy"
@@ -170,13 +176,13 @@ def victory_leap(s: Stage) -> None:
     high = gate(s.u, off - 0.03, landed + 0.75, 0.16, 0.5)
     pump = arc(s.u, landed + 0.3, landed + 0.62)
     s.hands((-65.0, 68.0 + 9.0 * pump), (63.0, 66.0 + 9.0 * pump), high)
-    up = s.air
-    s.pose.lfx -= 15.0 * up
-    s.pose.rfx += 16.0 * up
-    s.pose.lfy += 9.0 * up
-    s.pose.rfy += 12.0 * up
-    s.pose.lfa += 28.0 * up
-    s.pose.rfa -= 26.0 * up
+    feet = s.feet
+    s.pose.lfx -= 15.0 * feet
+    s.pose.rfx += 16.0 * feet
+    s.pose.lfy += 9.0 * feet
+    s.pose.rfy += 12.0 * feet
+    s.pose.lfa += 28.0 * feet
+    s.pose.rfa -= 26.0 * feet
     s.pose.head -= 5.0 * high
     s.pose.torso -= 1.6 * high
     proud = gate(s.u, landed + 0.55, s.length - 0.2, 0.4, 0.5)
@@ -208,25 +214,46 @@ def _burst(s: Stage, u: float) -> None:
 # -- 08 The giggles ------------------------------------------------------------------------
 
 
+def _chuckle(s: Stage, start: float) -> tuple[float, int]:
+    """Shoulders laughing from ``start`` on: a few quick pulses, each smaller
+    than the last, a gulp of air, and again. Returns the pulse, 0 to 1, and
+    which one it is."""
+    t = (s.u - start) * 5.0 * s.take.tempo
+    if t < 0.0:
+        return 0.0, 0
+    group = 0
+    while True:
+        count = 3 + int(3.0 * s.take.dice[group % 6])
+        rest = 1.3 + 0.8 * s.take.dice[(group + 3) % 6]
+        if t < count + rest:
+            break
+        t, group = t - count - rest, group + 1
+    n = int(t)
+    if n >= count:
+        return 0.0, n
+    return math.sin(math.pi * (t - n)) ** 2 * 0.82**n, n
+
+
 def giggles(s: Stage) -> None:
     """She hides behind her mittens, but her shoulders give her away. She
     nearly has it under control, and then it gets her again."""
     take, end = s.take, s.length
-    second = 0.52 * end
+    second = (0.45 + 0.14 * take.dice[2]) * end
     w = gate(s.u, 0.06, end - 0.45, 0.3, 0.5)
     s.arms_front = 0.08 < s.u < end - 0.12
     first = gate(s.u, 0.3, second - 0.28, 0.12, 0.45)
     again = 0.8 * gate(s.u, second, end - 0.5, 0.1, 0.7)
     laugh = max(first, again) * take.size
-    beat = math.sin(math.tau * s.u * 4.7 * take.tempo)
+    beat, n = _chuckle(s, 0.36 if s.u < second else second + 0.04)
+    way = -1.0 if n % 2 else 1.0
     s.hands((-17.0, 117.0), (11.0, 114.0), w)
-    s.pose.lx += 0.8 * beat * laugh
+    s.pose.lx += 1.0 * beat * laugh
     s.pose.head -= 7.0 * w + 2.0 * again * math.sin(s.u * 5.0)
     s.pose.torso += 1.5 * w
     s.pose.y += 2.4 * w + 1.6 * laugh
     s.pose.head_y += 2.0 * w
-    s.quiver_y = 1.35 * abs(beat) * laugh
-    s.quiver_head = 1.7 * beat * laugh
+    s.quiver_y = -2.3 * beat * laugh
+    s.quiver_head = 2.2 * way * beat * laugh
     s.blush = w
     # In between she takes a breath and looks whether you noticed.
     between = second - 0.34 < s.u < second + 0.02
@@ -235,7 +262,7 @@ def giggles(s: Stage) -> None:
         s.pose.chest += 1.2
         s.pose.y -= 1.6
         s.pose.look, s.pose.look_y = 1.0, -1.0
-    s.rays(56.0, 44.0, 4.0, max(first, again) * (0.55 + 0.45 * abs(beat)))
+    s.rays(56.0, 44.0, 4.0, max(first, again) * (0.55 + 0.45 * beat))
 
 
 # -- sitting down and getting up again ----------------------------------------------------------
@@ -251,19 +278,21 @@ def _seat(s: Stage, up_at: float) -> float:
     s.pose.look_y += 3.0 * gate(s.u, 0.0, 0.5, 0.1, 0.15)  # a look at the floor first
     down = 0.34 < s.u < up_at
     s.pose.sit = 1.0 if down else 0.0
-    # Hands go to the floor beside her for a moment, both ways.
-    prop = max(gate(s.u, 0.2, 0.95, 0.2, 0.3), gate(s.u, up_at - 0.4, up_at + 0.3, 0.2, 0.3))
-    s.hands((-38.0, 160.0), (39.0, 160.0), prop)
-    s.pose.torso += 5.0 * gate(s.u, up_at - 0.35, up_at + 0.2, 0.25, 0.25)
-    push = arc(s.u, up_at, up_at + 0.5)
-    s.pose.y += 5.0 * push
+    s.hands((-38.0, 160.0), (39.0, 160.0), gate(s.u, 0.2, 0.95, 0.2, 0.3))
+    _push_up(s, up_at)
     return gate(s.u, 0.5, up_at, 0.35, 0.3)
+
+
+def _push_up(s: Stage, up_at: float) -> None:
+    """Getting up at ``up_at``: hands to the floor, a lean, and a push."""
+    s.hands((-38.0, 160.0), (39.0, 160.0), gate(s.u, up_at - 0.4, up_at + 0.3, 0.2, 0.3))
+    s.pose.torso += 5.0 * gate(s.u, up_at - 0.35, up_at + 0.2, 0.25, 0.25)
+    s.pose.y += 5.0 * arc(s.u, up_at, up_at + 0.5)
 
 
 # -- 13 Page turn -------------------------------------------------------------------------------
 
 BOOK_OPENS = 1.05
-READ_LINE = 1.75  # seconds for one line
 
 
 def _page_turns(s: Stage, shut: float) -> list[float]:
@@ -275,6 +304,48 @@ def _page_turns(s: Stage, shut: float) -> list[float]:
         t += 5.2 + 3.0 * s.take.dice[i % 6]
         i += 1
     return out
+
+
+@dataclass(frozen=True, slots=True)
+class _Line:
+    start: float
+    seconds: float
+    stops: int  # how many times the eyes come to rest along it
+
+
+@lru_cache(maxsize=8)
+def _lines(dice: tuple[float, ...], until: float) -> tuple[_Line, ...]:
+    """The lines she reads: long and short ones, and now and then a pause
+    where the eyes stay at the end of one."""
+    rng = random.Random(repr(dice))
+    out, t, pause = [], BOOK_OPENS, 3
+    while t < until:
+        out.append(_Line(t, rng.uniform(1.3, 2.4), rng.randint(4, 7)))
+        t += out[-1].seconds
+        pause -= 1
+        if pause == 0:
+            t += rng.uniform(0.4, 0.9)
+            pause = rng.randint(3, 5)
+    return tuple(out)
+
+
+def _read(s: Stage, shut: float) -> None:
+    """Eyes along a line in small jumps, then quickly back to the next one.
+    Twice she frowns over a passage; it is not her resting face."""
+    lines = _lines(s.take.dice, shut)
+    i = max((i for i, a in enumerate(lines) if a.start <= s.u), default=0)
+    line = lines[i]
+    x = (s.u - line.start) / line.seconds
+    word = min(math.floor(x * line.stops) / (line.stops - 1), 1.0) if x >= 0.0 else 0.0
+    s.pose.look = -3.4 + 6.8 * word
+    s.pose.look_y = 1.6 + 0.7 * (i % 4)
+    s.pose.head += -1.0 + 2.0 * word
+    dice, end = s.take.dice, s.length
+    hard = (0.2 * end + 2.0 * dice[4], 2.6 + dice[1]), (0.78 * end + dice[2], 2.0 + dice[5])
+    s.eyes = "focus" if any(at < s.u < at + long for at, long in hard) else "open"
+    # Nobody sits still that long: once she shifts on her seat.
+    s.pose.x += 2.0 * s.take.side * ramp(s.u, 0.45 * end + 2.0 * dice[0], 1.0)
+    s.pose.head_y += 1.2 * arc(s.u, 0.45 * end + 2.0 * dice[0], 0.45 * end + 2.0 * dice[0] + 1.0)
 
 
 def page_turn(s: Stage) -> None:
@@ -305,15 +376,7 @@ def page_turn(s: Stage) -> None:
     s.pose.head_y += 3.6 * book
     s.pose.head += 4.0 * book
     if book > 0.6:
-        # Along a line in small jumps, then quickly back to the next one.
-        line = ((s.u - BOOK_OPENS) / READ_LINE) % 1.0
-        word = min(math.floor(line * 6.0) / 5.0, 1.0) if line < 0.9 else 0.0
-        row = math.floor((s.u - BOOK_OPENS) / READ_LINE) % 4
-        # Concentration comes and goes: a frown is not her resting face.
-        s.eyes = "open" if row == 0 else "focus"
-        s.pose.look = -3.4 + 6.8 * word
-        s.pose.look_y = 1.6 + 0.7 * row
-        s.pose.head += -1.6 + 3.2 * word
+        _read(s, shut)
         if turning > 0.4:
             s.pose.look = 4.0 - 8.0 * flip
             s.pose.head += 3.0 - 6.0 * flip
@@ -332,7 +395,7 @@ def page_turn(s: Stage) -> None:
 
 # -- 36 Fast asleep ------------------------------------------------------------------------------
 
-ASLEEP_AT = 3.0  # seconds until she is really gone
+ASLEEP_AT = 4.8  # seconds until she is really gone
 
 
 def _sleeping(s: Stage, w: float) -> None:
@@ -362,25 +425,28 @@ def _letters(s: Stage, since: float, amount: float) -> None:
 
 
 def fast_asleep(s: Stage) -> None:
-    """The lids get heavy, the head sinks, jerks up once, and gives in. She
-    sits down, folds her arms and sleeps; now and then she dreams."""
+    """The lids get heavy, the head sinks and is caught, sinks further, and
+    she gives in. She sits down, folds her arms and sleeps; now and then she
+    dreams. Waking takes a while."""
     end = s.length
-    wake = end - 2.3
-    nod = arc(s.u, 0.3, 1.25)
-    if s.u < 1.75:
-        s.lids = clamp01(0.25 + 0.5 * ramp(s.u, 0.0, 0.9)) if s.u < 1.18 else 0.2
+    wake, up_at = end - 3.8, end - 1.2
+    nod = 0.55 * arc(s.u, 0.5, 1.4) + arc(s.u, 1.8, 3.1)
+    heavy = 0.6 * ramp(s.u, 0.0, 1.3) - 0.45 * gate(s.u, 1.35, 1.9, 0.1, 0.4)
+    heavy += 0.25 * ramp(s.u, 1.9, 0.9)
+    if s.u < 3.4:
+        s.lids = clamp01(heavy)
     s.pose.head += 9.0 * nod
     s.pose.head_y += 7.0 * nod
     s.pose.ly += 2.0 * nod
     s.pose.ry += 2.0 * nod
-    s.pose.head -= 3.0 * arc(s.u, 1.2, 1.5)  # caught it
-    if 1.55 < s.u < end - 0.55:
+    s.pose.head -= 3.0 * arc(s.u, 1.35, 1.7)  # caught it
+    if 2.9 < s.u < up_at:
         s.pose.sit = 1.0
-        s.pose.y += 4.0 * arc(s.u, 1.45, 1.95)
-    deep = gate(s.u, 2.05, wake, 0.95, 0.7)
+        s.pose.y += 4.0 * arc(s.u, 2.8, 3.3)
+    deep = gate(s.u, 3.5, wake, 1.2, 1.0)
     _sleeping(s, deep)
-    s.arms_front = 2.3 < s.u < wake + 0.1
-    if 1.75 <= s.u < wake + 0.3:
+    s.arms_front = 3.9 < s.u < wake + 0.4
+    if 3.4 <= s.u < wake + 0.6:
         s.eyes = "closed"
     # A dream: a twitch of one mitten, a small turn of the head.
     for at in (0.42 * end, 0.42 * end + 0.35, 0.7 * end + 2.0 * s.take.dice[2]):
@@ -388,12 +454,12 @@ def fast_asleep(s: Stage) -> None:
             s.pose.rx += 2.4 * pulse(s.u, at, 0.09) * deep
             s.pose.head += 1.8 * pulse(s.u, at + 0.25, 0.3) * deep
     _letters(s, s.u - ASLEEP_AT, gate(s.u, ASLEEP_AT, wake, 0.6, 0.5))
-    if s.u >= wake + 0.3:  # where was I?
-        s.lids = 0.45 * (1.0 - ramp(s.u, wake + 0.9, 0.5))
-        s.pose.look = 4.0 * (gate(s.u, wake + 0.75, wake + 1.15, 0.05, 0.05))
-        s.pose.look -= 4.0 * (gate(s.u, wake + 1.15, wake + 1.55, 0.05, 0.05))
-    s.blink = s.at(wake + 0.7) or s.at(wake + 1.15)
-    s.pose.torso += 4.0 * gate(s.u, end - 0.9, end - 0.3, 0.3, 0.3)
+    if s.u >= wake + 0.6:  # where was I?
+        s.lids = 0.5 - 0.28 * ramp(s.u, wake + 1.2, 0.5) - 0.22 * ramp(s.u, up_at + 0.4, 0.5)
+        s.pose.look = 4.0 * (gate(s.u, wake + 1.15, wake + 1.6, 0.05, 0.05))
+        s.pose.look -= 4.0 * (gate(s.u, wake + 1.6, wake + 2.1, 0.05, 0.05))
+    s.blink = s.at(wake + 1.1) or s.at(wake + 1.6)
+    _push_up(s, up_at)
 
 
 def asleep_for_good(s: Stage) -> None:

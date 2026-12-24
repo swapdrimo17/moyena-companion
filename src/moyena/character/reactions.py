@@ -449,7 +449,8 @@ class CharacterReactions:
         self._hold: CharacterState | None = None
         self._hold_key: Hashable | None = None
         self._hold_seen = False
-        self.played = 0  # reactions started (tests, diagnostics)
+        self.played = 0  # reactions started
+        self.last: ReactionKind | None = None  # the one started last, over or not
 
     # -- preferences ---------------------------------------------------------
 
@@ -491,6 +492,7 @@ class CharacterReactions:
         self._hold = CharacterState.REACTING if kind in _ANSWERS else None
         self._hold_key, self._hold_seen = None, False
         self.played += 1
+        self.last = kind
         if self.on_change is not None:
             self.on_change()
         return True

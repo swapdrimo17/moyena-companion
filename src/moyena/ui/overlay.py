@@ -115,6 +115,8 @@ class OverlayWindow(QWidget):
     menu_requested = Signal(QPoint)
     position_changed = Signal()
 
+    _settled = False  # the repaints after the frame timer stopped were started
+    _feet: tuple[Point, float, int] | None = None  # see ``fit_skin``
     _fast = False  # the state asks for the active frame rate (set by ``sync``)
     _reacting = False  # Phase 5C.2: a reaction is drawn (set by ``sync``)
 
@@ -213,23 +215,32 @@ class OverlayWindow(QWidget):
 
     def fit_skin(self) -> None:
         """The appearance changed: give the window its size, with the feet
-        where they were."""
+        where they were. A taller window may not fit there; ``_feet`` keeps
+        the spot, so that going back to the smaller one finds it again."""
         size = self._skin_size()
         if size != (self.width(), self.height()):
             self._cancel_motion("another appearance")
-            home = self.locomotion.home
-            dx, dy = round((self.width() - size[0]) / 2), self.height() - size[1]
+            old, before, home = self._size(), Point(self.x(), self.y()), self.locomotion.home
             self.setFixedSize(*size)
             self.locomotion.size, areas = self._size(), available_areas()
 
-            def moved(p: Point) -> Point:
-                q = Point(p.x + dx, p.y + dy)
+            def standing(x: float, y: int) -> Point:
+                q = Point(round(x - size[0] / 2), y - size[1])
                 return constrain(q, self._size(), areas) if areas else q
 
-            here = moved(Point(self.x(), self.y()))
+            def feet(p: Point) -> tuple[float, int]:
+                return p.x + old.width / 2, p.y + old.height
+
+            spot = feet(before)
+            if self._feet is not None and self._feet[0] == before:
+                spot = self._feet[1:]
+            here = standing(*spot)
             self.move(here.x, here.y)
+            self._feet = (here, *spot)
             if home is not None:
-                self.locomotion.set_home(moved(home))
+                self.locomotion.set_home(here if home == before else standing(*feet(home)))
+            if self._press_window is not None:  # held while it changed
+                self._press_window += QPoint(here.x - before.x, here.y - before.y)
         self.locomotion.radius = self._radius()
         self.position_changed.emit()
         self.sync()
@@ -297,14 +308,17 @@ class OverlayWindow(QWidget):
             # Nothing would be drawn: covered, on a locked screen, hidden or paused.
             # (A trip settling after a pause keeps the frames until it stops.)
             self._frame_timer.stop()
-            if self.isVisible() and self.is_exposed():
+            if not (self.isVisible() and self.is_exposed()):
+                self._settle_timer.stop()
+                self._settled = False
+            elif not self._settled:
+                self._settled = True  # once: what follows needs one repaint each
                 # Long enough for the pose and the expression blends to finish.
                 self._settle_until = time.monotonic() + self._renderer.settle_seconds
                 self._settle_timer.start(self._active_interval)
-            else:
-                self._settle_timer.stop()
         else:
             self._settle_timer.stop()
+            self._settled = False
             fast = state in (
                 CharacterState.REACTING,
                 CharacterState.DRAGGING,
@@ -506,7 +520,7 @@ class OverlayWindow(QWidget):
         reaction, greeting, break offer, drag or pause, and for an exploration,
         only while its explore clip plays (quiet, calm, typing and a locked
         screen end the clip, see the behaviour's requirements)."""
-        if state is not CharacterState.IDLE or not self._animating:
+        if state is not CharacterState.IDLE or not self._animating or self._renderer.stays_put:
             return False
         if self.locomotion.purpose != TRIP_EXPLORE:
             return True
@@ -529,7 +543,7 @@ class OverlayWindow(QWidget):
                 loco.settle(now)
                 log.info("Movement: %s", loco.last_outcome)
             return
-        if not (self._explore_enabled and self._animating and seen):
+        if not (self._explore_enabled and self._animating and seen) or self._renderer.stays_put:
             return
         if state is not CharacterState.IDLE or self._press_global is not None:
             return
@@ -585,6 +599,7 @@ class OverlayWindow(QWidget):
                 awareness=self._model.awareness,
                 ambient=self._model.ambient,
                 key=self._model.revision,
+                trip=self.locomotion.moving,
                 still=self._model.still,
                 drowsy=self._model.drowsiness,
                 place=(self.x(), self.y()),

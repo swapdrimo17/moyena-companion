@@ -30,7 +30,7 @@ from dataclasses import dataclass, replace
 from moyena.appearance.expressions import Expression
 from moyena.character.ambient import AmbientView
 from moyena.character.fold import performances as play
-from moyena.character.fold.activities import SCORES
+from moyena.character.fold.activities import FOLD_CATALOGUE, SCORES
 from moyena.character.fold.life import Life
 from moyena.character.fold.pose import FoldFrame, FoldPose, Prop, copy
 from moyena.character.fold.springs import Air, Springs
@@ -46,10 +46,15 @@ E = Expression
 
 # How often she needs drawing (the overlay turns these into frame rates).
 FAST, IDLE, SLOW = "fast", "idle", "slow"
+_RANK = {SLOW: 0, IDLE: 1, FAST: 2}
 
-GAP = 0.4  # seconds without a frame after which nothing is simulated
-CARRIED = 12.0  # units the user's hand holds her above her shadow
+GAP = 0.4  # the longest step she takes in one frame, in seconds
+AWAY = 2.0  # after this long without one she goes on from where she was
+CARRIED_SHADOW = 0.3
+PACE_HOLD = 0.3  # seconds of calm before the frames may come more slowly
+CARRIED = 20.0  # units the user's hand holds her above her shadow
 CALM_SIZE = 0.5
+FEET_FIRST = 0.08  # seconds before landing that the feet are back in place
 STILL_FADE = 0.2  # Reduce Motion: one picture fades into the next
 PROP_FADE = 0.18
 LANDING = 2.1  # how much of a fall the knees take up
@@ -130,6 +135,11 @@ _MERRY: tuple[tuple[Score, float, tuple[float, float]], ...] = (
 )
 
 
+# Clips that move quickly all the way through; the rest ask for quick frames
+# only while they do.
+_QUICK = frozenset(b.id for b in FOLD_CATALOGUE if b.fast_frames)
+
+
 class _Eyes:
     """Changes from one kind of eye to another while the lids are down."""
 
@@ -176,6 +186,8 @@ class Actor:
         # Reduce Motion: the picture on show, since when, and the one before it.
         self._picture: tuple[object, float, FoldFrame] | None = None
         self._fading: FoldFrame | None = None
+        self._shadow = 1.0
+        self._wanted_at = 0.0  # when the pace she has was last needed
         self.pace = IDLE
         self.frame_shown: FoldFrame | None = None
 
@@ -203,7 +215,7 @@ class Actor:
         if cue.reduced:
             shown = self._still(cue, min(max(dt, 0.0), GAP))
         else:
-            shown = self._live(cue, 0.0 if first or dt > GAP else dt, first)
+            shown = self._live(cue, 0.0 if first or dt > AWAY else min(dt, GAP), first)
         self.frame_shown = shown
         self._touched = False
         return shown
@@ -298,7 +310,7 @@ class Actor:
                     cue,
                     start=cue.t - view.progress * length,
                     ambient=True,
-                    fast=length < 6.0,
+                    fast=view.id in _QUICK,
                     feels=(0.8 if hops else 0.15, 0.6),
                 )
         elif now is not None and now.ambient and clip is None:
@@ -307,6 +319,7 @@ class Actor:
     # -- alive ------------------------------------------------------------------------
 
     def _live(self, cue: Cue, dt: float, first: bool) -> FoldFrame:
+        self._picture = self._fading = None
         now = self._playing
         gone = cue.state is S.SLEEPING or (
             now is not None and now.score is play.fast_asleep and self._eyes.kind == "closed"
@@ -314,13 +327,14 @@ class Actor:
         speaking = cue.expression is not None
         stage, _breath = self.life.step(
             dt,
-            busy=now is not None or cue.walk != 0.0 or speaking,
+            busy=now is not None or cue.look is not None or speaking,
             hushed=cue.hushed,
             asleep=gone,
             drowsy=cue.drowsy,
         )
         stage.leaps = not cue.calm
         stage.air, stage.flying = self.air.share, self.air.flying
+        stage.feet = self.air.ahead(FEET_FIRST)
         if now is not None:
             stage.u, stage.before = cue.t - now.start, now.before
             stage.length, stage.take = now.length, now.take
@@ -434,7 +448,9 @@ class Actor:
         pose.y = min(pose.y + stage.quiver_y, 17.0)
         pose.head += stage.quiver_head
         prop = self._hold(stage.prop, dt)
-        self.pace = self._choose_pace(cue, asleep, lids=max(shut, blink) > 0.0)
+        lifted = CARRIED_SHADOW if cue.state is S.DRAGGING else 1.0
+        self._shadow += (lifted - self._shadow) * (1.0 - math.exp(-dt / 0.08))
+        self._set_pace(self._needed(cue, asleep, lids=shut > 0.0 or self.life.lids.due), cue.t)
         return FoldFrame(
             pose,
             self._eyes.kind,
@@ -444,6 +460,7 @@ class Actor:
             stage.arms_front,
             prop,
             tuple(stage.effects),
+            self._shadow,
         )
 
     def _hold(self, prop: Prop | None, dt: float) -> Prop | None:
@@ -459,7 +476,13 @@ class Actor:
             return None
         return replace(self._prop, amount=self._prop.amount * self._prop_fade, turn=0.0)
 
-    def _choose_pace(self, cue: Cue, asleep: bool, *, lids: bool) -> str:
+    def _set_pace(self, needed: str, t: float) -> None:
+        """Quicker at once, slower only after a moment of calm: a pace that
+        flickers makes uneven frames."""
+        if _RANK[needed] >= _RANK[self.pace] or t - self._wanted_at > PACE_HOLD:
+            self.pace, self._wanted_at = needed, t
+
+    def _needed(self, cue: Cue, asleep: bool, *, lids: bool) -> str:
         now = self._playing
         if (
             (now is not None and now.fast and not math.isinf(now.length))
@@ -514,11 +537,13 @@ class Actor:
         self.springs.snap(stage.pose)
         self._eyes.kind = stage.eyes
         since = cue.t
-        if self._picture is not None:
-            if self._picture[0] == picture:
-                since = self._picture[1]
-            else:
-                self._fading = self._picture[2]
+        if self._picture is None:  # Reduce Motion was just turned on
+            seen = self.frame_shown
+            self._fading = None if seen is None else replace(seen, under=None, shown=1.0)
+        elif self._picture[0] == picture:
+            since = self._picture[1]
+        else:
+            self._fading = self._picture[2]
         self._picture = (picture, since, frame)
         w = smoothstep((cue.t - since) / STILL_FADE)
         if w < 1.0 and self._fading is not None:

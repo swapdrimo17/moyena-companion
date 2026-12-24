@@ -18,6 +18,7 @@ import functools
 import math
 import re
 from collections.abc import Callable
+from typing import NamedTuple
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
@@ -51,7 +52,7 @@ __all__ = ["BODY", "FOOT", "SPAN", "FoldPainter", "rest_frame", "units"]
 # The window shows this many reference units from top to bottom, ground at the
 # foot. The highest jump and both raised hands fit.
 SPAN = 208.0
-FOOT = 7.5  # units kept free under the ground: the shadow, her soles when she sits
+FOOT = 8.5  # units kept free under the ground: the shadow, her soles when she sits
 # Her body at rest, in reference units: left, top, width, height.
 BODY = (-52.0, 50.0, 104.0, 156.0)
 OVERSAMPLE = 2.0  # pixels of a cached piece for each pixel on the screen
@@ -193,11 +194,12 @@ class _Pen:
         r: float,
         colour: str,
         edge: str | None = EDGE,
-        alpha: float = 1.0,
+        *,
+        grain: bool = True,
     ) -> None:
         path = QPainterPath()
         path.addRoundedRect(QRectF(*box), r, r)
-        self.fill(path, colour, edge, alpha=alpha)
+        self.fill(path, colour, edge, grain=grain)
 
 
 def _pen(colour: str, width: float, alpha: float = 1.0) -> QPen:
@@ -213,9 +215,12 @@ def _pen(colour: str, width: float, alpha: float = 1.0) -> QPen:
 # -- the pieces of paper ------------------------------------------------------------
 
 
+def _cast(d: _Pen) -> None:
+    """The shadow of her head."""
+    d.rect((-46, -24, 99, 60), 10, SHADOW, None, grain=False)
+
+
 def _head(d: _Pen) -> None:
-    # Her head's own shadow falls on the shoulders below it.
-    d.rect((-46, -24, 99, 60), 10, SHADOW, None, alpha=0.22)
     d.path(
         "M-42 -27 L37 -31 Q54 -30 54 -19 L52 21 Q51 32 41 32 L-39 32 Q-49 31 -50 20 Z", "#324942"
     )
@@ -308,17 +313,22 @@ def _star(d: _Pen) -> None:
     d.path("M0 -9 Q1 0 8 0 Q1 1 0 9 Q-1 1 -8 0 Q-1 -1 0 -9", "#e5a344", "#ab642c", 0.65)
 
 
+FLAT = 0.118  # how flat the shadow lies
+
+
 def _ground(d: _Pen) -> None:
     grad = QRadialGradient(0, 0, 68)
     grad.setColorAt(0.0, QColor(75, 48, 20, 66))
     grad.setColorAt(1.0, QColor(75, 48, 20, 0))
     d.p.setPen(Qt.PenStyle.NoPen)
     d.p.setBrush(QBrush(grad))
+    d.p.scale(1.0, FLAT)
     d.p.drawEllipse(QPointF(0, 0), 68, 68)
 
 
 # piece -> (how to draw it, its bounds: left, top, width, height)
 _PIECES: dict[str, tuple[Callable[[_Pen], None], tuple[float, float, float, float]]] = {
+    "cast": (_cast, (-47, -25, 101, 62)),
     "head": (_head, (-53, -34, 109, 72)),
     "torso": (_torso, (-33, -38, 66, 65)),
     "mitten": (_mitten, (-11, -11, 23, 22)),
@@ -329,11 +339,19 @@ _PIECES: dict[str, tuple[Callable[[_Pen], None], tuple[float, float, float, floa
     "book": (_book, (-32, -19, 64, 43)),
     "page": (_page, (-2, -18, 28, 43)),
     "star": (_star, (-10, -11, 20, 22)),
-    "ground": (_ground, (-68, -68, 136, 136)),
+    "ground": (_ground, (-68, -68 * FLAT, 136, 136 * FLAT)),
 }
 
 
 # -- the painter ---------------------------------------------------------------------
+
+
+class Piece(NamedTuple):
+    """A rigid piece of paper: its picture, where that goes, and all of it."""
+
+    pixmap: QPixmap
+    target: QRectF
+    source: QRectF
 
 
 class FoldPainter:
@@ -343,9 +361,9 @@ class FoldPainter:
     MAX_SIZES = 3
 
     def __init__(self) -> None:
-        self._sizes: dict[int, dict[str, QPixmap]] = {}
+        self._sizes: dict[int, dict[str, Piece]] = {}
 
-    def pieces(self, pixels_per_unit: float) -> dict[str, QPixmap]:
+    def pieces(self, pixels_per_unit: float) -> dict[str, Piece]:
         """Every piece at ``pixels_per_unit`` device pixels, made on first use."""
         key = max(1, math.ceil(pixels_per_unit * OVERSAMPLE * 8))
         found = self._sizes.get(key)
@@ -357,7 +375,7 @@ class FoldPainter:
         return found
 
     @staticmethod
-    def _piece(name: str, scale: float) -> QPixmap:
+    def _piece(name: str, scale: float) -> Piece:
         draw, (x, y, w, h) = _PIECES[name]
         image = QImage(
             math.ceil(w * scale), math.ceil(h * scale), QImage.Format.Format_ARGB32_Premultiplied
@@ -371,7 +389,8 @@ class FoldPainter:
         painter.translate(-x, -y)
         draw(_Pen(painter))
         painter.end()
-        return QPixmap.fromImage(image)
+        pixmap = QPixmap.fromImage(image)
+        return Piece(pixmap, QRectF(x, y, w, h), QRectF(pixmap.rect()))
 
     def draw(self, painter: QPainter, width: float, height: float, frame: FoldFrame) -> None:
         painter.save()
@@ -393,10 +412,13 @@ class FoldPainter:
         painter.restore()
 
 
+_CLIP = Qt.ClipOperation.IntersectClip
+
+
 class _Drawing:
     """One frame, from the ground up."""
 
-    def __init__(self, painter: QPainter, pieces: dict[str, QPixmap], frame: FoldFrame) -> None:
+    def __init__(self, painter: QPainter, pieces: dict[str, Piece], frame: FoldFrame) -> None:
         self.p = painter
         self.pieces = pieces
         self.f = frame
@@ -425,17 +447,12 @@ class _Drawing:
     def _put(
         self, name: str, x: float, y: float, angle: float = 0.0, size: _Pt = (1.0, 1.0)
     ) -> None:
-        bx, by, bw, bh = _PIECES[name][1]
-        pixmap = self.pieces[name]
-        t = QTransform(self.base)
-        t = (
-            QTransform().scale(*size)
-            * QTransform().rotate(angle)
-            * QTransform(1, 0, 0, 1, x, y)
-            * t
-        )
-        self.p.setWorldTransform(t)
-        self.p.drawPixmap(QRectF(bx, by, bw, bh), pixmap, QRectF(pixmap.rect()))
+        """Scaled by ``size``, then turned, then moved to ``x``, ``y``."""
+        a, (sx, sy) = math.radians(angle), size
+        c, s = math.cos(a), math.sin(a)
+        self.p.setWorldTransform(QTransform(sx * c, sx * s, -sy * s, sy * c, x, y) * self.base)
+        pixmap, target, source = self.pieces[name]
+        self.p.drawPixmap(target, pixmap, source)
         self.p.setWorldTransform(self.base)
 
     def _rod(self, a: _Pt, b: _Pt, width: float) -> None:
@@ -457,8 +474,8 @@ class _Drawing:
     def _ground_shadow(self) -> None:
         near = max(0.0, 1.0 - self.pose.lift / 90.0)
         opacity = self.p.opacity()
-        self.p.setOpacity(opacity * near)
-        self._put("ground", self.pose.x * 0.8, GROUND, 0.0, (near, 0.118 * near))
+        self.p.setOpacity(opacity * near * self.f.shadow)
+        self._put("ground", self.pose.x * 0.8, GROUND, 0.0, (near, near))
         self.p.setOpacity(opacity)
 
     def _leg(self, side: int) -> None:
@@ -508,9 +525,28 @@ class _Drawing:
 
     # -- the head ----------------------------------------------------------------
 
+    def _cast_shadow(self, x: float, y: float) -> None:
+        """The head's shadow falls on her shoulders. Beside them there is no
+        paper to fall on, only somebody's desktop: a trace of it is enough."""
+        opacity = self.p.opacity()
+        self.p.setOpacity(opacity * 0.06)
+        self._put("cast", x, y, self.pose.head)
+        self.p.save()
+        self.p.setWorldTransform(
+            QTransform().rotate(self.pose.torso)
+            * QTransform(1, 0, 0, 1, self.pose.x, HIP + body_y(self.pose))
+            * self.base
+        )
+        self.p.setClipPath(svg("M-20 -30 L19 -29 L31 25 L-30 24 Z"), _CLIP)
+        self.p.setOpacity(opacity * 0.18)
+        self._put("cast", x, y, self.pose.head)
+        self.p.restore()
+        self.p.setOpacity(opacity)
+
     def _head(self) -> None:
         pose, frame = self.pose, self.f
         x, y = head_at(pose)
+        self._cast_shadow(x, y)
         self._put("head", x, y, pose.head)
         self.p.setWorldTransform(
             QTransform().rotate(pose.head) * QTransform(1, 0, 0, 1, x, y) * self.base
@@ -565,7 +601,9 @@ class _Drawing:
             p.rotate(e.angle)
             reach = 0.6 + 0.4 * min(e.amount, 1.0)
             p.scale(reach, reach)
-            _Pen(p).line("M0 -4 L2 -12 M6 0 L14 -5 M6 6 L12 7", GOLD, 2.7, e.amount)
+            pen, rays = _Pen(p), "M0 -4 L2 -12 M6 0 L14 -5 M6 6 L12 7"
+            pen.line(rays, PAPER, 4.1, 0.5 * e.amount)  # paper round it, for grey desktops
+            pen.line(rays, GOLD, 2.7, e.amount)
             p.restore()
         elif e.kind == "zz":
             p.save()
@@ -573,7 +611,9 @@ class _Drawing:
             p.rotate(e.angle)
             size = 0.8 + 0.6 * e.phase
             p.scale(size, size)
-            _Pen(p).line("M-3.4 -4 H3 L-3.2 4 H3.6", SAGE, 2.1, e.amount)
+            pen, letter = _Pen(p), "M-3.4 -4 H3 L-3.2 4 H3.6"
+            pen.line(letter, PAPER, 4.2, e.amount)
+            pen.line(letter, SAGE, 2.1, e.amount)
             p.restore()
 
 

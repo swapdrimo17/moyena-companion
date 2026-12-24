@@ -285,9 +285,13 @@ class CharacterModel:
     @property
     def still(self) -> bool:
         """Only breathing and blinking suit the moment (quiet or calm mode, a
-        call): the rule that ambient clips follow, for a character that also
+        call, a locked screen): the rule that ambient clips follow, for a character that also
         moves between them."""
-        return self._director is not None and stillness(self._director.context) is not None
+        if self._director is None:
+            return False
+        context = self._director.context
+        locked = context.computer in (ComputerState.LOCKED, ComputerState.SLEEPING)
+        return locked or stillness(context) is not None
 
     @property
     def drowsiness(self) -> float:

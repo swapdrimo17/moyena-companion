@@ -95,6 +95,7 @@ class FoldFrame:
     arms_front: bool = False  # the arms pass in front of the head
     prop: Prop | None = None
     effects: tuple[Effect, ...] = ()
+    shadow: float = 1.0  # strength of the ground shadow, less while she is carried
     under: FoldFrame | None = None  # Reduce Motion: the picture this one fades over
     shown: float = 1.0  # and how far it has
 

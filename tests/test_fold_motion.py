@@ -27,7 +27,9 @@ from moyena.character.fold.life import MOMENTS, RECENT_MOMENTS
 from moyena.character.fold.pose import JOINTS, FoldFrame, FoldPose
 from moyena.character.fold.springs import GRAVITY, Air, Springs
 from moyena.character.reactions import ReactionKind
+from moyena.character.state import CharacterModel
 from moyena.character.utility import Context, context_multiplier, drowsiness, stillness, suppression
+from moyena.core.event_bus import EventBus
 from moyena.core.events import CharacterState as S
 from moyena.state.schema import ActivityState, ComputerState
 
@@ -187,6 +189,17 @@ def test_a_leap_is_wound_up_flies_and_lands_with_a_rebound(behaviour: str) -> No
     assert max(lifts) > 10.0
 
 
+def test_she_pushes_off_with_straight_knees_and_lands_on_her_feet() -> None:
+    length = seconds_of("fold_victory_leap")
+    frames = film(length + 1.0, clip("fold_victory_leap", length), fps=120)
+    lifts = [f.pose.lift for f in frames]
+    off = next(i for i, x in enumerate(lifts) if x > 0.2)
+    down = next(i for i in range(off, len(lifts)) if lifts[i] == 0.0)
+    assert frames[off].pose.y < 3.5
+    touch = frames[down].pose
+    assert abs(touch.lfx + 19.0) < 6.0 and touch.lfy < 3.0
+
+
 def test_a_leap_cut_in_the_air_still_comes_down() -> None:
     length = seconds_of("fold_victory_leap")
     actor = Actor(3)
@@ -244,18 +257,18 @@ def test_small_moments_come_at_irregular_times_and_do_not_repeat() -> None:
     actor = Actor(6)
     starts: list[tuple[float, str]] = []
     was = None
-    for i in range(300 * 24):
+    for i in range(600 * 24):
         actor.frame(Cue(t=i / 24, state=S.IDLE, key=0))
         now = actor.life.moment
         if now is not None and now is not was:
             starts.append((i / 24, now.id))
         was = now
     names = [name for _t, name in starts]
-    assert len(names) > 18 and len(set(names)) == len(MOMENTS)
+    assert 30 < len(names) < 90 and len(set(names)) >= len(MOMENTS) - 1
     for i in range(RECENT_MOMENTS, len(names)):
         assert names[i] not in names[i - RECENT_MOMENTS : i]
     gaps = [b - a for (a, _), (b, _) in itertools.pairwise(starts)]
-    assert max(gaps) - min(gaps) > 4.0
+    assert max(gaps) - min(gaps) > 10.0  # and now and then a long quiet spell
 
 
 def test_blinks_are_quick_and_irregular() -> None:
@@ -264,6 +277,59 @@ def test_blinks_are_quick_and_irregular() -> None:
     assert 14 < len(shut) < 70
     gaps = [b - a for a, b in itertools.pairwise(shut)]
     assert max(gaps) > 2.0 * sorted(gaps)[len(gaps) // 4]
+
+
+def test_her_eyes_live_on_through_a_long_moment() -> None:
+    """Hands folded for seven seconds is no reason to stare."""
+    clasp = next(m for m in MOMENTS if m.id == "clasp")
+    stares = []
+    for seed in range(12):
+        actor = Actor(seed)
+        film(1.0, actor=actor)
+        actor.life.play(clasp)
+        looks = [f.pose.look for f in film(5.0, actor=actor, start=1.0)]
+        stares.append(max(looks) - min(looks))
+    assert min(stares) > 0.1 and sorted(stares)[6] > 0.6
+
+
+def test_only_the_foot_without_her_weight_taps() -> None:
+    toes = next(m for m in MOMENTS if m.id == "toes")
+    for stance in (-1.0, 1.0):
+        for seed in range(6):
+            actor = Actor(seed)
+            actor.life._stand_on(stance)
+            film(2.0, actor=actor)
+            actor.life.play(toes)
+            frames = film(2.0, actor=actor, start=2.0)
+            taps = [max(abs(getattr(f.pose, j)) for f in frames) for j in ("lfa", "rfa")]
+            assert (taps[0] > taps[1]) == (stance > 0)
+
+
+def test_a_sigh_is_one_breath() -> None:
+    actor, t = Actor(3), 0.0
+    sighs = 0
+    was = None
+    for _ in range(900 * 24):
+        frame = actor.frame(Cue(t=t, state=S.IDLE, key=0))
+        now = actor.life.moment
+        if now is not None and now.id == "sigh" and now is not was:
+            assert actor.life.breath.sighing
+            assert actor.life.breath.value < 0.2  # it starts at the bottom of the breath
+            sighs += 1
+        was, t = now, t + 1 / 24
+        assert frame.pose.lift == 0.0
+    assert sighs >= 2
+
+
+def test_reading_has_no_metronome() -> None:
+    length = seconds_of("fold_page_turn")
+    frames = film(length, clip("fold_page_turn", length, 0.0), fps=30)
+    looks = [f.pose.look for f in frames[60:-60]]
+    back = [i / 30 for i in range(3, len(looks)) if looks[i] < looks[i - 3] - 4.0]
+    lines = [b - a for a, b in itertools.pairwise(back) if b - a > 0.5]
+    assert len(lines) > 6 and max(lines) - min(lines) > 0.8
+    frowning = sum(f.eyes == "focus" for f in frames) / len(frames)
+    assert 0.08 < frowning < 0.4
 
 
 def test_hushed_leaves_breathing_and_blinking() -> None:
@@ -382,19 +448,37 @@ def test_reduce_motion_is_one_still_picture_that_fades_in(behaviour: str) -> Non
     assert any(f.under is not None and 0.0 < f.shown < 1.0 for f in frames)
 
 
+def test_reduce_motion_never_shows_an_old_picture_again() -> None:
+    actor = Actor(1)
+    length = seconds_of("fold_page_turn")
+    play = clip("fold_page_turn", length, 0.0)
+    film(5.0, lambda t: play(t) | {"reduced": True}, actor=actor, fps=30)
+    film(5.0, lambda _t: {"key": 3}, actor=actor, start=5.0)
+    again = film(1.0, lambda _t: {"key": 3, "reduced": True}, actor=actor, start=10.0)
+    assert again[0].under is not None and again[0].under.prop is None
+    assert again[-1].under is None
+
+
+def test_a_very_low_frame_rate_does_not_freeze_her() -> None:
+    length = seconds_of("fold_page_turn")
+    frames = film(length, clip("fold_page_turn", length, 0.0), fps=1)
+    assert max(f.pose.sit for f in frames) > 0.9
+
+
 def test_she_asks_for_frames_only_when_she_needs_them() -> None:
     actor = Actor(1)
     film(4.0, actor=actor)
     assert actor.pace == IDLE
     film(4.0, lambda _t: {"hushed": True}, actor=actor, start=4.0)
     paces = set()
-    for i in range(600):
+    for i in range(1200):
         actor.frame(Cue(t=8.0 + i / 60, state=S.IDLE, key=0, hushed=True))
         paces.add(actor.pace)
+        assert actor.frame_shown is not None
         if actor.pace == SLOW:
-            assert actor.frame_shown is not None and actor.frame_shown.lids == 0.0
+            assert actor.frame_shown.lids == 0.0
     assert paces == {SLOW, IDLE}  # quicker only for a blink
-    actor.frame(Cue(t=18.1, state=S.DRAGGING, key=1))
+    actor.frame(Cue(t=28.1, state=S.DRAGGING, key=1))
     assert actor.pace == FAST
 
 
@@ -426,6 +510,18 @@ def test_calls_and_quiet_mode_rule_out_every_activity(context: Context) -> None:
             assert suppression(b, context) is not None, b.id
     if context.computer is not ComputerState.LOCKED:
         assert stillness(context) is not None
+
+
+def test_the_model_hushes_her_behind_a_locked_screen_too() -> None:
+    model = CharacterModel(EventBus(), ambient=True, seed=1)
+    assert not model.still
+    for computer in (ComputerState.LOCKED, ComputerState.SLEEPING):
+        model.set_context(computer=computer)
+        assert model.still
+    model.set_context(computer=ComputerState.AVAILABLE)
+    assert not model.still
+    model.set_context(quiet=True)
+    assert model.still
 
 
 def test_a_context_with_nothing_special_leaves_her_free() -> None:

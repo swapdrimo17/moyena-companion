@@ -157,6 +157,11 @@ def compared(folder: Path, seed: int) -> Iterator[QImage]:
             yield image
 
 
+# Her clips are timed differently from the supplied ones, so a leap at its height
+# is found at another moment there. The rest compare at the same share of the clip.
+REFERENCE_FRAMES = {7: 20, 24: 24}
+
+
 def key_poses(folder: Path, seed: int) -> QImage:
     """One row from the reference, one from her."""
     shown, cell = implemented(), 300
@@ -167,7 +172,8 @@ def key_poses(folder: Path, seed: int) -> QImage:
         assert a.record is not None
         frames = reference_frames(folder, a.number)
         x = 20 + column * cell
-        p.drawImage(QRectF(x, 44, cell, cell), frames[round(a.key * (len(frames) - 1))])
+        at = REFERENCE_FRAMES.get(a.number, round(a.key * (len(frames) - 1)))
+        p.drawImage(QRectF(x, 44, cell, cell), frames[at])
         whole = LENGTHS.get(a.id, sum(a.record.duration) / 2.0)
         her, part = Performer(seed), Part(a.name, "", 0.0, whole, a.id)
         scratch, sp = canvas(10, 10)

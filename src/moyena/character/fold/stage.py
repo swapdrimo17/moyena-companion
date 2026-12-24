@@ -64,6 +64,7 @@ class Stage:
     before: float = -1.0  # the same, one frame ago
     length: float = 1.0
     air: float = 0.0  # 0 on the ground, 1 at the top of the jump
+    feet: float = 0.0  # the same for the feet, which come home before they land
     flying: bool = False
     leaps: bool = True  # False in calm mode: she stays on the ground
     eyes: str = "open"

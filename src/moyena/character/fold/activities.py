@@ -123,6 +123,7 @@ ALL_EARS = _record(
     fit=Fit(watching=0.6, categories={_C.MEDIA: 2.0, _C.MESSAGING: 1.6}),
     trait="curiosity",
     active=0.7,
+    fast=False,  # she holds still to listen
 )
 HAPPY_HOPS = _record(
     "fold_happy_hops",

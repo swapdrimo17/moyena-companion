@@ -25,10 +25,12 @@ from moyena.character.fold.activities import FOLD_CATALOGUE, SCORES
 from moyena.character.fold.actor import Actor, Cue
 from moyena.character.fold.pose import GROUND, FoldFrame
 from moyena.character.movement import Point
+from moyena.character.reactions import CharacterReactions
 from moyena.character.state import CharacterModel
 from moyena.core.event_bus import EventBus
 from moyena.core.events import Awareness
 from moyena.core.events import CharacterState as S
+from moyena.dialogue.feedback import Reply
 from moyena.ui.fold_painter import FOOT, SPAN, FoldPainter, rest_frame
 from moyena.ui.overlay import SLOW_FPS, OverlayWindow
 from moyena.ui.renderer import CharacterRenderer
@@ -113,7 +115,7 @@ def test_paper_is_cut_once_and_then_only_placed(qt: None) -> None:
     scale = H / SPAN
     assert painter.pieces(scale) is painter.pieces(scale)
     assert painter.pieces(scale) is not first
-    cost = sum(p.width() * p.height() * 4 for p in painter.pieces(2 * scale).values())
+    cost = sum(p.pixmap.width() * p.pixmap.height() * 4 for p in painter.pieces(2 * scale).values())
     assert cost < 3_000_000  # bytes, at Retina
 
 
@@ -238,6 +240,69 @@ def test_a_new_look_keeps_her_feet_and_her_place(window: OverlayWindow) -> None:
     assert (window.locomotion.size.width, window.locomotion.size.height) == (W, H)
 
 
+def test_a_look_that_does_not_fit_is_undone_without_a_trace(window: OverlayWindow) -> None:
+    window._renderer.set_skin(SKINS["jelly_mochi"])
+    window.fit_skin()
+    area = window.screen().availableGeometry()
+    for corner in (Point(area.x(), area.y()), Point(area.right() - 101, area.y())):
+        window.place(corner)
+        start = window.pos()
+        for skin in ("fold", "jelly_mochi", "fold", "jelly_mochi"):
+            window._renderer.set_skin(SKINS[skin])
+            window.fit_skin()
+            assert area.contains(window.geometry())
+        assert window.pos() == start
+        assert window.locomotion.home == Point(start.x(), start.y())
+
+
+def test_with_reduce_motion_she_does_not_travel(window: OverlayWindow) -> None:
+    window.set_movement(True, 0.5)
+    window._model.set_movement("more")
+    window._renderer.set_motion_preferences(reduced=True)
+    assert window._model.preview("explore")
+    window.sync()
+    assert not window.locomotion.moving
+    window._renderer.set_motion_preferences(reduced=False)
+    assert window._model.preview("explore")
+    window.sync()
+    assert window.locomotion.moving
+
+
+def test_a_paused_character_is_painted_once_for_each_later_change(window: OverlayWindow) -> None:
+    window._model.set_paused(True)
+    window.set_animating(False)
+    window._settle_timer.stop()  # as when it has run out
+    for _ in range(3):
+        window.sync()
+        assert not window.settle_timer_active
+    window._model.set_paused(False)
+    window.set_animating(True)
+    window._model.set_paused(True)
+    window.set_animating(False)
+    assert window.settle_timer_active
+
+
+def test_an_answer_painted_late_is_still_answered(qt: None) -> None:
+    clock = [0.0]
+    renderer = CharacterRenderer(SKINS["fold"], seed=1)
+    renderer.reactions = CharacterReactions(lambda: clock[0])
+    image = QImage(W, H, QImage.Format.Format_ARGB32)
+
+    def paint(state: S, key: int) -> None:
+        p = QPainter(image)
+        renderer.paint(p, W, H, state, t=clock[0], key=key)
+        p.end()
+
+    paint(S.CONVERSING, 1)
+    renderer.reactions.answered(Reply.STILL_WORKING)
+    clock[0] = 0.9  # something held the main thread up: the reaction itself is over
+    paint(S.REACTING, 2)
+    assert renderer.fold is not None and renderer.fold.actor.performing == "nod"
+    clock[0] = 1.0
+    paint(S.REACTING, 2)
+    assert renderer.fold.actor.performing == "nod"  # once
+
+
 def test_clicks_land_on_her_body(qt: None) -> None:
     renderer = CharacterRenderer(SKINS["fold"])
     body, hit = renderer.body_rect(W, H), renderer.hit_rect(W, H)
@@ -269,6 +334,15 @@ def test_fold_and_mochi_change_places_from_the_menu(app: MoyenaApp) -> None:
     app.menu.skin_actions["fold"].trigger()
     assert app.renderer.fold is not None and "tea" not in app.model.behaviours
     assert app.overlay.height() == round(1.25 * app.config.height)
+
+
+def test_the_saved_place_belongs_to_the_window_that_is_saved(app: MoyenaApp) -> None:
+    app.set_skin("jelly_mochi")
+    app.overlay.place(Point(200, 200))
+    app._on_moved(app.overlay.pos())
+    app.set_skin("fold")
+    saved = cfg.load(app.config_path).position
+    assert saved == Point(app.overlay.x(), app.overlay.y()) != Point(200, 200)
 
 
 def test_a_saved_mochi_stays_mochi(tmp_path: Path) -> None:

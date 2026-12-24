@@ -67,14 +67,18 @@ class FoldFigure:
         reactions: CharacterReactions,
         frames: Sequence[ReactionFrame],
         motion: Pose,
+        trip: bool,
         still: bool,
         drowsy: float,
         place: tuple[float, float] | None,
         height: float,
     ) -> FoldFrame:
-        """``motion`` is a pose at rest with only the movement layered on it."""
-        kind = reactions.kind
+        """``motion`` is a pose at rest with only the movement layered on it;
+        ``trip`` says that she is on her way somewhere."""
+        kind, answering = reactions.kind, reactions.holds(state, key)
         new = reactions.played != self._played
+        # Even when this frame comes late, an answer is answered.
+        answer = reactions.last if answering or kind is not None else None
         self._played = reactions.played
         dt = 0.0 if self._t is None else t - self._t
         self._t = t
@@ -91,8 +95,8 @@ class FoldFigure:
                 key=key,
                 ambient=ambient,
                 expression=expression,
-                reaction=kind if new and kind in _ANSWERS else None,
-                answering=reactions.holds(state, key),
+                reaction=answer if new and answer in _ANSWERS else None,
+                answering=answering,
                 wind_up=sum(max(f.squash - 1.0, 0.0) for f in frames) if wound else 0.0,
                 hushed=still,
                 drowsy=drowsy,
@@ -101,7 +105,7 @@ class FoldFigure:
                 walk=speed,
                 walked=walked,
                 hop=motion.lift * height / k,
-                look=motion.look if speed or motion.lift else None,
+                look=motion.look if trip else None,
                 drag=self._drag(place, dt, k),
             )
         )

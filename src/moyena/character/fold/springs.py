@@ -92,7 +92,7 @@ class Springs:
         from where it was to ``target``."""
         n = max(1, math.ceil(dt / MAX_STEP - 1e-9))
         # Rounded, so the matrices of a steady frame rate are found again.
-        h = round(dt / n, 5)
+        h = round(dt / n, 4)
         at, speed, old = self.at, self._speed, self._target
         for name, omega, zeta in _SPRUNG:
             a, b, c, d = step_matrix(omega, zeta, h)
@@ -111,7 +111,7 @@ class Springs:
     def restless(self) -> bool:
         """Still visibly on the move (faster than a slow idle)."""
         s = self._speed
-        return max(abs(s["y"]), abs(s["lx"]), abs(s["ly"]), abs(s["rx"]), abs(s["ry"])) > 40.0
+        return max(abs(s["y"]), abs(s["lx"]), abs(s["ly"]), abs(s["rx"]), abs(s["ry"])) > 66.0
 
 
 class Air:
@@ -132,6 +132,14 @@ class Air:
     def share(self) -> float:
         """0 on the ground, 1 at the top of the jump."""
         return min(self.height / self.peak, 1.0) if self.peak > 0 else 0.0
+
+    def ahead(self, seconds: float) -> float:
+        """``share``, but on the way down that of ``seconds`` later: feet that
+        listen to it are back under her when the ground comes."""
+        if self.speed >= 0.0 or self.held or self.peak <= 0.0:
+            return self.share
+        later = self.height + self.speed * seconds - 0.5 * GRAVITY * seconds * seconds
+        return min(max(later, 0.0) / self.peak, 1.0)
 
     def jump(self, height: float) -> None:
         if height > 0.0 and not self.flying:

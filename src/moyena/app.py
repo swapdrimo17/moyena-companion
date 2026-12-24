@@ -1174,6 +1174,8 @@ class MoyenaApp:
         self.model.set_catalogue(catalogue_for(skin))
         self.overlay.fit_skin()
         self.config = self.config.with_character(skin=skin.id)
+        if self.config.position is not None:  # the saved corner is of the new window
+            self.config = self.config.with_position(self.overlay.resting_position)
         self.menu.refresh_skin(skin.id)
         self.tray.set_icon(character_icon(self.renderer))
         self._save_config_now("skin")

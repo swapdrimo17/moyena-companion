@@ -361,6 +361,12 @@ class CharacterRenderer:
         """How long to go on painting after the frame timer stops."""
         return SETTLE_SECONDS if self._fold is None else FOLD_SETTLE_SECONDS
 
+    @property
+    def stays_put(self) -> bool:
+        """With Reduce Motion FOLD is a still picture, and a picture does not
+        cross the screen."""
+        return self._fold is not None and self.props.reduced
+
     def touch(self) -> None:
         """The user pressed on the character. FOLD answers in the next frame;
         the others with the reaction to the click, when the button is let go."""
@@ -402,15 +408,17 @@ class CharacterRenderer:
         awareness: Awareness = Awareness.OFF,
         ambient: AmbientView | None = None,
         key: Hashable | None = None,
+        trip: bool = False,
         still: bool = False,
         drowsy: float = 0.0,
         place: tuple[float, float] | None = None,
     ) -> None:
         """Draw one frame. With ``key`` (the overlay passes the model's
         revision) poses and expressions blend across switches and the eyes
-        blink; without it (icons) they do not. ``still`` and ``drowsy`` colour
-        what FOLD does between clips, and ``place`` (where the window is) how
-        she hangs from the hand that carries her; the other skins need none."""
+        blink; without it (icons) they do not. The rest is for FOLD: ``still``
+        and ``drowsy`` colour what she does between clips, ``trip`` says that
+        the window is on its way somewhere, and ``place`` (where it is) how
+        she hangs from the hand that carries her."""
         if self._fold is None:
             self._paint_blob(
                 painter,
@@ -431,6 +439,7 @@ class CharacterRenderer:
                 t=t,
                 ambient=ambient,
                 key=key,
+                trip=trip,
                 still=still,
                 drowsy=drowsy,
                 place=place,
@@ -499,6 +508,7 @@ class CharacterRenderer:
         t: float,
         ambient: AmbientView | None,
         key: Hashable | None,
+        trip: bool,
         still: bool,
         drowsy: float,
         place: tuple[float, float] | None,
@@ -527,6 +537,7 @@ class CharacterRenderer:
             reactions=self.reactions,
             frames=() if own else self.reactions.frames(),
             motion=self.pose_drawn,
+            trip=trip,
             still=still,
             drowsy=drowsy,
             place=place,
