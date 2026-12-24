@@ -596,7 +596,7 @@ ACTIVITIES: tuple[Activity, ...] = (
     Activity(6, "Nope", talk.nope, NOPE, 0.45),
     Activity(7, "Happy hops", play.happy_hops, HAPPY_HOPS, 0.2),
     Activity(8, "The giggles", play.giggles, GIGGLES, 0.3),
-    Activity(9, "Oh!", feel.oh, OH, 0.45),
+    Activity(9, "Oh!", feel.oh, OH, 0.3),
     Activity(10, "A little shy", feel.little_shy, A_LITTLE_SHY, 0.45),
     Activity(11, "Not so sure", feel.not_so_sure, NOT_SO_SURE, 0.45),
     Activity(12, "Big heart", feel.big_heart, BIG_HEART, 0.45),
@@ -622,7 +622,7 @@ ACTIVITIES: tuple[Activity, ...] = (
     Activity(32, "Paper plane", games.paper_plane, PAPER_PLANE, 0.45),
     Activity(33, "Plant care", games.plant_care, PLANT_CARE, 0.45),
     Activity(34, "Big yawn", feel.big_yawn, BIG_YAWN, 0.45),
-    Activity(35, "Nodding off", feel.nodding_off, NODDING_OFF, 0.45),
+    Activity(35, "Nodding off", feel.nodding_off, NODDING_OFF, 0.8),
     Activity(36, "Fast asleep", play.fast_asleep, FAST_ASLEEP, 0.55),
     Activity(37, "Watching along", desk.watching_along, WATCHING_ALONG, 0.5, "At the desk"),
 )

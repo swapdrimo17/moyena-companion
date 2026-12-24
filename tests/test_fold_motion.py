@@ -1,4 +1,4 @@
-"""FOLD's acting, without Qt: gravity, follow-through, the seven performances,
+"""FOLD's acting, without Qt: gravity, follow-through, her performances,
 and above all what she does when she does nothing."""
 
 from __future__ import annotations
@@ -32,10 +32,12 @@ from moyena.character.utility import Context, context_multiplier, drowsiness, st
 from moyena.core.event_bus import EventBus
 from moyena.core.events import CharacterState as S
 from moyena.state.schema import ActivityState, ComputerState
+from moyena.ui.fold_props import desk, feel, play, talk
 
 RECORDS = {b.id: b for b in FOLD_CATALOGUE}
 PLAYED = sorted(SCORES)
 LEAPS = ("fold_happy_hops", "fold_victory_leap", "arrive")
+SKIPS = "fold_skip_along"  # leaves the ground too, a little
 
 
 def film(
@@ -75,23 +77,21 @@ def seconds_of(behaviour: str) -> float:
 # -- the register ----------------------------------------------------------------------
 
 
-def test_the_register_holds_all_36_and_plays_only_the_first_ones() -> None:
-    assert [a.number for a in ACTIVITIES] == list(range(1, 37))
-    assert len({a.id for a in ACTIVITIES}) == 36
-    assert [a.name for a in implemented()] == [
-        "Hello there",
-        "All ears",
-        "Happy hops",
-        "The giggles",
-        "Page turn",
-        "Victory leap",
-        "Fast asleep",
-    ]  # the eighth, natural idle and breathing, is ``Life``: it never stops
+def test_the_register_holds_all_36_and_ours() -> None:
+    assert [a.number for a in ACTIVITIES] == list(range(1, 38))
+    assert len({a.id for a in ACTIVITIES}) == 37
+    assert implemented() == ACTIVITIES  # all but natural idle, which is ``Life``: it never stops
     for a in ACTIVITIES:
-        assert (a.score is None) == (a.record is None)
-        if a.record is not None:
-            assert a.record.id == a.id and a.record in FOLD_CATALOGUE
+        assert a.record is not None
+        assert a.record.id == a.id and a.record in FOLD_CATALOGUE
     assert ACTIVITIES[0].group == "Hello & attention" and ACTIVITIES[35].group == "After hours"
+    assert ACTIVITIES[36].group == ACTIVITIES[14].group == "At the desk"
+
+
+def test_no_two_animators_gave_a_thing_the_same_name() -> None:
+    for table in ("PIECES", "PROPS", "MARKS"):
+        names = [n for m in (talk, feel, desk, play) for n in getattr(m, table)]
+        assert len(names) == len(set(names)), table
 
 
 def test_only_fold_has_folds_activities() -> None:
@@ -558,10 +558,10 @@ def test_she_keeps_herself_busy_without_repeating_herself(seed: int) -> None:
     director = AmbientDirector(seed=seed, catalogue=FOLD_CATALOGUE)
     director.enter(0.0)
     played = [b for b in day(director, 4 * 3600.0) if RECORDS[b].flourish]
-    assert len(set(played)) == 7  # everything has its turn in an afternoon
-    for i in range(2, len(played)):
-        assert played[i] not in played[i - 2 : i]
-    assert 20 < len(played) < 70 * 4
+    assert len(set(played)) > 18  # over a whole week: ``test_fold_day``
+    for before, after in itertools.pairwise(played):
+        assert before != after
+    assert 20 < len(played) < 90 * 4
 
 
 def test_a_new_look_keeps_preferences_history_and_cooldowns() -> None:
@@ -573,7 +573,7 @@ def test_a_new_look_keeps_preferences_history_and_cooldowns() -> None:
     now = 1900.0
     director.set_catalogue(FOLD_CATALOGUE, now)
     assert set(history[1:]) <= {*director.history} | {b.id for b in CATALOGUE}
-    assert {"fold_happy_hops", "fold_victory_leap", "arrive", "explore"} == director.disabled
+    assert {*LEAPS, SKIPS, "explore"} == director.disabled
     page = next(b for b in director._catalogue if b.id == "fold_page_turn")
     assert page.cooldown > RECORDS["fold_page_turn"].cooldown
     view = director.view(now)

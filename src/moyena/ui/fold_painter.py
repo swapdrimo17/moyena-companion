@@ -662,12 +662,13 @@ class _Drawing:
             tuck = TUCK * wide
             start = plate + out * (edge * wide - tuck)
             name = "sage_cheek" if s < 0.0 else "dark_cheek"
-            if front and deep < RIM:
-                # Drawn for how she stands, 8 deep. With less there is less of
-                # it, and it changes sides unseen.
-                rim = plate + out * max(deep - 8.0, 0.0)
-                opacity = self.p.opacity()
-                self.p.setOpacity(opacity * smoothstep(deep / 8.0))
+            turned = smoothstep((deep - RIM) / 6.0) if front else 1.0
+            if turned < 1.0:
+                # Drawn for how she stands, 8 deep. With less of it to see it
+                # slides in behind the face, and changes sides there.
+                rim = plate + out * (deep - 8.0)
+                self.p.save()
+                self._clip_side(x + plate * math.cos(r), y + plate * math.sin(r), out)
                 self._put(
                     name.replace("cheek", "rim"),
                     x + rim * math.cos(r),
@@ -675,8 +676,10 @@ class _Drawing:
                     pose.head,
                     (wide, 1.0),
                 )
-                self.p.setOpacity(opacity)
-            else:
+                self.p.restore()
+            if turned > 0.0:  # with more, the whole cheek comes over it
+                opacity = self.p.opacity()
+                self.p.setOpacity(opacity * turned)
                 self._put(
                     name,
                     x + start * math.cos(r),
@@ -684,12 +687,21 @@ class _Drawing:
                     pose.head,
                     (out * (deep + tuck) / (DEEP + TUCK), 1.0),
                 )
+                self.p.setOpacity(opacity)
         x, y = x + plate * math.cos(r), y + plate * math.sin(r)
         name = "front" if whole else "face" if front else "back"
         self._put(name, x, y, pose.head, (wide, 1.0))
         self._face_at = (x, y, pose.head, wide if front else -wide)
         if front and wide > 0.12:
             self._eyes(x, y, wide)
+
+    def _clip_side(self, x: float, y: float, out: float) -> None:
+        """Only the half of her head to one side of the point gets painted."""
+        p = self.p
+        p.setWorldTransform(
+            QTransform().rotate(self.pose.head) * QTransform(1, 0, 0, 1, x, y) * self.base
+        )
+        p.setClipRect(QRectF(0.0 if out > 0.0 else -90.0, -90.0, 90.0, 180.0))
 
     def _eyes(self, x: float, y: float, wide: float) -> None:
         pose, frame = self.pose, self.f

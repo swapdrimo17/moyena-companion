@@ -214,7 +214,7 @@ def test_preferences_from_config_reach_the_character(tmp_path: Path) -> None:
     try:
         director: Any = a.model._director
         # Explore is off too: movement is stationary unless the user opts in.
-        leaps = {"fold_happy_hops", "fold_victory_leap"}
+        leaps = {"fold_happy_hops", "fold_skip_along", "fold_victory_leap"}
         assert director.disabled == frozenset({*leaps, "arrive", "explore"})
         a.set_skin("jelly_mochi")
         assert director.disabled == frozenset({"hop", "arrive", "explore"})

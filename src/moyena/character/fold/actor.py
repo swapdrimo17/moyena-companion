@@ -33,7 +33,7 @@ from moyena.character.fold import performances as play
 from moyena.character.fold.activities import FOLD_CATALOGUE, SCORES
 from moyena.character.fold.life import Life
 from moyena.character.fold.pauses import Hold, pause_on
-from moyena.character.fold.pose import FoldFrame, FoldPose, Prop, copy
+from moyena.character.fold.pose import Effect, FoldFrame, FoldPose, Prop, copy
 from moyena.character.fold.rigging import between, pausing, turning, walking
 from moyena.character.fold.springs import Air, Springs
 from moyena.character.fold.stage import Score, Stage, Take
@@ -192,6 +192,7 @@ class Actor:
         # What she holds, one for each place in the frame, and how much is left
         # of it once nobody holds it any more.
         self._props: list[tuple[Prop | None, float]] = [(None, 0.0), (None, 0.0)]
+        self._marks: tuple[tuple[Effect, ...], float] = ((), 0.0)
         self._touched = False
         # Reduce Motion: the picture on show, since when, and the one before it.
         self._picture: tuple[object, float, FoldFrame] | None = None
@@ -489,7 +490,7 @@ class Actor:
             stage.arms_front,
             prop,
             other,
-            tuple(stage.effects),
+            self._fade_marks(tuple(stage.effects), dt),
             self._shadow,
         )
         return self._bones(cue, frame)
@@ -508,6 +509,14 @@ class Actor:
         return replace(
             last, amount=last.amount * left, turn=0.0 if last.kind == "book" else last.turn
         )
+
+    def _fade_marks(self, marks: tuple[Effect, ...], dt: float) -> tuple[Effect, ...]:
+        """So do the marks beside her."""
+        last, left = (marks, 1.0) if marks else self._marks
+        if not marks:
+            left -= dt / PROP_FADE
+        self._marks = (last, left) if left > 0.0 else ((), 0.0)
+        return marks or tuple(replace(e, amount=e.amount * left) for e in self._marks[0])
 
     def _set_pace(self, needed: str, t: float) -> None:
         """Quicker at once, slower only after a moment of calm: a pace that
