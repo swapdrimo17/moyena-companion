@@ -43,6 +43,7 @@ import sys
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QEventLoop, QRectF, Qt, QTimer
@@ -263,7 +264,7 @@ def write_video(path: Path, frames: Iterator[QImage]) -> bool:
     ]  # fmt: skip
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     assert proc.stdin is not None
-    for img in (first, *frames):
+    for img in chain((first,), frames):
         rgb = img.convertToFormat(QImage.Format.Format_ARGB32)
         proc.stdin.write(bytes(rgb.constBits()))
     proc.stdin.close()

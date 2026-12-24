@@ -51,7 +51,7 @@ __all__ = ["BODY", "FOOT", "SPAN", "FoldPainter", "rest_frame", "units"]
 # The window shows this many reference units from top to bottom, ground at the
 # foot. The highest jump and both raised hands fit.
 SPAN = 208.0
-FOOT = 3.0  # units kept free under the ground, for the shadow
+FOOT = 7.5  # units kept free under the ground: the shadow, her soles when she sits
 # Her body at rest, in reference units: left, top, width, height.
 BODY = (-52.0, 50.0, 104.0, 156.0)
 OVERSAMPLE = 2.0  # pixels of a cached piece for each pixel on the screen

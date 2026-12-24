@@ -21,7 +21,7 @@ The desktop companion is made up of a Qt interface, a Qt-independent state and d
 | `awareness/` | no | opt-in foreground application observation, app stints, estimated active time, and transient session context |
 | `dialogue/` | no | contextual dialogue catalogue, selection, interaction feedback and pacing |
 | `character/` | no | behaviour state machine, personality and utility-based choice, ambient life, optional movement, reactions to state and presence |
-| `appearance/` | no | Qt-free skin and expression schema: twelve expressions, four skins, a separate blink layer |
+| `appearance/` | no | Qt-free skin and expression schema: twelve expressions, the skins, a separate blink layer |
 | `ui/` | yes | the overlay window, renderer and skin painter, menu bar and context menu, diagnostics, and the controllers that bring perception and state results onto the UI thread |
 | `app.py` | yes | wires everything and owns the event loop |
 
@@ -74,11 +74,22 @@ While the state is IDLE, an ambient director plays one clip after another: breat
 
 `appearance/expressions.py` lists which face an activity shows from which point on, and `ui/props.py` draws its prop behind and in front of her. A clip that is interrupted leaves its prop to fade out within 0.2 s. With the system's Reduce Motion setting an activity is a still prop and a changing face over plain breathing. The menu's **Her Activities** (Off, Now and then, Often) sets how often they come; Quiet Mode and Calm Mode stop them. `scripts/simulate_character_day.py --mix` prints what she spends her time on in typical moments.
 
+### FOLD
+
+FOLD, the character a new configuration starts with, is a jointed paper figure rather than one body with a face. Her skin sets `rig="fold"`; `CharacterRenderer` then hands each frame to `ui/fold_figure.py`, and the overlay, the speech bubble and the menu carry on as with any other skin. Jelly Mochi and the others stay in the Appearance menu.
+
+- `character/fold/` decides, without Qt. `life.py` is how she stands by herself: breath, gaze, weight, blinks and small moments, each on its own clock. `performances.py` holds the activities, written as functions of time that move a pose. `springs.py` makes one movement of it: joints trail their targets on damped springs, solved exactly so any frame rate traces the same motion, and a jump is ballistic. `actor.py` puts the layers together for one frame.
+- `ui/fold_painter.py` only draws. Each rigid piece of paper is rendered once per size into a small image with its texture and shadow; a frame places those images and draws the eyes.
+- `character/fold/activities.py` lists all 36 activities of her reference sheet. Eight are played so far (natural idle is `life.py`). The rest have a row and nothing else. The played ones are ordinary ambient records, so cooldowns, the hour, the app in front, Quiet Mode, Calm Mode and calls decide about them exactly as they do about every other skin's.
+
+A press on her shows in the next frame, before it is known to be a click or a drag. In Quiet Mode, Calm Mode or a call she only breathes and blinks. With Reduce Motion each activity is one still picture that fades in. `scripts/render_fold_previews.py` films all eight.
+
 ## Timers and resource use
 
 | Situation | Frame timer | Deadline timer |
 |---|---|---|
 | Idle, visible, activities included | `idle_fps` (24) | one shot at the end of the current clip |
+| Idle as FOLD | 24, 60 while a gesture is quick, 12 while she only breathes or sleeps | as above |
 | Reacting or dragging | `active_fps` (60) | one shot at reaction end |
 | Paused | off (one static repaint) | off |
 | Hidden | off | off |
