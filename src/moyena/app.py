@@ -76,6 +76,7 @@ from moyena.awareness.model import (
     StintSink,
 )
 from moyena.awareness.webapps import canonical_bundle_id, covered_by_private
+from moyena.character.fold.activities import catalogue_for
 from moyena.character.interactions import InteractionKind
 from moyena.character.movement import Point
 from moyena.character.perception_reactions import PerceptionReactions
@@ -929,6 +930,7 @@ class MoyenaApp:
             arrival=ch.arrival_jump,
             activity_frequency=ch.activity_frequency,
         )
+        model.set_catalogue(catalogue_for(skin_named(ch.skin)))
         log.info("Character seed %d", model.seed)  # quote it in bug reports
         return model
 
@@ -1165,14 +1167,15 @@ class MoyenaApp:
     # -- Phase 5A: appearance --------------------------------------------
 
     def set_skin(self, skin_id: str) -> None:
-        """Switch the character's appearance preset and save it. Behaviour,
-        expression and blinking carry on unchanged."""
+        """Switch the character's appearance and save it. The state she is in
+        carries on; FOLD brings activities and a window size of her own."""
         skin = skin_named(skin_id)
         self.renderer.set_skin(skin)
+        self.model.set_catalogue(catalogue_for(skin))
+        self.overlay.fit_skin()
         self.config = self.config.with_character(skin=skin.id)
         self.menu.refresh_skin(skin.id)
         self.tray.set_icon(character_icon(self.renderer))
-        self.overlay.update()
         self._save_config_now("skin")
         log.info("Skin %s", skin.id)
 

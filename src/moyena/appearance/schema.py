@@ -317,6 +317,9 @@ class FaceStyle:
             raise ValueError("the eyes must sit above the mouth")
 
 
+RIGS = ("blob", "fold")
+
+
 @dataclass(frozen=True, slots=True)
 class Skin:
     """One complete appearance preset."""
@@ -331,12 +334,20 @@ class Skin:
     face: FaceStyle
     description: str = ""
     approved: bool = False  # final artwork needs the maintainer's approval
+    # Who draws it: "blob" is one body with a face, described by the parts
+    # above; "fold" is FOLD, a jointed figure with a painter of her own
+    # (``moyena.ui.fold_painter``), for whom they are only a rough outline.
+    rig: str = "blob"
+    window_scale: float = 1.0  # window height, as a multiple of the configured one
+    window_ratio: float = 0.85  # window width over its height
 
     def __post_init__(self) -> None:
         if not self.id or not self.id.replace("_", "").isalnum() or self.id != self.id.lower():
             raise ValueError(f"skin id {self.id!r} must be lower_snake_case")
         if not self.name:
             raise ValueError("a skin needs a display name")
+        _choice(self, "rig", RIGS)
+        _check(self, {"window_scale": (0.5, 2.0), "window_ratio": (0.5, 1.5)})
         parts = {
             "shape": BodyShape,
             "texture": BodyTexture,

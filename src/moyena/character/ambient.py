@@ -21,7 +21,6 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 from moyena.character.behaviours import (
-    ACTIVITIES,
     ACTIVITY_FREQUENCIES,
     CATALOGUE,
     DEFAULT_ACTIVITY_FREQUENCY,
@@ -34,9 +33,10 @@ from moyena.character.behaviours import (
     PROMISE_PENDING,
     AmbientBehaviour,
     Interruption,
-    activity_for,
     explore_for,
     hop_for,
+    tuned_activity,
+    tuned_leap,
 )
 from moyena.character.personality import Personality
 from moyena.character.utility import TURNED_OFF, Context, Inputs, Selection, select, suppression
@@ -57,6 +57,7 @@ class AmbientView(NamedTuple):
     id: str
     progress: float
     mirrored: bool
+    seconds: float = 0.0  # how long the whole clip lasts; 0 when not said
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,7 +126,9 @@ class AmbientDirector:
         self.seed = int.from_bytes(os.urandom(4), "big") if seed is None else seed
         self._rng = random.Random(self.seed)
         self._catalogue = catalogue
-        self._by_id = {b.id: b for b in catalogue}
+        self._records = {b.id: b for b in catalogue}  # as written, before preferences
+        self._by_id = dict(self._records)
+        self._arrival = True
         self._disabled: frozenset[str] = frozenset()  # user preferences
         self.hop_frequency = DEFAULT_HOP_FREQUENCY
         self.activity_frequency = DEFAULT_ACTIVITY_FREQUENCY
@@ -165,7 +168,10 @@ class AmbientDirector:
     def view(self, now: float) -> AmbientView | None:
         if not self.running or self._clip is None:
             return None
-        return AmbientView(self._clip.behaviour.id, self._clip.progress(now), self._clip.mirrored)
+        clip = self._clip
+        return AmbientView(
+            clip.behaviour.id, clip.progress(now), clip.mirrored, clip.end - clip.start
+        )
 
     # -- HSM hooks -----------------------------------------------------------
 
@@ -252,21 +258,52 @@ class AmbientDirector:
             raise ValueError(f"unknown activity frequency {activity_frequency!r}")
         self.hop_frequency = hop_frequency
         self.activity_frequency = activity_frequency
-        for bid in self._by_id:
+        self._arrival = arrival
+        disabled = set()
+        for bid, record in self._records.items():
             if bid == "hop":
                 self._by_id[bid] = hop_for(hop_frequency)
-            elif bid in ACTIVITIES:
-                self._by_id[bid] = activity_for(bid, activity_frequency)
+            elif record.leaps:
+                self._by_id[bid] = tuned_leap(record, hop_frequency)
+            elif record.activity:
+                self._by_id[bid] = tuned_activity(record, activity_frequency)
+            if HOP_FREQUENCIES[hop_frequency] is None and (bid == "hop" or record.leaps):
+                disabled.add(bid)
+            if ACTIVITY_FREQUENCIES[activity_frequency] is None and record.activity:
+                disabled.add(bid)
         self._catalogue = tuple(self._by_id[b.id] for b in self._catalogue)
-        disabled = set()
-        if HOP_FREQUENCIES[hop_frequency] is None:
-            disabled.add("hop")
-        if ACTIVITY_FREQUENCIES[activity_frequency] is None:
-            disabled |= ACTIVITIES & self._by_id.keys()
         if not arrival:
             disabled.add("arrive")
         self._animation_disabled = frozenset(disabled)
         self._refresh_disabled()
+
+    @property
+    def behaviours(self) -> tuple[str, ...]:
+        """Ids of everything the character can do as it looks now."""
+        return tuple(b.id for b in self._catalogue)
+
+    def set_catalogue(self, catalogue: tuple[AmbientBehaviour, ...], now: float) -> bool:
+        """What the character can do depends on who is on screen (FOLD has
+        activities of her own). The user's preferences, the history and the
+        cooldowns stay. True if the running clip had to give way."""
+        if FALLBACK not in {b.id for b in catalogue}:
+            raise ValueError(f"the catalogue needs the calm fallback {FALLBACK!r}")
+        if self._records == {b.id: b for b in catalogue}:
+            return False
+        self._records = {b.id: b for b in catalogue}
+        self._by_id, self._catalogue = dict(self._records), catalogue
+        self.set_preferences(
+            hop_frequency=self.hop_frequency,
+            arrival=self._arrival,
+            activity_frequency=self.activity_frequency,
+        )
+        self.set_movement(self.explore_frequency)
+        clip = self._clip
+        if not self.running or clip is None or clip.behaviour.id in self._by_id:
+            return False
+        self._cut(now, "a new appearance")
+        self._start(self._choose(now), now)
+        return True
 
     # -- Phase 5B: autonomous movement ----------------------------------------
 
@@ -392,6 +429,8 @@ class AmbientDirector:
         """Seconds left on each running cooldown."""
         out: dict[str, float] = {}
         for bid, started in self._last_started.items():
+            if bid not in self._by_id:
+                continue  # another appearance's
             left = self._by_id[bid].cooldown - (now - started)
             if left > 0:
                 out[bid] = left

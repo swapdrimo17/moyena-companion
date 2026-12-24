@@ -43,7 +43,6 @@ from PySide6.QtWidgets import (
 )
 
 from moyena.character.ambient import AmbientSnapshot
-from moyena.character.behaviours import CATALOGUE
 from moyena.character.interactions import InteractionLedger, LedgerSnapshot
 from moyena.character.personality import TRAITS
 from moyena.character.state import CharacterModel, CharacterSnapshot
@@ -459,7 +458,7 @@ class DiagnosticsPanel(QWidget):
         column.addWidget(note)
         row = QHBoxLayout()
         self.preview_choice = QComboBox()
-        self.preview_choice.addItems([b.id for b in CATALOGUE])
+        self.preview_choice.addItems(self._model.behaviours)
         self.preview_button = QPushButton("Play")
         self.preview_button.clicked.connect(self._play_selected)
         self.preview_result = QLabel("nothing played yet")
@@ -490,10 +489,10 @@ class DiagnosticsPanel(QWidget):
 
     def _refusal(self, behaviour_id: str) -> str:
         m = self._model
-        if behaviour_id not in {b.id for b in CATALOGUE}:
-            return f"unknown behaviour id {behaviour_id!r}"
         if m.personality is None:
             return "ambient behaviour is off"
+        if behaviour_id not in m.behaviours:
+            return f"unknown behaviour id {behaviour_id!r}"
         if m.state is not CharacterState.IDLE:
             return f"not in Ambient (character is {m.state.value}, mode {m.mode.value})"
         return "ambient is suspended (character hidden or covered)"
@@ -612,6 +611,10 @@ class DiagnosticsPanel(QWidget):
     def _refresh_character(self, now: float) -> None:
         """Built from snapshots taken on request; nothing is collected while the
         tab is not showing."""
+        shown = tuple(self.preview_choice.itemText(i) for i in range(self.preview_choice.count()))
+        if shown != self._model.behaviours:  # another character is on screen
+            self.preview_choice.clear()
+            self.preview_choice.addItems(self._model.behaviours)
         ledger = self._interactions()
         rows = character_text(self._model.snapshot())
         rows.update(ledger_text(None if ledger is None else ledger.snapshot(), now))

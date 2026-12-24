@@ -144,6 +144,7 @@ class AmbientBehaviour:
     on_demand: bool = False  # never chosen by utility; played only when the app asks
     fit: Fit = NEUTRAL_FIT  # what else in the surroundings makes it more or less likely
     activity: bool = False  # one of the longer clips with a prop
+    leaps: bool = False  # off the ground by itself: follows the hop preference
 
     def __post_init__(self) -> None:
         lo, hi = self.duration
@@ -627,7 +628,12 @@ ACTIVITIES = frozenset(b.id for b in _ACTIVITIES)
 def activity_for(behaviour_id: str, level: str) -> AmbientBehaviour:
     """An activity's record for a frequency level (unchanged for "off", which
     the director excludes instead)."""
-    record, tuning = BY_ID[behaviour_id], ACTIVITY_FREQUENCIES[level]
+    return tuned_activity(BY_ID[behaviour_id], level)
+
+
+def tuned_activity(record: AmbientBehaviour, level: str) -> AmbientBehaviour:
+    """``record``, an activity of any catalogue, for a frequency level."""
+    tuning = ACTIVITY_FREQUENCIES[level]
     if tuning is None:
         return record
     weight, cooldown = tuning
@@ -662,6 +668,19 @@ def hop_for(level: str) -> AmbientBehaviour:
         return BY_ID["hop"]
     weight, cooldown = tuning
     return replace(BY_ID["hop"], base_weight=weight, cooldown=cooldown)
+
+
+def tuned_leap(record: AmbientBehaviour, level: str) -> AmbientBehaviour:
+    """``record``, another catalogue's hop or leap, for a hop frequency level:
+    as much more or less often than usual as the hop itself."""
+    tuning, usual = HOP_FREQUENCIES[level], HOP_FREQUENCIES[DEFAULT_HOP_FREQUENCY]
+    if tuning is None or usual is None or tuning == usual:
+        return record
+    return replace(
+        record,
+        base_weight=record.base_weight * tuning[0] / usual[0],
+        cooldown=record.cooldown * tuning[1] / usual[1],
+    )
 
 
 def pose_of(behaviour_id: str, progress: float, t: float, mirrored: bool = False) -> Pose:

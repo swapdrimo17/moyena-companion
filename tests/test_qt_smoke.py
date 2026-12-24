@@ -43,7 +43,7 @@ def test_window_flags(app: MoyenaApp) -> None:
     assert w.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
     assert w.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
     assert w.focusPolicy() is Qt.FocusPolicy.NoFocus
-    assert w.height() == 120
+    assert w.height() == round(120 * app.renderer.skin.window_scale)
 
 
 def test_transparent_corners_and_opaque_body(app: MoyenaApp) -> None:

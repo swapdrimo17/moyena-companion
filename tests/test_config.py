@@ -260,10 +260,10 @@ def test_character_table_holds_only_the_characters_own_settings(tmp_path: Path) 
     }  # fmt: skip
 
 
-def test_a_new_config_starts_with_jelly_mochi_and_classic_stays_the_fallback(
+def test_a_new_config_starts_with_fold_and_classic_stays_the_fallback(
     tmp_path: Path,
 ) -> None:
 
-    assert PREFERRED_SKIN == "jelly_mochi" and DEFAULT_SKIN == "classic"
-    assert cfg.load(tmp_path / "missing.toml").character.skin == "jelly_mochi"
+    assert PREFERRED_SKIN == "fold" and DEFAULT_SKIN == "classic"
+    assert cfg.load(tmp_path / "missing.toml").character.skin == "fold"
     assert skin_named("no such skin").id == "classic"

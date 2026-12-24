@@ -88,7 +88,10 @@ def paint_cost(skin: str | None, frames: int, dpr: int) -> dict[str, Any]:
             return CharacterRenderer()
         return CharacterRenderer(SKINS[skin], seed=1)
 
-    image = QImage(102 * dpr, 120 * dpr, QImage.Format.Format_ARGB32_Premultiplied)
+    # The window each skin has at the default height of 120.
+    height = round(120 * (1.0 if skin is None else SKINS[skin].window_scale))
+    width = round(height * (0.85 if skin is None else SKINS[skin].window_ratio))
+    image = QImage(width * dpr, height * dpr, QImage.Format.Format_ARGB32_Premultiplied)
     image.setDevicePixelRatio(dpr)
     cases: dict[str, Any] = {
         "idle": (S.IDLE, lambda i: {"ambient": AmbientView("breathe", (i % 200) / 200, False)}),
@@ -106,13 +109,13 @@ def paint_cost(skin: str | None, frames: int, dpr: int) -> dict[str, Any]:
             for i in range(frames + 50):
                 image.fill(0)
                 t0 = time.perf_counter()
-                r.paint(painter, 102, 120, state, t=10.0 + i / 60, key=1, **extra(i))
+                r.paint(painter, width, height, state, t=10.0 + i / 60, key=1, **extra(i))
                 if i >= 50:  # warm-up frames build caches
                     times.append(time.perf_counter() - t0)
         finally:
             painter.end()
         out[name] = us_stats(times)
-    if skin is not None:
+    if skin is not None and SKINS[skin].rig == "blob":
         from moyena.appearance.expressions import FACES  # noqa: PLC0415
         from moyena.character.pose import Pose  # noqa: PLC0415
 
@@ -125,7 +128,7 @@ def paint_cost(skin: str | None, frames: int, dpr: int) -> dict[str, Any]:
                 image.fill(0)
                 pose = Pose(0.0, 1.0, "open", look=0.5, roll=i * 0.08 % (2 * math.pi))
                 t0 = time.perf_counter()
-                r.draw(painter, 102, 120, pose, faces[i % len(faces)])
+                r.draw(painter, width, height, pose, faces[i % len(faces)])
                 if i >= 50:
                     times.append(time.perf_counter() - t0)
         finally:

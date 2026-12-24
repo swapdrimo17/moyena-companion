@@ -15,7 +15,7 @@ from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
 from moyena.app import create_qt_app
-from moyena.appearance.skins import SKINS
+from moyena.appearance.skins import BLOBS, SKINS
 from moyena.character.pose import Pose
 from moyena.ui.overlay import WIDTH_RATIO
 from moyena.ui.props import PROP_IDS, draw_prop
@@ -143,7 +143,7 @@ def test_nothing_is_drawn_at_either_end_and_it_fades_between(prop: str) -> None:
 
 @pytest.mark.parametrize("prop", PROPS)
 def test_every_prop_stays_inside_the_window(prop: str) -> None:
-    bodies = [body_of(skin) for skin in SKINS]
+    bodies = [body_of(skin) for skin in BLOBS]
     bodies += [
         body_of(pose=pose)
         for pose in (
@@ -213,7 +213,7 @@ def test_every_prop_moves_without_a_jump(prop: str) -> None:
     assert worst < 0.12 * max(weights)
 
 
-@pytest.mark.parametrize("skin", sorted(SKINS))
+@pytest.mark.parametrize("skin", sorted(BLOBS))
 @pytest.mark.parametrize("prop", sorted(PROP_IDS - {"telescope"}))
 def test_her_eyes_stay_free(prop: str, skin: str) -> None:
     """The middle of each eye is never covered, wherever she looks. (The

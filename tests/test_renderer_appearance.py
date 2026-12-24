@@ -24,7 +24,7 @@ from moyena import config as cfg
 from moyena.app import MoyenaApp, create_qt_app
 from moyena.appearance.expressions import FACES, Blinker, Expression
 from moyena.appearance.schema import Face
-from moyena.appearance.skins import SKINS
+from moyena.appearance.skins import BLOBS, SKINS
 from moyena.character.ambient import AmbientView
 from moyena.character.pose import Pose
 from moyena.core.events import CharacterState as S
@@ -64,7 +64,7 @@ def differing_pixels(a: QImage, b: QImage, threshold: int = 40) -> int:
     return n
 
 
-@pytest.mark.parametrize("skin", list(SKINS))
+@pytest.mark.parametrize("skin", BLOBS)
 def test_every_skin_draws_every_expression(qt: None, skin: str) -> None:
     renderer = CharacterRenderer(SKINS[skin], seed=1)
     background = QColor(236, 239, 244)
@@ -73,7 +73,7 @@ def test_every_skin_draws_every_expression(qt: None, skin: str) -> None:
         assert image.pixelColor(51, 90) != background, e  # the body is there
 
 
-@pytest.mark.parametrize("skin", list(SKINS))
+@pytest.mark.parametrize("skin", BLOBS)
 def test_expressions_are_distinguishable_at_normal_size(qt: None, skin: str) -> None:
     """At 102 x 120 px every pair of expressions differs in a clearly visible
     number of pixels (a proxy for "recognisable"; the preview sheet is the
@@ -97,7 +97,7 @@ def test_blink_closes_the_eyes_over_any_expression(qt: None) -> None:
         assert differing_pixels(open_, shut) >= 15, e
 
 
-@pytest.mark.parametrize("skin", list(SKINS))
+@pytest.mark.parametrize("skin", BLOBS)
 def test_accent_marks_stay_inside_the_window(qt: None, skin: str) -> None:
     """Marks beside the head stay whole in the window even where the body is
     highest (the top of the click hop, when the "!" shows) or widest (the
@@ -178,7 +178,7 @@ def test_ambient_blink_clip_closes_the_eyes_smoothly(qt: None) -> None:
 
 
 def test_roll_turns_the_body_but_not_the_face(qt: None) -> None:
-    for skin in SKINS:
+    for skin in BLOBS:
         renderer = CharacterRenderer(SKINS[skin], seed=1)
         upright = draw(renderer, FACES[E.NEUTRAL])
         rolled = draw(renderer, FACES[E.NEUTRAL], Pose(0.0, 1.0, "open", roll=math.pi * 0.75))
@@ -229,14 +229,14 @@ def test_skin_config_defaults_round_trips_and_falls_back(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     path = tmp_path / "config.toml"
-    assert cfg.load(path).character.skin == "jelly_mochi"  # the maintainer's preferred appearance
+    assert cfg.load(path).character.skin == "fold"  # the maintainer's primary character
     cfg.save(cfg.Config().with_character(skin="cosmic_bubble"), path)
     assert 'skin = "cosmic_bubble"' in path.read_text()
     assert cfg.load(path).character.skin == "cosmic_bubble"
     with caplog.at_level(logging.WARNING):
         for bad in ('"sparkly_unicorn"', "3", "true", '""'):
             path.write_text(f"[character]\nskin = {bad}\n")
-            assert cfg.load(path).character.skin == "jelly_mochi", bad
+            assert cfg.load(path).character.skin == "fold", bad
     assert caplog.text.count("Config skin is not one of") == 4
     assert "sparkly_unicorn" not in caplog.text  # the key is named, never the value
 
@@ -251,15 +251,16 @@ def app(tmp_path: Path) -> Iterator[MoyenaApp]:
 def test_menu_switches_and_saves_the_skin_with_the_camera_off(app: MoyenaApp) -> None:
     menu = app.menu
     assert list(menu.skin_actions) == list(SKINS)
-    assert menu.skin_actions["jelly_mochi"].isChecked()
-    assert app.renderer.skin.id == "jelly_mochi"
+    assert menu.skin_actions["fold"].isChecked()
+    assert app.renderer.skin.id == "fold"
     assert "prototype" in menu.skin_actions["fluffy_puff"].text()
+    assert "prototype" not in menu.skin_actions["fold"].text()
     assert "prototype" not in menu.skin_actions["jelly_mochi"].text()
     assert "prototype" not in menu.skin_actions["classic"].text()
     menu.skin_actions["classic"].trigger()
     assert app.renderer.skin.id == "classic"
     assert menu.skin_actions["classic"].isChecked()
-    assert not menu.skin_actions["jelly_mochi"].isChecked()
+    assert not menu.skin_actions["fold"].isChecked()
     assert cfg.load(app.config_path).character.skin == "classic"
     assert not app.perception.enabled  # the camera was never involved
 

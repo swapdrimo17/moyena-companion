@@ -37,10 +37,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from moyena.character.ambient import AmbientDirector, AmbientSnapshot, AmbientView
-from moyena.character.behaviours import DEFAULT_ACTIVITY_FREQUENCY
+from moyena.character.behaviours import DEFAULT_ACTIVITY_FREQUENCY, AmbientBehaviour
 from moyena.character.personality import Personality
 from moyena.character.transitions import MODE_OF, TABLE, TIMED, Mode, Rule, Trigger, resolve_target
-from moyena.character.utility import Surroundings
+from moyena.character.utility import Surroundings, drowsiness, stillness
 from moyena.core.event_bus import EventBus
 from moyena.core.events import (
     Awareness,
@@ -276,6 +276,33 @@ class CharacterModel:
         if self._director is None:
             return None
         return self._director.view(self._clock())
+
+    @property
+    def behaviours(self) -> tuple[str, ...]:
+        """Ids of the ambient behaviours the character has, () when it has none."""
+        return () if self._director is None else self._director.behaviours
+
+    @property
+    def still(self) -> bool:
+        """Only breathing and blinking suit the moment (quiet or calm mode, a
+        call): the rule that ambient clips follow, for a character that also
+        moves between them."""
+        return self._director is not None and stillness(self._director.context) is not None
+
+    @property
+    def drowsiness(self) -> float:
+        """0 by day, up to 1 in the small hours."""
+        return 0.0 if self._director is None else drowsiness(self._director.context)
+
+    def set_catalogue(self, catalogue: tuple[AmbientBehaviour, ...]) -> bool:
+        """Another appearance, other things to do. True if the running clip
+        changed (the caller should re-sync its timers)."""
+        if self._director is None:
+            return False
+        changed = self._director.set_catalogue(catalogue, self._clock())
+        if changed:
+            self._revision += 1
+        return changed
 
     @property
     def personality(self) -> Personality | None:

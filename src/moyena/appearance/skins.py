@@ -1,11 +1,12 @@
 """Appearance presets (skins). No Qt.
 
 ``classic`` is the Phase 1-4 green pebble and stays the fallback (unknown
-ids, the renderer's default). Jelly Mochi is the preferred appearance that a
-new config starts with (the maintainer's choice, 9 December 2026). The other two are procedural
-prototypes, used only when chosen in the config or menu. All are drawn only
-from gradients, paths and seeded noise generated here: no downloaded or
-third-party artwork.
+ids, the renderer's default). FOLD is the character a new config starts with;
+Jelly Mochi, who had that place before, is an approved alternative. The other
+two are procedural prototypes, used only when chosen in the config or menu.
+All are drawn only from gradients, paths and seeded noise generated here (FOLD
+after the maintainer's own reference drawing): no downloaded or third-party
+artwork.
 """
 
 from __future__ import annotations
@@ -25,11 +26,12 @@ from moyena.appearance.schema import (
 
 log = logging.getLogger(__name__)
 
-__all__ = ["DEFAULT_SKIN", "PREFERRED_SKIN", "SKINS", "skin_named"]
+__all__ = ["BLOBS", "DEFAULT_SKIN", "PREFERRED_SKIN", "SKINS", "skin_named"]
 
 DEFAULT_SKIN = "classic"  # the fallback: unknown ids and the renderer default
-# What a new config starts with. The maintainer chose Jelly Mochi on 9 December 2026.
-PREFERRED_SKIN = "jelly_mochi"
+# What a new config starts with: FOLD, the maintainer's choice of 24 December
+# 2026 (before her Jelly Mochi). A saved choice is never changed.
+PREFERRED_SKIN = "fold"
 
 _INK = Colour(40, 70, 66)
 _SPARKLE = Colour(255, 196, 60)
@@ -222,7 +224,43 @@ COSMIC_BUBBLE = Skin(
     ),
 )
 
-SKINS: dict[str, Skin] = {s.id: s for s in (CLASSIC, JELLY_MOCHI, FLUFFY_PUFF, COSMIC_BUBBLE)}
+# Drawn by her own painter in her own colours (``moyena.ui.fold_painter``). The
+# values here are what the rest of the app may ask of any skin: a name, an
+# outline, a window size, a few colours close to hers.
+FOLD = Skin(
+    id="fold",
+    name="FOLD",
+    description="A small paper-cut companion with a cream face, a sage fold and a copper button.",
+    approved=True,  # the maintainer's primary character, 24 December 2026
+    rig="fold",
+    window_scale=1.25,  # she is slimmer than a blob: as tall, not as wide
+    window_ratio=0.92,
+    shape=BodyShape(width=0.545, height=0.75),
+    texture=BodyTexture(),
+    palette=Palette(
+        body=Colour(71, 63, 59),
+        body_light=Colour(250, 232, 205),
+        body_dark=Colour(57, 47, 41),
+        outline=Colour(57, 47, 41),
+        eye=Colour(48, 41, 35),
+        eye_shine=Colour(255, 255, 255, 0),
+        mouth=Colour(120, 50, 60),
+        tongue=Colour(207, 130, 65),
+        cheek=Colour(207, 130, 65, 90),
+        ink=Colour(48, 41, 35),
+        sparkle=Colour(207, 130, 65),
+        sweat=_SWEAT,
+        anger=_ANGER,
+        shadow=Colour(77, 50, 37, 60),
+    ),
+    lighting=Lighting(),
+    deformation=Deformation(),
+    face=FaceStyle(),
+)
+
+SKINS: dict[str, Skin] = {s.id: s for s in (FOLD, JELLY_MOCHI, CLASSIC, FLUFFY_PUFF, COSMIC_BUBBLE)}
+# The skins that are one body with a face on it, drawn from their parts.
+BLOBS = tuple(s.id for s in SKINS.values() if s.rig == "blob")
 
 
 def skin_named(name: object) -> Skin:

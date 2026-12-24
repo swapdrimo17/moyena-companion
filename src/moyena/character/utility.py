@@ -123,17 +123,31 @@ class Selection:
 def suppression(b: AmbientBehaviour, context: Context) -> str | None:
     """Why the context rules ``b`` out right now, ignoring timing. Used both to
     score candidates and to decide whether a running clip must yield."""
-    if b.flourish and context.calm:
+    return (stillness(context) if b.flourish else None) or _unmet(b, context)
+
+
+def stillness(context: Context) -> str | None:
+    """Why the character should do no more than breathe and blink, or None."""
+    if context.calm:
         return "calm mode: breathing and blinking only"
-    if b.flourish and context.quiet:
+    if context.quiet:
         # Quiet mode: breathing and blinking only, the arrival jump included.
         # Direct interaction (click, drag) is not ambient and is unaffected.
         return "quiet mode"
-    if b.flourish and context.mic_in_use:
+    if context.mic_in_use:
         return "a microphone is in use: breathing and blinking only"
-    if b.flourish and context.category is AppCategory.MEETING:
+    if context.category is AppCategory.MEETING:
         return "a meeting app is in front: breathing and blinking only"
-    return _unmet(b, context)
+    return None
+
+
+# How heavy her lids are, by the local hour (0 awake, 1 nearly gone).
+_DROWSY = {22: 0.3, 23: 0.5, 0: 0.65, 1: 0.8, 2: 0.9, 3: 0.9, 4: 0.8, 5: 0.45, 6: 0.2}
+
+
+def drowsiness(context: Context) -> float:
+    """The character's own bedtime. It says nothing about the user."""
+    return 0.0 if context.hour is None else _DROWSY.get(context.hour, 0.0)
 
 
 def _unmet(b: AmbientBehaviour, context: Context) -> str | None:

@@ -37,7 +37,7 @@ from moyena.appearance.expressions import (
     expression_for,
 )
 from moyena.appearance.schema import Face
-from moyena.appearance.skins import SKINS
+from moyena.appearance.skins import BLOBS, SKINS
 from moyena.character.ambient import AmbientView
 from moyena.character.pose import Pose
 from moyena.core.events import CharacterState
@@ -145,8 +145,10 @@ def main() -> int:
     create_qt_app([])
     bg = BACKGROUNDS[args.background]
     suffix = "" if args.background == "light" else "_dark"
-    renderers = {name: CharacterRenderer(skin, seed=1) for name, skin in SKINS.items()}
-    skins = list(SKINS)
+    renderers = {
+        name: CharacterRenderer(skin, seed=1) for name, skin in SKINS.items() if name in BLOBS
+    }
+    skins = list(BLOBS)
     cell_h = args.height + 8
     cell_w = round(args.height * WIDTH_RATIO) + 14
 

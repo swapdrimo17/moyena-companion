@@ -5,8 +5,8 @@ Usage:  QT_QPA_PLATFORM=offscreen uv run python scripts/render_activity_sheet.py
             [--skins jelly_mochi,classic] [--mitts body|cream] [--mirrored] [--seconds 14]
 
 One row per prop, one column per moment of the clip (coming in, three moments
-in the middle, going out), for each skin. The skins default to the one a new
-config starts with and the classic fallback. The body only breathes and looks
+in the middle, going out), for each skin. The skins default to Jelly Mochi
+and the classic fallback (FOLD brings her own props). The body only breathes and looks
 at the prop; the behaviours' own movement is not part of this sheet.
 
 Only the character is drawn, into an offscreen image: no window, no screen,
@@ -24,7 +24,7 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter
 
 from moyena.app import create_qt_app
 from moyena.appearance.expressions import FACES, Expression
-from moyena.appearance.skins import DEFAULT_SKIN, PREFERRED_SKIN, SKINS
+from moyena.appearance.skins import DEFAULT_SKIN, SKINS
 from moyena.character.pose import Pose, breath
 from moyena.ui.overlay import WIDTH_RATIO
 from moyena.ui.props import PROP_IDS, draw_prop
@@ -155,7 +155,7 @@ def main() -> int:
     ap.add_argument("--height", type=int, default=120, help="window height in logical px")
     ap.add_argument("--seconds", type=float, default=14.0, help="length of the clip")
     ap.add_argument("--props", default=",".join(sorted(PROP_IDS)))
-    ap.add_argument("--skins", default=f"{PREFERRED_SKIN},{DEFAULT_SKIN}")
+    ap.add_argument("--skins", default=f"jelly_mochi,{DEFAULT_SKIN}")
     ap.add_argument("--mitts", choices=("body", "cream"), default="body")
     ap.add_argument("--mirrored", action="store_true")
     args = ap.parse_args()

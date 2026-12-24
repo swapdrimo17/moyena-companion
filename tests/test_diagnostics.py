@@ -427,7 +427,7 @@ def test_app_retimes_the_overlay_after_a_preview(
         panel.tabs.setCurrentWidget(panel.pages["Character"])
         app.model.set_ambient_suspended(False)  # offscreen exposure varies by platform
         syncs = counting(monkeypatch, app.overlay, "sync")
-        assert panel.play_preview("look_around")
+        assert panel.play_preview("explore")
         assert syncs == [()]
     finally:
         app.lifecycle.stop()

@@ -40,7 +40,7 @@ from moyena.appearance.schema import (
     Skin,
     blend_faces,
 )
-from moyena.appearance.skins import DEFAULT_SKIN, SKINS, skin_named
+from moyena.appearance.skins import BLOBS, DEFAULT_SKIN, SKINS, skin_named
 from moyena.character.behaviours import CATALOGUE
 from moyena.core.events import CharacterState as S
 
@@ -93,13 +93,14 @@ def test_invalid_appearance_values_are_refused(build: object) -> None:
         build()  # type: ignore[operator]
 
 
-def test_the_four_skins_are_valid_and_classic_is_the_default() -> None:
-    assert list(SKINS) == ["classic", "jelly_mochi", "fluffy_puff", "cosmic_bubble"]
+def test_the_skins_are_valid_and_classic_is_the_default() -> None:
+    assert list(SKINS) == ["fold", "jelly_mochi", "classic", "fluffy_puff", "cosmic_bubble"]
+    assert BLOBS == ("jelly_mochi", "classic", "fluffy_puff", "cosmic_bubble")
     assert DEFAULT_SKIN == "classic"
     for skin_id, skin in SKINS.items():
         assert isinstance(skin, Skin) and skin.id == skin_id and skin.name and skin.description
-    # Artwork is not final until the maintainer approves it: only the existing pebble is.
-    assert [s.id for s in SKINS.values() if s.approved] == ["classic", "jelly_mochi"]
+    # Artwork is not final until the maintainer approves it.
+    assert [s.id for s in SKINS.values() if s.approved] == ["fold", "jelly_mochi", "classic"]
 
 
 def test_classic_skin_keeps_the_phase_4_look() -> None:

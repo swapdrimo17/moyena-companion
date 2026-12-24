@@ -37,9 +37,10 @@ per check and ``RESULT: PASS|FAIL`` at the end (exit code 0 or 1):
                the active app and its window never the key window. Reports
                the launch focus guard's outcome (it starts as the app does,
                through create_qt_app and MoyenaApp).
-  expressions  With jelly_mochi (the default skin of a new config), each of the
-               12 expressions is painted by the real renderer into an offscreen
-               QImage at the screen's pixel ratio; each differs from neutral.
+  expressions  With jelly_mochi (FOLD has no ``Face``: her looks have tests of
+               their own), each of the 12 expressions is painted by the real
+               renderer into an offscreen QImage at the screen's pixel ratio;
+               each differs from neutral.
   cleanup      RSS growth over 3 hide/show/pause cycles is under 2 MB; after
                shutdown the overlay's QTimers are stopped and no extra Python
                threads remain.
@@ -574,7 +575,7 @@ def _pause(d: Driver) -> tuple[bool, str]:
     try:
         settling = d.loco.purpose == TRIP_SETTLE or not d.loco.moving
         took = _stopped_within(d, 3.0)
-        run_for(0.4)  # the settle repaint lasts SETTLE_SECONDS
+        run_for(app.renderer.settle_seconds + 0.2)  # the repaints that finish the pose
         timers = ov.frame_timer_active or ov.settle_timer_active
         refused = _new_trip_refused(d)
     finally:
@@ -679,7 +680,8 @@ def check_expressions(app: MoyenaApp, res: Results) -> None:
     if skin != PREFERRED_SKIN:
         res.add("FAIL", "expressions", f"a new config's skin is {skin}, not {PREFERRED_SKIN}")
         return
-    app.set_skin(PREFERRED_SKIN)  # the menu's path; keeps the live layers
+    skin = "jelly_mochi"
+    app.set_skin(skin)  # the menu's path; keeps the live layers
     w, h = app.overlay.width(), app.overlay.height()
     screen = app.overlay.screen()
     dpr = max(1.0, app.overlay.devicePixelRatioF(), screen.devicePixelRatio() if screen else 1.0)

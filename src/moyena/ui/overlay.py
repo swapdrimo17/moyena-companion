@@ -33,11 +33,12 @@ from moyena.character.pose import Pose
 from moyena.character.state import CharacterModel
 from moyena.core.events import CharacterState
 from moyena.ui.macos import IS_MACOS, float_above_all_spaces
-from moyena.ui.renderer import SETTLE_SECONDS, CharacterRenderer, PoseBlender
+from moyena.ui.renderer import CharacterRenderer, PoseBlender
 
 log = logging.getLogger(__name__)
 
-WIDTH_RATIO = 0.85
+WIDTH_RATIO = 0.85  # of every skin but FOLD (``Skin.window_ratio``)
+SLOW_FPS = 12  # nothing but a breath to draw
 
 
 def _rect(r: QRect) -> Rect:
@@ -114,6 +115,7 @@ class OverlayWindow(QWidget):
     menu_requested = Signal(QPoint)
     position_changed = Signal()
 
+    _fast = False  # the state asks for the active frame rate (set by ``sync``)
     _reacting = False  # Phase 5C.2: a reaction is drawn (set by ``sync``)
 
     def __init__(
@@ -132,6 +134,7 @@ class OverlayWindow(QWidget):
         self._renderer = renderer
         self._idle_interval = max(1, round(1000 / idle_fps))
         self._active_interval = max(1, round(1000 / active_fps))
+        self._height = height  # as configured; a skin may scale it
         self._animating = False
         self._t0 = time.monotonic()
         self._press_global: QPoint | None = None
@@ -149,7 +152,7 @@ class OverlayWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setFixedSize(round(height * WIDTH_RATIO), height)
+        self.setFixedSize(*self._skin_size())
 
         # Frame timer: runs only while animating; interval depends on state.
         self._frame_timer = QTimer(self)
@@ -187,9 +190,8 @@ class OverlayWindow(QWidget):
         # -- Phase 5B: autonomous movement --------------------------------
         # Off (stationary) until set_movement(True, ...). No timer of its own:
         # while a trip runs, the frame timer moves the window.
-        body = renderer.body_rect(self.width(), self.height())
         self.locomotion = Locomotion(
-            self._size(), radius=max(body.width() / 2.0, 1.0), seed=(model.seed or 0) ^ 0x10C0
+            self._size(), radius=self._radius(), seed=(model.seed or 0) ^ 0x10C0
         )
         self._explore_enabled = False
         self._explore_key: int | None = None  # model revision of the last explore clip seen
@@ -199,6 +201,38 @@ class OverlayWindow(QWidget):
 
     def _size(self) -> Size:
         return Size(self.width(), self.height())
+
+    def _skin_size(self) -> tuple[int, int]:
+        skin = self._renderer.skin
+        height = round(self._height * skin.window_scale)
+        return round(height * skin.window_ratio), height
+
+    def _radius(self) -> float:
+        body = self._renderer.body_rect(self.width(), self.height())
+        return max(body.width() / 2.0, 1.0)
+
+    def fit_skin(self) -> None:
+        """The appearance changed: give the window its size, with the feet
+        where they were."""
+        size = self._skin_size()
+        if size != (self.width(), self.height()):
+            self._cancel_motion("another appearance")
+            home = self.locomotion.home
+            dx, dy = round((self.width() - size[0]) / 2), self.height() - size[1]
+            self.setFixedSize(*size)
+            self.locomotion.size, areas = self._size(), available_areas()
+
+            def moved(p: Point) -> Point:
+                q = Point(p.x + dx, p.y + dy)
+                return constrain(q, self._size(), areas) if areas else q
+
+            here = moved(Point(self.x(), self.y()))
+            self.move(here.x, here.y)
+            if home is not None:
+                self.locomotion.set_home(moved(home))
+        self.locomotion.radius = self._radius()
+        self.position_changed.emit()
+        self.sync()
 
     def place(self, saved: Point | None) -> None:
         pos = restore_position(saved, self._size(), available_areas(), primary_area())
@@ -265,7 +299,7 @@ class OverlayWindow(QWidget):
             self._frame_timer.stop()
             if self.isVisible() and self.is_exposed():
                 # Long enough for the pose and the expression blends to finish.
-                self._settle_until = time.monotonic() + SETTLE_SECONDS
+                self._settle_until = time.monotonic() + self._renderer.settle_seconds
                 self._settle_timer.start(self._active_interval)
             else:
                 self._settle_timer.stop()
@@ -277,16 +311,28 @@ class OverlayWindow(QWidget):
                 CharacterState.GREETING,
             )  # SUGGESTING_BREAK sways slowly: the idle frame rate is enough
             ambient = self._model.ambient
-            if ambient is not None and BY_ID[ambient.id].fast_frames:
+            if ambient is not None and ambient.id in BY_ID and BY_ID[ambient.id].fast_frames:
                 fast = True  # a hop moves as much as a click reaction
             if moving:
                 fast = True  # Phase 5B: the window itself moves each frame
             if self._reacting:
                 fast = True  # Phase 5C.2: back to the state's own rate when it ends
-            interval = self._active_interval if fast else self._idle_interval
-            if not self._frame_timer.isActive() or self._frame_timer.interval() != interval:
-                self._frame_timer.start(interval)
+            self._fast = fast
+            self._set_pace()
         self.update()
+
+    def _set_pace(self) -> None:
+        """Start the frame timer, or change its interval, for the rate that
+        the state asks for or, when the character has a pace of her own, she
+        does."""
+        pace = self._renderer.pace
+        if self._fast or pace == "fast":
+            interval = self._active_interval
+        else:
+            slow = max(self._idle_interval, round(1000 / SLOW_FPS))
+            interval = slow if pace == "slow" else self._idle_interval
+        if not self._frame_timer.isActive() or self._frame_timer.interval() != interval:
+            self._frame_timer.start(interval)
 
     def is_exposed(self) -> bool:
         handle = self.windowHandle()
@@ -357,6 +403,8 @@ class OverlayWindow(QWidget):
         self.update()
         if self._reacting and not self._renderer.reactions.active():
             self.sync()  # Phase 5C.2: the reaction ended; this frame draws its rest
+        elif self._renderer.pace is not None and self._frame_timer.isActive():
+            self._set_pace()  # as of the frame before this one
 
     def _settle_frame(self) -> None:
         self.update()
@@ -537,6 +585,9 @@ class OverlayWindow(QWidget):
                 awareness=self._model.awareness,
                 ambient=self._model.ambient,
                 key=self._model.revision,
+                still=self._model.still,
+                drowsy=self._model.drowsiness,
+                place=(self.x(), self.y()),
             )
         finally:
             painter.end()
@@ -553,6 +604,8 @@ class OverlayWindow(QWidget):
             self._press_global = event.globalPosition().toPoint()
             self._press_window = self.pos()
             self._dragging = False
+            self._renderer.touch()
+            self.update()
             event.accept()
             return
         event.ignore()

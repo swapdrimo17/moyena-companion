@@ -29,6 +29,10 @@ behind and in front of the character. The prop comes and goes with the clip's
 progress; when the clip is cut short, ``PropLayer`` fades the last one out.
 With Reduce Motion an activity is a still picture: the prop at rest and the
 face, over plain breathing.
+
+FOLD is not a blob with a face: a skin whose ``rig`` is "fold" is acted and
+painted by ``FoldFigure``. Everything around her stays here, so the overlay,
+the speech bubble and the menu do not know the difference.
 """
 
 from __future__ import annotations
@@ -64,6 +68,8 @@ from moyena.character.reactions import (
     apply_to_pose,
 )
 from moyena.core.events import Awareness, CharacterState
+from moyena.ui.fold_figure import SETTLE_SECONDS as FOLD_SETTLE_SECONDS
+from moyena.ui.fold_figure import FoldFigure
 from moyena.ui.props import PROP_IDS, draw_prop
 from moyena.ui.skin_painter import LOOK_TRAVEL, SkinArt, draw_face
 
@@ -295,7 +301,9 @@ class CharacterRenderer:
         self.blender = PoseBlender()
         self.expressions = ExpressionBlender()
         self.blinker = Blinker(seed)
+        self._seed = seed
         self._art = SkinArt(skin if skin is not None else SKINS[DEFAULT_SKIN])
+        self._fold = self._figure()
         self._lid = 0.0  # eyelid closure asked for by the pose, eased
         self._lid_t: float | None = None
         self._state: CharacterState | None = None
@@ -332,9 +340,37 @@ class CharacterRenderer:
         """Switch artwork. Pose, expression and blink carry on unchanged."""
         if skin is not self._art.skin:
             self._art = SkinArt(skin)
+            self._fold = self._figure()
+
+    def _figure(self) -> FoldFigure | None:
+        return FoldFigure(self._seed) if self.skin.rig == "fold" else None
+
+    @property
+    def fold(self) -> FoldFigure | None:
+        """FOLD, while she is the one on screen."""
+        return self._fold
+
+    @property
+    def pace(self) -> str | None:
+        """How soon the next frame is due ("fast", "idle" or "slow"), when the
+        character knows better than its state does; else None."""
+        return None if self._fold is None else self._fold.actor.pace
+
+    @property
+    def settle_seconds(self) -> float:
+        """How long to go on painting after the frame timer stops."""
+        return SETTLE_SECONDS if self._fold is None else FOLD_SETTLE_SECONDS
+
+    def touch(self) -> None:
+        """The user pressed on the character. FOLD answers in the next frame;
+        the others with the reaction to the click, when the button is let go."""
+        if self._fold is not None:
+            self._fold.actor.touch()
 
     def body_rect(self, width: float, height: float) -> QRectF:
         """Body bounds at rest, used for drawing and hit testing."""
+        if self._fold is not None:
+            return self._fold.body_rect(width, height)
         shape = self._art.skin.shape
         bw = width * shape.width
         bh = height * shape.height
@@ -345,6 +381,8 @@ class CharacterRenderer:
         the room it hops into (``BOUNCE_FRACTION`` of the window's height),
         and at the sides the room a reaction's squash widens it into. The
         speech bubble's window keeps clear of all of it."""
+        if self._fold is not None:
+            return self._fold.hit_rect(width, height)
         body = self.body_rect(width, height)
         side = body.width() * _REACTION_SQUASH * self._art.skin.deformation.squash_gain / 2.0
         return body.adjusted(-side, -height * BOUNCE_FRACTION, side, 0)
@@ -364,10 +402,53 @@ class CharacterRenderer:
         awareness: Awareness = Awareness.OFF,
         ambient: AmbientView | None = None,
         key: Hashable | None = None,
+        still: bool = False,
+        drowsy: float = 0.0,
+        place: tuple[float, float] | None = None,
     ) -> None:
         """Draw one frame. With ``key`` (the overlay passes the model's
         revision) poses and expressions blend across switches and the eyes
-        blink; without it (icons) they do not."""
+        blink; without it (icons) they do not. ``still`` and ``drowsy`` colour
+        what FOLD does between clips, and ``place`` (where the window is) how
+        she hangs from the hand that carries her; the other skins need none."""
+        if self._fold is None:
+            self._paint_blob(
+                painter,
+                width,
+                height,
+                state,
+                t=t,
+                reaction_progress=reaction_progress,
+                ambient=ambient,
+                key=key,
+            )
+        else:
+            self._paint_fold(
+                painter,
+                width,
+                height,
+                state,
+                t=t,
+                ambient=ambient,
+                key=key,
+                still=still,
+                drowsy=drowsy,
+                place=place,
+            )
+        self._badge(painter, width, height, awareness)
+
+    def _paint_blob(
+        self,
+        painter: QPainter,
+        width: float,
+        height: float,
+        state: CharacterState,
+        *,
+        t: float,
+        reaction_progress: float,
+        ambient: AmbientView | None,
+        key: Hashable | None,
+    ) -> None:
         live = key is not None
         # Phase 5C.2: reactions, never over a drag or sleep, nor on icons.
         reacting = live and state not in _OWN_FACE
@@ -407,7 +488,52 @@ class CharacterRenderer:
         layer = self.props if live else PropLayer()  # an icon keeps nothing to fade
         props = layer.frames(clip, key, pose.look, t)
         self.draw(painter, width, height, pose, face, closure=closure, props=props)
-        self._badge(painter, width, height, awareness)
+
+    def _paint_fold(
+        self,
+        painter: QPainter,
+        width: float,
+        height: float,
+        state: CharacterState,
+        *,
+        t: float,
+        ambient: AmbientView | None,
+        key: Hashable | None,
+        still: bool,
+        drowsy: float,
+        place: tuple[float, float] | None,
+    ) -> None:
+        assert self._fold is not None
+        if key is None:
+            self._fold.paint(painter, width, height)
+            return
+        if state is not self._state:
+            self._state, self._state_since = state, t
+        own = state in _OWN_FACE
+        clip = ambient if state is CharacterState.IDLE else None
+        self.expression = (
+            self.speech_expression
+            if self.speech_expression is not None and not own
+            else expression_for(state, *((None, 0.0) if clip is None else clip[:2]))
+        )
+        # The movement is layered on whatever pose goes through the blender.
+        self.pose_drawn = self.blender.pose(key, Pose(0.0, 1.0, "open"), t)
+        frame = self._fold.step(
+            t=t,
+            state=state,
+            key=key,
+            ambient=clip,
+            expression=None if own else self.speech_expression,
+            reactions=self.reactions,
+            frames=() if own else self.reactions.frames(),
+            motion=self.pose_drawn,
+            still=still,
+            drowsy=drowsy,
+            place=place,
+            height=height,
+        )
+        self.closure = frame.lids
+        self._fold.paint(painter, width, height, frame)
 
     def _closure(self, pose: Pose, ambient: AmbientView | None, t: float, live: bool) -> float:
         """Eyelid closure on top of the expression: the pose's closed eyes
@@ -452,7 +578,8 @@ class CharacterRenderer:
         props: Sequence[PropFrame] = (),
     ) -> None:
         """Draw the body in ``pose`` with ``face`` on it and ``props`` around it.
-        No state, no blending: the preview sheet and tests call this directly."""
+        No state, no blending: the preview sheet and tests call this directly.
+        Not for FOLD, who has joints instead of a ``Pose`` (``FoldFigure``)."""
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         art = self._art
         rest = self.body_rect(width, height)

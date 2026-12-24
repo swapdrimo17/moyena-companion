@@ -175,7 +175,9 @@ def test_menu_changes_her_activities_and_saves_them(app: MoyenaApp) -> None:
     assert director.activity_frequency == "now_and_then"
     assert not menu.activity_actions["often"].isChecked()
     menu.activity_actions["off"].trigger()
-    assert director.disabled >= ACTIVITIES
+    assert director.disabled >= {"fold_page_turn", "fold_fast_asleep"}  # FOLD's own
+    app.set_skin("jelly_mochi")
+    assert director.disabled >= ACTIVITIES  # and the preference follows a new look
     menu.hop_actions["fewer"].trigger()  # one preference does not reset the other
     assert director.activity_frequency == "off"
     saved = cfg.load(app.config_path).character
@@ -212,6 +214,9 @@ def test_preferences_from_config_reach_the_character(tmp_path: Path) -> None:
     try:
         director: Any = a.model._director
         # Explore is off too: movement is stationary unless the user opts in.
+        leaps = {"fold_happy_hops", "fold_victory_leap"}
+        assert director.disabled == frozenset({*leaps, "arrive", "explore"})
+        a.set_skin("jelly_mochi")
         assert director.disabled == frozenset({"hop", "arrive", "explore"})
         assert director.activity_frequency == "often"  # the default
         assert a.menu.hop_actions["off"].isChecked()
