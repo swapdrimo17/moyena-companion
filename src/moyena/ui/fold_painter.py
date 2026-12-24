@@ -215,7 +215,8 @@ def _pen(colour: str, width: float, alpha: float = 1.0) -> QPen:
 
 
 def _cast(d: _Pen) -> None:
-    """The shadow of her head."""
+    """The shadow of her head. Only what comes out below her chin is kept (see
+    ``_PIECES``): the rest is always under the head itself."""
     d.rect((-46, -24, 99, 60), 10, SHADOW, None, grain=False)
 
 
@@ -299,6 +300,12 @@ def _dark_rim(d: _Pen) -> None:
     d.path(
         "M42 -27 L-41 -31 Q-58 -30 -58 -19 L-57 21 Q-56 32 -46 32 L36 32 Q45 31 45 20 Z", "#3a322e"
     )
+
+
+def _front(d: _Pen) -> None:
+    """The two as she mostly shows them: standing, one lies exactly on the other."""
+    _sage_rim(d)
+    _face(d)
 
 
 def _neck(d: _Pen) -> None:
@@ -431,13 +438,14 @@ def _ground(d: _Pen) -> None:
 
 # piece -> (how to draw it, its bounds: left, top, width, height)
 _PIECES: dict[str, tuple[Callable[[_Pen], None], tuple[float, float, float, float]]] = {
-    "cast": (_cast, (-47, -25, 101, 62)),
+    "cast": (_cast, (-47, 4, 101, 33)),
     "face": (_face, (-53, -34, 101, 68)),
     "back": (_back, (-48, -34, 101, 68)),
     "sage_cheek": (_sage_cheek, (-1, -32, TUCK + DEEP + 2, 66)),
     "dark_cheek": (_dark_cheek, (-1, -32, TUCK + DEEP + 2, 66)),
     "sage_rim": (_sage_rim, (-52, -33, 108, 67)),
     "dark_rim": (_dark_rim, (-60, -33, 107, 67)),
+    "front": (_front, (-53, -34, 109, 68)),
     "neck": (_neck, (-12, -37, 24, 21)),
     "torso": (_torso, (-33, -32, 66, 59)),
     "torso_back": (_torso_back, (-33, -32, 66, 59)),
@@ -759,7 +767,8 @@ class _Drawing:
         plate = home + (0.5 if front else -0.5) * DEEP * s
         r = math.radians(pose.head)
         self._cast_shadow(x, y, (FACE_RIGHT - FACE_LEFT) * wide + DEEP * abs(s))
-        if abs(s) > 1e-3:
+        whole = frame.head_yaw == 0.0
+        if not whole and abs(s) > 1e-3:
             out = 1.0 if (s < 0.0) == front else -1.0  # where the cheek shows
             edge = (FACE_RIGHT if out > 0.0 else -FACE_LEFT) if front else 0.0
             if not front:
@@ -791,7 +800,8 @@ class _Drawing:
                     (out * (deep + tuck) / (DEEP + TUCK), 1.0),
                 )
         x, y = x + plate * math.cos(r), y + plate * math.sin(r)
-        self._put("face" if front else "back", x, y, pose.head, (wide, 1.0))
+        name = "front" if whole else "face" if front else "back"
+        self._put(name, x, y, pose.head, (wide, 1.0))
         if front and wide > 0.12:
             self._eyes(x, y, wide)
 
