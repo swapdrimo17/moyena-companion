@@ -14,10 +14,9 @@ a finished ``FoldFrame``.
 
 from __future__ import annotations
 
-import functools
+import contextlib
 import math
-import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import NamedTuple
 
 from PySide6.QtCore import QPointF, QRectF, Qt
@@ -27,7 +26,6 @@ from PySide6.QtGui import (
     QImage,
     QPainter,
     QPainterPath,
-    QPen,
     QPixmap,
     QRadialGradient,
     QTransform,
@@ -45,6 +43,20 @@ from moyena.character.fold.pose import (
 )
 from moyena.character.fold.skeleton import ANKLE, BALL, PITCH, SIDES, FootGoal, rig_from_pose, solve
 from moyena.character.pose import clamp01, smoothstep
+from moyena.ui.fold_paper import (
+    DARK,
+    EDGE,
+    GOLD,
+    INK,
+    LIMB,
+    PAPER,
+    SAGE,
+    SHADOW,
+    PaperPen,
+    ink,
+    svg,
+)
+from moyena.ui.fold_props import MARKS, PIECES, PROPS
 
 __all__ = ["BODY", "FOOT", "SPAN", "FoldPainter", "rest_frame", "units"]
 
@@ -56,8 +68,6 @@ FOOT = 8.5  # units kept free under the ground: the shadow, her soles when she s
 BODY = (-52.0, 50.0, 104.0, 156.0)
 OVERSAMPLE = 2.0  # pixels of a cached piece for each pixel on the screen
 
-DARK, EDGE, PAPER, SAGE = "#473f3b", "#392f29", "#fae8cd", "#537970"
-LIMB, GOLD, INK, SHADOW = "#baa48e", "#cf8241", "#302923", "#4d3225"
 EYE_SPREAD = 12.0
 EYE_CENTRE = -7.0
 
@@ -69,158 +79,16 @@ def units(height: float) -> float:
     return height / SPAN
 
 
-def _colour(text: str, alpha: float = 1.0) -> QColor:
-    c = QColor(text)
-    c.setAlphaF(clamp01(alpha))
-    return c
-
-
-_TOKEN = re.compile(r"[MLQCHVZ]|-?\d*\.?\d+")
-_ARITY = {"M": 2, "L": 2, "Q": 4, "C": 6, "H": 1, "V": 1}
-
-
-@functools.lru_cache(maxsize=256)
-def svg(text: str) -> QPainterPath:
-    """The absolute SVG path commands the reference uses, as a Qt path."""
-    path, tokens, i, cmd = QPainterPath(), _TOKEN.findall(text), 0, ""
-    while i < len(tokens):
-        if tokens[i].isalpha():
-            cmd, i = tokens[i], i + 1
-            if cmd == "Z":
-                path.closeSubpath()
-                continue
-        n = _ARITY[cmd]
-        v = [float(token) for token in tokens[i : i + n]]
-        i += n
-        if cmd == "M":
-            path.moveTo(*v)
-        elif cmd == "L":
-            path.lineTo(*v)
-        elif cmd == "H":
-            path.lineTo(v[0], path.currentPosition().y())
-        elif cmd == "V":
-            path.lineTo(path.currentPosition().x(), v[0])
-        elif cmd == "Q":
-            path.quadTo(*v)
-        else:
-            path.cubicTo(*v)
-    return path
-
-
-@functools.lru_cache(maxsize=1)
-def paper_grain() -> QImage:
-    """The reference's 256 x 256 paper grain, number for number."""
-    seed = 1234
-
-    def rand() -> float:
-        nonlocal seed
-        seed = (1664525 * seed + 1013904223) & 0xFFFFFFFF
-        return seed / 4294967296.0
-
-    pixels = bytearray(256 * 256 * 4)
-    for i in range(0, len(pixels), 4):
-        w = rand()
-        pixels[i : i + 3] = b"\xff\xff\xff" if w > 0.5 else b"\0\0\0"
-        pixels[i + 3] = int(abs(w - 0.5) * 60)
-    raw = QImage(bytes(pixels), 256, 256, QImage.Format.Format_RGBA8888)
-    image = raw.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
-    painter = QPainter(image)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    light, dark = QPen(QColor(255, 255, 255, 34), 0.65), QPen(QColor(60, 37, 25, 25), 0.65)
-    for _ in range(2500):
-        x, y = rand() * 256, rand() * 256
-        to = QPointF(x + rand() * 8 - 4, y + rand() * 7 - 3)
-        painter.setPen(light if rand() < 0.5 else dark)
-        painter.drawLine(QPointF(x, y), to)
-    painter.end()
-    return image
-
-
-class _Pen:
-    """The reference's few drawing verbs on a QPainter."""
-
-    def __init__(self, painter: QPainter) -> None:
-        self.p = painter
-        grain = QBrush(paper_grain())
-        grain.setTransform(QTransform().scale(0.48, 0.48))
-        self._grain = grain
-
-    def fill(
-        self,
-        path: QPainterPath,
-        colour: str | None,
-        edge: str | None = EDGE,
-        width: float = 0.72,
-        *,
-        grain: bool = True,
-        alpha: float = 1.0,
-    ) -> None:
-        if colour is not None:
-            self.p.fillPath(path, _colour(colour, alpha))
-            if grain:
-                self.p.fillPath(path, self._grain)
-        if edge is not None:
-            self.p.strokePath(path, _pen(edge, width))
-
-    def path(
-        self, text: str, colour: str | None, edge: str | None = EDGE, width: float = 0.72
-    ) -> None:
-        self.fill(svg(text), colour, edge, width)
-
-    def line(self, text: str, colour: str = INK, width: float = 2.0, alpha: float = 1.0) -> None:
-        self.p.strokePath(svg(text), _pen(colour, width, alpha))
-
-    def oval(
-        self,
-        x: float,
-        y: float,
-        a: float,
-        b: float,
-        colour: str,
-        *,
-        edge: str | None = None,
-        width: float = 0.7,
-        grain: bool = False,
-        alpha: float = 1.0,
-    ) -> None:
-        path = QPainterPath()
-        path.addEllipse(QPointF(x, y), a, b)
-        self.fill(path, colour, edge, width, grain=grain, alpha=alpha)
-
-    def rect(
-        self,
-        box: tuple[float, float, float, float],
-        r: float,
-        colour: str,
-        edge: str | None = EDGE,
-        *,
-        grain: bool = True,
-    ) -> None:
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(*box), r, r)
-        self.fill(path, colour, edge, grain=grain)
-
-
-def _pen(colour: str, width: float, alpha: float = 1.0) -> QPen:
-    return QPen(
-        _colour(colour, alpha),
-        width,
-        Qt.PenStyle.SolidLine,
-        Qt.PenCapStyle.RoundCap,
-        Qt.PenJoinStyle.RoundJoin,
-    )
-
-
 # -- the pieces of paper ------------------------------------------------------------
 
 
-def _cast(d: _Pen) -> None:
+def _cast(d: PaperPen) -> None:
     """The shadow of her head. Only what comes out below her chin is kept (see
     ``_PIECES``): the rest is always under the head itself."""
     d.rect((-46, -24, 99, 60), 10, SHADOW, None, grain=False)
 
 
-def _face(d: _Pen) -> None:
+def _face(d: PaperPen) -> None:
     """The front of her head, with the screen."""
     d.path("M-42 -27 L37 -30 L45 -20 L44 22 Q43 32 33 32 L-39 32 Q-49 31 -50 20 Z", "#324942")
     d.path(
@@ -245,7 +113,7 @@ def _face(d: _Pen) -> None:
     d.line("M-41 -18 Q-39 -23 -34 -23 L20 -24", "#fff7e7", 1.3)
 
 
-def _back(d: _Pen) -> None:
+def _back(d: PaperPen) -> None:
     """The back of it: the same paper, three slots and two copper screws."""
     d.path("M-45 -22 L-44 -30 L40 -29 L50 20 Q49 32 39 32 L-34 32 Q-44 31 -45 20 Z", "#2b2623")
     d.path(
@@ -267,7 +135,7 @@ def _back(d: _Pen) -> None:
 TUCK, DEEP = 14.0, 46.0
 
 
-def _cheek(d: _Pen, paper: str, light: str) -> None:
+def _cheek(d: PaperPen, paper: str, light: str) -> None:
     end = TUCK + DEEP
     d.path(
         f"M0 -30 L{end - 9} -30 Q{end} -29 {end} -19 L{end} 21 Q{end} 32 {end - 9} 32 L0 32 Z",
@@ -276,12 +144,12 @@ def _cheek(d: _Pen, paper: str, light: str) -> None:
     d.line(f"M2 -29 L{end - 10} -29 Q{end - 2} -28 {end - 1} -20", light, 0.9)
 
 
-def _sage_cheek(d: _Pen) -> None:
+def _sage_cheek(d: PaperPen) -> None:
     _cheek(d, "#36504a", "#7d978a")
     d.line(f"M{TUCK + 12} -14 V18", "#2b413a", 1.2, 0.7)
 
 
-def _dark_cheek(d: _Pen) -> None:
+def _dark_cheek(d: PaperPen) -> None:
     _cheek(d, "#443b37", "#87766a")
     for i in range(3):  # what she hears with
         d.line(f"M{TUCK + 14 + 7 * i} -7 V9", "#2e2824", 2.2)
@@ -290,29 +158,29 @@ def _dark_cheek(d: _Pen) -> None:
 RIM = 14.0  # as long as no more of the cheek shows, its rounded edge is all there is
 
 
-def _sage_rim(d: _Pen) -> None:
+def _sage_rim(d: PaperPen) -> None:
     d.path(
         "M-42 -27 L37 -31 Q54 -30 54 -19 L52 21 Q51 32 41 32 L-39 32 Q-49 31 -50 20 Z", "#324942"
     )
 
 
-def _dark_rim(d: _Pen) -> None:
+def _dark_rim(d: PaperPen) -> None:
     d.path(
         "M42 -27 L-41 -31 Q-58 -30 -58 -19 L-57 21 Q-56 32 -46 32 L36 32 Q45 31 45 20 Z", "#3a322e"
     )
 
 
-def _front(d: _Pen) -> None:
+def _front(d: PaperPen) -> None:
     """The two as she mostly shows them: standing, one lies exactly on the other."""
     _sage_rim(d)
     _face(d)
 
 
-def _neck(d: _Pen) -> None:
+def _neck(d: PaperPen) -> None:
     d.rect((-11, -36, 22, 19), 2, EDGE)
 
 
-def _torso(d: _Pen) -> None:
+def _torso(d: PaperPen) -> None:
     d.path("M-17 -29 L21 -28 L31 25 L-30 24 Z", EDGE)
     d.path("M-20 -30 L19 -29 L28 23 L-31 22 Z", DARK)
     d.path("M19 -29 L28 23 L-6 22 Z", "#809082")
@@ -322,7 +190,7 @@ def _torso(d: _Pen) -> None:
     d.line("M7 -15 L11 -11 M11 -15 L7 -11", "#76462b", 1.35)
 
 
-def _torso_back(d: _Pen) -> None:
+def _torso_back(d: PaperPen) -> None:
     d.path("M17 -29 L-21 -28 L-31 25 L30 24 Z", EDGE)
     d.path("M20 -30 L-19 -29 L-28 23 L31 22 Z", DARK)
     d.path("M-19 -29 L-28 23 L6 22 Z", "#809082")
@@ -335,55 +203,55 @@ def _torso_back(d: _Pen) -> None:
 BODY_DEEP = 24.0
 
 
-def _flank(d: _Pen) -> None:
+def _flank(d: PaperPen) -> None:
     """The side of her body, as a plain strip; a frame slants it to fit."""
     d.path(f"M-3 -29.5 L{BODY_DEEP} -29.5 L{BODY_DEEP} 23 L-3 23 Z", "#3b322d")
     d.line(f"M0 21.8 H{BODY_DEEP - 1}", "#6b5c52", 0.8)
 
 
-def _mitten(d: _Pen) -> None:
+def _mitten(d: PaperPen) -> None:
     d.path("M-7 -5 Q-6 -9 0 -9 Q6 -9 6 -5 L7 -3 Q11 -6 10 -1 Q10 8 2 9 Q-9 10 -7 -5", DARK)
     d.line("M-6 -4 Q-6 -7 -1 -8", "#94877c", 0.8)
 
 
-def _shoe(d: _Pen) -> None:
+def _shoe(d: PaperPen) -> None:
     d.path("M-7 -12 L5 -12 L7 -9 Q18 -8 19 -1 Q20 2 14 2 L-8 2 Z", DARK)
     d.line("M-7 0 H17", "#241e1a", 1)
     d.line("M7 -8 Q14 -7 16 -4", "#857b72", 1)
 
 
-def _vamp(d: _Pen) -> None:
+def _vamp(d: PaperPen) -> None:
     """The shoe up to the ball of the foot, for when it bends there."""
     d.path("M-7 -12 L5 -12 L7 -9 Q11 -8.6 13 -6.5 Q14.5 -2 12 2 L-8 2 Z", DARK)
     d.line("M-7 0 H11", "#241e1a", 1)
 
 
-def _tip(d: _Pen) -> None:
+def _tip(d: PaperPen) -> None:
     d.path("M5 -8.6 Q18 -8 19 -1 Q20 2 14 2 L5 2 Z", DARK)
     d.line("M6 0 H17", "#241e1a", 1)
     d.line("M11 -6.6 Q14.5 -6 16 -4", "#857b72", 1)
 
 
-def _toe(d: _Pen) -> None:
+def _toe(d: PaperPen) -> None:
     """A shoe pointing at us."""
     d.path("M-6 -12 L6 -12 L7.5 -6 Q9 2 5 2 L-5 2 Q-9 2 -7.5 -6 Z", DARK)
     d.line("M-6 0 H6", "#241e1a", 1)
     d.line("M-5 -6.5 Q0 -9 5 -6.5", "#857b72", 1)
 
 
-def _heel(d: _Pen) -> None:
+def _heel(d: PaperPen) -> None:
     """And away from us."""
     d.path("M-6 -12 L6 -12 L7 -1 Q7 2 4.5 2 L-4.5 2 Q-7 2 -7 -1 Z", DARK)
     d.line("M-6 0 H6", "#241e1a", 1)
     d.line("M0 -11 V-3", "#2e2824", 1)
 
 
-def _sole(d: _Pen) -> None:
+def _sole(d: PaperPen) -> None:
     d.oval(0, 0, 11, 15, DARK, edge=EDGE, width=0.9, grain=True)
     d.oval(0, 0, 8, 12, "#62564e", edge=EDGE, width=0.7, grain=True)
 
 
-def _pin(d: _Pen) -> None:
+def _pin(d: PaperPen) -> None:
     r = 5.6
     d.oval(0.6, 1.1, r + 0.3, r + 0.3, "#443225", alpha=0.36)
     d.oval(0, 0, r, r, "#d0b89d", edge="#775e49", width=0.65, grain=True)
@@ -394,14 +262,14 @@ def _pin(d: _Pen) -> None:
 ROD = 34.0  # length of the cached limb; a frame stretches it a little to fit
 
 
-def _limb(d: _Pen) -> None:
+def _limb(d: PaperPen) -> None:
     w = 10.0
     d.rect((-2, -w / 2 + 1.3, ROD + 4, w), 2, "#785e4e")
     d.rect((-2, -w / 2, ROD + 4, w), 2, LIMB, "#765e4a")
     d.line(f"M0 {-w / 2 + 1} H{ROD}", "#fff3d4", 0.8, 0.45)
 
 
-def _book(d: _Pen) -> None:
+def _book(d: PaperPen) -> None:
     d.path("M-30 -14 L0 -6 L29 -15 L30 12 L0 22 L-30 13 Z", SAGE)
     d.path(
         "M0 -5 Q-12 -17 -28 -15 L-28 10 Q-11 9 0 19 Q12 9 27 10 L27 -16 Q12 -17 0 -5",
@@ -415,18 +283,18 @@ def _book(d: _Pen) -> None:
             d.line(f"M{side * 6} {y} L{side * 21} {y - 4}", "#bea785", 1)
 
 
-def _page(d: _Pen) -> None:
+def _page(d: PaperPen) -> None:
     d.path("M0 0 Q9 -16 24 -16 L24 9 Q14 8 0 23 Z", "#fff4dd", "#b2916a")
 
 
-def _star(d: _Pen) -> None:
+def _star(d: PaperPen) -> None:
     d.path("M0 -9 Q1 0 8 0 Q1 1 0 9 Q-1 1 -8 0 Q-1 -1 0 -9", "#e5a344", "#ab642c", 0.65)
 
 
 FLAT = 0.118  # how flat the shadow lies
 
 
-def _ground(d: _Pen) -> None:
+def _ground(d: PaperPen) -> None:
     grad = QRadialGradient(0, 0, 68)
     grad.setColorAt(0.0, QColor(75, 48, 20, 66))
     grad.setColorAt(1.0, QColor(75, 48, 20, 0))
@@ -437,7 +305,7 @@ def _ground(d: _Pen) -> None:
 
 
 # piece -> (how to draw it, its bounds: left, top, width, height)
-_PIECES: dict[str, tuple[Callable[[_Pen], None], tuple[float, float, float, float]]] = {
+_PIECES: dict[str, tuple[Callable[[PaperPen], None], tuple[float, float, float, float]]] = {
     "cast": (_cast, (-47, 4, 101, 33)),
     "face": (_face, (-53, -34, 101, 68)),
     "back": (_back, (-48, -34, 101, 68)),
@@ -477,6 +345,37 @@ class Piece(NamedTuple):
     source: QRectF
 
 
+def cut(name: str, scale: float) -> Piece:
+    """One piece of paper, cut and painted at ``scale`` pixels a unit."""
+    draw, (x, y, w, h) = _PIECES.get(name) or PIECES[name]
+    image = QImage(
+        math.ceil(w * scale), math.ceil(h * scale), QImage.Format.Format_ARGB32_Premultiplied
+    )
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.setRenderHints(
+        QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform, True
+    )
+    painter.scale(image.width() / w, image.height() / h)
+    painter.translate(-x, -y)
+    draw(PaperPen(painter))
+    painter.end()
+    pixmap = QPixmap.fromImage(image)
+    return Piece(pixmap, QRectF(x, y, w, h), QRectF(pixmap.rect()))
+
+
+class _Cut(dict[str, Piece]):
+    """The pieces at one size. Those of ``fold_props`` are cut when first used."""
+
+    def __init__(self, scale: float) -> None:
+        super().__init__()
+        self._scale = scale
+
+    def __missing__(self, name: str) -> Piece:
+        self[name] = piece = cut(name, self._scale)
+        return piece
+
+
 class FoldPainter:
     """Draws ``FoldFrame`` values. Keeps the pieces for the sizes it has been
     asked for: one while she stands on one screen."""
@@ -487,33 +386,17 @@ class FoldPainter:
         self._sizes: dict[int, dict[str, Piece]] = {}
 
     def pieces(self, pixels_per_unit: float) -> dict[str, Piece]:
-        """Every piece at ``pixels_per_unit`` device pixels, made on first use."""
+        """Every piece at ``pixels_per_unit`` device pixels, made on first use:
+        all of her at once, each of her things when she first takes it out."""
         key = max(1, math.ceil(pixels_per_unit * OVERSAMPLE * 8))
         found = self._sizes.get(key)
         if found is None:
             if len(self._sizes) >= self.MAX_SIZES:
                 self._sizes.pop(next(iter(self._sizes)))
-            found = {name: self._piece(name, key / 8.0) for name in _PIECES}
+            found = _Cut(key / 8.0)
+            found.update((name, cut(name, key / 8.0)) for name in _PIECES)
             self._sizes[key] = found
         return found
-
-    @staticmethod
-    def _piece(name: str, scale: float) -> Piece:
-        draw, (x, y, w, h) = _PIECES[name]
-        image = QImage(
-            math.ceil(w * scale), math.ceil(h * scale), QImage.Format.Format_ARGB32_Premultiplied
-        )
-        image.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(image)
-        painter.setRenderHints(
-            QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform, True
-        )
-        painter.scale(image.width() / w, image.height() / h)
-        painter.translate(-x, -y)
-        draw(_Pen(painter))
-        painter.end()
-        pixmap = QPixmap.fromImage(image)
-        return Piece(pixmap, QRectF(x, y, w, h), QRectF(pixmap.rect()))
 
     def draw(self, painter: QPainter, width: float, height: float, frame: FoldFrame) -> None:
         painter.save()
@@ -557,6 +440,7 @@ class _Drawing:
         self.rig = rig_from_pose(frame.pose) if frame.rig is None else frame.rig
         self.at = solve(self.rig)
         self.base = painter.worldTransform()
+        self._face_at = (*head_at(frame.pose), frame.pose.head, 1.0)
 
     def run(self) -> None:
         frame, at = self.f, self.at
@@ -565,6 +449,7 @@ class _Drawing:
             clamp01((at.shoulder[i][2] - self.rig.z - first) / (last - first)) for i in (0, 1)
         ]
         self._ground_shadow()
+        self._things("behind")
         for i in (0, 1):
             if hidden[i] > 0.0:
                 self._arm(i)
@@ -583,10 +468,10 @@ class _Drawing:
         if frame.arms_front:
             for i in before:
                 self._arm(i)
-        if frame.prop is not None:
-            self._prop(frame.prop)
+        self._things("hands")
         for i in before:
             self._mitten(i)
+        self._things("over")
         for effect in frame.effects:
             self._effect(effect)
 
@@ -802,6 +687,7 @@ class _Drawing:
         x, y = x + plate * math.cos(r), y + plate * math.sin(r)
         name = "front" if whole else "face" if front else "back"
         self._put(name, x, y, pose.head, (wide, 1.0))
+        self._face_at = (x, y, pose.head, wide if front else -wide)
         if front and wide > 0.12:
             self._eyes(x, y, wide)
 
@@ -813,7 +699,7 @@ class _Drawing:
             * QTransform(1, 0, 0, 1, x, y)
             * self.base
         )
-        d = _Pen(self.p)
+        d = PaperPen(self.p)
         look = max(-9.0, min(9.0, pose.look))
         look_y = max(-7.0, min(7.0, pose.look_y))
         for side in (-1, 1):
@@ -830,11 +716,63 @@ class _Drawing:
 
     # -- what she holds, and the marks beside her ------------------------------------
 
-    def _prop(self, prop: Prop) -> None:
-        if prop.kind != "book" or prop.amount <= 0.01:
-            return
-        pose = self.pose
-        x, y = pose.x + prop.dx, 154.0 + body_y(pose) + prop.dy
+    def _things(self, layer: str) -> None:
+        for prop in (self.f.prop, self.f.other):
+            if prop is None or prop.layer != layer or prop.amount <= 0.01:
+                continue
+            if prop.kind == "book":
+                self._book(prop)
+            elif prop.kind in PROPS:
+                PROPS[prop.kind](self, prop)
+            else:
+                size = smoothstep(prop.amount)
+                self.put(prop.kind, *self.spot(prop), prop.angle, (size, size))
+
+    # What the drawings in ``fold_props`` work with (see ``Table`` there).
+
+    def put(
+        self, name: str, x: float, y: float, angle: float = 0.0, size: _Pt = (1.0, 1.0)
+    ) -> None:
+        self._put(name, x, y, angle, size)
+
+    def spot(self, prop: Prop) -> _Pt:
+        """Where on the screen a thing is."""
+        if prop.ground:
+            free = (prop.x, prop.y)
+        else:
+            free = (self.pose.x + prop.x, prop.y + body_y(self.pose))
+        if prop.grip <= 0.0:
+            return free
+        x, y = self.hand(prop.side)
+        return _between(free, (x + prop.x, y + prop.y), prop.grip)
+
+    def hand(self, side: int) -> _Pt:
+        return _flat(self.at.hand[0 if side < 0 else 1])
+
+    def mitten(self, side: int) -> None:
+        """A hand once more, on top of what it holds."""
+        self._mitten(0 if side < 0 else 1)
+
+    def on_head(self) -> tuple[float, float, float, float]:
+        """The middle of her face: x, y, its tilt, and how wide it is seen."""
+        return self._face_at
+
+    @contextlib.contextmanager
+    def pen(
+        self, x: float, y: float, angle: float = 0.0, size: _Pt = (1.0, 1.0), alpha: float = 1.0
+    ) -> Iterator[PaperPen]:
+        """Draw by hand, about a point: for what changes its shape."""
+        p = self.p
+        p.save()
+        p.translate(x, y)
+        p.rotate(angle)
+        p.scale(*size)
+        p.setOpacity(p.opacity() * clamp01(alpha))
+        yield PaperPen(p)
+        p.restore()
+
+    def _book(self, prop: Prop) -> None:
+        x, y = self.spot(prop)
         # The book opens from its spine.
         width = smoothstep(prop.amount)
         self._put("book", x, y, prop.angle, (max(width, 0.04), 0.82 + 0.18 * width))
@@ -863,7 +801,7 @@ class _Drawing:
             p.rotate(e.angle)
             reach = 0.6 + 0.4 * min(e.amount, 1.0)
             p.scale(reach, reach)
-            pen, rays = _Pen(p), "M0 -4 L2 -12 M6 0 L14 -5 M6 6 L12 7"
+            pen, rays = PaperPen(p), "M0 -4 L2 -12 M6 0 L14 -5 M6 6 L12 7"
             pen.line(rays, PAPER, 4.1, 0.5 * e.amount)  # paper round it, for grey desktops
             pen.line(rays, GOLD, 2.7, e.amount)
             p.restore()
@@ -873,10 +811,13 @@ class _Drawing:
             p.rotate(e.angle)
             size = 0.8 + 0.6 * e.phase
             p.scale(size, size)
-            pen, letter = _Pen(p), "M-3.4 -4 H3 L-3.2 4 H3.6"
+            pen, letter = PaperPen(p), "M-3.4 -4 H3 L-3.2 4 H3.6"
             pen.line(letter, PAPER, 4.2, e.amount)
             pen.line(letter, SAGE, 2.1, e.amount)
             p.restore()
+        else:
+            with self.pen(e.x, e.y, e.angle) as pen:
+                MARKS[e.kind](pen, e)
 
 
 def _flat(joint: tuple[float, float, float]) -> _Pt:
@@ -888,7 +829,7 @@ def _between(a: _Pt, b: _Pt, w: float) -> _Pt:
     return a[0] + (b[0] - a[0]) * w, a[1] + (b[1] - a[1]) * w
 
 
-def _eye(d: _Pen, kind: str, side: int, lids: float) -> None:
+def _eye(d: PaperPen, kind: str, side: int, lids: float) -> None:
     """One eye. Every shape flattens into the same short line as the lids
     close, so a change of expression can hide in a blink."""
     up = 1.0 - lids
@@ -928,17 +869,17 @@ def _eye(d: _Pen, kind: str, side: int, lids: float) -> None:
             _stroke(d, [(-5, y), (5, y - side * 4)], 1.65)
 
 
-def _arc(d: _Pen, half: float, ends: float, middle: float, width: float) -> None:
+def _arc(d: PaperPen, half: float, ends: float, middle: float, width: float) -> None:
     path = QPainterPath(QPointF(-half, ends))
     path.quadTo(0.0, middle, half, ends)
-    d.p.strokePath(path, _pen(INK, width))
+    d.p.strokePath(path, ink(INK, width))
 
 
-def _stroke(d: _Pen, points: list[_Pt], width: float) -> None:
+def _stroke(d: PaperPen, points: list[_Pt], width: float) -> None:
     path = QPainterPath(QPointF(*points[0]))
     for point in points[1:]:
         path.lineTo(QPointF(*point))
-    d.p.strokePath(path, _pen(INK, width))
+    d.p.strokePath(path, ink(INK, width))
 
 
 def rest_frame() -> FoldFrame:

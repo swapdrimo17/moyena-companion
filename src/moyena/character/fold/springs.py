@@ -41,6 +41,9 @@ _FIRM: dict[str, tuple[float, float]] = {
     "rfy": (28.0, 0.9),
     "rfa": (24.0, 0.7),
     "sit": (11.5, 0.86),
+    "yaw": (10.0, 0.8),  # hips are slow to turn, a head is quick
+    "head_yaw": (15.0, 0.72),
+    "step": (20.0, 1.0),
     "look": (70.0, 1.0),  # eyes jump, they do not glide
     "look_y": (70.0, 1.0),
 }

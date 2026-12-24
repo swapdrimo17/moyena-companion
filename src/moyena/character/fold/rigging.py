@@ -7,6 +7,7 @@ poses as well.
 
 from __future__ import annotations
 
+import math
 from dataclasses import fields, replace
 
 from moyena.character.fold.gait import Gait
@@ -14,7 +15,7 @@ from moyena.character.fold.pauses import Hold, applied, mixed
 from moyena.character.fold.pose import FoldFrame, FoldPose
 from moyena.character.fold.skeleton import FootGoal, Rig, rig_from_pose
 
-__all__ = ["between", "pausing", "walking"]
+__all__ = ["between", "pausing", "turning", "walking"]
 
 
 def _to(a: float, b: float, w: float) -> float:
@@ -87,6 +88,21 @@ def walking(frame: FoldFrame, gait: Gait, off: float) -> FoldFrame:
         look_y=pose.look_y,
     )
     return replace(frame, pose=body, rig=rig, head_yaw=gait.head_yaw, swing=w)
+
+
+def turning(frame: FoldFrame) -> FoldFrame:
+    """A scene has her turned: the body on its feet, the head on the body."""
+    pose = frame.pose
+    if abs(pose.yaw) < 0.05 and abs(pose.head_yaw) < 0.05 and abs(pose.step) < 0.002:
+        return frame  # square to us, as she is drawn
+    rig = rig_from_pose(pose)
+    if pose.step:
+        feet = tuple(
+            replace(f, yaw=f.yaw + (math.copysign(90.0, pose.step) - f.yaw) * abs(pose.step))
+            for f in rig.feet
+        )
+        rig = replace(rig, feet=(feet[0], feet[1]))
+    return replace(frame, rig=replace(rig, yaw=pose.yaw), head_yaw=pose.head_yaw)
 
 
 def pausing(frame: FoldFrame, hold: Hold, x: float) -> FoldFrame:

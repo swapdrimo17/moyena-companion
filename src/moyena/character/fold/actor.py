@@ -34,7 +34,7 @@ from moyena.character.fold.activities import FOLD_CATALOGUE, SCORES
 from moyena.character.fold.life import Life
 from moyena.character.fold.pauses import Hold, pause_on
 from moyena.character.fold.pose import FoldFrame, FoldPose, Prop, copy
-from moyena.character.fold.rigging import between, pausing, walking
+from moyena.character.fold.rigging import between, pausing, turning, walking
 from moyena.character.fold.springs import Air, Springs
 from moyena.character.fold.stage import Score, Stage, Take
 from moyena.character.fold.stroll import Moment
@@ -189,8 +189,9 @@ class Actor:
         self._words_since = 0.0
         self._scale = 1.0
         self._blush = 0.0
-        self._prop: Prop | None = None
-        self._prop_fade = 0.0
+        # What she holds, one for each place in the frame, and how much is left
+        # of it once nobody holds it any more.
+        self._props: list[tuple[Prop | None, float]] = [(None, 0.0), (None, 0.0)]
         self._touched = False
         # Reduce Motion: the picture on show, since when, and the one before it.
         self._picture: tuple[object, float, FoldFrame] | None = None
@@ -407,6 +408,8 @@ class Actor:
             frame = walking(frame, stride.gait, cue.off)
         elif stride is not None and stride.pause is not None and self._hold_on is not None:
             frame = pausing(frame, self._hold_on, stride.pause.x + cue.off)
+        else:
+            frame = turning(frame)
         last = self._last
         if kind != self._kind:
             self._kind = kind
@@ -473,7 +476,7 @@ class Actor:
         pose = copy(self.springs.at)
         pose.y = min(pose.y + stage.quiver_y, 17.0)
         pose.head += stage.quiver_head
-        prop = self._hold(stage.prop, dt)
+        prop, other = self._hold(0, stage.prop, dt), self._hold(1, stage.other, dt)
         lifted = CARRIED_SHADOW if cue.state is S.DRAGGING else 1.0
         self._shadow += (lifted - self._shadow) * (1.0 - math.exp(-dt / 0.08))
         self._set_pace(self._needed(cue, asleep, lids=shut > 0.0 or self.life.lids.due), cue.t)
@@ -485,23 +488,26 @@ class Actor:
             self._blush,
             stage.arms_front,
             prop,
+            other,
             tuple(stage.effects),
             self._shadow,
         )
         return self._bones(cue, frame)
 
-    def _hold(self, prop: Prop | None, dt: float) -> Prop | None:
+    def _hold(self, i: int, prop: Prop | None, dt: float) -> Prop | None:
         """A prop whose performance was cut folds away instead of vanishing."""
         if prop is not None:
-            self._prop, self._prop_fade = prop, 1.0
+            self._props[i] = (prop, 1.0)
             return prop
-        if self._prop is None:
+        last, left = self._props[i]
+        left -= dt / PROP_FADE
+        if last is None or left <= 0.0:
+            self._props[i] = (None, 0.0)
             return None
-        self._prop_fade -= dt / PROP_FADE
-        if self._prop_fade <= 0.0:
-            self._prop = None
-            return None
-        return replace(self._prop, amount=self._prop.amount * self._prop_fade, turn=0.0)
+        self._props[i] = (last, left)
+        return replace(
+            last, amount=last.amount * left, turn=0.0 if last.kind == "book" else last.turn
+        )
 
     def _set_pace(self, needed: str, t: float) -> None:
         """Quicker at once, slower only after a moment of calm: a pace that
@@ -560,8 +566,10 @@ class Actor:
             stage.blush,
             stage.arms_front,
             stage.prop,
+            stage.other,
             tuple(stage.effects),
         )
+        frame = turning(frame)
         self.springs.snap(stage.pose)
         self._eyes.kind = stage.eyes
         since = cue.t

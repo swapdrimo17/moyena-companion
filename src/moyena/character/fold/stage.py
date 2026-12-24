@@ -74,6 +74,7 @@ class Stage:
     snap: bool = False  # change the eyes at once, not behind a blink
     arms_front: bool = False
     prop: Prop | None = None
+    other: Prop | None = None
     effects: list[Effect] = field(default_factory=list)
     # Quick, small motion that must not be smoothed away by the springs.
     quiver_y: float = 0.0

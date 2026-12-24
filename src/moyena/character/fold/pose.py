@@ -60,6 +60,9 @@ class FoldPose:
     sit: float = 0.0  # 0 standing, 1 sitting on the floor
     look: float = 0.0  # gaze, in reference units on the display
     look_y: float = 0.0
+    yaw: float = 0.0  # the body turned on its feet, degrees, > 0 to the right
+    head_yaw: float = 0.0  # which way she faces, the same way round
+    step: float = 0.0  # her toes: 0 apart, 1 both to the right, -1 both to the left
 
 
 JOINTS: tuple[str, ...] = tuple(f.name for f in fields(FoldPose))
@@ -67,7 +70,8 @@ JOINTS: tuple[str, ...] = tuple(f.name for f in fields(FoldPose))
 
 @dataclass(frozen=True, slots=True)
 class Effect:
-    """A mark beside her: rays, sparks, a star burst or drifting letters z."""
+    """A mark beside her: rays, sparks, drifting letters z, and those of
+    ``moyena.ui.fold_props``."""
 
     kind: str
     x: float = 0.0
@@ -79,12 +83,21 @@ class Effect:
 
 @dataclass(frozen=True, slots=True)
 class Prop:
+    """Something she holds or uses. ``x``, ``y`` is a place in the drawing, like
+    a hand's: it comes along with her body. ``grip`` takes it to where the hand
+    ``side`` really is on the screen, ``x``, ``y`` away from it: what she holds
+    never leaves her hand, however late the hand is."""
+
     kind: str
     amount: float = 1.0  # 0 folded away, 1 fully there
     angle: float = 0.0
-    turn: float = 0.0  # book: how far the page has turned
-    dx: float = 0.0
-    dy: float = 0.0
+    turn: float = 0.0  # its own movement: a page turning, a lid opening
+    x: float = 0.0
+    y: float = 0.0
+    grip: float = 0.0
+    side: int = 1  # -1 her hand on the viewer's left
+    ground: bool = False  # it stands on the floor and does not breathe with her
+    layer: str = "hands"  # "behind" her, under her "hands", or "over" everything
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +111,7 @@ class FoldFrame:
     blush: float = 0.0
     arms_front: bool = False  # the arms pass in front of the head
     prop: Prop | None = None
+    other: Prop | None = None  # a second thing: the pencil with the notebook
     effects: tuple[Effect, ...] = ()
     shadow: float = 1.0  # strength of the ground shadow, less while she is carried
     rig: Rig | None = None  # where her bones are, when the pose alone cannot say

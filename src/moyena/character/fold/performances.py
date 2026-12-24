@@ -91,7 +91,7 @@ def all_ears(s: Stage) -> None:
 # -- 07 Happy hops, 24 Victory leap -------------------------------------------------------
 
 
-def _spring_up(s: Stage, off: float, height: float, wind: float, crouch: float = 1.0) -> None:
+def spring_up(s: Stage, off: float, height: float, wind: float, crouch: float = 1.0) -> None:
     """One jump that leaves the ground at ``off``: the knees fold over
     ``wind`` seconds, open again just before, and gravity does the rest.
     In calm mode she only comes up on her toes."""
@@ -136,7 +136,7 @@ def happy_hops(s: Stage) -> None:
     offs = hop_times(s.take.tempo, heights, 0.42)
     for i, (off, h) in enumerate(zip(offs, heights, strict=True)):
         # After the first, the landing is the crouch for the next.
-        _spring_up(s, off, h, 0.38 if i == 0 else 0.24, 1.0 if i == 0 else 0.5)
+        spring_up(s, off, h, 0.38 if i == 0 else 0.24, 1.0 if i == 0 else 0.5)
     up, feet = s.air, s.feet
     s.hands((-63.0, 98.0), (60.0, 90.0), 0.35 * gate(s.u, 0.42, offs[-1] + 0.4) + 0.65 * up)
     lean = s.take.side * (3.0 if sum(s.u >= off for off in offs) % 2 else -3.0)
@@ -164,7 +164,7 @@ def victory_leap(s: Stage) -> None:
     there, rather proud."""
     height = 34.0 * s.take.size
     off = 0.78
-    _spring_up(s, off, height, 0.62)
+    spring_up(s, off, height, 0.62)
     gather = gate(s.u, 0.05, off, 0.4, 0.05)
     if gather > 0.35:
         s.eyes = "effort"
@@ -270,7 +270,7 @@ def giggles(s: Stage) -> None:
 SIT_DOWN = 0.95  # seconds until she is settled on the floor
 
 
-def _seat(s: Stage, up_at: float) -> float:
+def seat(s: Stage, up_at: float) -> float:
     """Down on the floor at the start, up again at ``up_at``: 0 to 1."""
     bend = arc(s.u, 0.05, 0.62)
     s.pose.y += 6.0 * bend
@@ -279,11 +279,11 @@ def _seat(s: Stage, up_at: float) -> float:
     down = 0.34 < s.u < up_at
     s.pose.sit = 1.0 if down else 0.0
     s.hands((-38.0, 160.0), (39.0, 160.0), gate(s.u, 0.2, 0.95, 0.2, 0.3))
-    _push_up(s, up_at)
+    push_up(s, up_at)
     return gate(s.u, 0.5, up_at, 0.35, 0.3)
 
 
-def _push_up(s: Stage, up_at: float) -> None:
+def push_up(s: Stage, up_at: float) -> None:
     """Getting up at ``up_at``: hands to the floor, a lean, and a push."""
     s.hands((-38.0, 160.0), (39.0, 160.0), gate(s.u, up_at - 0.4, up_at + 0.3, 0.2, 0.3))
     s.pose.torso += 5.0 * gate(s.u, up_at - 0.35, up_at + 0.2, 0.25, 0.25)
@@ -353,7 +353,7 @@ def page_turn(s: Stage) -> None:
     follows the page over the spine, and one passage makes her look up."""
     end = s.length
     shut = end - 1.5
-    seated = _seat(s, end - 0.75)
+    seated = seat(s, end - 0.75)
     book = gate(s.u, BOOK_OPENS - 0.3, shut + 0.35, 0.4, 0.35)
     turns = _page_turns(s, shut)
     turning, flip = 0.0, 0.0
@@ -390,7 +390,9 @@ def page_turn(s: Stage) -> None:
         s.blush = 0.8 * smile
     s.blink = any(s.at(t + 0.3) for t in turns) or s.at(nice + 1.2)
     if book > 0.01:
-        s.prop = Prop("book", book * seated**0.25, 1.2 * math.sin(s.u * 0.7), turn=flip % 1.0)
+        s.prop = Prop(
+            "book", book * seated**0.25, 1.2 * math.sin(s.u * 0.7), flip % 1.0, 0.0, 154.0
+        )
     if s.u > end - 0.5:
         s.eyes = "joy"
 
@@ -461,7 +463,7 @@ def fast_asleep(s: Stage) -> None:
         s.pose.look = 4.0 * (gate(s.u, wake + 1.15, wake + 1.6, 0.05, 0.05))
         s.pose.look -= 4.0 * (gate(s.u, wake + 1.6, wake + 2.1, 0.05, 0.05))
     s.blink = s.at(wake + 1.1) or s.at(wake + 1.6)
-    _push_up(s, up_at)
+    push_up(s, up_at)
 
 
 def asleep_for_good(s: Stage) -> None:

@@ -39,7 +39,16 @@ from moyena.character.behaviours import (
     tuned_leap,
 )
 from moyena.character.personality import Personality
-from moyena.character.utility import TURNED_OFF, Context, Inputs, Selection, select, suppression
+from moyena.character.utility import (
+    MISFIT,
+    TURNED_OFF,
+    Context,
+    Inputs,
+    Selection,
+    context_multiplier,
+    select,
+    suppression,
+)
 
 # Seconds between flourishes at the default personality. Was 20-40 s; the first
 # hour of real use (Phase 4) found it not distracting, but too still.
@@ -207,6 +216,7 @@ class AmbientDirector:
             self.last_interruption = (
                 f"{clip.behaviour.id} cut at {clip.progress(now):.0%} by {why or 'mode change'}"
             )
+            self._sooner(now)
 
     # -- timeline ------------------------------------------------------------
 
@@ -234,10 +244,15 @@ class AmbientDirector:
         if not self.running or clip is None:
             return False
         reason = suppression(clip.behaviour, context)
+        misfit = context_multiplier(clip.behaviour, context) < MISFIT
+        if reason is None and misfit and clip.behaviour.activity and clip.source != "preview":
+            # The film is over, or the user is back at work: she notices.
+            reason = "no longer suits the moment"
         if reason is None or clip.behaviour.interruption is not Interruption.YIELD:
             return False
         done = clip.progress(now)
         self.last_interruption = f"{clip.behaviour.id} yielded at {done:.0%}: {reason}"
+        self._sooner(now)
         self._start(self._choose(now), now)
         return True
 
@@ -373,6 +388,12 @@ class AmbientDirector:
         self._cut(now, behaviour_id)
         self._start(behaviour, now, source="event", scheduled=False)
         return None
+
+    def _sooner(self, now: float) -> None:
+        """A flourish ended early: the next one comes a gap from now, not from
+        when this one would have been over."""
+        if self._next_flourish is not None:
+            self._next_flourish = min(self._next_flourish, now + self._draw_gap())
 
     def _draw_gap(self) -> float:
         lo, hi = self._gap
