@@ -10,6 +10,9 @@ is on screen meanwhile: leave the mouse away from it. Two spells per run:
 * ``idle``: left to herself;
 * ``lively``: one jump after another.
 
+What the Mac is really doing is kept from her, because it changes what she does:
+an open microphone would hush her for the whole run. ``mic_seen`` says if one was.
+
 Each paint is timed inside ``paintEvent``. A frame counts as late when it comes
 more than half an interval after the one the timer had asked for.
 """
@@ -111,6 +114,28 @@ def spell(
     return result
 
 
+def pin_surroundings(app: MoyenaApp, *, mic: bool, seen: list[bool]) -> None:
+    """The same surroundings from here on, whatever the sensors report."""
+    from moyena.character.state import CharacterModel  # noqa: PLC0415
+    from moyena.character.utility import Surroundings  # noqa: PLC0415
+    from moyena.state.schema import ActivityState, ComputerState  # noqa: PLC0415
+
+    fixed: dict[str, Any] = {
+        "activity": ActivityState.UNKNOWN,
+        "computer": ComputerState.AVAILABLE,
+        "surroundings": Surroundings(mic_in_use=mic, hour=11),
+    }
+
+    def pinned(**reported: Any) -> bool:
+        real = reported.get("surroundings")
+        seen.append(real is not None and real.mic_in_use)
+        return CharacterModel.set_context(app.model, **fixed)
+
+    app.model.set_context = pinned  # type: ignore[method-assign]
+    pinned()
+    app.overlay.sync()
+
+
 def child(skin: str, seconds: float) -> dict[str, Any]:
     from PySide6.QtCore import QEventLoop, QTimer  # noqa: PLC0415
 
@@ -127,13 +152,20 @@ def child(skin: str, seconds: float) -> dict[str, Any]:
         loop = QEventLoop()
         QTimer.singleShot(WARM_UP_MS, loop.quit)
         loop.exec()
-        result = {
+        seen: list[bool] = []
+        result: dict[str, Any] = {
             "skin": app.renderer.skin.id,
             "platform": qt.platformName(),
             "dpr": app.overlay.devicePixelRatioF(),
-            "idle": spell(app, paints, seconds, None),
-            "lively": spell(app, paints, seconds, LIVELY.get(skin, "hop")),
         }
+        for name, mic, lively in (
+            ("idle", False, None),
+            ("hushed", True, None),
+            ("lively", False, LIVELY.get(skin, "hop")),
+        ):
+            pin_surroundings(app, mic=mic, seen=seen)
+            result[name] = spell(app, paints, seconds, lively)
+        result["mic_seen"] = any(seen)
         app.lifecycle.stop()
     return result
 
@@ -157,7 +189,7 @@ def main() -> int:
                 stdout=subprocess.PIPE,
                 text=True,
                 check=True,
-                timeout=args.seconds * 2 + 60,
+                timeout=args.seconds * 3 + 60,
             )
             runs.append(json.loads(out.stdout.splitlines()[-1]))
     report = json.dumps({"machine": platform.platform(), "runs": runs}, indent=2)
