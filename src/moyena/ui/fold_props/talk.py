@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 
-from moyena.character.fold.pose import Effect, Prop
+from moyena.character.fold.pose import FoldPose, Prop
+from moyena.character.fold.skeleton import PITCH, rig_from_pose, solve
 from moyena.character.pose import clamp01, smoothstep
-from moyena.ui.fold_paper import DARK, EDGE, GOLD, INK, PAPER, SAGE, PaperPen
+from moyena.ui.fold_paper import DARK, EDGE, GOLD, INK, PAPER, SAGE, PaperPen, svg
 from moyena.ui.fold_props.table import Mark, PieceOf, Table, Thing
 
 WINE = "#ad5f41"
@@ -116,14 +117,20 @@ def _watch_hands(t: Table, prop: Prop) -> None:
 
 
 def _pane(d: PaperPen) -> None:
-    d.rect((-2.2, -54, 4.4, 108), 1.8, SAGE)
-    d.line("M-0.9 -50 V48", "#b2c8bd", 1.1)
+    """A sheet of glass, seen at a slant: the far edge is the shorter one."""
+    sheet = svg("M-9 -52 L9 -58 L9 58 L-9 52 Z")
+    d.fill(sheet, "#d4e4de", None, grain=False, alpha=0.62)
+    for shine, width in (("M-5 -22 L5 -40", 3.4), ("M-5 -10 L5 -28", 1.5), ("M-4 38 L5 22", 2.4)):
+        d.line(shine, "#ffffff", width, 0.8)
+    d.fill(sheet, None, SAGE, 1.6)
+    d.line("M9 -57 V57", SAGE, 2.8)
+    d.line("M8.4 -54 V54", "#b2c8bd", 0.8)
 
 
 def _glass(t: Table, prop: Prop) -> None:
-    """Seen from its edge. It grows from the middle and shivers when tapped."""
+    """It opens out from its middle and shivers when tapped."""
     tall = smoothstep(prop.amount)
-    t.put("glass_pane", prop.x + prop.turn, prop.y, 0.3 * prop.turn, (0.5 + 0.5 * tall, tall))
+    t.put("glass_pane", prop.x + prop.turn, prop.y, 0.3 * prop.turn, (0.15 + 0.85 * tall, tall))
 
 
 # -- a finger, for hush ----------------------------------------------------------------
@@ -139,17 +146,25 @@ def _finger(t: Table, prop: Prop) -> None:
     t.put("finger_up", x, y, prop.angle, (1.0, clamp01(prop.amount)))
 
 
-# -- marks -----------------------------------------------------------------------------
+# -- folded arms -----------------------------------------------------------------------
 
 
-def _start_mark(d: PaperPen, e: Effect) -> None:
-    """An exclamation mark cut from red paper."""
-    size = 0.4 + 0.6 * clamp01(e.amount)
-    d.p.scale(size, size)
-    for colour, more, alpha in ((PAPER, 2.6, 0.6), (WINE, 0.0, 1.0)):
-        shown = alpha * clamp01(e.amount * 1.5)
-        d.line("M0 -10 L0 3", colour, 5.2 + more, shown)
-        d.line("M0 11 L0 11.2", colour, 5.4 + more, shown)
+def _folded_arm(t: Table, prop: Prop) -> None:
+    """Her right arm once more, over the mitten that is tucked in under it.
+    ``angle`` is the lean of her body."""
+    x, y = t.spot(Prop(""))
+    hand = t.hand(1)
+    pose = FoldPose(x=x, y=y, torso=prop.angle, rx=hand[0] - x, ry=hand[1] - y)
+    joints = solve(rig_from_pose(pose))
+    (sx, sy, sz), (ex, ey, ez) = joints.shoulder[1], joints.elbow[1]
+    shoulder, elbow = (sx, sy + PITCH * sz), (ex, ey + PITCH * ez)
+    with t.pen(0.0, 0.0, alpha=prop.amount):
+        for a, b in ((shoulder, elbow), (elbow, hand)):
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            long = max(math.hypot(dx, dy), 1.0) / 34.0
+            t.put("limb", *a, math.degrees(math.atan2(dy, dx)), (long, 0.9))
+        t.put("pin", *elbow)
+    t.mitten(1)
 
 
 PIECES: dict[str, PieceOf] = {
@@ -157,7 +172,7 @@ PIECES: dict[str, PieceOf] = {
     "screen_edge": (_lath, (-8, -PANEL_HIGH - 2, 9, PANEL_HIGH + 4)),
     "screen_fingers": (_fingers, (-10, -8, 13, 16)),
     "watch_case": (_watch_case, (-15, -21, 30, 36)),
-    "glass_pane": (_pane, (-3.5, -55.5, 7, 111)),
+    "glass_pane": (_pane, (-11, -60, 22, 120)),
     "finger_up": (_finger_up, (-5, -18, 10, 22)),
 }
 PROPS: dict[str, Thing] = {
@@ -166,5 +181,6 @@ PROPS: dict[str, Thing] = {
     "watch_hands": _watch_hands,
     "tap_pane": _glass,
     "finger": _finger,
+    "folded_arm": _folded_arm,
 }
-MARKS: dict[str, Mark] = {"start_mark": _start_mark}
+MARKS: dict[str, Mark] = {}

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 
-from moyena.character.fold.pose import Effect, Prop
+from moyena.character.fold.pose import Prop
 from moyena.character.fold.stage import Stage, arc, gate, pulse, ramp
 
 SLIP = 0.67  # a die above this: the small human slip of about one take in three
@@ -56,7 +56,7 @@ def double_take(s: Stage) -> None:
     side, size = take.side, take.size
     p = s.pose
     glance = gate(u, 0.05, 0.42, 0.05, 0.05)
-    _gaze(s, 5.0 * side * glance, 0.3 * glance, gate(u, 0.0, 2.7, 0.05, 0.3))
+    _gaze(s, 5.0 * side * glance, 0.3 * glance, gate(u, 0.0, 2.95, 0.05, 0.2))
     p.head += 2.5 * side * gate(u, 0.12, 0.55, 0.15, 0.2)
     if _passes(s, 3.0, 0.4):
         s.blink = True
@@ -69,36 +69,38 @@ def double_take(s: Stage) -> None:
     p.head_yaw -= 16.0 * side * wind
     p.y += 3.0 * wind
 
-    what = gate(u, 1.06, 2.35, 0.06, 0.45)
-    nearer = gate(u, 1.8, 2.5, 0.35, 0.4)
-    p.head_yaw += 40.0 * side * size * what
-    p.head += 7.0 * side * what
-    p.yaw += 15.0 * side * gate(u, 1.1, 2.5, 0.12, 0.45)
+    what = gate(u, 1.06, 2.6, 0.06, 0.5)
+    nearer = gate(u, 1.8, 2.95, 0.35, 0.4)
+    p.head_yaw += 27.0 * side * what
+    # Cocked right over: it does not get into her head.
+    p.head += (5.0 + 17.0 * side * size) * what
+    p.yaw += 12.0 * side * gate(u, 1.1, 2.7, 0.12, 0.45)
     p.y -= 4.0 * size * gate(u, 1.06, 1.75, 0.07, 0.3)
-    p.x -= 3.0 * side * gate(u, 1.06, 1.85, 0.1, 0.3)
-    p.torso -= 3.5 * side * gate(u, 1.06, 1.85, 0.1, 0.35)
+    p.x -= 5.0 * side * gate(u, 1.06, 1.85, 0.1, 0.3)
+    p.torso -= 4.5 * side * gate(u, 1.06, 1.85, 0.1, 0.35)
     p.x += 4.0 * side * nearer
     p.torso += 4.0 * side * nearer
     p.head_y += 1.5 * nearer
     if u > 1.1:
-        _gaze(s, 3.5 * side, 0.0, what)
-    # The hands fly up a little after the head and come down one by one.
-    late = 0.24 if side > 0 else 0.0
-    out = 6.0 * side
-    s.hands((-57.0 + out, 107.0), None, gate(u, 1.13, 2.15 + late, 0.12, 0.45))
-    s.hands(None, (57.0 + out, 103.0), gate(u, 1.16, 2.39 - late, 0.12, 0.45))
+        _gaze(s, 4.0 * side, 0.0, gate(u, 1.06, 2.9, 0.06, 0.08))
+    # The hands fly up a little after the head, the one below its low corner
+    # wide of it, and come down one by one.
+    low, high = (61.0, 133.0), (53.0, 121.0)
+    left, right = (low, high) if side < 0 else (high, low)
+    late = 0.35 if side > 0 else 0.0
+    s.hands((-left[0], left[1]), None, gate(u, 1.13, 2.4 + late, 0.12, 0.45))
+    s.hands(None, right, gate(u, 1.18, 2.75 - late, 0.12, 0.45))
     if 1.07 < u < 1.85:
         s.eyes, s.snap = "wow", u < 1.2
         s.eye_scale = 1.0 + 0.1 * gate(u, 1.07, 1.5, 0.05, 0.3)
-    if _passes(s, 3.0, 1.86) or _passes(s, 3.0, 2.42):
+    if _passes(s, 3.0, 1.86) or _passes(s, 3.0, 2.82):
         s.blink = True
     if take.dice[0] > SLIP:  # it is still there, is it?
-        again = gate(u, 2.46, 2.84, 0.08, 0.1)
-        p.look += 5.0 * side * again
-        p.head_yaw += 25.0 * side * again
-    pop = gate(u, 1.12, 1.9, 0.09, 0.2)
-    if pop > 0.01:
-        s.effects.append(Effect("start_mark", 78.0 * side, 48.0 - 5.0 * pop, 8.0 * side, pop))
+        again = gate(u, 2.5, 2.9, 0.08, 0.1)
+        p.look += 3.0 * side * again
+        p.head_yaw += 18.0 * side * again
+    ticks = gate(u, 1.12, 1.95, 0.07, 0.3)
+    s.rays(74.0 * side, 48.0, -20.0 if side > 0 else -92.0, ticks)
 
 
 # -- 04 Shy peek -----------------------------------------------------------------------
@@ -213,12 +215,16 @@ def nope(s: Stage) -> None:
     p.chest += 1.2 * breath
     p.y -= 3.0 * breath
     p.head_y -= 1.5 * breath
-    hip = gate(u, 0.45, 2.85, 0.4, 0.45)
+    hip = gate(u, 0.45, 3.1, 0.4, 0.4)
     p.x += 4.5 * side * hip
     p.torso -= 3.5 * side * hip
     p.y += 1.5 * hip
-    s.hands((9.0, 146.0), None, gate(u, 0.22, 2.98, 0.4, 0.42))
-    s.hands(None, (-9.0, 137.0), gate(u, 0.36, 2.72, 0.4, 0.45))
+    # An X across her chest: the left arm first, its mitten tucked in under the other.
+    s.hands((18.0, 130.0), None, gate(u, 0.2, 3.02, 0.42, 0.42))
+    s.hands(None, (-19.0, 137.0), gate(u, 0.34, 2.8, 0.42, 0.45))
+    tucked = gate(u, 0.66, 2.5, 0.14, 0.14)
+    if tucked > 0.01:
+        s.prop = Prop("folded_arm", tucked, p.torso, layer="over")
     # From side to side, each swing smaller and slower than the last.
     swings = ((0.84, 0.30, 1.0), (1.14, 0.34, -0.92), (1.48, 0.38, 0.72), (1.86, 0.42, -0.4))
     shake = sum(way * arc(u, at, at + long) for at, long, way in swings)
@@ -226,14 +232,15 @@ def nope(s: Stage) -> None:
     p.head += 2.5 * side * shake + 4.0 * hip
     p.torso -= 1.6 * side * shake
     p.head_y -= 1.5 * hip
-    if 0.3 < u < 2.62:
-        s.eyes = "closed"
-    if 1.98 < u < 2.62:  # got it?
+    # Two flat lines, no smile in them; then one opens: got it?
+    s.lids = gate(u, 0.28, 2.14, 0.1, 0.08)
+    if 0.6 < u < 2.7:
         s.eyes = "wink"
-        p.head += 4.0 * gate(u, 1.98, 2.62, 0.15, 0.2)
-        p.look += 1.5
+    check = gate(u, 2.04, 2.95, 0.15, 0.3)
+    p.head += 5.0 * check
+    p.look += 1.5 * check
     if take.dice[2] > SLIP:  # and once more, for good measure
-        p.head_yaw -= 12.0 * side * arc(u, 2.55, 2.9)
+        p.head_yaw -= 14.0 * side * arc(u, 2.55, 2.92)
 
 
 # -- 25 Time check ---------------------------------------------------------------------
@@ -260,8 +267,8 @@ def _fetch_and_carry(s: Stage, u: float, show: float) -> None:
     """The hands: to the pocket, up under her eyes, out to you, and home."""
     s.hands(None, (31.0, 149.0), gate(u, 0.14, 0.8, 0.28, 0.3))
     s.hands(None, (50.0, 141.0), gate(u, 0.6, 1.3, 0.25, 0.4))
-    s.hands(None, (44.0, 123.0), gate(u, 0.95, 5.5, 0.42, 0.5))
-    s.hands(None, (56.0, 116.0), show)
+    s.hands(None, (53.0, 131.0), gate(u, 0.95, 5.5, 0.42, 0.5))
+    s.hands(None, (60.0, 118.0), show)
     s.hands(None, (50.0, 142.0), gate(u, 5.1, 6.1, 0.45, 0.35))
     s.hands(None, (31.0, 149.0), gate(u, 5.8, 6.85, 0.35, 0.45))
     if u > 0.3:
@@ -289,7 +296,7 @@ def time_check(s: Stage) -> None:
     _gaze(s, 0.0, 0.0, gate(u, 0.0, 6.9, 0.05, 0.4))
     _gaze(s, 5.0, 4.5, max(gate(u, 0.0, 0.8, 0.05, 0.05), gate(u, 5.4, 6.2, 0.06, 0.1)))
     _gaze(s, 5.0 + jumps, 5.0, down)
-    p.head += 6.0 * fetch + 15.0 * read + 12.0 * again + 5.0 * away
+    p.head += 6.0 * fetch + 11.0 * read + 9.0 * again + 5.0 * away
     p.head_y += 2.0 * fetch + 6.0 * read + 5.0 * again + 1.5 * away
     p.head_yaw += 23.0 * max(read, again)
     p.torso += 2.0 * fetch + 2.5 * read + 2.0 * again
@@ -298,6 +305,8 @@ def time_check(s: Stage) -> None:
     p.torso -= 3.0 * doubt
     p.head -= 3.0 * doubt
     p.head_y -= 1.5 * doubt
+    if 2.38 < u < 2.96:
+        s.eyes = "doubt"
     # To you: here, look.
     p.head -= 4.0 * show
     p.torso -= 2.5 * show
@@ -325,52 +334,56 @@ def time_check(s: Stage) -> None:
 # -- 26 A gentle tap -------------------------------------------------------------------
 
 
+TOUCH, REST = 0.16, 0.3  # after a knock sets out: the hand is there, and leaves
+
+
 def gentle_tap(s: Stage) -> None:
     """There is glass between you and her. May I? Two taps, and she listens."""
     take, u = s.take, _scaled(s, 4.5)
     _tilt(s, u, 0.5, 4.2)
     p = s.pose
     pane = gate(u, 0.0, 4.35, 0.4, 0.45)
-    lean = gate(u, 0.38, 3.75, 0.45, 0.5)
-    listen = gate(u, 1.72, 2.72, 0.3, 0.3)
-    _gaze(s, 0.0, 0.0, gate(u, 0.0, 4.2, 0.05, 0.3))
-    _gaze(s, 5.5, 1.0, max(gate(u, 0.02, 0.42, 0.05, 0.05), gate(u, 1.18, 1.68, 0.05, 0.05)))
-    _gaze(s, 4.0, 1.0, gate(u, 2.62, 2.88, 0.05, 0.05))
+    lean = gate(u, 0.38, 4.4, 0.45, 0.6)
+    listen = gate(u, 2.0, 2.86, 0.3, 0.25)
+    _gaze(s, 0.0, 0.0, gate(u, 0.0, 4.45, 0.05, 0.2))
+    _gaze(s, 5.5, 1.0, max(gate(u, 0.02, 0.42, 0.05, 0.05), gate(u, 1.18, 1.95, 0.05, 0.05)))
+    _gaze(s, 4.0, 1.0, gate(u, 2.72, 3.08, 0.05, 0.05))
     p.x += 6.0 * lean
     p.torso += 5.0 * lean
     p.yaw += 12.0 * lean
-    p.head_yaw += 26.0 * (gate(u, 0.08, 0.62, 0.2, 0.22) + gate(u, 1.12, 1.8, 0.2, 0.25))
+    p.head_yaw += 26.0 * (gate(u, 0.08, 0.62, 0.2, 0.22) + gate(u, 1.12, 2.02, 0.2, 0.25))
     p.lfa += 6.0 * lean  # the other foot is light
     p.head += 4.0 * lean + 9.0 * take.size * listen
     p.head_y += 1.5 * listen
     s.hands((-33.0, 150.0), None, lean)
 
-    taps = ((1.42, 1.0), (1.7, 0.95), (2.78, 0.88))
-    knock = sum(w * pulse(u, at, 0.075) for at, w in taps)
-    x, y = 57.0 + 18.5 * knock, 114.0 + 2.0 * knock
+    # Each knock rests on the glass for a moment before it comes back.
+    taps = ((1.34, 1.0), (1.7, 1.0), (2.84, 0.95))
+    knock = sum(w * gate(u, at, at + REST, 0.06, 0.07) for at, w in taps)
+    x, y = 55.0 + 18.0 * knock, 126.0 - 7.0 * knock + 3.0 * listen
     s.hands(None, (50.0, 140.0), gate(u, 0.42, 0.95, 0.25, 0.3))
-    s.hands(None, (x, y), gate(u, 0.6, 3.7, 0.4, 0.5))
-    # It was you! A small wave with the same hand.
-    since = max(0.0, u - 3.02)
-    wag = math.sin(math.tau * since / 0.44) * gate(u, 3.02, 3.75, 0.1, 0.25)
-    s.hands(None, (63.0 + 8.0 * wag, 97.0), gate(u, 2.9, 3.85, 0.25, 0.45))
-    if 2.98 < u < 4.2:
+    s.hands(None, (x, y), gate(u, 0.6, 4.0, 0.4, 0.5))
+    # It was you! A small wave with the same hand, clear of her head.
+    since = max(0.0, u - 3.32)
+    wag = math.sin(math.tau * since / 0.44) * gate(u, 3.32, 4.05, 0.1, 0.25)
+    s.hands(None, (74.0 + 5.0 * take.size * wag, 101.0), gate(u, 3.14, 4.15, 0.25, 0.42))
+    if 3.2 < u < 4.42:
         s.eyes = "joy"
-    p.head -= 8.0 * gate(u, 2.95, 4.1, 0.25, 0.45)
-    p.y -= 2.0 * arc(u, 2.9, 3.3)
-    if _passes(s, 4.5, 0.5) or _passes(s, 4.5, 2.2):
+    p.head -= 9.0 * gate(u, 3.18, 4.5, 0.25, 0.4)
+    p.y -= 2.0 * arc(u, 3.12, 3.5)
+    if _passes(s, 4.5, 0.5) or _passes(s, 4.5, 2.4):
         s.blink = True
     if take.dice[4] > SLIP:  # she leans in still a little: hello?
-        p.torso += 3.0 * gate(u, 2.1, 2.75, 0.25, 0.25)
-        p.head_x += 3.0 * gate(u, 2.1, 2.75, 0.25, 0.25)
+        p.torso += 3.0 * gate(u, 2.25, 2.85, 0.25, 0.25)
+        p.head_x += 3.0 * gate(u, 2.25, 2.85, 0.25, 0.25)
     shiver = 0.0
     for at, w in taps:
-        since = u - at - 0.07
+        since = u - at - TOUCH
         if since > 0.0:
-            shiver += 1.5 * w * math.exp(-since * 11.0) * math.sin(since * 50.0)
-        s.rays(75.0, 92.0, -62.0, 0.9 * w * gate(u, at + 0.07, at + 0.42, 0.05, 0.25))
+            shiver += 1.2 * w * math.exp(-since * 11.0) * math.sin(since * 50.0)
+        s.rays(80.0, 98.0, -58.0, w * gate(u, at + TOUCH, at + 0.44, 0.03, 0.2))
     if pane > 0.01:
-        s.prop = Prop("tap_pane", pane, turn=shiver, x=87.0, y=130.0, ground=True, layer="behind")
+        s.prop = Prop("tap_pane", pane, turn=shiver, x=82.5, y=130.0, ground=True, layer="behind")
 
 
 # -- 29 Look over here -----------------------------------------------------------------
@@ -381,42 +394,48 @@ def look_over_here(s: Stage) -> None:
     take, u = s.take, _scaled(s, 3.7)
     _tilt(s, u, 0.4, 3.4)
     size, p = take.size, s.pose
-    point = gate(u, 0.42, 3.2, 0.4, 0.5)
-    _gaze(s, 0.0, 0.0, gate(u, 0.0, 3.5, 0.05, 0.2))
+    point = gate(u, 0.42, 3.3, 0.4, 0.5)
+    _gaze(s, 0.0, 0.0, gate(u, 0.0, 3.65, 0.05, 0.15))
     there = max(
         gate(u, 0.0, 0.42, 0.05, 0.05),
         gate(u, 0.8, 1.32, 0.05, 0.05),
-        gate(u, 1.88, 2.36, 0.05, 0.05),
-        gate(u, 2.86, 3.4, 0.05, 0.1),
+        gate(u, 1.98, 2.42, 0.05, 0.05),
+        gate(u, 2.9, 3.6, 0.05, 0.08),
     )
     _gaze(s, 6.0, -1.0, there)
     # The head goes where the eyes have gone, a little later and not as far.
     p.head_yaw += 28.0 * gate(u, 0.08, 0.6, 0.18, 0.22)
     p.head_yaw += 38.0 * gate(u, 0.86, 1.5, 0.22, 0.26)
-    p.head_yaw += 34.0 * gate(u, 1.94, 2.55, 0.22, 0.28)
-    p.head_yaw += 16.0 * gate(u, 2.92, 3.6, 0.2, 0.3)
-    p.head -= 6.0 * point
+    p.head_yaw += 34.0 * gate(u, 2.02, 2.6, 0.22, 0.28)
+    p.head_yaw += 22.0 * gate(u, 2.95, 3.7, 0.2, 0.3)
+    p.head -= 7.0 * size * point
     p.torso += 6.0 * size * point
-    p.x += 4.0 * point
+    p.x -= 4.0 * point  # her weight stays behind the long arm
     p.yaw += 15.0 * point
-    p.lfa += 7.0 * point
+    p.lfa += 7.0 * gate(u, 0.42, 3.6, 0.4, 0.35)
     p.y += 2.0 * arc(u, 0.18, 0.6)
     # The elbow opens first; going home it is the first to fold again.
-    s.hands(None, (49.0, 137.0), gate(u, 0.24, 0.9, 0.3, 0.35))
-    push = 6.0 * arc(u, 1.06, 1.36) + 5.0 * arc(u, 2.06, 2.34)
-    s.hands(None, (69.0 + push, 108.0 - 0.5 * push), point)
-    s.hands(None, (47.0, 128.0), gate(u, 2.78, 3.55, 0.35, 0.4))
-    s.hands((-31.0, 147.0), None, point)
-    if _passes(s, 3.7, 1.5) or _passes(s, 3.7, 2.42):
+    s.hands(None, (52.0, 138.0), gate(u, 0.24, 0.9, 0.3, 0.35))
+    push = 4.0 * arc(u, 1.06, 1.36) + 4.0 * arc(u, 2.16, 2.44)
+    s.hands(None, (74.0 + push, 117.0 + 0.3 * push), point)
+    s.hands(None, (50.0, 134.0), gate(u, 2.9, 3.65, 0.35, 0.4))
+    s.hands((-31.0, 147.0), None, gate(u, 0.42, 3.6, 0.4, 0.45))
+    out = gate(u, 0.6, 3.15, 0.25, 0.25)
+    if out > 0.01:
+        s.prop = Prop("finger", out, 82.0, 0.0, 3.0 * out, 0.0, 1.0, 1)
+    if _passes(s, 3.7, 2.86):
         s.blink = True
-    s.eye_scale = 1.0 + 0.1 * gate(u, 1.4, 1.95, 0.1, 0.1)
+    # Did you see?
+    if 1.42 < u < 1.96:
+        s.eyes = "wink"
+    p.head -= 3.0 * gate(u, 1.42, 2.0, 0.15, 0.2)
     # You see it. One nod.
-    p.head_y += 6.0 * gate(u, 2.5, 2.82, 0.12, 0.18)
-    if 2.48 < u < 3.35:
+    p.head_y += 6.0 * gate(u, 2.56, 2.88, 0.12, 0.18)
+    if 2.54 < u < 3.5:
         s.eyes = "joy"
     if take.dice[5] > SLIP:  # up on her toes, to see it herself
-        p.y -= 3.0 * gate(u, 1.9, 2.5, 0.2, 0.25)
-    s.rays(77.0, 88.0, -28.0, max(gate(u, 1.1, 1.6, 0.08, 0.25), gate(u, 2.1, 2.55, 0.08, 0.25)))
+        p.y -= 3.0 * gate(u, 2.0, 2.6, 0.2, 0.25)
+    s.rays(80.0, 98.0, -28.0, max(gate(u, 1.1, 1.6, 0.08, 0.25), gate(u, 2.2, 2.65, 0.08, 0.25)))
 
 
 # -- 30 Quiet, please ------------------------------------------------------------------
@@ -445,12 +464,13 @@ def quiet_please(s: Stage) -> None:
     # The other hand lays the noise on the floor, twice.
     pats = gate(u, 2.05, 2.36, 0.14, 0.16) + 0.75 * gate(u, 2.5, 2.8, 0.13, 0.16)
     s.hands((-48.0, 137.0 + 9.0 * pats), None, gate(u, 1.78, 3.2, 0.35, 0.5))
-    if u > 0.8:
-        s.lids = 0.36 * gate(u, 0.85, 2.95, 0.3, 0.1)
-    if 2.85 < u < 3.6:
+    s.lids = 0.36 * gate(u, 0.85, 1.42, 0.3, 0.08)
+    if 1.34 < u < 2.5:  # you have understood; she listens to how quiet it is
+        s.eyes = "closed"
+    if 2.85 < u < 3.8:
         s.eyes = "joy"
     up = gate(u, 0.62, 3.3, 0.25, 0.3)
     if up > 0.01:
         s.prop = Prop("finger", up, -4.0, 0.0, -1.0, -5.0, 1.0, 1)
     if take.dice[1] > SLIP:  # did you hear that?
-        p.look += 5.0 * side * gate(u, 1.5, 1.8, 0.05, 0.05)
+        p.look += 5.0 * side * gate(u, 2.56, 2.86, 0.05, 0.05)

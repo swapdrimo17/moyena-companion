@@ -283,9 +283,9 @@ PENCIL_NOTES = _record(
 )
 TYPING_AWAY = _record(
     "fold_typing_away",
-    (60.0, 90.0),
+    (120.0, 240.0),
     3.0,
-    90.0,
+    150.0,
     fit=Fit(
         watching=_NEVER,
         long_stretch=1.5,
@@ -304,7 +304,7 @@ TYPING_AWAY = _record(
     idle=0.4,
     fast=False,
     activity=True,
-    apart=1,
+    apart=3,
 )
 AHA = _record(
     "fold_aha",
@@ -547,7 +547,7 @@ BIG_YAWN = _record(
 )
 NODDING_OFF = _record(
     "fold_nodding_off",
-    (15.0, 20.0),
+    (20.0, 26.0),
     0.8,
     1200.0,
     fit=Fit(
@@ -567,9 +567,9 @@ NODDING_OFF = _record(
 )
 WATCHING_ALONG = _record(
     "fold_watching_along",
-    (60.0, 90.0),
+    (180.0, 360.0),
     0.4,
-    90.0,
+    150.0,
     fit=Fit(
         watching=25.0,
         categories={
@@ -584,7 +584,7 @@ WATCHING_ALONG = _record(
     idle=1.0,
     fast=False,
     activity=True,
-    apart=1,
+    apart=3,
 )
 
 ACTIVITIES: tuple[Activity, ...] = (

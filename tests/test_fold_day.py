@@ -61,7 +61,7 @@ def shares(context: Context, hours: float = 3.0, seeds: int = 12) -> dict[str, f
 
 @pytest.mark.parametrize(
     ("context", "companion", "low", "high"),
-    [(CODING, LAPTOP, 0.4, 0.65), (FILM, TABLET, 0.45, 0.7)],
+    [(CODING, LAPTOP, 0.4, 0.65), (FILM, TABLET, 0.45, 0.76)],
 )
 def test_she_keeps_company_with_what_the_user_does(
     context: Context, companion: str, low: float, high: float

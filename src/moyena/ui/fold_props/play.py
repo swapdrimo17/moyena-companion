@@ -70,7 +70,9 @@ def _plane(t: Table, prop: Prop) -> None:
     if across > 0.05:
         t.put("play_plane_end", x, y, 0.0, (across * size, size))
     if abs(along) > 0.05:
-        t.put("play_plane", x, y, math.copysign(tilt, tilt * along), (along * size, size))
+        # Nearly end on, the side is a sliver: it goes flat before it goes.
+        flat = min(1.0, (abs(along) - 0.05) / 0.3)
+        t.put("play_plane", x, y, math.copysign(tilt, tilt * along), (along * size, flat * size))
 
 
 # -- 33 the plant and the can ------------------------------------------------------------
@@ -106,16 +108,17 @@ def _plant(t: Table, prop: Prop) -> None:
         px, py = px * size, py * size
         return x + px * math.cos(a) - py * math.sin(a), y + px * math.sin(a) + py * math.cos(a)
 
-    top = (11.0 - 10.0 * well, -35.0 - 14.0 * well)
+    top = (14.0 - 13.0 * well, -33.0 - 16.0 * well)
     with t.pen(x, y, prop.angle, (size, size)) as d:
-        stem = f"M0 -23 Q{-3 * well:.1f} {-40 + 3 * well:.1f} {top[0]:.1f} {top[1]:.1f}"
+        stem = f"M0 -23 Q{2 - 5 * well:.1f} {-41 + 4 * well:.1f} {top[0]:.1f} {top[1]:.1f}"
         d.line(stem, EDGE, 3.2)
         d.line(stem, SAGE, 2.0)
     t.put("play_pot", x, y, prop.angle, (size, size))
-    # Limp, they hang over the rim.
-    low = (0.0, -30.0 - 7.0 * well)
-    t.put("play_leaf_light", *on(*low), prop.angle + 143.0 + 57.0 * well, (size, size))
-    t.put("play_leaf_dark", *on(*top), prop.angle + 78.0 - 110.0 * well, (size, size))
+    # Limp, the stem bows to one side and the tips hang free: one over the rim,
+    # one down the front of the pot.
+    low = (4.0 - 4.0 * well, -30.0 - 7.0 * well)
+    t.put("play_leaf_light", *on(*low), prop.angle + 96.0 + 104.0 * well, (size, size))
+    t.put("play_leaf_dark", *on(*top), prop.angle + 74.0 - 106.0 * well, (size, size))
 
 
 def _can(d: PaperPen) -> None:

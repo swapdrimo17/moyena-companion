@@ -535,7 +535,7 @@ class _Drawing:
         bx, by = self._breath()
         self._put("neck", x, y, rig.lean, (0.72 + 0.28 * abs(c), 1.0))
         shift, wide = 0.5 * BODY_DEEP * abs(s), max(abs(c), 0.02)
-        if abs(s) > 0.03:
+        if abs(s) > 1e-3:
             # Which side of the plate we see round, and on which side of the screen.
             out = -math.copysign(1.0, s) if c >= 0.0 else math.copysign(1.0, s) * -1.0
             top, hem = (19.5, 28.0) if out * c > 0.0 else (20.0, 31.0)

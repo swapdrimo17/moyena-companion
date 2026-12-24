@@ -11,7 +11,7 @@ import math
 import random
 from bisect import bisect_right
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 from moyena.character.fold.performances import seat
@@ -31,6 +31,7 @@ class _Bit:
     start: float
     end: float
     pose: float = 0.0  # how she sits for it, -1 to 1: nobody holds one pose
+    hand: int = 0  # which hands rest meanwhile: 1 the one that leads, 2 the other, 3 both
 
 
 # -- hands and things ----------------------------------------------------------------------
@@ -81,9 +82,28 @@ def _round(near: float) -> float:
     return 56.0 * near * (1.0 - near)
 
 
-def _cheek(s: Stage, d: float, w: float, tap: float = 0.0) -> None:
-    """Her cheek in her hand."""
-    _hand(s, d, (29.0 + _round(w), 111.0 - 1.8 * tap), w)
+def _cheek(s: Stage, d: float, w: float) -> None:
+    """Her cheek in her hand: far enough out for the elbow to hang below it."""
+    _hand(s, d, (34.0 + 0.8 * _round(w), 113.0), w)
+
+
+RISE = 1.35  # seconds before the end that she gets up
+
+
+def _linger(s: Stage, d: float, up_at: float) -> None:
+    """On her feet again, but not yet done with it: her weight on one leg,
+    sometimes a hand down her front, a look at where it went or at you."""
+    u, p, size = s.u, s.pose, s.take.size
+    w = gate(u, up_at + 0.2, s.length + 0.1, 0.45, 0.35)
+    p.x += 3.4 * d * w
+    p.torso += 2.2 * d * w
+    p.head -= 8.0 * size * d * w
+    if s.take.dice[4] > 0.5:
+        _hand(s, d, (27.0, 143.0), gate(u, up_at + 0.3, s.length + 0.1, 0.35, 0.3))
+    if s.take.dice[5] < 0.5:
+        _look(p, 4.0 * d, 1.4, gate(u, up_at + 0.35, s.length, 0.06, 0.1))
+    elif up_at + 0.4 < u < s.length - 0.05:
+        s.eyes = "joy"
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,77 +195,186 @@ def _carry(
     )
 
 
+def _lit(p: FoldPose, amount: float, warm: float = 0.0) -> Prop:
+    """The light of a screen on her, wherever she leans or turns."""
+    aside = 8.0 * math.sin(math.radians(p.yaw))
+    return Prop("glow", amount, p.torso, warm, x=aside, y=HIP)
+
+
 # -- 15 Typing away ------------------------------------------------------------------------
 
 LAPTOP = _Shape("laptop", (31.0, -14.0), -84.0)
-KEYS = 142.5  # height of her hands on the keys: they show above the lid
+KEYS = 154.0  # height of her hands on the keys: only their backs show over the lid
 _Tap = tuple[float, float, float]  # when, where from the middle of that hand's keys, how deep
+_Row = tuple[float, float, int]  # a line she reads: when, how long, and in how many stops
 
 
 @dataclass(frozen=True, slots=True)
 class _Work:
-    """An hour at the desk, in small: what she does when, and every key."""
+    """An afternoon at the desk, in small: what she does when, how she sits
+    for it, every key, and every line she reads."""
 
     bits: tuple[_Bit, ...]
-    keys: tuple[tuple[_Tap, ...], tuple[_Tap, ...]]
+    sits: tuple[_Bit, ...]
+    keys: tuple[tuple[_Tap, ...], tuple[_Tap, ...]]  # the hand that leads, the other
+    lines: tuple[_Row, ...]
 
 
-_BITS = {"chin": 4.0, "glance": 2.3, "neck": 3.2, "nod": 1.9, "reread": 2.8, "slip": 3.2}
+_ASIDES = {"neck": 3.6, "nod": 1.9, "reread": 3.0, "slip": 3.2}
+_SIT = 22.0  # nobody changes how she sits more often than that
+
+
+def _spells(rng: random.Random, start: float, end: float) -> tuple[_Bit, ...]:
+    """How she sits: leaning in, leaning back, her cheek in her hand. Never
+    the same twice running, and both hands are free at either end."""
+    out: list[_Bit] = []
+    t = start
+    while t < end - 1.0:
+        left = end - t
+        long = rng.uniform(_SIT, 2.0 * _SIT)
+        if left < 2.0 * _SIT:
+            long = left
+        elif left - long < _SIT:
+            long = rng.uniform(_SIT, left - _SIT)
+        before = out[-1].kind if out else ""
+        ends = not out or long >= left
+        kinds = [k for k in ("in", "back", "prop") if k != before and not (ends and k == "prop")]
+        if len(kinds) > 1 and len(out) > 1 and "prop" not in {sit.kind for sit in out[-2:]}:
+            kinds = ["prop"]  # high time for it; otherwise as it comes, never in turns
+        way = rng.choice((-1.0, 1.0)) * rng.uniform(0.6, 1.0)
+        out.append(_Bit(rng.choice(kinds), t, t + long, way))
+        t += long
+    return tuple(out)
+
+
+class _Planner:
+    """Writes down one afternoon: typing, reading what stands there with her
+    hands at rest, and now and then something small in between."""
+
+    def __init__(self, dice: tuple[float, ...], start: float, end: float) -> None:
+        self.rng = random.Random(repr(dice))
+        self.t, self.end = start, end
+        self.bits: list[_Bit] = []
+        self.keys: tuple[list[_Tap], list[_Tap]] = ([], [])
+        self.hand = 1
+        self.deck: list[str] = []
+        self.frown = start + self.rng.uniform(4.0, 20.0)
+        # One look at you in a minute and a half, or three. The last key has its own.
+        self.glance = start + self.rng.uniform(45.0, 100.0)
+        self.sits = _spells(self.rng, start, end)
+
+    def word(self, t: float, count: int, *, alone: bool = False) -> float:
+        rng = self.rng
+        pace = rng.uniform(0.85, 1.15) * (1.5 if alone else 1.0)
+        for _ in range(count):
+            if rng.random() < 0.68:  # two in a row with one hand, now and then
+                self.hand = 1 - self.hand
+            where = rng.uniform(-8.0, 6.0), rng.uniform(5.0, 9.0)
+            self.keys[1 if alone else self.hand].append((t, *where))
+            t += rng.uniform(0.12, 0.25) * pace
+        return t
+
+    def write(self, until: float) -> None:
+        rng = self.rng
+        while until - self.t > 4.4:
+            begin = self.t
+            for i in range(rng.randint(1, 3)):
+                if until - self.t > 4.4:
+                    self.t = self.word(self.t, rng.randint(4, 13 if i == 0 else 8))
+                    self.t += rng.uniform(0.2, 0.42)
+            hard = begin > self.frown and self.t - begin > 2.4
+            if hard:
+                self.frown = self.t + rng.uniform(35.0, 70.0)
+            sway = rng.uniform(-1.0, 1.0)
+            self.bits.append(_Bit("focus" if hard else "work", begin, self.t, sway))
+            self.t += rng.uniform(0.6, 1.4)
+
+    def read(self, until: float) -> None:
+        """Only her eyes move. Sometimes a hand lies on her knee meanwhile."""
+        if until - self.t < 7.0:
+            return
+        hand = self.rng.choice((0, 1, 1, 2, 3))
+        self.bits.append(_Bit("read", self.t, until, self.swayed(), hand))
+        self.t = until + self.rng.uniform(0.2, 0.6)
+
+    def swayed(self) -> float:
+        return self.bits[-1].pose if self.bits else 0.0
+
+    def aside(self, until: float) -> None:
+        rng = self.rng
+        if self.t > self.glance and self.end - self.t > 35.0:
+            kind, long = "glance", 2.4
+            self.glance = self.t + rng.uniform(90.0, 180.0)
+        elif rng.random() < 0.6:
+            if not self.deck:
+                self.deck = list(_ASIDES)
+                rng.shuffle(self.deck)
+            kind = self.deck.pop()
+            long = _ASIDES[kind] * rng.uniform(0.9, 1.2)
+        else:
+            return
+        a = self.t
+        if a + long + 1.0 > until:
+            return
+        self.bits.append(_Bit(kind, a, a + long, self.swayed()))
+        self.t = a + long
+        if kind == "slip":
+            # Back again with one finger, evenly, and the word once more.
+            count = rng.randint(3, 4)
+            self.keys[1].extend((a + 0.95 + 0.24 * i, 9.0, 8.0) for i in range(count))
+            self.t = max(self.t, self.word(a + 1.25 + 0.24 * count, count))
+        self.t += rng.uniform(0.2, 0.5)
+
+    def spell(self, sit: _Bit) -> None:
+        """One way of sitting, from settling into it to the end of it."""
+        rng, until = self.rng, min(sit.end, self.end - 3.4)
+        self.t = max(self.t, sit.start) + 1.5
+        while until - self.t > 4.5:
+            if sit.kind == "prop":  # she reads, and one finger moves the page
+                self.read(min(self.t + rng.uniform(8.0, 17.0), until))
+                if until - self.t < 7.0:
+                    break
+                self.t = self.word(self.t, rng.randint(2, 6), alone=True) + 0.5
+                continue
+            self.write(min(self.t + rng.uniform(9.0, 22.0), until))
+            self.aside(until)
+            self.read(min(self.t + rng.uniform(8.0, 20.0), until))
+
+    def lines(self, start: float) -> tuple[_Row, ...]:
+        rng, out, t = self.rng, [], start
+        while t < self.end:
+            out.append((t, rng.uniform(1.1, 2.6), rng.randint(4, 7)))
+            t += out[-1][1] + (rng.uniform(0.5, 1.8) if rng.random() < 0.25 else 0.05)
+        return tuple(out)
+
+    def done(self, start: float) -> _Work:
+        for sit in self.sits:
+            self.spell(sit)
+        self.bits.append(_Bit("reread", self.end - 3.0, self.end, self.swayed()))
+        keys = tuple(self.keys[0]), tuple(self.keys[1])
+        return _Work(tuple(self.bits), self.sits, keys, self.lines(start))
 
 
 @lru_cache(maxsize=8)
 def _work(dice: tuple[float, ...], start: float, end: float) -> _Work:
-    rng = random.Random(repr(dice))
-    keys: tuple[list[_Tap], list[_Tap]] = ([], [])
-    bits: list[_Bit] = []
-    hand = 1
+    return _Planner(dice, start, end).done(start)
 
-    def word(t: float, count: int) -> float:
-        nonlocal hand
-        pace = rng.uniform(0.85, 1.15)
-        for _ in range(count):
-            if rng.random() < 0.68:  # two in a row with one hand, now and then
-                hand = 1 - hand
-            keys[hand].append((t, rng.uniform(-6.0, 5.0), rng.uniform(5.0, 9.0)))
-            t += rng.uniform(0.12, 0.25) * pace
-        return t
 
-    def stretch(t: float) -> float:
-        begin, words = t, rng.randint(1, 3)
-        for i in range(words):
-            t = word(t, rng.randint(4, 13 if i == 0 else 8)) + rng.uniform(0.2, 0.42)
-        hard = rng.random() < 0.4 and not any(b.kind == "focus" for b in bits[-4:])
-        way = -math.copysign(rng.uniform(0.3, 1.0), bits[-1].pose if bits else rng.random() - 0.5)
-        bits.append(_Bit("focus" if hard else "work", begin, t, way))
-        return t
+def _latest(bits: tuple[_Bit, ...], u: float) -> int:
+    """Which bit began last, -1 before the first."""
+    return bisect_right(bits, u, key=_begins) - 1
 
-    deck: list[str] = []
-    t, last = start, ""
-    while True:
-        t = stretch(t)
-        if t > end - 6.0:
-            break
-        t += rng.uniform(0.4, 0.9)
-        if rng.random() < 0.22:  # a thought, and on
-            continue
-        if not deck:
-            deck = list(_BITS)
-            rng.shuffle(deck)
-            if deck[-1] == last:
-                deck.reverse()
-        last = deck.pop()
-        long = _BITS[last] * rng.uniform(0.88, 1.2)
-        if t + long > end - 2.5:
-            break
-        bits.append(_Bit(last, t, t + long, bits[-1].pose))
-        if last == "slip":
-            # Back again with one finger, evenly, and the word once more.
-            count = rng.randint(3, 4)
-            keys[1].extend((t + 0.95 + 0.24 * i, 9.0, 8.0) for i in range(count))
-            word(t + 1.25 + 0.24 * count, count)
-        t += long + rng.uniform(0.0, 0.3)
-    bits.append(_Bit("reread", t + 0.2, end))  # all of it, once more
-    return _Work(tuple(bits), (tuple(keys[0]), tuple(keys[1])))
+
+def _begins(bit: _Bit) -> float:
+    return bit.start
+
+
+def _settled(bits: tuple[_Bit, ...], i: int, u: float) -> float:
+    """How she sits, from the way of the bit before into that of bit ``i``."""
+    if i < 0:
+        return 0.0
+    before = bits[i - 1].pose if i else 0.0
+    return before + (bits[i].pose - before) * ramp(u, bits[i].start, 1.2)
 
 
 def _on_keys(taps: tuple[_Tap, ...], u: float) -> _Pt:
@@ -267,51 +396,61 @@ def _steps(x: float, stops: int) -> float:
     return min(math.floor(clamp01(x) * stops) / (stops - 1), 1.0)
 
 
+def _posture(s: Stage, sits: tuple[_Bit, ...], w: float) -> tuple[float, float, float]:
+    """Leaning in, leaning back, or her cheek in her hand. Returns how far her
+    body went, across and down, and how much of her cheek is in that hand."""
+    p, u, d = s.pose, s.u, s.take.side
+    i = _latest(sits, u)
+    if i < 0:
+        return 0.0, 0.0, 0.0
+    come = ramp(u, sits[i].start, 1.5)
+    x, y, propped = p.x, p.y, 0.0
+    for sit, share in ((sits[i], come), (sits[i - 1], 1.0 - come) if i else (sits[i], 0.0)):
+        k, way = share * w, sit.pose
+        if sit.kind == "in":
+            p.y += 3.2 * k
+            p.head_y += 4.6 * k
+            p.x += 2.4 * way * k
+            p.torso += 2.6 * way * k
+            p.head += 2.0 * way * k
+        elif sit.kind == "back":
+            p.y -= 1.6 * k
+            p.head_y -= 4.4 * k
+            p.x -= 3.6 * way * k
+            p.torso -= 5.0 * way * k
+            p.yaw += 13.0 * way * k
+            p.head_yaw += 9.0 * way * k
+            p.head -= 5.0 * way * k
+        else:
+            p.y += 2.0 * k
+            p.head_y += 2.6 * k
+            p.x += 3.0 * d * k
+            p.torso += 6.5 * d * k
+            p.head += 9.0 * d * k
+            propped = k
+    return p.x - x, p.y - y, propped
+
+
 def _at_work(s: Stage, bit: _Bit) -> None:
-    """What her face and body do in one bit. The hands of ``chin`` are here,
-    those that type are in ``typing_away``."""
+    """What her face and body do in one bit. The hands are in ``typing_away``."""
     p, u, a, b = s.pose, s.u, bit.start, bit.end
     long, kind, d = b - a, bit.kind, s.take.side
     if kind in ("work", "focus"):
-        along = (u - a) / long
-        p.look = -2.6 + 5.2 * _steps((along * 2.0) % 1.0, 6)
-        p.head += 1.6 * math.sin(math.tau * along)
-        if kind == "focus" and u < a + 3.6:
+        p.head += 1.6 * math.sin(math.tau * (u - a) / long)
+        if kind == "focus" and u < a + 2.4:
             s.eyes = "focus"
-            p.head_y += 1.4 * gate(u, a, a + 3.6, 0.5, 0.5)
+            p.head_y += 1.4 * gate(u, a, a + 2.4, 0.5, 0.5)
     elif kind == "reread":
-        lean = gate(u, a, b, 0.55, 0.6)
-        p.y += 1.6 * lean
-        p.head_y += 3.4 * lean
+        lean = gate(u, a, b, 0.7, 0.6)
+        p.y += 1.4 * lean
+        p.head_y += 3.0 * lean
         p.head += 3.0 * d * lean
-        p.look = -3.4 + 6.8 * _steps(((u - a) / 1.25) % 1.0, 6)
-        p.look_y += 0.9
     elif kind == "slip":
         oh = gate(u, a, a + 0.95, 0.06, 0.3)
         s.eye_scale = 1.0 + 0.13 * oh
         p.head_y -= 1.8 * oh
         p.head += 5.0 * d * gate(u, a + 0.25, b, 0.4, 0.6)
         p.look = 2.4 if u < a + 1.9 else 0.6
-    else:
-        _between(s, bit)
-
-
-def _between(s: Stage, bit: _Bit) -> None:
-    """And when she is not at it: a thought, a look at you, her neck."""
-    p, u, a, b = s.pose, s.u, bit.start, bit.end
-    long, kind, d = b - a, bit.kind, s.take.side
-    if kind == "chin":
-        w = gate(u, a + 0.25, b, 0.6, 0.6)
-        tap = pulse(u, a + 1.6, 0.08) + pulse(u, a + 1.9, 0.08)
-        _cheek(s, d, w, tap)
-        _hand(s, -d, (12.0, KEYS + 2.0), w)
-        away = gate(u, a, b - 0.7, 0.06, 0.1)
-        _look(p, 4.2 * d, -3.4, away)
-        p.head += 7.0 * d * w
-        p.head_y -= 2.0 * w
-        p.torso += 1.8 * d * w
-        if u > b - 0.65:  # yes, like that
-            s.eye_scale = 1.1
     elif kind == "glance":
         _at_you(s, bit, 0.9)
     elif kind == "neck":
@@ -322,21 +461,16 @@ def _between(s: Stage, bit: _Bit) -> None:
         p.y -= 1.6 * gate(u, a, b, 0.5, 0.5)
         if a + 0.25 < u < b - 0.35:
             s.eyes = "closed"
-    elif kind == "nod":
-        w = gate(u, a, b, 0.4, 0.5)
-        dip = arc(u, a + 0.45, a + 0.85) + 0.6 * arc(u, a + 0.95, a + 1.3)
-        p.y -= 1.6 * w
-        p.head -= 3.0 * w
-        p.head_y += 5.5 * dip - 2.0 * w
-        if a + 0.4 < u < b - 0.15:
-            s.eyes = "joy"
+    elif kind == "nod":  # yes, like that. To herself: no smile
+        dip = arc(u, a + 0.35, a + 0.8) + 0.55 * arc(u, a + 0.95, a + 1.35)
+        p.head_y += 5.0 * dip
 
 
 def typing_away(s: Stage) -> None:
-    """She sits down with her laptop and works: words, thoughts, a slip, a
-    look at you. One last key, and it is done."""
+    """She sits down with her laptop and stays: words, thoughts, long pages
+    read with her hands at rest, a slip. One last key, and it is done."""
     u, d, p, end = s.u, s.take.side, s.pose, s.length
-    up_at = end - 1.0
+    up_at = end - RISE
     back = up_at - 0.15
     shut = back - 3.45  # her hand is on the lid
     seat(s, up_at)
@@ -362,65 +496,106 @@ def typing_away(s: Stage) -> None:
     # The hands leave its sides before they go behind the lid.
     if s.prop is not None and ready + 0.8 < u < shut + 1.2:
         s.prop = replace(s.prop, layer="over")
-    glow = gate(u, ready + 1.25, shut + 0.75, 0.6, 0.4)
-    s.other = Prop("glow", glow * (0.8 + 0.06 * math.sin(0.9 * u)), y=HIP)
 
     begin, enter = ready + 2.35, shut - 1.75
     work = _work(s.take.dice, begin, enter - 0.5)
-    left, right = (_on_keys(taps, u) for taps in work.keys)
-    # The last key gets the whole hand.
-    blow = 13.0 * gate(u, enter - 0.45, enter, 0.3, 0.09)
-    after = gate(u, enter + 0.22, shut + 0.1, 0.35, 0.4)
-    mine, other = (right, left) if d > 0.0 else (left, right)
-    x, y = _moves(
-        u,
-        (31.0, 152.0),
-        (
-            (ready + 0.05, 0.5, 33.0, 170.0),
-            (ready + 0.48, 0.3, 46.0, 166.0),
-            (ready + 0.72, 0.36, 13.0, 164.0),
-            (ready + 1.0, 0.6, 17.0, KEYS),
-            (shut + 0.25, 0.6, 13.0, 164.0),
-            (shut + 0.87, 0.34, 46.0, 166.0),
-            (shut + 1.24, 0.3, 33.0, 170.0),
-            (back - 1.95, 0.45, 31.0, 152.0),
-        ),
-    )
-    busy = gate(u, begin - 0.3, shut, 0.2, 0.2)
-    _bring(s, d, (x + mine[0] * d * busy, y + mine[1] * busy - blow - 3.0 * after), way)
-    x, y = _moves(
-        u,
-        (31.0, 152.0),
-        (
-            (ready + 0.05, 0.5, 33.0, 170.0),
-            (ready + 0.6, 0.35, 46.0, 166.0),
-            (ready + 1.45, 0.5, 17.0, KEYS),
-            (shut + 0.5, 0.5, 46.0, 166.0),
-            (shut + 1.32, 0.3, 33.0, 170.0),
-            (back - 1.95, 0.45, 31.0, 152.0),
-        ),
-    )
-    both = gate(u, 0.95 + 1.2, back - 1.0, 0.42, 0.4)
-    _hand(s, -d, (x - other[0] * d * busy, y + other[1] * busy), both)
-
     at_it = gate(u, ready, shut + 1.6, 0.5, 0.6)
     _look(p, 0.0, 2.7, at_it)
     p.head_y += 2.6 * at_it
     p.head += 4.2 * at_it  # level: she reads
-    sits = 0.0
-    for bit in work.bits:
-        sits += (bit.pose - sits) * ramp(u, bit.start, 1.1)
-    sits *= at_it
-    p.x += 2.2 * sits
-    p.torso += 2.0 * sits
-    p.yaw += 9.0 * sits
-    p.head_yaw -= 3.0 * (at_it - sits)
-    p.head -= 1.6 * sits
-    for bit in work.bits:
-        if bit.start <= u < bit.end:
-            _at_work(s, bit)
+    p.head_yaw -= 3.0 * at_it
+    i = _latest(work.bits, u)
+    bit = work.bits[i] if i >= 0 and u < work.bits[i].end else None
+    if begin <= u < enter:
+        _along_the_line(s, work.lines)
+    dx, dy, propped = _posture(s, work.sits, gate(u, begin, shut + 0.1, 0.1, 0.9))
+    sway = _settled(work.bits, i, u) * at_it
+    p.torso += 1.2 * sway
+    p.x += 1.2 * sway
+    dx += 1.2 * sway
+
+    after = gate(u, enter + 0.22, shut + 0.1, 0.35, 0.4)
+    # The last key gets the whole hand.
+    blow = 17.0 * gate(u, enter - 0.45, enter, 0.3, 0.09) + 3.0 * after
+    _typing_hands(s, work, bit, way, _Desk(ready, begin, shut, back, dx, dy, propped, blow))
+    if bit is not None:
+        _at_work(s, bit)
     _done(s, enter, shut, after)
+    _linger(s, d, up_at)
+    glow = gate(u, ready + 1.25, shut + 0.75, 0.6, 0.4)
+    s.other = _lit(p, glow * (0.8 + 0.06 * math.sin(0.9 * u)))
     s.blink = s.at(ready + 1.5)
+
+
+_KNEE = (41.0, 160.0)
+
+
+@dataclass(frozen=True, slots=True)
+class _Desk:
+    """What her hands have to know: the moments, and how her body sits."""
+
+    ready: float  # the laptop is in front of her
+    begin: float  # the first word
+    shut: float
+    back: float
+    dx: float  # how far her body went: the keys stay where they are
+    dy: float
+    propped: float  # how much of her cheek is in the hand that leads
+    blow: float  # that hand off the keys, before the last one and after
+
+
+def _typing_hands(s: Stage, work: _Work, bit: _Bit | None, way: _Way, at: _Desk) -> None:
+    """To the lid and round it, onto the keys, onto her knees, to her cheek."""
+    u, d, p = s.u, s.take.side, s.pose
+    mine, other = (_on_keys(taps, u) for taps in work.keys)
+    # Her shoulders go along with whichever hand is at it.
+    p.torso += 0.14 * (mine[1] - other[1]) * d
+    x, y = _moves(
+        u,
+        (31.0, 152.0),
+        (
+            (at.ready + 0.05, 0.5, 33.0, 170.0),
+            (at.ready + 0.48, 0.3, 46.0, 166.0),
+            (at.ready + 0.72, 0.36, 13.0, 164.0),
+            (at.ready + 1.0, 0.6, 17.0, KEYS - 6.0),
+            (at.ready + 1.75, 0.4, 17.0, KEYS),
+            (at.shut + 0.25, 0.6, 13.0, 164.0),
+            (at.shut + 0.87, 0.34, 46.0, 166.0),
+            (at.shut + 1.24, 0.3, 33.0, 170.0),
+            (at.back - 1.95, 0.45, 31.0, 152.0),
+        ),
+    )
+    busy = gate(u, at.begin - 0.3, at.shut, 0.2, 0.2)
+    knee = gate(u, bit.start, bit.end, 0.6, 0.6) if bit is not None and bit.kind == "read" else 0.0
+    rests = bit.hand if bit is not None else 0
+    x, y = x + (mine[0] - d * at.dx) * busy, y + (mine[1] - at.dy) * busy - at.blow
+    _bring(s, d, (x, y), way)
+    _hand(s, d, _KNEE, knee * (rests & 1) * (1.0 - at.propped))
+    _cheek(s, d, at.propped)
+    x, y = _moves(
+        u,
+        (31.0, 152.0),
+        (
+            (at.ready + 0.05, 0.5, 33.0, 170.0),
+            (at.ready + 0.6, 0.35, 46.0, 166.0),
+            (at.ready + 1.45, 0.5, 17.0, KEYS),
+            (at.shut + 0.5, 0.5, 46.0, 166.0),
+            (at.shut + 1.32, 0.3, 33.0, 170.0),
+            (at.back - 1.95, 0.45, 31.0, 152.0),
+        ),
+    )
+    both = gate(u, 0.95 + 1.2, at.back - 1.0, 0.42, 0.4)
+    _hand(s, -d, (x + (other[0] + d * at.dx) * busy, y + (other[1] - at.dy) * busy), both)
+    _hand(s, -d, _KNEE, knee * (rests >> 1))
+
+
+def _along_the_line(s: Stage, lines: tuple[_Row, ...]) -> None:
+    """Her eyes on what stands there, and back to the next line."""
+    i = bisect_right(lines, (s.u, math.inf, 0)) - 1
+    if i >= 0:
+        at, long, stops = lines[i]
+        s.pose.look = -3.2 + 6.4 * _steps((s.u - at) / long, stops)
+        s.pose.look_y += 0.45 * (i % 3) - 0.4
 
 
 def _done(s: Stage, enter: float, shut: float, after: float) -> None:
@@ -438,46 +613,75 @@ def _done(s: Stage, enter: float, shut: float, after: float) -> None:
 # -- 37 Watching along -----------------------------------------------------------------------
 
 TABLET = _Shape("tablet", (24.0, 1.0), -80.0, 0.72)
-_SEEN = {
-    "lean": 3.6,
-    "smile": 2.4,
-    "tilt": 5.0,
-    "shift": 1.8,
-    "chin": 5.4,
-    "laugh": 2.4,
-    "wide": 1.7,
-    "rest": 6.5,
-}
+_SEEN = {"lean": 3.8, "smile": 2.6, "tilt": 6.0, "shift": 1.8, "laugh": 2.4, "wide": 1.8}
+_ARMS = {"floor": (49.0, 170.0), "knee": (39.0, 161.0), "cheek": (39.0, 161.0)}
+
+
+@dataclass(frozen=True, slots=True)
+class _Held:
+    """How she has it from ``start`` on: on which knee (1 where she took it
+    out, -1 the other), and what the arm that is free does."""
+
+    start: float
+    knee: float
+    arm: str
+    swap: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class _Film:
     looks: tuple[tuple[float, float, float], ...]  # when, and where to on the picture
     bits: tuple[_Bit, ...]
+    holds: tuple[_Held, ...]
+
+
+def _changes(rng: random.Random, start: float, end: float) -> tuple[_Held, ...]:
+    """One arm tires, or the other: once in a short film, two or three times
+    in a long one."""
+    long = end - start
+    n = 1 if long < 100.0 else 2 if long < 240.0 else 3
+    out = [_Held(start - 0.6, 1.0, rng.choice(("floor", "knee", "cheek")))]
+    swap = rng.random() < 0.6
+    for i in range(n):
+        last = out[-1]
+        at = start + long * (i + rng.uniform(0.8, 1.2)) / (n + 1)
+        arm = rng.choice([a for a in _ARMS if a != last.arm])
+        out.append(_Held(at, -last.knee if swap else last.knee, arm, swap))
+        swap = not swap
+    return tuple(out)
 
 
 @lru_cache(maxsize=8)
 def _film(dice: tuple[float, ...], start: float, end: float) -> _Film:
     rng = random.Random(repr(dice))
     looks, t = [], start
-    bits: list[_Bit] = []
     while t < end:
-        looks.append((t, rng.uniform(-2.8, 2.8), rng.uniform(1.7, 3.3)))
-        t += rng.choice((rng.uniform(0.35, 0.9), rng.uniform(1.0, 2.8)))
-    deck = list(_SEEN)
-    rng.shuffle(deck)
-    # A look at you, once a minute, when she has forgotten herself for a while.
-    deck.insert(len(deck) - rng.randint(2, 3), "share")
-    t = start + rng.uniform(3.0, 6.0)
-    while deck:
-        kind = deck.pop()
-        long = _SEEN.get(kind, 2.2) * rng.uniform(0.85, 1.2)
-        if t + long > end - 1.0:
+        looks.append((t, rng.uniform(-2.4, 2.4), rng.uniform(1.9, 3.2)))
+        t += rng.choice((rng.uniform(0.35, 0.9), rng.uniform(1.0, 3.2)))
+    holds = _changes(rng, start, end)
+    bits: list[_Bit] = []
+    deck: list[str] = []
+    t = start + rng.uniform(6.0, 12.0)
+    share = start + rng.uniform(28.0, 60.0)  # she has to forget herself first
+    while True:
+        for held in holds[1:]:
+            if held.start - 7.0 < t < held.start + 5.0:
+                t = held.start + rng.uniform(8.0, 13.0)
+        if t > share:
+            kind, share = "share", t + rng.uniform(70.0, 130.0)
+        else:
+            if not deck:
+                deck = list(_SEEN)
+                rng.shuffle(deck)
+                if bits and deck[-1] == bits[-1].kind:
+                    deck.reverse()
+            kind = deck.pop()
+        long = _SEEN.get(kind, 2.4) * rng.uniform(0.85, 1.2)
+        if t + long > end - 1.5:
             break
-        way = -math.copysign(rng.uniform(0.3, 1.0), bits[-1].pose if bits else rng.random() - 0.5)
-        bits.append(_Bit(kind, t, t + long, way))
-        t += long + rng.uniform(4.0, 9.0)
-    return _Film(tuple(looks), tuple(bits))
+        bits.append(_Bit(kind, t, t + long, rng.uniform(-1.0, 1.0)))
+        t += rng.uniform(12.0, 25.0)
+    return _Film(tuple(looks), tuple(bits), holds)
 
 
 def _seen(s: Stage, bit: _Bit) -> float:
@@ -496,19 +700,13 @@ def _seen(s: Stage, bit: _Bit) -> float:
         if a + 0.5 < u < b - 0.4:
             s.eyes = "joy"
     elif kind == "tilt":
-        p.head += 10.0 * d * gate(u, a, b, 0.8, 0.9)
+        p.head += 9.0 * d * gate(u, a, b, 0.8, 0.9)
         p.torso += 1.5 * d * w
     elif kind == "shift":
         p.y -= 3.0 * arc(u, a + 0.1, a + 0.8)
         p.x += 3.0 * d * gate(u, a + 0.15, b, 0.5, 0.7)
         p.torso -= 3.0 * d * arc(u, a, a + 1.0)
         p.head += 3.0 * d * arc(u, a + 0.1, a + 1.1)
-    elif kind == "chin":
-        w = gate(u, a + 0.1, b, 0.65, 0.65)
-        _cheek(s, d, w)
-        p.head += 6.5 * d * w
-        p.head_y += 0.8 * w
-        return 0.25 * w
     elif kind == "laugh":
         t = (u - a - 0.45) * 4.4
         beat = math.sin(math.pi * (t % 1.0)) ** 2 * 0.8 ** math.floor(t) if 0.0 < t < 4.0 else 0.0
@@ -525,72 +723,155 @@ def _seen(s: Stage, bit: _Bit) -> float:
         p.head_y -= 2.6 * w
         p.y -= 1.4 * w
         return -0.15 * w
-    elif kind == "rest":
-        # One arm is tired: it lets go, hangs, and comes back.
-        w = gate(u, a, b, 0.55, 0.6)
-        shake = math.sin(17.0 * (u - a)) * gate(u, a + 0.5, a + 1.2, 0.15, 0.3)
-        _hand(s, -d, (43.0 + 2.6 * shake, 163.0), w)
-        p.torso += 1.6 * d * w
-        p.head -= 2.4 * d * w
-        return 0.2 * w
     elif kind == "share":
         return 0.35 * _at_you(s, bit, 1.0)  # did you see that?
     return 0.0
 
 
+# How she slumps for each arm, away from the tablet (> 0 towards it): across,
+# down, her body's lean, her head's tilt, and how far that sinks.
+_SLUMP = {
+    "floor": (-4.5, 3.6, -8.0, 7.0, 3.6),
+    "knee": (-1.5, 4.4, -3.0, 5.0, 5.0),
+    "cheek": (-3.5, 4.0, -6.5, -7.0, 4.6),
+}
+
+
+@dataclass(slots=True)
+class _Lap:
+    """Where the tablet is and which hands are at it, this frame."""
+
+    knee: float = 0.0  # -1 to 1: 0 in the middle
+    up: float = 0.0  # 1 on a knee, 0 in her lap
+    dip: float = 0.0
+    on: list[float] = field(default_factory=lambda: [1.0, 1.0])  # the hand that leads, the other
+    cheek: list[float] = field(default_factory=lambda: [0.0, 0.0])
+    rest: list[_Pt] = field(default_factory=lambda: [_ARMS["knee"], _ARMS["knee"]])
+    slump: list[float] = field(default_factory=lambda: [0.0] * 5)
+    shake: list[float] = field(default_factory=lambda: [0.0, 0.0])
+
+
+def _in_her_lap(holds: tuple[_Held, ...], u: float) -> _Lap:
+    """The hand that takes over is there before the other lets go. When it
+    does, the tablet sinks a little and is caught."""
+    lap = _Lap()
+    for i, held in enumerate(holds):
+        if u < held.start:
+            break
+        t = u - held.start
+        free = 1 if held.knee > 0.0 else 0
+        if i == 0 or held.swap:
+            comes, goes = (0.1, 1.0) if i == 0 else (1.0, 2.3)
+            lap.on[1 - free] += (1.0 - lap.on[1 - free]) * ramp(t, 0.25, 0.85)
+            lap.cheek[1 - free] *= 1.0 - ramp(t, 0.0, 0.9)
+            lap.knee += (held.knee - lap.knee) * ramp(t, comes, 1.3)
+            lap.up = max(lap.up, ramp(t, comes, 1.1))
+            lap.on[free] *= 1.0 - ramp(t, goes, 0.8)
+            lap.dip += arc(t, goes + 0.1, goes + 0.55) - 0.35 * arc(t, goes + 0.55, goes + 1.0)
+            if held.swap:  # that one was tired
+                lap.shake[free] = math.sin(17.0 * t) * gate(t, goes + 0.7, goes + 1.6, 0.2, 0.3)
+        else:
+            goes = 0.0
+        x, y = lap.rest[free]
+        to, w = _ARMS[held.arm], ramp(t, goes, 1.0)
+        lap.rest[free] = x + (to[0] - x) * w, y + (to[1] - y) * w
+        settles = ramp(t, goes + 0.5, 1.2)
+        lap.cheek[free] += (float(held.arm == "cheek") - lap.cheek[free]) * settles
+        come = ramp(t, goes, 1.8)
+        for j, value in enumerate(_SLUMP[held.arm]):
+            aim = value if j in (1, 4) else value * held.knee
+            lap.slump[j] += (aim - lap.slump[j]) * come
+    return lap
+
+
 def watching_along(s: Stage) -> None:
-    """She sits down with a tablet, finds the angle that suits her, and is
-    gone: only her eyes move. Now and then the film gets through to her, and
-    once she remembers that you are there."""
+    """She sits down with a tablet, props it on one knee, sinks into herself
+    and is gone: only her eyes move. Now and then the film gets through to
+    her, an arm gets tired, or she remembers that you are there."""
     u, d, p, end, dice = s.u, s.take.side, s.pose, s.length, s.take.dice
-    up_at = end - 1.0
+    up_at = end - RISE
     back = up_at - 0.15
-    over = back - 3.6  # the film has ended
+    over = back - 4.0  # the film has ended
     seat(s, up_at)
     way = _fetch(s, d, 0.95, back, (62.0, 124.0))
     ready = 0.95 + FETCH
     film = _film(dice, ready + 1.9, over)
 
-    watching = gate(u, ready - 0.2, over + 2.0, 0.5, 0.6)
-    p.head_y += 2.8 * watching
+    watching = gate(u, ready - 0.2, over + 2.4, 0.5, 0.6)
+    lap = _in_her_lap(film.holds, u)
+    # Both hands at it again, and down into the middle of her lap.
+    last = ramp(u, over + 0.35, 0.95)
+    for i in (0, 1):
+        lap.on[i] += (1.0 - lap.on[i]) * last
+        lap.cheek[i] *= 1.0 - ramp(u, over, 0.95)
+    centre = ramp(u, over + 1.05, 0.9)
+    lap.knee *= 1.0 - centre
+    lap.up *= 1.0 - centre
+    _slumped(s, lap, 1.0 - ramp(u, over + 0.6, 1.4), watching)
+
+    p.head_y += 1.6 * watching
     p.head += 3.6 * watching
     i = bisect_right(film.looks, (u, math.inf, math.inf))
     look = film.looks[i - 1][1:] if i else (0.0, 2.4)
-    _look(p, look[0], look[1], watching)
-    p.head += 0.7 * look[0] * watching
-
-    down = gate(u, over + 0.3, back - 1.0, 1.1, 0.5)
-    _bring(s, d, (26.0, 157.0 + 5.0 * down), way)
-    _hand(s, -d, (26.0, 157.0 + 5.0 * down), gate(u, 0.95 + 1.2, back - 1.0, 0.42, 0.4))
+    _look(p, look[0] + 1.8 * d * lap.knee, look[1], watching)
 
     # Too far, too near, and like this.
     lean = 0.9 * gate(u, ready, ready + 1.0, 0.45, 0.45)
-    sits = 0.0
-    lean += (0.3 + 0.2 * dice[0]) * ramp(u, ready + 1.1, 0.4)
-    for bit in film.bits:
-        if bit.start <= u < bit.end:
-            lean += _seen(s, bit)
-        # And each time she settles a little differently.
-        sits += (bit.pose - sits) * ramp(u, bit.end - 0.6, 1.3)
-    sits *= watching
-    p.torso += 2.2 * sits
-    p.x += 1.6 * sits
-    p.yaw += 7.0 * sits
-    p.head += 2.4 * sits
-    p.head_yaw -= 3.0 * (watching - sits)
+    lean += (0.2 + 0.2 * dice[0]) * ramp(u, ready + 1.1, 0.4) + 0.5 * lap.dip
+    now = _latest(film.bits, u)
+    if now >= 0 and u < film.bits[now].end:
+        lean += _seen(s, film.bits[now])
+    p.head += 2.0 * _settled(film.bits, now, u) * watching
+    down = gate(u, over + 1.2, back - 1.0, 0.8, 0.5)
     lean += (1.0 - lean) * down
     p.head_y += 1.6 * down
-    if over + 1.75 < u < over + 2.5:  # that was nice
+    if over + 2.0 < u < over + 2.8:  # that was nice
         s.eyes = "joy"
         p.look, p.look_y = 0.0, -0.4
     s.blink = s.at(over + 0.55) or s.at(over + 1.05) or s.at(ready + 1.5)
 
-    place = (0.0, 156.0 + 5.0 * down)
+    tilt = 10.0 * lap.knee * (1.0 + 0.5 * lap.dip)
+    place = 19.0 * lap.knee, 156.0 - 12.0 * lap.up + 5.0 * down + 3.4 * lap.dip
+    _at_the_tablet(s, lap, place, tilt, way)
     held = 1.0 - gate(u, ready - 0.05, back - 1.4, 0.3, 0.35)
-    s.other = _carry(TABLET, d, way, held=held, rest=place, turn=lean)
-    light = gate(u, ready + 0.2, over + 1.0, 0.7, 0.8)
+    rest = place[0] * d, place[1]
+    s.other = _carry(TABLET, d, way, held=held, rest=rest, angle=tilt * d, turn=lean)
+    light = gate(u, ready + 0.2, over + 1.2, 0.7, 0.8)
     slow = math.sin(0.43 * u + 6.0 * dice[1]) * math.sin(0.19 * u + 6.0 * dice[2])
-    s.prop = Prop("glow", light * (0.68 + 0.16 * math.sin(0.7 * u)), turn=0.5 + 0.7 * slow, y=HIP)
+    _linger(s, d, up_at)
+    s.prop = _lit(p, light * (0.68 + 0.16 * math.sin(0.7 * u)), 0.5 + 0.7 * slow)
+
+
+def _slumped(s: Stage, lap: _Lap, stays: float, watching: float) -> None:
+    """Her weight goes away from the tablet, onto the arm that is free."""
+    p, d = s.pose, s.take.side
+    x, y, torso, head, head_y = (v * stays for v in lap.slump)
+    p.x += x * d
+    p.y += y
+    p.torso += torso * d
+    p.head += head * d
+    p.head_y += head_y
+    p.yaw += 8.0 * d * lap.knee
+    p.head_yaw += (9.0 * d * lap.knee - 3.0) * watching
+
+
+def _at_the_tablet(s: Stage, lap: _Lap, place: _Pt, tilt: float, way: _Way) -> None:
+    """Each hand on its edge of it, or where that arm rests."""
+    d, a = s.take.side, math.radians(tilt)
+    both = gate(s.u, 0.95 + 1.2, s.length - RISE - 1.15, 0.42, 0.4)
+    for i, side in enumerate((1.0, -1.0)):
+        on = lap.on[i]
+        edge = (
+            side * place[0] + 25.0 * math.cos(a),
+            place[1] + side * 25.0 * math.sin(a) + 2.0,
+        )
+        x, y = lap.rest[i]
+        x, y = x + (edge[0] - x) * on + 2.6 * lap.shake[i], y + (edge[1] - y) * on
+        if i == 0:
+            _bring(s, d, (x, y), way)
+        else:
+            _hand(s, -d, (x, y), both)
+        _cheek(s, side * d, lap.cheek[i])
 
 
 # -- 14 Pencil notes -------------------------------------------------------------------------
@@ -670,7 +951,7 @@ def _on_page(x: float, y: float) -> _Pt:
 def pencil_notes(s: Stage) -> None:
     """A notebook, and the pencil from behind her ear. She writes, crosses a
     word out, looks for a better one in the air, and ends with a full stop."""
-    u, up_at = s.u, s.length - 1.0
+    u, up_at = s.u, s.length - RISE
     back = up_at - 0.15
     seat(s, up_at)
     way = _fetch(s, -1.0, 0.95, back)
@@ -712,6 +993,7 @@ def pencil_notes(s: Stage) -> None:
     if now is not None:
         _over_notes(s, now)
     _read_again(s, stop, home)
+    _linger(s, -1.0, up_at)
     s.blink = s.at(ear + 1.2) or s.at(stop + 1.0)
 
 
@@ -777,19 +1059,19 @@ def _over_notes(s: Stage, bit: _Bit) -> None:
 # -- 17 Tea break ------------------------------------------------------------------------------
 
 MUG = _Shape("mug", (16.0, 1.0), 0.0, 0.8)
-_LAP, _CHEST, _LIPS = (30.0, 153.0), (26.0, 137.0), (18.0, 109.0)
+_LAP, _CHEST, _LIPS = (30.0, 153.0), (26.0, 137.0), (25.0, 116.0)
 
 
 def tea_break(s: Stage) -> None:
     """A mug of something hot. Steam first, then a sip that is too early,
     sometimes, then the one she sat down for."""
     u, d, p, end, dice = s.u, s.take.side, s.pose, s.length, s.take.dice
-    up_at = end - 1.0
+    up_at = end - RISE
     back = up_at - 0.15
     seat(s, up_at)
     way = _fetch(s, d, 0.95, back, (58.0, 134.0))
     ready = 0.95 + FETCH
-    hot = dice[0] < 0.5
+    hot = dice[0] < 1.0 / 3.0
     lift = ready + 0.25
     first = lift + 3.1 + 0.5 * dice[1]  # the cup starts for her lips
     second = first + 3.6 + 0.8 * dice[2]
@@ -816,11 +1098,13 @@ def tea_break(s: Stage) -> None:
     _look(p, 0.9 * d, 3.2, w)
     p.head += 3.0 * w
     p.head_y += 5.0 * near  # the head comes to meet the cup
+    p.head_x += 5.0 * d * near
     p.head -= 5.0 * d * drinks
     if second + 0.55 < u < second + 2.35 or third + 0.6 < u < third + 1.7:
         s.eyes = "closed"
     _too_hot(s, lift, first, hot)
     _content(s, second, third)
+    _linger(s, d, up_at)
     s.blink = s.at(second + 3.72) or s.at(ready + 0.3)
 
 
@@ -870,9 +1154,9 @@ def water_break(s: Stage) -> None:
     """Three good gulps, a wipe with the back of her hand, and the glass goes
     up to you: you too?"""
     u, d, p, end, dice = s.u, s.take.side, s.pose, s.length, s.take.dice
-    back = end - 0.35
-    way = _fetch(s, d, 0.15, back, (56.0, 136.0))
     size, spare = s.take.size, clamp01((end - 9.0) / 1.5)
+    back = end - 0.35 - 0.5 * spare
+    way = _fetch(s, d, 0.15, back, (56.0, 136.0))
     up = 0.15 + FETCH + 0.1 + 0.35 * dice[1] * spare
     # No two gulps the same distance apart, and not always three.
     gulps = [up + 0.72, up + 1.24 + 0.14 * dice[2], up + 1.84 + 0.2 * dice[3]]
@@ -880,7 +1164,7 @@ def water_break(s: Stage) -> None:
         gulps = gulps[:2]
     down = gulps[-1] + 0.68
     offer = back - 1.46 - 1.35
-    again = dice[0] > 0.5 and offer - down > 2.5
+    again = dice[0] > 0.5 and offer - down > 2.3
     last = offer - 1.35  # one more small sip
     level = 0.92 - sum(0.17 * ramp(u, at - 0.1, 0.4) for at in gulps)
     level -= 0.08 * ramp(u, last + 0.5, 0.3) * again
@@ -909,6 +1193,7 @@ def water_break(s: Stage) -> None:
         s.eyes = "closed"
     _refreshed(s, down, offer)
     _you_too(s, offer, back - 1.2, cheers)
+    _linger(s, d, back - 0.25)
 
 
 def _refreshed(s: Stage, down: float, offer: float) -> None:
@@ -973,12 +1258,23 @@ def _music(s: Stage, start: float, end: float) -> None:
     if good > 0.4:
         s.eyes = "closed"
         s.blush = 0.5 * good
-    drum = good_at + 0.34 * (end - start)
-    w = gate(u, drum, drum + 8.0 * BEAT, 0.4, 0.5) * stop
-    if w > 0.0:  # a solo, on her other knee
-        roll = abs(math.sin(math.tau * beat)) * (0.6 + 0.4 * math.sin(1.7 * n))
-        _hand(s, -d, (35.0, 162.0 - 9.0 * roll), w)
-        s.eyes = "joy" if w > 0.6 else s.eyes
+    # In the good part one hand holds the cup closer; it goes up as it came down.
+    near = gate(u, good_at + 0.6, good_at + 0.27 * (end - start), 0.95, 0.95)
+    wide = 40.0 * near * (1.0 - near)
+    x, y = 36.0 + (_EAR[0] - 36.0) * near + wide, 162.0 + (_EAR[1] - 162.0) * near
+    _hand(s, d, (x, y), ramp(near, 0.0, 0.05))
+    # And before and after it, the other comes up and plays along on a drum
+    # that is not there.
+    solos = (
+        (start + (0.17 + 0.08 * dice[4]) * (end - start), 6.0),
+        (good_at + 0.36 * (end - start), 9.0),
+    )
+    for at, beats in solos:
+        w = gate(u, at, at + beats * BEAT, 0.6, 0.7) * stop
+        if w > 0.0:
+            hit = (1.0 - down) * (1.0 if n % 2 else 0.7)
+            _hand(s, -d, (52.0 + 3.0 * (n % 2), 141.0 - 17.0 * hit), w)
+            s.eyes = "joy" if w > 0.6 and beats > 6.0 else s.eyes
     for i in range(5):
         since = u - (start + (0.12 + 0.17 * i + 0.05 * dice[i]) * (end - start))
         if 0.0 < since < 2.8:
@@ -995,7 +1291,7 @@ def headphones(s: Stage) -> None:
     """She puts them on, sets one cup straight, and listens. The music finds
     her a little at a time."""
     u, d, p, end = s.u, s.take.side, s.pose, s.length
-    up_at = end - 1.0
+    up_at = end - RISE
     back = up_at - 0.15
     seat(s, up_at)
     way = _fetch(s, d, 0.95, back, (60.0, 124.0))
@@ -1054,4 +1350,5 @@ def headphones(s: Stage) -> None:
         s.eye_scale = 1.08
     if you + 0.75 < u < off - 0.1:
         s.eyes = "joy"
+    _linger(s, d, up_at)
     s.blink = s.at(you - 0.05) or s.at(on + 1.0)

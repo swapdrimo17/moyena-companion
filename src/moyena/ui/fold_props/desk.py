@@ -109,7 +109,8 @@ def _tablet_back(d: PaperPen) -> None:
     d.rect((-24, -17, 48, 32), 5, WINE)
     d.line("M-20 -15.4 H19", "#dd9a78", 1.2)
     d.oval(18.5, -11.5, 2.0, 2.0, INK)
-    d.path("M-4.5 -7.5 L7 -1 L-4.5 5.5 Z", PAPER, "#7a4029", 0.9)
+    d.oval(0, -1, 4.0, 4.0, PAPER, edge="#7a4029", width=0.8, grain=True)
+    d.line("M-1.2 -2.2 L1.2 0.2 M1.2 -2.2 L-1.2 0.2", "#a08c70", 0.9)
 
 
 def _tablet(t: Table, prop: Prop) -> None:
